@@ -14475,6 +14475,7 @@ dependencies = [
  "zeroclaw-hardware",
  "zeroclaw-i18n",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",

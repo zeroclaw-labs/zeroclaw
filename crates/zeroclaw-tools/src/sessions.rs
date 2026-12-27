@@ -431,12 +431,12 @@ impl Tool for SessionsListTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        #[allow(clippy::cast_possible_truncation)]
-        let limit = args
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(50)
-            .min(1000) as usize;
+        let limit = usize::try_from(
+            args.get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(50)
+                .min(1000),
+        )?;
 
         let reader = history_reader()?;
         let summaries = reader.list(limit).await?;
@@ -529,12 +529,12 @@ impl Tool for SessionsHistoryTool {
             return Ok(error.into_tool_result());
         }
 
-        #[allow(clippy::cast_possible_truncation)]
-        let limit = args
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(20)
-            .clamp(1, 1000) as usize;
+        let limit = usize::try_from(
+            args.get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 1000),
+        )?;
 
         let reader = history_reader()?;
         let Some(page) = reader.history(session_id, limit).await? else {

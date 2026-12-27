@@ -5364,6 +5364,7 @@ async fn run_native_gateway_turn(
     input.reply_route = Some(proof.recovery_route());
     #[cfg(any(
         feature = "channel-linq",
+        feature = "channel-sendblue",
         feature = "channel-nextcloud",
         feature = "channel-whatsapp-cloud"
     ))]
@@ -5628,7 +5629,7 @@ async fn process_whatsapp_message(
         else {
             continue;
         };
-        match wa
+        if wa
             .resolve_pending_approval(
                 &token,
                 response,
@@ -5637,22 +5638,7 @@ async fn process_whatsapp_message(
             )
             .await
         {
-            Ok(true) => {
-                handled_approval_messages.insert(msg.id.clone());
-            }
-            Ok(false) => {}
-            Err(error) => {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
-                    "WhatsApp approval reply audit failed"
-                );
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "Approval reply could not be recorded"})),
-                );
-            }
+            handled_approval_messages.insert(msg.id.clone());
         }
     }
     verified.retain(|msg| !handled_approval_messages.contains(&msg.id));
@@ -18927,13 +18913,13 @@ data: [DONE]\n\n";
             mdns_peer_registry: nodes::mdns::MdnsPeerRegistry::default(),
             path_prefix: String::new(),
             web_dist_dir: None,
-            session_backend: None,
+            native_sessions: None,
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -19784,7 +19770,7 @@ data: [DONE]\n\n";
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            decision.await.unwrap().unwrap().response,
+            decision.await.unwrap().unwrap(),
             ChannelApprovalResponse::Approve
         );
         assert!(

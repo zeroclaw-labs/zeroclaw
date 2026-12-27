@@ -15,9 +15,9 @@ use zeroclaw_api::model_provider::ModelProvider;
 use zeroclaw_api::tool::Tool;
 use zeroclaw_config::schema::Config;
 
-use super::{
-    ChannelSource, MemoryRequest, MemorySource, NativeRegistryRecipe, ProviderRequest,
-    ProviderSource, RuntimeCapabilities, ToolRequest, ToolSource,
+use zeroclaw_runtime::composition::{
+    ChannelSource, MemoryRequest, MemorySource, NativeRecipeInputs, NativeRegistryRecipe,
+    ProviderRequest, ProviderSource, RuntimeCapabilities, ToolRequest, ToolSource,
 };
 
 pub(super) fn capabilities_with_observer(
@@ -190,9 +190,9 @@ impl ToolSource for NoSuppliedTools {
 /// config with the caller's own handles. It reads configuration facts only;
 /// the policy, runtime and memory come from the request unchanged.
 pub fn native_compat_registry(
-    inputs: super::NativeRecipeInputs<'_>,
+    inputs: NativeRecipeInputs<'_>,
 ) -> anyhow::Result<crate::tools::AllToolsResult> {
-    let super::NativeRecipeInputs {
+    let NativeRecipeInputs {
         request,
         workspace_dir,
         canvas_store,

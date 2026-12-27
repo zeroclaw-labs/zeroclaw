@@ -217,7 +217,7 @@ export interface AgentContextValue {
   /** Conversations another pane is showing; not selectable or deletable here. */
   reservedSessionIds: readonly string[];
   /** Begin an additional conversation without discarding the current one. */
-  startNewSession: () => boolean;
+  startNewSession: (options?: { keepRunningTurn?: boolean }) => boolean;
   /** Resume a stored conversation; its transcript is rehydrated. */
   goToSession: (sessionId: string) => boolean;
   /** Delete a stored conversation, moving off it when it is the active one. */
@@ -327,6 +327,7 @@ export interface SessionSocket {
   disconnect(): void;
   readonly connected: boolean;
   sendMessage(content: string, attachments?: AttachmentReference[]): void;
+  checkCodexUsage?(expectedSessionId: string): Promise<unknown>;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
   abortSession?(): Promise<void>;
   closeSession?(): Promise<void>;
@@ -1960,7 +1961,7 @@ export function AgentProvider({
     // A -> B -> A before B's fetch lands would leave the marker on A while
     // `messages` is empty, and the mirror effect would write that empty
     // transcript over A's cache — the only copy when persistence is off.
-    setHydratedTranscript(null);
+    setHydratedSessionId(null);
     setSessionPersistence(null);
     setConnected(false);
     // Async delete/model operations consult these refs before React commits
@@ -2092,78 +2093,12 @@ export function AgentProvider({
     })();
   }, [agentAlias, attachSocketCallbacks, foldTurnStream, perSocket]);
 
-  const addLocalMessage = useCallback((content: string) => {
-    localMessageMutationVersionRef.current += 1;
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: generateUUID(),
-        role: 'agent',
-        content,
-        markdown: true,
-        timestamp: new Date(),
-        ephemeral: true,
-      },
-    ]);
-  }, []);
-
-  /**
-   * Point this agent at `nextSessionId`. The socket effect tears down the old
-   * connection and reconnects with the new id, and the hydration effect pulls
-   * that conversation's transcript — so nothing here touches either directly.
-   *
-   * A turn streaming in the outgoing conversation is aborted first: the socket
-   * is going away regardless, and leaving it running would keep executing tools
-   * against a session the operator has navigated away from.
-   */
-  const transitionToSession = useCallback((nextSessionId: string, force = false): boolean => {
-    const currentSessionId = activeSessionIdRef.current;
-    if (nextSessionId === currentSessionId) return false;
-    // Unknown is deliberately denied alongside false. A failed or in-flight
-    // hydration cannot prove there will be a persisted route back. The sole
-    // forced caller is a completed delete whose target is now active: that
-    // conversation no longer exists, so staying put is not a valid fallback.
-    if (!force && sessionPersistenceRef.current !== true) return false;
-
-    // A turn streaming on this page's socket is aborted. A detached turn the
-    // page only watches was never this page's to stop: it kept running when
-    // its socket went, and keeps running when the page moves on.
-    if (typingRef.current && !detachedTurnWatchRef.current) {
-      void abortSession(currentSessionId).catch(() => {
-        // Best-effort: never block the switch on a failed abort.
-      });
-    }
-
-    resetTranscriptState();
-    // Invalidate the hydration marker in the same batch. Without it, switching
-    // A -> B -> A before B's fetch lands would leave the marker on A while
-    // `messages` is empty, and the mirror effect would write that empty
-    // transcript over A's cache — the only copy when persistence is off.
-    setHydratedSessionId(null);
-    setSessionPersistence(null);
-    // Async delete/model operations consult these refs before React commits
-    // the state update. Move them with the transition so two completions in
-    // the same task cannot both act on the conversation we just left.
-    activeSessionIdRef.current = nextSessionId;
-    sessionPersistenceRef.current = null;
-    typingRef.current = false;
-    // The pointer records the alias's most recently selected conversation, so a
-    // deep link or a fresh workspace resumes there. With the same agent open in
-    // two panes the last switch wins, which is why a pane that has an owner
-    // also reports upward — the owner, not the pointer, is what restores each
-    // pane to its own conversation.
-    setActiveSessionId(agentAlias, nextSessionId);
-    setSessionId(nextSessionId);
-    onSessionChange?.(nextSessionId);
-    return true;
-  }, [agentAlias, onSessionChange, resetTranscriptState]);
-
   const goToSession = useCallback((nextSessionId: string): boolean => (
     transitionToSession(nextSessionId)
   ), [transitionToSession]);
 
   /** Start an additional conversation, leaving the current one intact. */
-  const startNewSession = useCallback((): boolean => {
+  const startNewSession = useCallback((options?: { keepRunningTurn?: boolean }): boolean => {
     // One conversation per socket: a new one is the next socket.
     if (perSocket) {
       clearAllMessages();
@@ -2172,7 +2107,7 @@ export function AgentProvider({
     // Do not even mint an unreachable id until the shared transition gate is
     // open. goToSession rechecks the capability before mutating state.
     if (sessionPersistenceRef.current !== true) return false;
-    return transitionToSession(sessionRuntimeRef.current.mintId());
+    return transitionToSession(sessionRuntimeRef.current.mintId(), options);
   }, [transitionToSession, perSocket, clearAllMessages]);
 
   /**
@@ -2206,7 +2141,7 @@ export function AgentProvider({
     // conversation must be replaced even though its hydration capability is
     // currently unknown. Conversely, A -> B must leave B alone.
     if (targetSessionId === activeSessionIdRef.current) {
-      transitionToSession(sessionRuntimeRef.current.mintId(), true);
+      transitionToSession(sessionRuntimeRef.current.mintId(), { force: true });
     }
   }, [transitionToSession]);
 

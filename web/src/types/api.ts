@@ -253,7 +253,8 @@ export interface ChannelDetail {
   status: "active" | "inactive" | "error";
   message_count: number;
   last_message_at: string | null;
-  health: "healthy" | "degraded" | "down";
+  /** `unavailable` when `compiled` is false. */
+  health: "healthy" | "degraded" | "down" | "unavailable";
   /** Per-alias readiness breakdown (present when the gateway computes it). */
   readiness?: ChannelReadiness;
 }

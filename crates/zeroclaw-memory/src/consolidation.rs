@@ -56,6 +56,14 @@ Do not include any text outside the JSON object."#;
 
 const MAX_TYPED_FACTS_PER_TURN: usize = 5;
 
+fn truncate_with_ellipsis(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let end = text.floor_char_boundary(max_bytes);
+    format!("{}…", text.get(..end).unwrap_or_default())
+}
+
 pub async fn consolidate_turn(
     model_provider: &dyn ModelProvider,
     model: &str,
@@ -67,19 +75,7 @@ pub async fn consolidate_turn(
 ) -> anyhow::Result<()> {
     let turn_text = format!("User: {}\nAssistant: {}", user_message, assistant_response,);
 
-    // Truncate very long turns to avoid wasting tokens on consolidation.
-    // Use char-boundary-safe slicing to prevent panic on multi-byte UTF-8 (e.g. CJK text).
-    let truncated = if turn_text.len() > 4000 {
-        let end = turn_text
-            .char_indices()
-            .map(|(i, _)| i)
-            .take_while(|&i| i <= 4000)
-            .last()
-            .unwrap_or(0);
-        format!("{}…", &turn_text[..end])
-    } else {
-        turn_text.clone()
-    };
+    let truncated = truncate_with_ellipsis(&turn_text, 4000);
 
     // Typed memory must ask for a subtype even when atomic-fact extraction stays
     // disabled. Reusing the extended schema keeps the model contract explicit.
@@ -445,19 +441,7 @@ fn parse_consolidation_response(raw: &str, fallback_text: &str) -> Consolidation
         .trim();
 
     serde_json::from_str(cleaned).unwrap_or_else(|_| {
-        // Fallback: use truncated turn text as history entry.
-        // Use char-boundary-safe slicing to prevent panic on multi-byte UTF-8.
-        let summary = if fallback_text.len() > 200 {
-            let end = fallback_text
-                .char_indices()
-                .map(|(i, _)| i)
-                .take_while(|&i| i <= 200)
-                .last()
-                .unwrap_or(0);
-            format!("{}…", &fallback_text[..end])
-        } else {
-            fallback_text.to_string()
-        };
+        let summary = truncate_with_ellipsis(fallback_text, 200);
         ConsolidationResult {
             history_entry: summary,
             memory_update: None,

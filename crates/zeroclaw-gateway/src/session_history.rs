@@ -25,6 +25,7 @@ pub(crate) enum IngressProof {
     },
     #[cfg(any(
         feature = "channel-linq",
+        feature = "channel-sendblue",
         feature = "channel-nextcloud",
         feature = "channel-whatsapp-cloud"
     ))]
@@ -42,6 +43,7 @@ impl IngressProof {
             Self::Webhook { .. } => serde_json::json!({"version":1,"kind":"webhook"}),
             #[cfg(any(
                 feature = "channel-linq",
+                feature = "channel-sendblue",
                 feature = "channel-nextcloud",
                 feature = "channel-whatsapp-cloud"
             ))]
@@ -65,6 +67,7 @@ impl IngressProof {
             }
             #[cfg(any(
                 feature = "channel-linq",
+                feature = "channel-sendblue",
                 feature = "channel-nextcloud",
                 feature = "channel-whatsapp-cloud"
             ))]
@@ -289,6 +292,7 @@ impl IngressAuthority {
             }
             #[cfg(any(
                 feature = "channel-linq",
+                feature = "channel-sendblue",
                 feature = "channel-nextcloud",
                 feature = "channel-whatsapp-cloud"
             ))]
@@ -413,6 +417,7 @@ pub(crate) async fn open_ingress(
         }
         #[cfg(any(
             feature = "channel-linq",
+            feature = "channel-sendblue",
             feature = "channel-nextcloud",
             feature = "channel-whatsapp-cloud"
         ))]

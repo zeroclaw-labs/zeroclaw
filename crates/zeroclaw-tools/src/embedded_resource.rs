@@ -5,7 +5,7 @@
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 
 /// Per-file decoded size limit for embedded blobs (matches RPC attach / ACP).
 pub const MAX_EMBEDDED_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -392,7 +392,11 @@ fn write_blob_content_addressed(
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".tmp-{}-{seq}-{}", std::process::id(), &hex[..16]);
+    let tmp = format!(
+        ".tmp-{}-{seq}-{}",
+        std::process::id(),
+        hex.get(..16).unwrap_or(hex)
+    );
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -856,6 +860,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+    use zeroclaw_api::media::AttachmentKind;
 
     /// The model-facing output is serialized JSON, so a path inside it carries
     /// JSON escaping (Windows backslashes double). Compare against the escaped

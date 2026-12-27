@@ -2,6 +2,7 @@ import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
+import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/pages/chatUrlPrompt.logic';
 import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -186,6 +187,12 @@ export interface AgentChatStatus {
   messageCount: number;
 }
 
+interface ChatUrlRequest {
+  fresh: boolean;
+  prompt: string | null;
+  finish: () => void;
+}
+
 /**
  * Full chat view for a single agent. Must be rendered inside an
  * `<AgentProvider>` (it calls `useAgent()` internally). Exported so the
@@ -196,17 +203,19 @@ export interface AgentChatStatus {
  * changes per pane without itself subscribing to the agent context — used to
  * drive the streaming and unread indicators in the tab bar.
  *
- * `takeUrlPrompt` is given to the one pane a `?q=` link opened. It returns the
- * link's prompt the first time it is called and null after that.
+ * `urlRequest` belongs to the pane opened by the link. The workspace supplies
+ * a new request for each navigation.
  */
 export function AgentChatInner({
   agentAlias,
   onStatus,
-  takeUrlPrompt,
+  urlRequest,
+  visible = true,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
-  takeUrlPrompt?: () => string | null;
+  urlRequest?: ChatUrlRequest;
+  visible?: boolean;
 }) {
   const {
     messages,
@@ -363,30 +372,55 @@ export function AgentChatInner({
     takeUnsentMessage();
   }, [unsentMessage, prependToComposer, takeUnsentMessage]);
 
-  // A prompt the page URL carried (`?q=`) is put in the composer and left
-  // there: a link can fill the box, and only the operator's Enter sends it.
-  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
+  const [caretPendingFor, setCaretPendingFor] = useState<string | null>(null);
+  const urlProgress = useRef<{ request: ChatUrlRequest; outgoingSession: string | null } | null>(null);
   useEffect(() => {
-    const prompt = takeUrlPrompt?.();
-    if (!prompt) return;
-    prependToComposer(prompt);
-    setFocusComposerWhenReady(true);
-  }, [takeUrlPrompt, prependToComposer]);
-
-  // A disabled field cannot take focus, so the caret goes to the end of the
-  // prompt once the conversation has loaded and the composer can be typed in.
-  // The box grows to the prompt as it does for typed text, so a prompt of
-  // several lines is in view before it can be sent.
-  useEffect(() => {
-    if (!focusComposerWhenReady || composerDisabled) return;
-    const field = inputRef.current;
-    if (field) {
-      fitComposerHeight(field);
-      field.focus();
-      field.setSelectionRange(field.value.length, field.value.length);
+    if (!urlRequest) {
+      urlProgress.current = null;
+      return;
     }
-    setFocusComposerWhenReady(false);
-  }, [focusComposerWhenReady, composerDisabled]);
+    const progress = urlProgress.current;
+    if (progress?.request === urlRequest) {
+      // Wait for the provider to commit the switch before writing any draft.
+      if (progress.outgoingSession === null || progress.outgoingSession === sessionId) return;
+    } else if (urlRequest.fresh && !conversationPerSocket) {
+      // The first hydration resolves whether the gateway stores conversations.
+      if (!hydrated) return;
+      if (startNewSession({ keepRunningTurn: true })) {
+        urlProgress.current = { request: urlRequest, outgoingSession: sessionId };
+        return;
+      }
+    }
+    urlProgress.current = { request: urlRequest, outgoingSession: null };
+    if (urlRequest.prompt) {
+      prependToComposer(urlRequest.prompt);
+      holdForExplicitSend(draftKey, urlRequest.prompt);
+      setCaretPendingFor(draftKey);
+    }
+    urlRequest.finish();
+  }, [urlRequest, conversationPerSocket, hydrated, startNewSession, sessionId, draftKey, prependToComposer]);
+
+  // The box grows to the prompt at once, as it does for typed text, so a
+  // prompt of several lines is in view even before the conversation loads. A
+  // disabled field cannot take focus, so the caret waits until the composer
+  // can be typed in, and is dropped if the conversation changes first or the
+  // operator has put focus somewhere else in the meantime.
+  useEffect(() => {
+    if (caretPendingFor === null) return;
+    const field = inputRef.current;
+    if (caretPendingFor !== draftKey || !field) {
+      setCaretPendingFor(null);
+      return;
+    }
+    fitComposerHeight(field);
+    if (composerDisabled) return;
+    setCaretPendingFor(null);
+    setShowCommandHint(commandHintFor(field.value));
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== field) return;
+    field.focus();
+    field.setSelectionRange(field.value.length, field.value.length);
+  }, [caretPendingFor, draftKey, composerDisabled, commandHintFor]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -606,6 +640,7 @@ export function AgentChatInner({
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
       sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed, pendingAttachments);
       writeAttachments(() => []);
+      releaseExplicitSend(draftKey, input);
       clearDraft();
     }
     setShowCommandHint(false);
@@ -620,7 +655,7 @@ export function AgentChatInner({
     if (!voiceSubmitRequested) return;
     setVoiceSubmitRequested(null);
     // A voice timeout submits a normal ready draft, never a local slash command.
-    if (voiceSubmitRequested === draftKey && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
+    if (voiceSubmitRequested === draftKey && !awaitsExplicitSend(draftKey, input) && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
   });
 
   const isComposingRef = useRef(false);

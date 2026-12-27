@@ -11108,7 +11108,7 @@ mod tests {
     async fn an_agentic_delegate_asks_the_owners_source_for_the_vision_route() {
         use crate::composition::test_support::{
             StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
-            capabilities_with_providers, image_turn,
+            capabilities_with_providers, IMAGE_TURN,
         };
 
         let principal =
@@ -11162,7 +11162,7 @@ mod tests {
                         "custom",
                         "delegate-test-model",
                         &StubProvider,
-                        image_turn(),
+                        IMAGE_TURN,
                         None,
                     )
                     .await;
@@ -12067,25 +12067,11 @@ mod tests {
             .unwrap();
         assert!(unscoped.success, "got: {:?}", unscoped.error);
 
-        let scope = crate::sop::active_scope::HeadlessStepScope {
-            run_id: "run-1".into(),
-            step: crate::sop::SopStep {
-                number: 1,
-                scope: Some(crate::sop::StepToolScope {
-                    allow: Some(vec!["read_file".into()]),
-                    deny: Vec::new(),
-                }),
-                ..crate::sop::SopStep::default()
-            },
-            config: zeroclaw_config::schema::SopConfig {
-                step_scope_enforce: true,
-                ..zeroclaw_config::schema::SopConfig::default()
-            },
-        };
+        let scope = crate::ports::sop::TestStepScope::allowing("run-1", 1, &["read_file"]);
 
         // Under a step that allows only `read_file`, the delegated target must
         // not receive `echo_tool` either.
-        let scoped = crate::sop::active_scope::with_active_headless_step_scope(
+        let scoped = crate::ports::sop::with_active_step_scope(
             scope,
             tool.execute_agentic(
                 "agentic",
@@ -12436,7 +12422,7 @@ mod tests {
                     let definition: crate::ports::skills::SkillTool = serde_json::from_value(json!({
                     "name": tool.name(), "description": "captured memory alias", "kind": "builtin"
                 })).unwrap();
-                    Arc::new(crate::tools::SkillBuiltinTool::new(
+                    Arc::new(crate::ports::skills::TestBuiltinAliasTool::new(
                         "notes",
                         &definition,
                         Arc::clone(tool),
@@ -12934,7 +12920,7 @@ target = "memory_recall"
             "name":"tasks", "description":"fixture", "kind":"builtin", "target":"delegate"
         }))
         .unwrap();
-        let alias = crate::tools::skill_tool::SkillBuiltinTool::new(
+        let alias = crate::ports::skills::TestBuiltinAliasTool::new(
             "bridge",
             &spec,
             delegate.clone(),
@@ -13110,7 +13096,7 @@ target = "memory_recall"
             "name":"tasks", "description":"fixture", "kind":"builtin", "target":"delegate"
         }))
         .unwrap();
-        let alias = crate::tools::skill_tool::SkillBuiltinTool::new(
+        let alias = crate::ports::skills::TestBuiltinAliasTool::new(
             "bridge",
             &spec,
             tool.clone(),
@@ -13411,21 +13397,7 @@ target = "memory_recall"
     /// excluded — the same escape the direct and background paths close.
     #[tokio::test]
     async fn parallel_delegate_workers_inherit_the_active_sop_step_scope() {
-        let scope = crate::sop::active_scope::HeadlessStepScope {
-            run_id: "run-1".into(),
-            step: crate::sop::SopStep {
-                number: 1,
-                scope: Some(crate::sop::StepToolScope {
-                    allow: Some(vec!["memory_recall".into()]),
-                    deny: Vec::new(),
-                }),
-                ..crate::sop::SopStep::default()
-            },
-            config: zeroclaw_config::schema::SopConfig {
-                step_scope_enforce: true,
-                ..zeroclaw_config::schema::SopConfig::default()
-            },
-        };
+        let scope = crate::ports::sop::TestStepScope::allowing("run-1", 1, &["memory_recall"]);
 
         // Control: outside a step, the target is offered the tools its own
         // policy admits.
@@ -13445,7 +13417,7 @@ target = "memory_recall"
 
         let scoped_server = start_tool_capturing_chat_server(1).await;
         let scoped_fixture = delegate_memory_fixture(Some(scoped_server.uri.clone())).await;
-        let scoped = crate::sop::active_scope::with_active_headless_step_scope(
+        let scoped = crate::ports::sop::with_active_step_scope(
             scope,
             scoped_fixture
                 .tool
@@ -20871,29 +20843,14 @@ command = "echo hi"
                     .chain(["sop_workshop", "workshop__apply"])
                     .map(String::from),
             );
-        let workshop: Arc<dyn Tool> = Arc::new(crate::tools::sop_workshop::SopWorkshopTool::new(
-            Arc::new(std::sync::Mutex::new(crate::sop::SopEngine::new(
-                config.sop.clone(),
-            ))),
-            _tmp.path().to_path_buf(),
-        ));
-        let alias = crate::ports::skills::SkillTool {
-            name: "apply".into(),
-            description: "Apply a shared SOP proposal".into(),
-            kind: "builtin".into(),
-            command: String::new(),
-            args: HashMap::new(),
-            target: Some("sop_workshop".into()),
-            locked_args: HashMap::new(),
-            timeout_secs: None,
-        };
-        let workshop_alias: Arc<dyn Tool> =
-            Arc::new(crate::tools::skill_tool::SkillBuiltinTool::new(
-                "workshop",
-                &alias,
-                Arc::clone(&workshop),
-                HashMap::new(),
-            ));
+        let workshop: Arc<dyn Tool> = Arc::new(ParentToolProbe {
+            name: "sop_workshop",
+            nested: true,
+        });
+        let workshop_alias: Arc<dyn Tool> = Arc::new(ParentToolProbe {
+            name: "workshop__apply",
+            nested: true,
+        });
         let parent_tools = probes
             .into_iter()
             .map(|name| {

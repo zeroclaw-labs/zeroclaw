@@ -2802,6 +2802,21 @@ fn resolve_channel_thinking(
     }
 }
 
+/// Byte offset where a channel may insert contextual text into inbound
+/// `content` without changing how the runtime interprets it: just after a
+/// leading `/think:` directive, otherwise at the start. `None` when the rest
+/// is empty or a slash command the runtime intercepts before the model.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn context_insertion_point(channel_name: &str, content: &str) -> Option<usize> {
+    let at = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)
+        .map_or(0, |(_, rest)| content.len() - rest.len());
+    let rest = content.get(at..)?;
+    let control = rest.trim().is_empty()
+        || is_stop_command(rest)
+        || parse_runtime_command(channel_name, rest).is_some();
+    (!control).then_some(at)
+}
+
 fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRuntimeCommand> {
     let trimmed = content.trim();
     if !trimmed.starts_with('/') {
@@ -10787,6 +10802,7 @@ async fn process_channel_message_body_inner(
                             &ctx.prompt_config.memory,
                             ctx.prompt_config
                                 .effective_memory_recall_limit(&ctx.agent_alias),
+                            &ctx.prompt_config.security.nat64_prefixes,
                         )
                     },
                 }),

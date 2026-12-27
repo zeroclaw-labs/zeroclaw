@@ -2875,6 +2875,7 @@ async fn run_inner(
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
                                         config.effective_memory_recall_limit(agent_alias),
+                                        &config.security.nat64_prefixes,
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3506,6 +3507,7 @@ async fn run_inner(
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
+                                            &config.security.nat64_prefixes,
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4788,6 +4790,7 @@ async fn process_message_inner(
                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &config.memory,
                         config.effective_memory_recall_limit(agent_alias),
+                        &config.security.nat64_prefixes,
                     ),
                 }),
                 Some(agent_alias),
@@ -5530,132 +5533,6 @@ mod tests {
         assert_eq!(restored[1].content, "hello");
         assert_eq!(restored[2].content, "hi");
     }
-
-    #[test]
-    fn interactive_session_state_adds_missing_system_prompt() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![ChatMessage::user("orphan")],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback system").unwrap();
-
-        assert_eq!(restored[0].role, "system");
-        assert_eq!(restored[0].content, "fallback system");
-        assert_eq!(restored[1].content, "orphan");
-    }
-
-    #[test]
-    fn load_interactive_session_merges_non_leading_system_messages() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![
-                ChatMessage::system("base system"),
-                ChatMessage::user("first question"),
-                ChatMessage::assistant("first answer"),
-                ChatMessage::system("late loop-detection guidance"),
-                ChatMessage::user("follow-up"),
-            ],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback").unwrap();
-
-        assert_eq!(
-            restored
-                .iter()
-                .filter(|message| message.role == "system")
-                .count(),
-            1,
-            "loaded session must not contain non-leading system messages: {:?}",
-            restored
-                .iter()
-                .map(|message| message.role.as_str())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(restored[0].role, "system");
-        assert!(restored[0].content.contains("base system"));
-        assert!(restored[0].content.contains("late loop-detection guidance"));
-        assert_eq!(
-            restored
-                .iter()
-                .map(|message| message.role.as_str())
-                .collect::<Vec<_>>(),
-            vec!["system", "user", "assistant", "user"]
-        );
-    }
-
-    #[test]
-    fn load_interactive_session_replaces_empty_system_messages_with_fallback() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![
-                ChatMessage::system(""),
-                ChatMessage::user("follow-up"),
-                ChatMessage::system(""),
-            ],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback system").unwrap();
-
-        assert_eq!(
-            restored
-                .iter()
-                .map(|message| (message.role.as_str(), message.content.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("system", "fallback system"), ("user", "follow-up")]
-        );
-    }
-
-    #[test]
-    fn load_interactive_session_heals_orphaned_tool_result() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let orphan_tool = ChatMessage::tool(
-            r#"{"tool_call_id":"toolu_01OrphanFromCompaction","content":"stale result"}"#,
-        );
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![
-                ChatMessage::system("sys"),
-                orphan_tool,
-                ChatMessage::user("next question"),
-            ],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback").unwrap();
-
-        assert!(
-            !restored.iter().any(|m| m.role == "tool"),
-            "orphaned tool_result should be removed on load; got roles {:?}",
-            restored.iter().map(|m| &m.role).collect::<Vec<_>>()
-        );
-    }
-
-    use super::*;
-    use async_trait::async_trait;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     #[test]
     fn scrub_credentials_redacts_bearer_token() {

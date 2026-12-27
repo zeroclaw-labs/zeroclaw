@@ -5218,14 +5218,14 @@ mod tests {
                 tool_name: "browser".into(),
                 success: Some(true),
                 content: text.to_owned(),
-                attachments: attachments.to_vec(),
+                attachments: attachments.iter().map(Into::into).collect(),
 
                 session_prompt_tool_result: false,
             },
         );
         let restored: zeroclaw_api::model_provider::ChatMessage =
             serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
-        assert_eq!(restored.attachments, attachments);
+        assert_eq!(restored.attachments, message.attachments);
         assert_eq!(restored.content, text);
     }
 }
