@@ -6884,7 +6884,12 @@ impl SecurityPolicy {
                 parent: parent.max_actions_per_hour,
             });
         }
-        if self.max_cost_per_day_cents > parent.max_cost_per_day_cents {
+        // Zero inherits the global limit. An explicit cap can only tighten
+        // that limit, so a child must not drop or raise its parent's cap.
+        if parent.max_cost_per_day_cents > 0
+            && (self.max_cost_per_day_cents == 0
+                || self.max_cost_per_day_cents > parent.max_cost_per_day_cents)
+        {
             return Err(EscalationViolation::MaxCostExceeded {
                 child: self.max_cost_per_day_cents,
                 parent: parent.max_cost_per_day_cents,

@@ -240,6 +240,35 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_preserves_explicit_cost_caps_across_global_inheritance_changes() {
+        let (_tmp, live, _) = fixture();
+        let handle = live.handle();
+        let publish = |cap| {
+            let mut config = handle.snapshot();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "budget".into();
+            config
+                .runtime_profiles
+                .entry("budget".into())
+                .or_default()
+                .max_cost_per_day_cents = cap;
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+        };
+
+        publish(0);
+        let inherited = Arc::new(SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap());
+        publish(100);
+        assert!(matches!(
+            DispatchPolicy::pin(&handle, "worker", &inherited),
+            Err(Refusal::BindingChanged)
+        ));
+
+        let capped = Arc::new(SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap());
+        publish(0);
+        let scope = DispatchPolicy::pin(&handle, "worker", &capped).unwrap();
+        assert_eq!(scope.effective.max_cost_per_day_cents, 100);
+    }
+
+    #[test]
     fn a_blank_command_entry_is_no_grant_to_compare() {
         let (_tmp, live, _) = fixture();
         let handle = live.handle();
