@@ -2321,13 +2321,14 @@ export function getOpenRouterCredits(): Promise<OpenRouterCredits | null> {
 // Sessions
 // ---------------------------------------------------------------------------
 
-export function getSessions(): Promise<Session[]> {
-  return apiFetch<Session[] | { sessions: Session[] }>("/api/sessions").then(
-    (data) => {
-      const result = unwrapField(data, "sessions");
-      return Array.isArray(result) ? result : [];
-    },
-  );
+export function getSessions(signal?: AbortSignal): Promise<Session[]> {
+  return apiFetch<Session[] | { sessions: Session[] }>(
+    "/api/sessions",
+    signal ? { signal } : {},
+  ).then((data) => {
+    const result = unwrapField(data, "sessions");
+    return Array.isArray(result) ? result : [];
+  });
 }
 
 export function getSession(id: string): Promise<Session> {

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Clock,
@@ -1033,30 +1033,39 @@ function SessionsTab() {
   const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
 
   const { events } = useSSE({
-    filterTypes: ["session_update", "session_created", "session_closed"],
-    autoConnect: true,
+    filterTypes: [
+      "agent_end",
+      "session_update",
+      "session_created",
+      "session_closed",
+    ],
+    // The observer also reports agent_end, but the gateway sends its own
+    // frame after persisting the conversation. Refresh on that one.
+    acceptEvent: (event) =>
+      event.type !== "agent_end" || event.source !== "observability",
+    maxEvents: 1,
   });
+  const listRequest = useRef<AbortController | null>(null);
 
-  const loadSessions = useCallback(() => {
-    getSessions()
+  useEffect(() => {
+    // Share the initial GET, but don't coalesce a refresh with a read that
+    // started before the turn ended.
+    const request = new AbortController();
+    listRequest.current = request;
+    getSessions(events.length ? request.signal : undefined)
       .then((data) => {
+        if (request.signal.aborted) return;
         setSessions(data);
+        setError(null);
         setLoading(false);
       })
       .catch((err) => {
+        if (request.signal.aborted) return;
         setError(err.message);
         setLoading(false);
       });
-  }, []);
-
-  useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
-
-  useEffect(() => {
-    if (events.length === 0) return;
-    loadSessions();
-  }, [events.length, loadSessions]);
+    return () => request.abort();
+  }, [events]);
 
   const knownAgents = useMemo(() => {
     const s = new Set<string>();
@@ -1137,6 +1146,8 @@ function SessionsTab() {
     setDeleting(session.session_key);
     try {
       await deleteSession(session.session_key);
+      // A list read before the delete must not restore the removed row.
+      listRequest.current?.abort();
       setSessions((prev) =>
         prev.filter((s) => s.session_key !== session.session_key),
       );

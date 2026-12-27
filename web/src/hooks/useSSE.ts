@@ -24,6 +24,8 @@ export interface UseSSEOptions extends SSEClientOptions {
   maxEvents?: number;
   /** Optional filter: only keep events whose type matches. */
   filterTypes?: string[];
+  /** Keep only matching frames accepted by this predicate. */
+  acceptEvent?: (event: SSEEvent) => boolean;
 }
 
 /**
@@ -37,6 +39,7 @@ export function useSSE(options: UseSSEOptions = {}): UseSSEResult {
     autoConnect = true,
     maxEvents = 500,
     filterTypes,
+    acceptEvent,
     ...sseOptions
   } = options;
 
@@ -45,8 +48,8 @@ export function useSSE(options: UseSSEOptions = {}): UseSSEResult {
   const [events, setEvents] = useState<SSEEvent[]>([]);
 
   // Keep filter in a ref so the callback doesn't need to be recreated
-  const filterRef = useRef(filterTypes);
-  filterRef.current = filterTypes;
+  const filterRef = useRef({ filterTypes, acceptEvent });
+  filterRef.current = { filterTypes, acceptEvent };
 
   const maxRef = useRef(maxEvents);
   maxRef.current = maxEvents;
@@ -68,10 +71,9 @@ export function useSSE(options: UseSSEOptions = {}): UseSSEResult {
     };
 
     client.onEvent = (event: SSEEvent) => {
-      // Apply type filter if configured
-      if (filterRef.current && filterRef.current.length > 0) {
-        if (!filterRef.current.includes(event.type)) return;
-      }
+      const { filterTypes, acceptEvent } = filterRef.current;
+      if (filterTypes?.length && !filterTypes.includes(event.type)) return;
+      if (acceptEvent && !acceptEvent(event)) return;
 
       setEvents((prev) => {
         const next = [...prev, event];
