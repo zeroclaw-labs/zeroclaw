@@ -23,8 +23,7 @@ mod tests {
         AgentMemoryConfig, AgentWorkspaceConfig, MemoryBackendKind,
     };
     use zeroclaw_config::schema::{
-        AliasedAgentConfig, Config, CustomModelProviderConfig, ModelProviderConfig,
-        PeripheralBoardConfig, RiskProfileConfig, RuntimeProfileConfig,
+        AliasedAgentConfig, Config, PeripheralBoardConfig, RiskProfileConfig, RuntimeProfileConfig,
     };
     use zeroclaw_kernel::composition::{
         ChannelSource, MemoryRequest, MemorySource, NativeRecipeInputs, NativeRegistryRecipe,
@@ -398,16 +397,17 @@ mod tests {
         c.memory.auto_save = false;
         c.memory.response_cache_enabled = false;
         c.channels.session_backend = "sqlite".into();
-        c.providers.models.custom.insert(
-            "consumer".into(),
-            CustomModelProviderConfig {
-                base: ModelProviderConfig {
-                    uri: None,
-                    model: Some("consumer-model".into()),
-                    ..ModelProviderConfig::default()
-                },
-            },
-        );
+        c.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"consumer": {"kind": "custom"}},
+            "models": {
+                "custom.consumer": {
+                    "capability": "chat",
+                    "provider": "consumer",
+                    "model": "consumer-model"
+                }
+            }
+        }))
+        .unwrap();
         // Unrestricted discovery is deliberate: a restrictive allowlist could hide native construction.
         c.risk_profiles.insert(
             "consumer".into(),
@@ -511,24 +511,19 @@ mod tests {
         let security =
             Arc::new(zeroclaw_config::policy::SecurityPolicy::for_agent(&c, AGENT).unwrap());
         let memory: Arc<dyn Memory> = Arc::new(SuppliedMemory(Arc::new(Evidence::default())));
-        let built = zeroclaw_kernel::tools::all_tools(
-            Arc::new(c.clone()),
-            &security,
-            c.risk_profile_for_agent(AGENT).unwrap(),
-            AGENT,
-            memory,
-            None,
-            None,
-            &c.browser,
-            &c.http_request,
-            &c.web_fetch,
-            &c.data_dir,
-            &c.agents,
-            None,
-            &c,
-            None,
-            false,
-            None,
+        let runtime: Arc<dyn zeroclaw_config::platform::RuntimeAdapter> =
+            Arc::from(zeroclaw_config::platform::create_runtime(&c.runtime).unwrap());
+        let config = Arc::new(c);
+        let request = ToolRequest {
+            config: &config,
+            agent_alias: AGENT,
+            security: &security,
+            runtime: &runtime,
+            memory: &memory,
+        };
+        let built = zeroclaw_kernel::tools::build_native_registry(
+            NativeRecipeInputs::new(&request, &config.data_dir),
+            config.risk_profile_for_agent(AGENT).unwrap(),
         )
         .unwrap();
         assert!(

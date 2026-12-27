@@ -1,41 +1,52 @@
 //! Post-turn memory consolidation for chat sessions.
 
-use zeroclaw_api::model_provider::ModelProvider;
-use zeroclaw_config::schema::Config;
-use zeroclaw_runtime::agent::agent::build_session_model_provider;
+use std::sync::Arc;
 
-/// Resolve provider, model, and temperature for post-turn memory consolidation
-/// from the live provider reference the agent reports after the turn.
-///
-/// A mid-session model switch replaces the agent's active provider and model
-/// together without touching the agent's configured default, so consolidation
-/// must be built from that live pair. Returns `None` when the reference no
-/// longer resolves (e.g. removed by config reload or not a dotted
-/// `<family>.<alias>`), in which case consolidation is skipped rather than
-/// silently rerouted to an unrelated entry.
-pub fn build_consolidation_model(
-    config: &Config,
+/// Build turn-end consolidation from the completed agent's admitted
+/// configuration and active provider/model pair. A model switch can change
+/// that pair without changing the agent's configured default. The active model
+/// wins when non-empty; otherwise the selected entry's configured model is used.
+/// Unresolved references skip consolidation rather than selecting another entry.
+pub async fn build_consolidation_model(
+    config: Arc<zeroclaw_config::schema::Config>,
+    agent_alias: &str,
     provider_ref: &str,
     model: &str,
-) -> Option<(Box<dyn ModelProvider>, String, Option<f64>)> {
-    let (provider_type, provider_alias) = provider_ref.split_once('.')?;
-    let entry = config
-        .providers
-        .models
-        .find(provider_type, provider_alias)?;
-    let (provider, _, resolved_model, _) =
-        build_session_model_provider(config, provider_ref, Some(model)).ok()?;
-    Some((provider, resolved_model, entry.temperature))
+) -> Option<(
+    Box<dyn zeroclaw_api::model_provider::ModelProvider>,
+    String,
+    zeroclaw_api::model_provider::CallSampling,
+)> {
+    if !config.is_configured_model_ref(provider_ref) {
+        return None;
+    }
+    let sampling = zeroclaw_providers::temperature::Temperature::default()
+        .for_call(Some(Arc::clone(&config)), provider_ref);
+    let runtime = zeroclaw_providers::model::build_model_nonblocking(
+        config,
+        agent_alias,
+        provider_ref,
+        Some(model),
+    )
+    .await
+    .ok()?;
+    let (provider, identity, _) = runtime.into_parts();
+    Some((provider, identity.model_id, sampling))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn build_consolidation_model_skips_missing_or_invalid_provider_refs() {
-        let config = Config::default();
-        assert!(build_consolidation_model(&config, "not-dotted", "m").is_none());
-        assert!(build_consolidation_model(&config, "ollama.missing", "m").is_none());
+    #[tokio::test]
+    async fn build_consolidation_model_skips_missing_or_invalid_provider_refs() {
+        let config = Arc::new(zeroclaw_config::schema::Config::default());
+        for model_ref in ["not-configured", "ollama.missing"] {
+            assert!(
+                build_consolidation_model(config.clone(), "worker", model_ref, "m")
+                    .await
+                    .is_none()
+            );
+        }
     }
 }

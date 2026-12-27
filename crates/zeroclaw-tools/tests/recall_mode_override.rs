@@ -20,7 +20,19 @@ fn config(dir: &tempfile::TempDir, server: &MockServer) -> Config {
     };
     cfg.agents.insert("atlas".into(), Default::default());
     cfg.memory.search_mode = SearchMode::Embedding;
-    cfg.memory.embedding_provider = format!("custom:{}", server.uri());
+    cfg.memory.embedding_model_ref = Some("embedding.fixture".into());
+    cfg.providers.connections.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({"kind": "openai", "uri": server.uri(),
+            "auth": {"mode": "api_key", "api_key": "fixture-key"}}))
+        .unwrap(),
+    );
+    cfg.providers.models.insert_canonical_model(
+        "embedding.fixture".into(),
+        serde_json::from_value(json!({"capability": "embedding", "provider": "fixture",
+            "model": "fixture-model", "metadata": {"dimensions": 2}}))
+        .unwrap(),
+    );
     cfg.memory.embedding_dimensions = 2;
     cfg.memory.embedding_cache_size = 0;
     cfg.memory.retrieval_stages.clear();
@@ -29,11 +41,11 @@ fn config(dir: &tempfile::TempDir, server: &MockServer) -> Config {
 }
 
 fn vector(v: [i32; 2]) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({"data": [{"embedding": v}]}))
+    ResponseTemplate::new(200).set_body_json(json!({"data": [{"index": 0, "embedding": v}]}))
 }
 
 async fn seed(cfg: &Config, server: &MockServer) -> Result<Arc<dyn Memory>> {
-    let mem = create_memory_for_agent(cfg, "atlas", None).await?;
+    let mem = create_memory_for_agent(cfg, "atlas").await?;
     for (key, text, v) in [
         ("lex", "cobalt weather report", [0, 1]),
         ("vec", "indigo mineral sample", [4, 3]),
@@ -138,8 +150,8 @@ async fn overrides_preserve_agent_grants_read_scanning_and_private_planes() -> R
         .respond_with(vector([1, 0]))
         .mount(&server)
         .await;
-    let peer = create_memory_for_agent(&cfg, "peer", None).await?;
-    let other = create_memory_for_agent(&cfg, "other", None).await?;
+    let peer = create_memory_for_agent(&cfg, "peer").await?;
+    let other = create_memory_for_agent(&cfg, "other").await?;
     peer.store("granted", "cobalt", MemoryCategory::Core, None)
         .await?;
     peer.store("denied", "cobalt", MemoryCategory::Daily, None)

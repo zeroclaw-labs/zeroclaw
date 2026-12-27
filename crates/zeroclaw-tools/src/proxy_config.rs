@@ -759,8 +759,11 @@ services = ["tool.browser"]
     async fn set_and_disable_leave_the_rest_of_a_current_file_byte_identical() {
         let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         let tmp = TempDir::new().unwrap();
-        let rest = "schema_version = 4\n\n[review_extension]\n# operator note\n\
-                    marker = 'keep' # trailing\n\n[tools]\noptional = [\"*\"]\n";
+        let rest = format!(
+            "schema_version = {}\n\n[review_extension]\n# operator note\n\
+                    marker = 'keep' # trailing\n\n[tools]\noptional = [\"*\"]\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
         let (config_path, tool) = tool_over_file(
             &tmp,
             &format!(

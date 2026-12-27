@@ -2,9 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 use zeroclaw_config::schema::{Config, LocalWhisperTranscriptionProviderConfig};
-use zeroclaw_providers::transcription::{
-    build_channel_transcription_manager, live::LiveTranscription,
-};
+use zeroclaw_providers::transcription::{build_transcription_manager, live::LiveTranscription};
 
 #[tokio::test]
 async fn pcm_stream_authenticates_and_emits_final_without_batch_transcription() {
@@ -69,21 +67,22 @@ async fn pcm_stream_authenticates_and_emits_final_without_batch_transcription() 
         // Dropping the call owner closes its physical connection.
         let _ = socket.next().await;
     });
-    let mut config = Config::default();
-    config.transcription.enabled = true;
-    config
-        .agents
-        .entry("voice".into())
-        .or_default()
-        .transcription_provider = "custom.voice".into();
-    config.providers.transcription.custom.insert(
-        "voice".into(),
-        LocalWhisperTranscriptionProviderConfig {
-            stream_uri: Some(uri),
-            bearer_token: Some("fixture".into()),
-            ..Default::default()
-        },
-    );
+    let config: Config = toml::from_str(&format!(
+        r#"
+        schema_version = 5
+        [agents.voice]
+        transcription_provider = "custom.voice"
+        [providers.connections.speech]
+        kind = "custom"
+        stream_uri = "{uri}"
+        auth = {{ mode = "api_key", api_key = "fixture" }}
+        [providers.models."custom.voice"]
+        capability = "asr"
+        provider = "speech"
+        model = "asr-1.0"
+    "#
+    ))
+    .unwrap();
     let (stream, mut events) = LiveTranscription::connect_for_agent(&config, "voice")
         .await
         .unwrap()
@@ -159,8 +158,9 @@ async fn custom_agent_without_stream_uses_minimax_compatible_batch_request() {
         .mount(&server)
         .await;
 
-    let config: Config = toml::from_str(&format!(
+    let config = zeroclaw_config::migration::migrate_to_current(&format!(
         r#"
+        schema_version = 4
         [transcription]
         enabled = true
 
@@ -175,16 +175,29 @@ async fn custom_agent_without_stream_uses_minimax_compatible_batch_request() {
         server.uri()
     ))
     .unwrap();
-    assert!(Config::prop_is_secret(
-        "providers.transcription.custom.minimax.bearer_token"
-    ));
+    let registry = config.provider_registry().unwrap();
+    let selected = registry
+        .resolve_asr(
+            &config
+                .agents
+                .get("voice")
+                .unwrap()
+                .transcription_provider
+                .as_str()
+                .into(),
+        )
+        .unwrap();
+    let mut masked = selected.selection.connection.clone();
+    assert_eq!(masked.api_key(), Some("fixture"));
+    masked.mask_secrets().unwrap();
+    assert!(!serde_json::to_string(&masked).unwrap().contains("fixture"));
     assert!(
         LiveTranscription::connect_for_agent(&config, "voice")
             .await
             .unwrap()
             .is_none()
     );
-    let manager = build_channel_transcription_manager(
+    let manager = build_transcription_manager(
         &config,
         &config.agents.get("voice").unwrap().transcription_provider,
     )

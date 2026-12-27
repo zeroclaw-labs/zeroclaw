@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zeroclaw_api::memory_traits::{MemoryCategory, PrincipalScope};
-use zeroclaw_config::schema::{AliasedAgentConfig, Config, MemoryConfig, ResolvedRuntime};
+use zeroclaw_config::schema::{AliasedAgentConfig, Config, MemoryConfig};
 use zeroclaw_memory::Memory;
 use zeroclaw_providers::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, ModelProvider,
@@ -200,9 +200,8 @@ async fn routing_rebinds_memory_skill_aliases_to_the_owners_private_plane() {
         .unwrap();
 
     let security = Arc::new(SecurityPolicy::default());
-    let delegate = Arc::new(crate::tools::DelegateTool::new(
+    let delegate = Arc::new(crate::tools::DelegateTool::for_test(
         HashMap::new(),
-        None,
         Arc::clone(&security),
     ));
     let skills = vec![Skill {
@@ -371,7 +370,7 @@ fn build_system_prompt_with_dispatcher_uses_assembled_skill_tool_names() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> = Arc::from(
-        zeroclaw_memory::create_memory(&memory_cfg, workspace.path(), None)
+        zeroclaw_memory::create_memory(&memory_cfg, workspace.path())
             .expect("memory creation should succeed"),
     );
     let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -416,17 +415,11 @@ fn streamed_provider_switch_refreshes_active_loop_skills_prompt() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> = Arc::from(
-        zeroclaw_memory::create_memory(&memory_cfg, workspace.path(), None)
+        zeroclaw_memory::create_memory(&memory_cfg, workspace.path())
             .expect("memory creation should succeed"),
     );
     let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
-    let config = AliasedAgentConfig {
-        resolved: ResolvedRuntime {
-            strict_tool_parsing: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let config = AliasedAgentConfig::default();
     let skills = vec![Skill {
         name: "deploy".into(),
         description: "Release safely".into(),

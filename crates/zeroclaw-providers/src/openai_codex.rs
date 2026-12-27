@@ -43,6 +43,12 @@ pub struct OpenAiCodexModelProvider {
     custom_endpoint: bool,
     gateway_api_key: Option<String>,
     reasoning_effort: Option<String>,
+    timeout_secs: u64,
+    timeout_configured: bool,
+    timeout_disabled: bool,
+    stream_request_timeout: crate::StreamRequestTimeout,
+    read_timeout_secs: Option<u64>,
+    read_timeout_disabled: bool,
     reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     reasoning_catalog: catalog::ReasoningCatalog,
     /// The configured `[multimodal]` policy.
@@ -54,10 +60,6 @@ pub struct OpenAiCodexModelProvider {
     /// reverting to defaults and re-trimming an accepted history.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
     nat64_prefixes: Vec<String>,
-    /// Configured `timeout_secs`. Codex requests always stream, so it only
-    /// raises the read-idle bound above the 300 s floor; see
-    /// [`crate::stream_idle_timeout`].
-    timeout_secs: u64,
 }
 
 impl OpenAiCodexModelProvider {
@@ -208,11 +210,16 @@ impl OpenAiCodexModelProvider {
             responses_url,
             gateway_api_key: gateway_api_key.map(ToString::to_string),
             reasoning_effort: options.reasoning_effort.clone(),
+            timeout_secs: options.provider_timeout_secs.unwrap_or(120),
+            timeout_configured: options.provider_timeout_secs.is_some(),
+            timeout_disabled: options.provider_timeout_disabled,
+            stream_request_timeout: options.provider_stream_request_timeout_secs.clone(),
+            read_timeout_secs: options.provider_read_timeout_secs,
+            read_timeout_disabled: options.provider_read_timeout_disabled,
             reasoning_surface: None,
             reasoning_catalog: catalog::ReasoningCatalog::default(),
             multimodal: options.multimodal.clone(),
             nat64_prefixes: options.nat64_prefixes.clone(),
-            timeout_secs: options.provider_timeout_secs.unwrap_or(0),
         })
     }
 
@@ -262,12 +269,48 @@ impl OpenAiCodexModelProvider {
         )
     }
 
-    fn http_client(&self) -> Client {
-        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
-            "model_provider.openai",
-            self.stream_idle_bound().duration().as_secs(),
-            10,
-        )
+    fn buffered_client_builder(&self) -> reqwest::ClientBuilder {
+        let mut builder = Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+        // Buffered Responses requests include the retry path after a failed
+        // SSE decode. An explicit request timeout bounds that retry, while an
+        // omitted timeout intentionally keeps the streaming-era no-total
+        // policy; the independent read bound still prevents an idle hang.
+        if self.timeout_configured && !self.timeout_disabled {
+            builder = builder.timeout(std::time::Duration::from_secs(self.timeout_secs));
+        }
+        if !self.read_timeout_disabled {
+            let read_timeout = self.read_timeout_secs.unwrap_or(300);
+            builder = builder.read_timeout(std::time::Duration::from_secs(read_timeout));
+        }
+        builder
+    }
+
+    fn streaming_timeouts(&self) -> super::StreamTimeouts {
+        super::StreamTimeouts {
+            request: super::stream_request_timeout(
+                &self.stream_request_timeout,
+                (self.timeout_configured && !self.timeout_disabled)
+                    .then(|| std::time::Duration::from_secs(self.timeout_secs)),
+            ),
+            read: (!self.read_timeout_disabled).then(|| {
+                self.read_timeout_secs.map_or_else(
+                    || self.stream_idle_bound(),
+                    |secs| super::StreamIdleBound::Read(std::time::Duration::from_secs(secs)),
+                )
+            }),
+        }
+    }
+
+    fn streaming_client_builder(&self) -> reqwest::ClientBuilder {
+        let mut builder = Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+        let timeouts = self.streaming_timeouts();
+        if let Some(timeout) = timeouts.request {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(timeout) = timeouts.read {
+            builder = builder.read_timeout(timeout.duration());
+        }
+        builder
     }
 }
 
@@ -1564,19 +1607,28 @@ impl OpenAiCodexModelProvider {
 
     fn http_client_for_budget(
         &self,
+        stream: bool,
         budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<Client> {
-        match budget {
-            Some(_) => crate::bounded::client(
-                Client::builder()
-                    .read_timeout(self.stream_idle_bound().duration())
-                    .connect_timeout(std::time::Duration::from_secs(10)),
-                Some("model_provider.openai"),
-            ),
-            None => Ok(self.http_client()),
+        // Buffered chat can still request Responses SSE, including on retry.
+        // Preserve its wire timeouts when disabling redirects and retries.
+        let builder = if stream {
+            self.streaming_client_builder()
+        } else {
+            self.buffered_client_builder()
+        };
+        if budget.is_some() {
+            return crate::bounded::client(builder, Some("model_provider.openai"));
         }
+        let builder = crate::opencode_session::restrict_redirects(builder, &self.responses_url);
+        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            builder,
+            "model_provider.openai",
+        );
+        Ok(builder.build()?)
     }
 
+    #[cfg(test)]
     fn responses_request_builder(
         &self,
         bearer_token: &str,
@@ -1584,25 +1636,44 @@ impl OpenAiCodexModelProvider {
         access_token: Option<&str>,
         use_gateway_api_key_auth: bool,
         request: &ResponsesRequest,
-    ) -> reqwest::RequestBuilder {
-        self.responses_request_builder_with_client(
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let client = self.http_client_for_budget(request.stream, None)?;
+        Ok(self.request_builder(
+            client,
             bearer_token,
             account_id,
             access_token,
             use_gateway_api_key_auth,
             request,
-            self.http_client(),
-        )
+        ))
     }
 
-    fn responses_request_builder_with_client(
+    fn streaming_responses_request_builder(
         &self,
         bearer_token: &str,
         account_id: Option<&str>,
         access_token: Option<&str>,
         use_gateway_api_key_auth: bool,
         request: &ResponsesRequest,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        Ok(self.request_builder(
+            self.http_client_for_budget(true, None)?,
+            bearer_token,
+            account_id,
+            access_token,
+            use_gateway_api_key_auth,
+            request,
+        ))
+    }
+
+    fn request_builder(
+        &self,
         client: Client,
+        bearer_token: &str,
+        account_id: Option<&str>,
+        access_token: Option<&str>,
+        use_gateway_api_key_auth: bool,
+        request: &ResponsesRequest,
     ) -> reqwest::RequestBuilder {
         let mut request_builder = client
             .post(&self.responses_url)
@@ -1698,13 +1769,13 @@ impl OpenAiCodexModelProvider {
             );
         }
 
-        let request_builder = self.responses_request_builder_with_client(
+        let request_builder = self.request_builder(
+            self.http_client_for_budget(request.stream, budget)?,
             &creds.bearer_token,
             creds.account_id.as_deref(),
             creds.access_token.as_deref(),
             creds.use_gateway_api_key_auth,
             &request,
-            self.http_client_for_budget(budget)?,
         );
 
         let response = crate::bounded::send(request_builder.json(&request), budget, None).await?;
@@ -1748,13 +1819,13 @@ impl OpenAiCodexModelProvider {
                 let stream_detail = stream_err.to_string();
                 request.stream = retry_streaming;
                 let retry_request = self
-                    .responses_request_builder_with_client(
+                    .request_builder(
+                        self.http_client_for_budget(request.stream, budget)?,
                         &creds.bearer_token,
                         creds.account_id.as_deref(),
                         creds.access_token.as_deref(),
                         creds.use_gateway_api_key_auth,
                         &request,
-                        self.http_client_for_budget(budget)?,
                     )
                     .json(&request);
                 let retry_response =
@@ -2041,21 +2112,27 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 );
             }
 
-            let request_builder = provider
-                .responses_request_builder(
-                    &creds.bearer_token,
-                    creds.account_id.as_deref(),
-                    creds.access_token.as_deref(),
-                    creds.use_gateway_api_key_auth,
-                    &request,
-                )
-                .json(&request);
+            let request_builder = match provider.streaming_responses_request_builder(
+                &creds.bearer_token,
+                creds.account_id.as_deref(),
+                creds.access_token.as_deref(),
+                creds.use_gateway_api_key_auth,
+                &request,
+            ) {
+                Ok(builder) => builder.json(&request),
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
 
             crate::openai::run_responses_sse(
                 request_builder,
                 &tx,
                 count_tokens,
-                provider.stream_idle_bound(),
+                provider.streaming_timeouts(),
             )
             .await;
         });
@@ -2573,6 +2650,33 @@ mod tests {
         assert_eq!(provider.multimodal.max_image_size_mb, 2);
     }
 
+    #[test]
+    fn buffered_responses_use_the_same_sse_deadline_policy_as_streaming() {
+        let options = ModelProviderRuntimeOptions::default();
+        let provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
+        let timeouts = provider.streaming_timeouts();
+        assert_eq!(timeouts.request, None);
+        assert_eq!(
+            timeouts.read.unwrap().duration(),
+            std::time::Duration::from_secs(300)
+        );
+
+        let options = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(600),
+            provider_stream_request_timeout_secs: Some(
+                zeroclaw_config::provider_registry::Override::Clear,
+            ),
+            provider_read_timeout_secs: Some(30),
+            ..Default::default()
+        };
+        let provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
+        assert_eq!(provider.streaming_timeouts().request, None);
+        assert_eq!(
+            provider.streaming_timeouts().read.unwrap().duration(),
+            std::time::Duration::from_secs(30)
+        );
+    }
+
     #[tokio::test]
     async fn codex_responses_provider_honors_runtime_proxy_after_construction() {
         use axum::{Json, Router, extract::State, routing::post};
@@ -2660,8 +2764,9 @@ mod tests {
             parallel_tool_calls: None,
             prompt_cache_key: None,
         };
-        let request_builder =
-            provider.responses_request_builder("test-key", None, None, true, &request);
+        let request_builder = provider
+            .responses_request_builder("test-key", None, None, true, &request)
+            .unwrap();
         set_runtime_proxy_config(ProxyConfig::default());
 
         let response_body: serde_json::Value = request_builder
@@ -3594,6 +3699,7 @@ mod tests {
         let keyed = probe_request(Some("0123456789abcdef".to_string()));
         let with_key = provider
             .responses_request_builder("test-key", None, None, true, &keyed)
+            .unwrap()
             .build()
             .expect("request");
         assert_eq!(
@@ -3607,6 +3713,7 @@ mod tests {
         let unkeyed = probe_request(None);
         let without_key = provider
             .responses_request_builder("test-key", None, None, true, &unkeyed)
+            .unwrap()
             .build()
             .expect("request");
         assert!(without_key.headers().get("session-id").is_none());

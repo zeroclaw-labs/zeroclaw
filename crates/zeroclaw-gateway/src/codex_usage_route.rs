@@ -2,6 +2,7 @@
 //! serving/fallback route, or substitute the configured default for an Agent.
 
 use serde::Serialize;
+use std::borrow::Cow;
 use zeroclaw_config::schema::Config;
 use zeroclaw_providers::openai_codex::usage::is_native_codex_usage_route;
 use zeroclaw_runtime::agent::Agent;
@@ -20,7 +21,7 @@ pub(super) fn supports_configured(config: &Config, alias: &str) -> bool {
 /// turns start on; serving and fallback routes are reported per turn instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(super) struct ActiveRouteSummary {
-    /// Primary `<family>.<alias>` ref (installed on a warm socket, configured
+    /// Primary model reference (installed on a warm socket, configured
     /// on a cold one).
     pub primary_provider_ref: Option<String>,
     /// Primary concrete model name when not a `hint:` / unset.
@@ -58,7 +59,7 @@ pub(super) fn configured<'a>(config: &'a Config, alias: &str) -> Option<&'a str>
 struct RouteFacts<'a> {
     config: &'a Config,
     provider_ref: &'a str,
-    model: &'a str,
+    model: Cow<'a, str>,
     prompt_routed: bool,
 }
 
@@ -93,7 +94,7 @@ fn installed_facts(agent: &Agent) -> Option<RouteFacts<'_>> {
     Some(RouteFacts {
         config,
         provider_ref: route.model_provider,
-        model: route.model,
+        model: Cow::Borrowed(route.model),
         prompt_routed: is_prompt_routed(
             config,
             route.model,
@@ -105,13 +106,16 @@ fn installed_facts(agent: &Agent) -> Option<RouteFacts<'_>> {
 
 fn configured_facts<'a>(config: &'a Config, alias: &str) -> Option<RouteFacts<'a>> {
     let agent = config.agent(alias).filter(|agent| agent.enabled)?;
-    let (_, _, provider) = config.resolved_model_provider_for_agent(alias)?;
-    let model = provider.model.as_deref().unwrap_or_default();
+    let registry = config.provider_registry().ok()?;
+    let provider = registry
+        .resolve_chat(&agent.model_provider.as_str().into())
+        .ok()?;
+    let model = provider.upstream_model().unwrap_or_default();
     let runtime = config.runtime_profile_for_agent(alias);
     Some(RouteFacts {
         config,
         provider_ref: agent.model_provider.as_str(),
-        model,
+        model: Cow::Owned(model.to_owned()),
         prompt_routed: is_prompt_routed(
             config,
             model,
@@ -142,13 +146,13 @@ mod tests {
     };
 
     fn config() -> Config {
-        let mut config = Config::default();
-        config
-            .providers
-            .models
-            .ensure("openai", "configured")
-            .unwrap()
-            .model = Some("fixture-model".into());
+        let mut config = Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"primary": {"kind":"openai"}},
+                "models": {"openai.configured": {"capability":"chat", "provider":"primary", "model":"fixture-model"}}
+            })).unwrap(),
+            ..Default::default()
+        };
         config.agents.insert(
             "web".into(),
             AliasedAgentConfig {
@@ -166,9 +170,7 @@ mod tests {
     fn hint() -> ModelRouteConfig {
         ModelRouteConfig {
             hint: "reasoning".into(),
-            model_provider: "openai.configured".into(),
-            model: "other-model".into(),
-            ..Default::default()
+            model_ref: "openai.configured".into(),
         }
     }
 
@@ -190,13 +192,9 @@ mod tests {
             Some(" hint:reasoning "),
             Some("hint:unknown"),
         ] {
-            cfg.providers
-                .models
-                .openai
-                .get_mut("configured")
-                .unwrap()
-                .base
-                .model = model.map(str::to_owned);
+            let mut providers = serde_json::to_value(&cfg.providers).unwrap();
+            providers["models"]["openai.configured"]["model"] = serde_json::json!(model);
+            cfg.providers = serde_json::from_value(providers).unwrap();
             assert!(configured(&cfg, "web").is_none());
         }
     }
@@ -238,15 +236,24 @@ mod tests {
             .tool_dispatcher(Box::new(NativeToolDispatcher))
     }
 
+    fn with_generation(builder: AgentBuilder, config: Arc<Config>) -> Agent {
+        builder
+            .provider_switch_config(zeroclaw_runtime::agent::agent::ProviderSwitchConfig {
+                config: Some(config),
+                ..Default::default()
+            })
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn warm_route_uses_only_the_installed_native_selection() {
         let mut cfg = config();
         cfg.model_routes.push(hint());
         assert_eq!(configured(&cfg, "web"), Some("openai.configured"));
         let cfg = Arc::new(cfg);
-        let mut agent = builder().build().unwrap();
-        assert!(installed(&agent).is_none());
-        agent.set_config_generation(cfg.clone());
+        assert!(installed(&builder().build().unwrap()).is_none());
+        let mut agent = with_generation(builder(), cfg.clone());
         let (generation, route) = installed(&agent).unwrap();
         assert!(std::ptr::eq(generation, cfg.as_ref()));
         assert_eq!(route, "ollama.installed");
@@ -260,20 +267,18 @@ mod tests {
             agent.set_model_name(model.into());
             assert!(installed(&agent).is_none());
         }
-        agent.set_model_name("fixture-local".into());
-        agent.set_model_provider_name(String::new());
+        let agent = with_generation(builder().model_provider_name(String::new()), cfg.clone());
         assert!(installed(&agent).is_none());
 
-        let mut supplied = builder()
-            .supplied_capabilities(BoundCapabilities {
+        let supplied = with_generation(
+            builder().supplied_capabilities(BoundCapabilities {
                 capabilities: RuntimeCapabilities::config_backed_with_observer(Arc::new(
                     NoopObserver,
                 )),
                 principal: None,
-            })
-            .build()
-            .unwrap();
-        supplied.set_config_generation(cfg);
+            }),
+            cfg,
+        );
         assert!(installed(&supplied).is_none());
     }
 
@@ -286,8 +291,7 @@ mod tests {
             .unwrap()
             .effort_routing = Some(Default::default());
         let cfg = Arc::new(cfg);
-        let mut agent = builder().build().unwrap();
-        agent.set_config_generation(cfg.clone());
+        let mut agent = with_generation(builder(), cfg.clone());
         assert!(installed(&agent).is_none());
         agent.disable_automatic_model_routing();
         assert_eq!(installed(&agent).unwrap().1, "ollama.installed");
@@ -301,8 +305,7 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let mut agent = classifier.build().unwrap();
-            agent.set_config_generation(cfg.clone());
+            let mut agent = with_generation(classifier, cfg.clone());
             agent.disable_automatic_model_routing();
             assert!(installed(&agent).is_none());
         }
@@ -323,13 +326,9 @@ mod tests {
         // Fixed metered, then fixed native Codex: the summary names the same
         // primary either way; only the Codex flag differs.
         assert_eq!(active_route_configured(&cfg, "web"), fixed);
-        cfg.providers
-            .models
-            .openai
-            .get_mut("configured")
-            .unwrap()
-            .base
-            .requires_openai_auth = true;
+        let mut providers = serde_json::to_value(&cfg.providers).unwrap();
+        providers["connections"]["primary"]["auth"] = serde_json::json!({"mode":"codex"});
+        cfg.providers = serde_json::from_value(providers).unwrap();
         assert_eq!(active_route_configured(&cfg, "web"), fixed);
         assert!(supports_configured(&cfg, "web"));
 
@@ -357,13 +356,9 @@ mod tests {
         );
 
         for (model, prompt_routed) in [(Some("hint:reasoning"), true), (None, false)] {
-            cfg.providers
-                .models
-                .openai
-                .get_mut("configured")
-                .unwrap()
-                .base
-                .model = model.map(str::to_owned);
+            let mut providers = serde_json::to_value(&cfg.providers).unwrap();
+            providers["models"]["openai.configured"]["model"] = serde_json::json!(model);
+            cfg.providers = serde_json::from_value(providers).unwrap();
             assert_eq!(
                 active_route_configured(&cfg, "web"),
                 summary("openai.configured", None, prompt_routed)
@@ -380,13 +375,13 @@ mod tests {
     fn active_route_installed_reports_the_installed_selection() {
         let mut cfg = config();
         cfg.model_routes.push(hint());
-        let mut agent = builder().build().unwrap();
+        let agent = builder().build().unwrap();
         assert_eq!(
             active_route_installed(&agent),
             ActiveRouteSummary::default(),
             "no config generation, nothing to classify against"
         );
-        agent.set_config_generation(Arc::new(cfg.clone()));
+        let mut agent = with_generation(builder(), Arc::new(cfg.clone()));
         assert_eq!(
             active_route_installed(&agent),
             summary("ollama.installed", Some("fixture-local"), false)
@@ -401,8 +396,7 @@ mod tests {
             .get_mut("fixture")
             .unwrap()
             .effort_routing = Some(Default::default());
-        let mut effort = builder().build().unwrap();
-        effort.set_config_generation(Arc::new(cfg.clone()));
+        let effort = with_generation(builder(), Arc::new(cfg.clone()));
         assert_eq!(
             active_route_installed(&effort),
             summary("ollama.installed", Some("fixture-local"), true)
@@ -410,8 +404,7 @@ mod tests {
 
         let mut auto = AliasedAgentConfig::default();
         auto.resolved.auto_classify = Some(Default::default());
-        let mut classified = builder().config(auto).build().unwrap();
-        classified.set_config_generation(Arc::new(cfg));
+        let mut classified = with_generation(builder().config(auto), Arc::new(cfg));
         classified.disable_automatic_model_routing();
         assert_eq!(
             active_route_installed(&classified),
@@ -423,22 +416,17 @@ mod tests {
     fn supports_helpers_require_a_fixed_native_codex_route() {
         let mut cfg = config();
         assert!(!supports_configured(&cfg, "web"));
-        cfg.providers
-            .models
-            .openai
-            .get_mut("configured")
-            .unwrap()
-            .base
-            .requires_openai_auth = true;
+        let mut providers = serde_json::to_value(&cfg.providers).unwrap();
+        providers["connections"]["primary"]["auth"] = serde_json::json!({"mode":"codex"});
+        cfg.providers = serde_json::from_value(providers).unwrap();
         assert!(supports_configured(&cfg, "web"));
 
         let cfg = Arc::new(cfg);
-        let mut ollama = builder().build().unwrap();
-        ollama.set_config_generation(cfg.clone());
+        let ollama = with_generation(builder(), cfg.clone());
         assert!(!supports_installed(&ollama));
 
-        ollama.set_model_provider_name("openai.configured".into());
-        assert!(supports_installed(&ollama));
+        let codex = || builder().model_provider_name("openai.configured".into());
+        assert!(supports_installed(&with_generation(codex(), cfg.clone())));
 
         let mut prompt_routed = cfg.as_ref().clone();
         prompt_routed
@@ -448,32 +436,21 @@ mod tests {
             .effort_routing = Some(Default::default());
         assert!(!supports_configured(&prompt_routed, "web"));
 
-        let mut prompt_routed_agent = builder().build().unwrap();
-        prompt_routed_agent.set_config_generation(Arc::new(prompt_routed));
-        prompt_routed_agent.set_model_provider_name("openai.configured".into());
+        let prompt_routed_agent = with_generation(codex(), Arc::new(prompt_routed));
         assert!(!supports_installed(&prompt_routed_agent));
 
         let mut auto_cfg = AliasedAgentConfig::default();
         auto_cfg.resolved.auto_classify = Some(Default::default());
         let mut routed_cfg = cfg.as_ref().clone();
         routed_cfg.model_routes.push(hint());
-        let mut auto_agent = builder().config(auto_cfg).build().unwrap();
-        auto_agent.set_config_generation(Arc::new(routed_cfg));
-        auto_agent.set_model_provider_name("openai.configured".into());
+        let auto_agent = with_generation(codex().config(auto_cfg), Arc::new(routed_cfg));
         assert!(!supports_installed(&auto_agent));
 
         let mut custom_uri = cfg.as_ref().clone();
-        custom_uri
-            .providers
-            .models
-            .openai
-            .get_mut("configured")
-            .unwrap()
-            .base
-            .uri = Some("https://proxy.example/v1".into());
-        let mut custom_uri_agent = builder().build().unwrap();
-        custom_uri_agent.set_config_generation(Arc::new(custom_uri));
-        custom_uri_agent.set_model_provider_name("openai.configured".into());
+        let mut providers = serde_json::to_value(&custom_uri.providers).unwrap();
+        providers["connections"]["primary"]["uri"] = serde_json::json!("https://proxy.example/v1");
+        custom_uri.providers = serde_json::from_value(providers).unwrap();
+        let custom_uri_agent = with_generation(codex(), Arc::new(custom_uri));
         assert!(!supports_installed(&custom_uri_agent));
     }
 }

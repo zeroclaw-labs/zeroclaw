@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use zeroclaw_api::ingress::TurnOrigin;
 use zeroclaw_config::policy::SecurityPolicy;
-use zeroclaw_config::schema::{
-    AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig,
-};
+use zeroclaw_config::schema::{AliasedAgentConfig, Config};
 use zeroclaw_runtime::agent::loop_::{
     AgentRunOverrides, process_message_with_capabilities, run_with_capabilities,
 };
@@ -36,19 +34,18 @@ fn fixture(root: &std::path::Path) -> Config {
     config
         .runtime_profiles
         .insert(AGENT.into(), Default::default());
-    config.providers.models.openai.insert(
-        AGENT.into(),
-        OpenAIModelProviderConfig {
-            base: ModelProviderConfig {
-                model: Some("test-model".into()),
-                ..Default::default()
-            },
-        },
-    );
+    let model_ref = format!("openai.{AGENT}");
+    config.providers = serde_json::from_value(serde_json::json!({
+        "connections": {"openai": {"kind": "openai"}},
+        "models": {(model_ref.as_str()): {
+            "capability": "chat", "provider": "openai", "model": "test-model",
+        }},
+    }))
+    .unwrap();
     config.agents.insert(
         AGENT.into(),
         AliasedAgentConfig {
-            model_provider: format!("openai.{AGENT}").into(),
+            model_provider: model_ref.into(),
             risk_profile: AGENT.into(),
             runtime_profile: AGENT.into(),
             ..Default::default()

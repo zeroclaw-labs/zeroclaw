@@ -94,9 +94,10 @@ tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-tools/tool-codex-cli"]
 tool-opencode-cli = ["zeroclaw-tools/tool-opencode-cli"]
 sandbox-bubblewrap = ["zeroclaw-security/sandbox-bubblewrap"]
-test-util = []
+test-util = ["zeroclaw-config/test-helpers", "zeroclaw-providers/test-helpers"]
 
 [dev-dependencies]
+zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

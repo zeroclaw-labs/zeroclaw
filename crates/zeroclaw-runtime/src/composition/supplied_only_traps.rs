@@ -165,7 +165,7 @@ fn trap_config(root: &Path) -> Config {
             ..Default::default()
         },
     );
-    config
+    zeroclaw_config::migration::admit_test_input(&config)
 }
 
 struct SourceTool(String);
@@ -460,9 +460,8 @@ async fn exercise(entry: &str, native: bool) -> (Evidence, NativeTraps, tempfile
                 zeroclaw_config::policy::SecurityPolicy::for_agent(&config, AGENT)
                     .expect("trap policy resolves"),
             );
-            let delegate = crate::tools::delegate::DelegateTool::new(
+            let delegate = crate::tools::delegate::DelegateTool::for_test(
                 config.agents.clone(),
-                None,
                 Arc::clone(&policy),
             )
             .with_root_config(Arc::clone(&config))

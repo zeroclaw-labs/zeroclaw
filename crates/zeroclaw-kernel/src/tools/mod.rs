@@ -1235,15 +1235,9 @@ impl Memory for NativeMemoryBinding {
         actual.reindex().await
     }
 
-    fn refresh_embedder(
-        &self,
-        model_provider: &str,
-        api_key: Option<&str>,
-        model: &str,
-        dimensions: usize,
-    ) {
+    fn refresh_embedder(&self, embedder: Arc<dyn zeroclaw_api::embedding::EmbeddingProvider>) {
         let actual = self.begin_operation();
-        actual.refresh_embedder(model_provider, api_key, model, dimensions)
+        actual.refresh_embedder(embedder)
     }
 
     async fn recall_namespaced(
@@ -1979,6 +1973,62 @@ pub fn all_tools_with_runtime(
     )
 }
 
+/// Build native tools against the admitted model generation of this request.
+pub fn build_native_registry(
+    inputs: crate::composition::NativeRecipeInputs<'_>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+) -> anyhow::Result<AllToolsResult> {
+    let crate::composition::NativeRecipeInputs {
+        request,
+        workspace_dir,
+        canvas_store,
+        is_subagent_caller,
+        forwarded_environment: tui_env,
+        sop_engine,
+        sop_audit,
+        live_config,
+        execution_capability,
+        acp_sessions,
+        model_config,
+    } = inputs;
+    let config = request.config.as_ref();
+    let composio_key = config
+        .composio
+        .enabled
+        .then_some(config.composio.api_key.as_deref())
+        .flatten();
+    let composio_entity = config
+        .composio
+        .enabled
+        .then_some(config.composio.entity_id.as_str());
+    all_tools_with_runtime_context_and_model(
+        Arc::clone(request.config),
+        request.security,
+        risk_profile,
+        request.agent_alias,
+        Arc::clone(request.runtime),
+        Arc::clone(request.memory),
+        composio_key,
+        composio_entity,
+        &config.browser,
+        &config.http_request,
+        &config.web_fetch,
+        workspace_dir,
+        &config.agents,
+        None,
+        config,
+        canvas_store,
+        is_subagent_caller,
+        tui_env,
+        sop_engine,
+        sop_audit,
+        live_config,
+        execution_capability,
+        acp_sessions,
+        model_config,
+    )
+}
+
 /// Build the registry on its dedicated stack with lifecycle and ACP context.
 #[allow(
     clippy::implicit_hasher,
@@ -2013,6 +2063,70 @@ pub fn all_tools_with_runtime_context(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+) -> anyhow::Result<AllToolsResult> {
+    all_tools_with_runtime_context_and_model(
+        config,
+        security,
+        risk_profile,
+        agent_alias,
+        runtime,
+        memory,
+        composio_key,
+        composio_entity_id,
+        browser_config,
+        http_config,
+        web_fetch_config,
+        workspace_dir,
+        agents,
+        fallback_api_key,
+        root_config,
+        canvas_store,
+        is_subagent_caller,
+        tui_env,
+        sop_engine,
+        sop_audit,
+        live_config,
+        execution_capability,
+        acp_sessions,
+        None,
+    )
+}
+
+/// Build the registry on its dedicated stack with lifecycle and ACP context.
+#[allow(
+    clippy::implicit_hasher,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+#[doc(hidden)]
+fn all_tools_with_runtime_context_and_model(
+    config: Arc<Config>,
+    security: &Arc<SecurityPolicy>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    agent_alias: &str,
+    runtime: Arc<dyn RuntimeAdapter>,
+    memory: Arc<dyn Memory>,
+    composio_key: Option<&str>,
+    composio_entity_id: Option<&str>,
+    browser_config: &zeroclaw_config::schema::BrowserConfig,
+    http_config: &zeroclaw_config::schema::HttpRequestConfig,
+    web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
+    workspace_dir: &std::path::Path,
+    agents: &HashMap<String, AliasedAgentConfig>,
+    fallback_api_key: Option<&str>,
+    root_config: &zeroclaw_config::schema::Config,
+    canvas_store: Option<CanvasStore>,
+    is_subagent_caller: bool,
+    tui_env: Option<ForwardedEnvironment>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
+    // Live config handle for `send_via` peer-group authority. `Some` from the
+    // channel daemon (so reloads take effect); `None` for one-shot / non-channel
+    // callers, which fall back to a snapshot of `root_config`.
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    execution_capability: Option<AgentExecutionCapability>,
+    acp_sessions: Option<AcpSessionReadView>,
+    model_config: Option<zeroclaw_tools::llm_task::ModelConfigResolver>,
 ) -> anyhow::Result<AllToolsResult> {
     let owner = memory.principal_scope();
     #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -2052,6 +2166,7 @@ pub fn all_tools_with_runtime_context(
             live_config,
             execution_capability,
             acp_sessions,
+            model_config,
         )
     };
     std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
@@ -2219,7 +2334,7 @@ fn all_tools_with_runtime_on_thread(
     web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
     workspace_dir: &std::path::Path,
     agents: &HashMap<String, AliasedAgentConfig>,
-    fallback_api_key: Option<&str>,
+    _fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
@@ -2229,6 +2344,7 @@ fn all_tools_with_runtime_on_thread(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    model_config: Option<zeroclaw_tools::llm_task::ModelConfigResolver>,
 ) -> anyhow::Result<AllToolsResult> {
     #[cfg(feature = "tools-external")]
     let browser_config = _browser_config;
@@ -2260,6 +2376,11 @@ fn all_tools_with_runtime_on_thread(
     // of each taking a full `Config` clone: registry construction (per agent
     // build and per channel-message turn) previously paid three deep copies.
     let root_config_shared = Arc::new(root_config.clone());
+    let model_config = model_config.unwrap_or_else(|| {
+        let snapshot = Arc::clone(&config);
+        Arc::new(move || Arc::clone(&snapshot))
+    });
+    let model_config = zeroclaw_tools::llm_task::model_config_for_agent(model_config, agent_alias);
     // One route for the tools here that start memory work of their own; the
     // sealed registry pins it when its session is pinned to an owner.
     let session_memory = Arc::new(zeroclaw_tools::session_memory::SessionMemoryRoute::default());
@@ -2440,15 +2561,18 @@ fn all_tools_with_runtime_on_thread(
     });
     register_tool!(
         "model_routing_config",
-        Arc::new(ModelRoutingConfigTool::new(
-            config.clone(),
+        Arc::new(ModelRoutingConfigTool::with_config_resolver(
             security.clone(),
+            Arc::clone(&model_config),
         ))
     );
     if !is_subagent_caller {
         register_tool!(
             "model_switch",
-            Arc::new(ModelSwitchTool::new(security.clone(), config.clone()))
+            Arc::new(ModelSwitchTool::with_config_resolver(
+                security.clone(),
+                Arc::clone(&model_config),
+            ))
         );
     }
     register_tool!(
@@ -2552,26 +2676,17 @@ fn all_tools_with_runtime_on_thread(
     // LLM task tool — registered using the calling agent's provider.
     // Preserves family + alias identity so alias-specific typed config
     // (e.g. requires_openai_auth) survives into llm_task execution.
-    if let Some((family, alias, entry)) = root_config.resolved_model_provider_for_agent(agent_alias)
+    if root_config
+        .agent(agent_alias)
+        .is_some_and(|agent| root_config.is_configured_model_ref(agent.model_provider.trim()))
         && select_tool!("llm_task")
     {
-        let llm_task_model = entry
-            .model
-            .clone()
-            .unwrap_or_else(|| "openai/gpt-4o-mini".to_string());
-        let llm_task_runtime_options =
-            zeroclaw_providers::provider_runtime_options_for_alias(root_config, family, alias);
         register_tool!(
             "llm_task",
-            Arc::new(LlmTaskTool::new(
+            Arc::new(LlmTaskTool::with_config_resolver(
                 security.clone(),
-                config.clone(),
-                family.to_string(),
-                alias.to_string(),
-                llm_task_model,
-                entry.temperature,
-                entry.api_key.clone(),
-                llm_task_runtime_options,
+                Arc::clone(&model_config),
+                agent_alias,
             ))
         );
     }
@@ -3639,22 +3754,11 @@ fn all_tools_with_runtime_on_thread(
     }
 
     // Add delegation tool when agents are configured
-    let delegate_global_credential = fallback_api_key.and_then(|value| {
-        let trimmed_value = value.trim();
-        (!trimmed_value.is_empty()).then(|| trimmed_value.to_owned())
-    });
-    let provider_runtime_options =
-        zeroclaw_providers::provider_runtime_options_for_agent(root_config, agent_alias);
-
     let mut built_delegate_tool: Option<Arc<DelegateTool>> = None;
     let delegate_handle: Option<DelegateParentToolsHandle> =
         if agents.is_empty() || !select_tool!("delegate") {
             None
         } else {
-            let delegate_agents: HashMap<String, AliasedAgentConfig> = agents
-                .iter()
-                .map(|(name, cfg)| (name.clone(), cfg.clone()))
-                .collect();
             let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record(
@@ -3665,42 +3769,21 @@ fn all_tools_with_runtime_on_thread(
             );
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record("constructor-enter", "delegate", 0, 0);
-            let delegate_tool = DelegateTool::new_with_options(
-            delegate_agents,
-            delegate_global_credential.clone(),
-            security.clone(),
-            provider_runtime_options.clone(),
-        )
-        .with_owned_parent_tools(Arc::clone(&parent_tools), memory_origins.clone())
-        .with_runtime(runtime.clone())
-        .with_multimodal_config(root_config.multimodal.clone())
-        .with_delegate_config(root_config.delegate.clone())
-        .with_workspace_dir(workspace_dir.to_path_buf())
-        .with_memory(memory.clone())
-        .with_providers_models({
-            let mut m: std::collections::HashMap<
-                String,
-                std::collections::HashMap<String, zeroclaw_config::schema::ModelProviderConfig>,
-            > = std::collections::HashMap::new();
-            for (t, a, base) in root_config.providers.models.iter_entries() {
-                m.entry(t.to_string())
-                    .or_default()
-                    .insert(a.to_string(), base.clone());
-            }
-            m
-        })
-        .with_risk_profiles(root_config.risk_profiles.clone())
-        .with_runtime_profiles(root_config.runtime_profiles.clone())
-        .with_skill_bundles(root_config.skill_bundles.clone())
-        .with_root_config(config.clone())
-        // `with_root_config` above is only a snapshot. Delegated targets get
-        // their own nested registry, whose plugin tools and `send_via`
-        // authority resolve per execution; without the shared handle they would
-        // resolve against that snapshot forever. Same contract as the
-        // `live_config` argument this function received.
-        .with_live_config(live_config.clone())
-        .with_execution_capability(execution_capability.clone())
-        .with_caller_alias(agent_alias);
+            let delegate_tool = DelegateTool::from_config(
+                Arc::clone(&config),
+                agent_alias,
+                Arc::clone(security),
+                delegate::DelegateBuildContext {
+                    parent_tools: Arc::clone(&parent_tools),
+                    runtime: Arc::clone(&runtime),
+                    workspace_dir: workspace_dir.to_path_buf(),
+                    memory: Arc::clone(&memory),
+                    live_config: live_config.clone(),
+                    execution_capability: execution_capability.clone(),
+                },
+            );
+            let delegate_tool = delegate_tool
+                .with_owned_parent_tools(Arc::clone(&parent_tools), memory_origins.clone());
             capability_slots.push(delegate_tool.capabilities_slot());
             let delegate_tool = Arc::new(delegate_tool);
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -4367,7 +4450,7 @@ mod tests {
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let mut cfg = test_config(&tmp);
         cfg.runtime.kind = zeroclaw_config::schema::RuntimeKind::Docker;
         let risk = zeroclaw_config::schema::RiskProfileConfig {
@@ -4705,7 +4788,6 @@ mod tests {
                     ..MemoryConfig::default()
                 },
                 tmp.path(),
-                None,
             )
             .unwrap(),
         );
@@ -5674,7 +5756,6 @@ permissions = ["http_client"]
                     ..MemoryConfig::default()
                 },
                 tmp.path(),
-                None,
             )
             .unwrap(),
         );
@@ -5739,7 +5820,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig {
             enabled: false,
@@ -5809,7 +5890,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig {
             enabled: false,
@@ -5868,7 +5949,7 @@ permissions = ["http_client"]
                 ..MemoryConfig::default()
             };
             let mem: Arc<dyn Memory> =
-                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
             let browser = BrowserConfig {
                 enabled: false,
                 allowed_domains: vec![],
@@ -5942,7 +6023,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig {
             enabled: false,
             allowed_domains: vec![],
@@ -6120,7 +6201,7 @@ permissions = ["http_client"]
                 ..MemoryConfig::default()
             };
             let mem: Arc<dyn Memory> =
-                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
             let browser = BrowserConfig {
                 enabled: false,
                 ..BrowserConfig::default()
@@ -6238,7 +6319,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig {
             enabled: false,
             ..BrowserConfig::default()
@@ -6316,7 +6397,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig {
             enabled: false,
             ..BrowserConfig::default()
@@ -6404,7 +6485,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig {
             enabled: false,
             ..BrowserConfig::default()
@@ -6483,7 +6564,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig::default();
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
         let web = zeroclaw_config::schema::WebFetchConfig::default();
@@ -6593,7 +6674,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig::default();
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
         let web = zeroclaw_config::schema::WebFetchConfig::default();
@@ -6769,14 +6850,14 @@ permissions = ["http_client"]
         };
 
         // Using the session alias ("ops") must succeed even with no "default" agent.
-        let mem = zeroclaw_memory::create_memory_for_agent(&config, "ops", None).await;
+        let mem = zeroclaw_memory::create_memory_for_agent(&config, "ops").await;
         assert!(
             mem.is_ok(),
             "create_memory_for_agent with session alias should succeed"
         );
 
         // The old hardcoded "default" must fail — proving the fix is load-bearing.
-        let mem_default = zeroclaw_memory::create_memory_for_agent(&config, "default", None).await;
+        let mem_default = zeroclaw_memory::create_memory_for_agent(&config, "default").await;
         assert!(
             mem_default.is_err(),
             "create_memory_for_agent(\"default\") must fail when agents.default is absent"
@@ -6894,7 +6975,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig {
             enabled: false,
@@ -6956,7 +7037,7 @@ permissions = ["http_client"]
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
             Arc::new(NativeRuntime::new()),
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap()),
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap()),
             None,
             None,
             &BrowserConfig::default(),
@@ -7022,7 +7103,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig {
             enabled: false,
             ..BrowserConfig::default()
@@ -7077,7 +7158,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig {
             enabled: true,
@@ -7137,7 +7218,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig {
             enabled: true,
@@ -7188,7 +7269,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig {
             enabled: false,
@@ -7417,7 +7498,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig::default();
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -7466,7 +7547,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let browser = BrowserConfig::default();
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -7504,7 +7585,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let cfg = test_config(tmp);
 
         all_tools(
@@ -7559,7 +7640,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let build = |enabled: bool| {
             let mut cfg = test_config(&tmp);
@@ -7620,7 +7701,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let mut cfg = test_config(&tmp);
         cfg.verifiable_intent.enabled = true;
@@ -7710,18 +7791,20 @@ permissions = ["http_client"]
             OpenAIModelProviderConfig {
                 base: ModelProviderConfig {
                     requires_openai_auth: true,
+                    model: Some("gpt-5.4".into()),
                     ..ModelProviderConfig::default()
                 },
             },
         );
 
+        let config = zeroclaw_config::migration::admit_test_input(&config);
         let security = Arc::new(SecurityPolicy::default());
         let mem_cfg = MemoryConfig {
             backend: "markdown".into(),
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let tools = all_tools_with_runtime(
             Arc::new(config.clone()),
@@ -7788,7 +7871,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -7874,7 +7957,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let root_config = test_config(&tmp);
         let live_config = zeroclaw_config::live::LiveConfig::new(root_config.clone());
 
@@ -8520,17 +8603,9 @@ mod native_memory_binding_tests {
             Ok(7)
         }
 
-        fn refresh_embedder(
-            &self,
-            model_provider: &str,
-            api_key: Option<&str>,
-            model: &str,
-            dimensions: usize,
-        ) {
-            assert_eq!(model_provider, "sentinel");
-            assert_eq!(api_key, Some("sentinel"));
-            assert_eq!(model, "sentinel");
-            assert_eq!(dimensions, 3);
+        fn refresh_embedder(&self, embedder: Arc<dyn zeroclaw_api::embedding::EmbeddingProvider>) {
+            assert_eq!(embedder.name(), "none");
+            assert_eq!(embedder.dimensions(), 0);
             self.calls.lock().push("refresh_embedder");
         }
 
@@ -8864,7 +8939,7 @@ mod native_memory_binding_tests {
         );
         assert_eq!(binding.stats().await.unwrap().total_rows, 7);
         assert_eq!(binding.reindex().await.unwrap(), 7);
-        binding.refresh_embedder("sentinel", Some("sentinel"), "sentinel", 3);
+        binding.refresh_embedder(Arc::new(zeroclaw_providers::embedding::NoopEmbedding));
         assert!(
             binding
                 .recall_namespaced(
@@ -9046,7 +9121,7 @@ mod native_memory_binding_tests {
         );
         // The synchronous mutator must also make later rebinding ineligible.
         let fresh = NativeMemoryBinding::new(Arc::clone(&original), Arc::clone(&security));
-        fresh.refresh_embedder("none", None, "none", 0);
+        fresh.refresh_embedder(Arc::new(zeroclaw_providers::embedding::NoopEmbedding));
         assert_eq!(
             fresh
                 .bind(&original, other, &security)

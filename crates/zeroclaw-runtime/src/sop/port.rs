@@ -105,15 +105,8 @@ impl SopRuntimePort for DefaultSopRuntimePort {
         memory: Arc<dyn Memory>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Option<(SopEngineHandle, SopAuditHandle)> {
-        let (engine, audit) = super::build_sop_engine_with_capability(
-            config.sop.clone(),
-            &config.decision_models,
-            &config.data_dir,
-            &config.install_root_dir(),
-            memory,
-            Default::default(),
-            execution_capability,
-        );
+        let (engine, audit) =
+            super::build_sop_engine(config, memory, Default::default(), execution_capability);
         Some((engine.into(), audit.into()))
     }
 

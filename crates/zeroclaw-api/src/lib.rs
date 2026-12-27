@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod asr;
 pub mod attribution;
+pub mod capability;
 pub mod channel;
 pub mod conversation_binding;
 pub mod decision;
@@ -42,6 +43,24 @@ pub mod tts;
 pub mod turn_stop;
 pub mod webhook;
 
+use std::sync::Arc;
+
+/// Admitted model policy for extracting protocol data embedded in text.
+///
+/// `reasoning = None` preserves the historical terminal-response policy. It
+/// is distinct from `Some(false)`: the latter is an explicit model override
+/// that keeps inline reasoning in the returned text. Configuration fields
+/// remain ordinary booleans; this distinction exists only after resolution so
+/// omitted configuration cannot accidentally change terminal classification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextExtraction {
+    pub reasoning: Option<bool>,
+    pub tool_calls: bool,
+}
+
+/// Resolver over the admitted configuration generation. No provider keeps a
+/// second copy of model parsing policy.
+pub type TextExtractionResolver = Arc<dyn Fn(&str) -> TextExtraction + Send + Sync>;
 /// Reserved names for tools that manage durable session-prompt attachments.
 /// Every policy and presentation boundary must use this single vocabulary.
 pub const SESSION_PROMPT_TOOL_NAMES: [&str; 3] = [
@@ -97,6 +116,11 @@ tokio::task_local! {
     /// functions and read by `run_tool_call_loop` when building `ChatRequest`.
     pub static NATIVE_THINKING_OVERRIDE: Option<crate::model_provider::NativeThinkingParams>;
 
+    /// Per-call response parsing policy. The runtime admits this from the
+    /// selected Config generation; provider/reliability code reads it while
+    /// classifying a response and never stores a config snapshot.
+    pub static TEXT_EXTRACTION_RESOLVER:
+        Option<TextExtractionResolver>;
     /// Selected native reasoning level for the current turn, scoped by its
     /// orchestration owner and copied into each provider `ChatRequest`.
     /// Independent of the legacy token-budget override above.
@@ -118,6 +142,27 @@ tokio::task_local! {
     /// their configured `reasoning_effort`, under the same model eligibility
     /// rules.
     pub static REASONING_EFFORT_OVERRIDE: Option<&'static str>;
+}
+
+pub async fn scope_text_extraction<F>(
+    resolver: Option<TextExtractionResolver>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    TEXT_EXTRACTION_RESOLVER.scope(resolver, future).await
+}
+
+pub fn text_extraction_for(model: &str) -> TextExtraction {
+    TEXT_EXTRACTION_RESOLVER
+        .try_with(|resolver| {
+            resolver
+                .as_ref()
+                .map(|resolve| resolve(model))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 /// The current turn's [`REASONING_EFFORT_OVERRIDE`]; `None` outside a scope.

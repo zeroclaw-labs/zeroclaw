@@ -661,7 +661,7 @@ mod tests {
             provider_name: "custom",
             model: "test-model",
             dispatch_model: "test-model",
-            temperature: None,
+            temperature: None.into(),
         }
     }
 

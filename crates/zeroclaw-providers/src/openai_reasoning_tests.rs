@@ -484,9 +484,8 @@ mod native_effort {
                     },
                 },
             );
-            crate::create_model_provider_for_alias_with_url(
-                &config,
-                "openai",
+            crate::factory::FamilyProviderFactory::create_provider(
+                &config.providers.models.openai["shared"],
                 "shared",
                 Some("fixture-key"),
                 Some(&self.url),
@@ -841,9 +840,8 @@ mod native_effort {
                     },
                 },
             );
-            let provider = crate::create_model_provider_for_alias_with_url(
-                &config,
-                "openai",
+            let provider = crate::factory::FamilyProviderFactory::create_provider(
+                &config.providers.models.openai["subscription"],
                 "subscription",
                 Some("fixture-key"),
                 Some(&self.url),
@@ -970,7 +968,7 @@ mod native_effort {
         for name in ["openai-codex", "openai_codex", "codex"] {
             let server = CapturedOpenAi::start().await;
             let state = tempfile::tempdir().unwrap();
-            let provider = crate::create_model_provider_with_options(
+            let provider = crate::create_model_provider(
                 name,
                 Some("fixture-key"),
                 &crate::ModelProviderRuntimeOptions {
@@ -1067,13 +1065,13 @@ mod native_effort {
     #[tokio::test]
     async fn shared_response_and_chat_leaves_do_not_enable_other_provider_families() {
         let server = CapturedOpenAi::start().await;
-        let config: zeroclaw_config::schema::Config = serde_json::from_value(serde_json::json!({
-            "providers": {"models": {"custom": {"foreign": {"wire_api": "responses"}}}}
-        }))
-        .unwrap();
-        let foreign_responses = crate::create_model_provider_for_alias_with_url(
-            &config,
-            "custom",
+        let foreign_responses = crate::factory::FamilyProviderFactory::create_provider(
+            &zeroclaw_config::schema::CustomModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    wire_api: Some(zeroclaw_config::schema::WireApi::Responses),
+                    ..Default::default()
+                },
+            },
             "foreign",
             Some("fixture-key"),
             Some(&server.url),

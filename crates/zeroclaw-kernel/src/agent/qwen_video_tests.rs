@@ -26,8 +26,7 @@ async fn agent_turn_applies_its_filesystem_policy_to_qwen_video() {
         ..Default::default()
     };
     let provider =
-        zeroclaw_providers::create_model_provider_with_options("qwen", Some("test-only"), &options)
-            .unwrap();
+        zeroclaw_providers::create_model_provider("qwen", Some("test-only"), &options).unwrap();
     let policy = zeroclaw_config::policy::SecurityPolicy {
         workspace_dir: directory.path().to_path_buf(),
         forbidden_paths: Vec::new(),

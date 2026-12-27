@@ -219,7 +219,7 @@ async fn drive_step(
         "mock",
         "mock-model",
         "mock-model",
-        None,
+        None.into(),
         parent_tools,
         observer,
         true,

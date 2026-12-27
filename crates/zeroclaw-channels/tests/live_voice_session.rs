@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message;
 use zeroclaw_channels::voice::live::{LiveVoiceCall, LiveVoiceSession};
-use zeroclaw_config::schema::{Config, LocalWhisperTranscriptionProviderConfig};
+use zeroclaw_config::schema::Config;
 
 #[tokio::test]
 async fn audio_keeps_flowing_during_barge_in_and_final_waits_for_playback_stop() {
@@ -86,20 +86,18 @@ async fn audio_keeps_flowing_during_barge_in_and_final_waits_for_playback_stop()
             playing: AtomicBool::new(true),
             current: AtomicBool::new(true),
         });
-        let mut config = Config::default();
-        config.transcription.enabled = true;
-        config
-            .agents
-            .entry("voice".into())
-            .or_default()
-            .transcription_provider = "custom.voice".into();
-        config.providers.transcription.custom.insert(
-            "voice".into(),
-            LocalWhisperTranscriptionProviderConfig {
-                stream_uri: Some(endpoint),
-                ..Default::default()
-            },
-        );
+        let config: Config = serde_json::from_value(json!({
+            "schema_version": zeroclaw_config::migration::CURRENT_SCHEMA_VERSION,
+            "transcription": {"enabled": true},
+            "agents": {"voice": {"transcription_provider": "custom.voice"}},
+            "providers": {
+                "connections": {"speech": {"kind": "custom", "stream_uri": endpoint}},
+                "models": {"custom.voice": {
+                    "capability": "asr", "provider": "speech", "model": "asr-1.0"
+                }}
+            }
+        }))
+        .unwrap();
         let session = LiveVoiceSession::connect(&config, "voice")
             .await
             .unwrap()

@@ -652,7 +652,7 @@ Rule 3: Protect the user.
         assert_eq!(operator.count().await?, 0);
         drop(operator);
 
-        let runtime = create_memory_from_config(&config, None)?;
+        let runtime = create_memory_from_config(&config)?;
         runtime.reindex().await?;
         assert_eq!(runtime.count().await?, 0);
         drop(runtime);
@@ -683,7 +683,7 @@ Rule 3: Protect the user.
         assert!(agent.forget("plan").await?);
         drop(agent);
 
-        let runtime = create_memory_from_config(&config, None)?;
+        let runtime = create_memory_from_config(&config)?;
         runtime.reindex().await?;
         assert_eq!(runtime.count().await?, 0);
         Ok(())

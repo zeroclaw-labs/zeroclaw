@@ -316,7 +316,7 @@ fn delegate_config(dir: &std::path::Path, uri: &str) -> Arc<Config> {
             },
         );
     }
-    Arc::new(config)
+    Arc::new(zeroclaw_config::migration::admit_test_input(&config))
 }
 
 fn message(sender: &str, content: &str) -> zeroclaw_api::channel::ChannelMessage {
@@ -369,17 +369,19 @@ fn run_fan_out_turn(ending: Ending) {
         let lifecycle = authority.agent_lifecycle();
         let probe_runs = Arc::new(AtomicUsize::new(0));
         let caller_policy = SecurityPolicy::for_agent(&config, "caller").unwrap();
-        let delegate = zeroclaw_runtime::tools::DelegateTool::new(
-            config.agents.clone(),
-            None,
+        let delegate = zeroclaw_runtime::tools::DelegateTool::from_config(
+            Arc::clone(&config),
+            "caller",
             Arc::new(caller_policy),
-        )
-        .with_root_config(Arc::clone(&config))
-        .with_caller_alias("caller")
-        .with_risk_profiles(config.risk_profiles.clone())
-        .with_runtime_profiles(config.runtime_profiles.clone())
-        .with_workspace_dir(temp.path().join("workspace"))
-        .with_execution_capability(Some(authority.execution_capability()));
+            zeroclaw_runtime::tools::delegate::DelegateBuildContext {
+                parent_tools: Default::default(),
+                runtime: Arc::new(zeroclaw_runtime::platform::NativeRuntime::new()),
+                workspace_dir: temp.path().join("workspace"),
+                memory: Arc::new(zeroclaw_memory::NoneMemory::new("caller")),
+                live_config: None,
+                execution_capability: Some(authority.execution_capability()),
+            },
+        );
         delegate
             .parent_tools_handle()
             .write()

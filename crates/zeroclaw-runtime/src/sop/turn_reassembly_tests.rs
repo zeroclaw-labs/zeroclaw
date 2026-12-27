@@ -49,7 +49,7 @@ fn memory_step_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Confi
             ..AliasedAgentConfig::default()
         },
     );
-    config
+    zeroclaw_config::migration::try_admit_test_input(&config).unwrap()
 }
 
 /// Run `tool` of a re-assembled step's registry with `args`.
@@ -497,6 +497,7 @@ async fn check_cross_agent_channel_delivery() {
             ..Default::default()
         },
     );
+    let config = zeroclaw_config::migration::try_admit_test_input(&config).unwrap();
     for (alias, expected_result) in [
         ("permitted", "immediate"),
         ("unauthorized", "not within any peer group"),
@@ -811,7 +812,7 @@ async fn drive_step_with_audit(
         "mock",
         "mock-model",
         "mock-model",
-        None,
+        None.into(),
         parent_tools,
         observer,
         true,
@@ -910,7 +911,7 @@ async fn the_driver_reassembles_an_owned_sessions_step_under_its_owner() {
         serde_json::json!({"key": "d-marker", "content": "D-MARKER"}),
     )
     .await;
-    let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper", None)
+    let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper")
         .await
         .unwrap();
     assert!(
@@ -1290,7 +1291,7 @@ async fn another_sessions_driver_runs_an_owned_run_under_its_owner() {
         serde_json::json!({"key": "f-marker", "content": "F-MARKER"}),
     )
     .await;
-    let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper", None)
+    let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper")
         .await
         .unwrap();
     assert!(
@@ -1413,7 +1414,7 @@ fn stepper_config(root: &std::path::Path) -> zeroclaw_config::schema::Config {
             ..AliasedAgentConfig::default()
         },
     );
-    config
+    zeroclaw_config::migration::try_admit_test_input(&config).unwrap()
 }
 
 async fn drive_cross_agent_step_with(
@@ -2981,7 +2982,7 @@ impl ModelProvider for TrimmingProvider {
 async fn only_a_step_on_the_parent_transcript_carries_the_breadcrumb_context() {
     for step_agent in [Some("stepper"), None] {
         let (engine, run_id, action) = start_single_step_for(step_agent, None, None);
-        let config = zeroclaw_config::schema::Config::default();
+        let config = crate::composition::text_tool_test_config("capture", "capture-model");
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let trimming = || TrimmingProvider {
             requests: Arc::clone(&requests),

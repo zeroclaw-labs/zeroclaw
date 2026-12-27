@@ -304,7 +304,7 @@ async fn run_tool_call_loop_executes_queued_sop_steps_after_sop_execute() {
                 provider_name: "mock-provider",
                 model: "mock-model",
                 dispatch_model: "mock-model",
-                temperature: Some(0.0),
+                temperature: Some(0.0).into(),
             },
             tools_registry: &tools_registry,
             observer: &observer,
@@ -319,7 +319,7 @@ async fn run_tool_call_loop_executes_queued_sop_steps_after_sop_execute() {
             activated_tools: None,
             model_switch_callback: None,
             pacing: &zeroclaw_config::schema::PacingConfig::default(),
-            strict_tool_parsing: false,
+            text_tool_calls_disabled: false,
             parallel_tools: false,
             max_tool_result_chars: 0,
             keep_tool_context_turns: 2,
@@ -559,7 +559,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 .collect(),
         );
         let workspace = tempdir().unwrap();
-        let mut config = zeroclaw_config::schema::Config::default();
+        let mut config = crate::composition::text_tool_test_config("mock-provider", "mock-model");
         config.runtime_profiles.insert(
             "scoped".to_string(),
             zeroclaw_config::schema::RuntimeProfileConfig {
@@ -632,7 +632,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                     provider_name: "mock-provider",
                     model: "mock-model",
                     dispatch_model: "mock-model",
-                    temperature: Some(0.0),
+                    temperature: Some(0.0).into(),
                 },
                 tools_registry: &tools_registry,
                 observer: &observer,
@@ -647,7 +647,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 activated_tools: Some(&activated),
                 model_switch_callback: None,
                 pacing: &pacing,
-                strict_tool_parsing: false,
+                text_tool_calls_disabled: false,
                 parallel_tools: false,
                 max_tool_result_chars: 0,
                 keep_tool_context_turns: 2,
