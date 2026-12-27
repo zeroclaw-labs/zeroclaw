@@ -4814,6 +4814,14 @@ async fn process_message_inner(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
     #[test]
     fn admitted_subagent_uses_only_inheritable_mcp_servers() {
         use zeroclaw_config::schema::McpServerConfig;
@@ -20283,35 +20291,15 @@ This is an example, not an invocation."#;
     #[test]
     fn capture_llm_messages_redacts_supported_session_prompt_envelopes_and_results() {
         const MARKER: &str = "session-prompt-private-marker";
-        const RESULT_PREFIX: &str = zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX;
-        const RESULT_MARKER: &str = crate::agent::prompt::SESSION_PROMPT_TEXT_RESULT_MARKER;
-        // Text results use the runtime's reserved carrier. Unmarked user
-        // messages are ordinary input, even when they mention a tool result.
         let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"{{\"tool_calls\":[{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{MARKER}\"}}}}]}}"#
-            )),
-            ChatMessage::tool(format!("native tool result: {MARKER}")),
-            ChatMessage::assistant(format!(
-                r#"{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{MARKER}"}}}}"#
-            )),
-            ChatMessage::user(format!(
-                "{RESULT_PREFIX}{RESULT_MARKER}bare JSON result: {MARKER}"
-            )),
-            ChatMessage::assistant(format!(
-                r#"<toolcall>{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{MARKER}"}}}}</toolcall>"#
-            )),
-            ChatMessage::user(format!("{RESULT_PREFIX}\ntext tool result: {MARKER}")),
-            ChatMessage::assistant(
-                r#"<tool_calls>{"name":"session_prompt_list","arguments":{}}</tool_calls>"#,
-            ),
-            ChatMessage::user(format!(
-                "{RESULT_PREFIX}{RESULT_MARKER}plural wrapper result: {MARKER}"
-            )),
-            ChatMessage::assistant(
-                r#"{"type":"function_call","call_id":"call_1","name":"session_prompt_list"}"#,
-            ),
-            ChatMessage::tool(format!("call-id-only list result: {MARKER}")),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "session_prompt_list".into(),
+                content: MARKER.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: true,
+            }),
             ChatMessage::user("ordinary next-turn input"),
         ];
 

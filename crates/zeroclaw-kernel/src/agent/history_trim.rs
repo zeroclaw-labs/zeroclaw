@@ -527,7 +527,7 @@ fn count_tool_calls(rows: &[ChatMessage], known_tools: &HashSet<String>) -> usiz
     let from_carriers: usize = rows
         .iter()
         .filter(|m| is_tool_call_carrier(m, known_tools))
-        .filter_map(|m| crate::agent::history_pruner::extract_assistant_tool_call_ids(m))
+        .filter_map(crate::agent::history_pruner::extract_assistant_tool_call_ids)
         .map(|ids| ids.len())
         .sum();
     if from_carriers > 0 {

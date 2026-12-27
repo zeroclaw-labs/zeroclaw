@@ -146,21 +146,21 @@ impl SessionCoordinator {
                 }];
                 plan.payloads.push(leaf);
             }
-            if reasoning_ref.is_none() {
-                if let Some(reasoning) = chat.reasoning_content {
-                    let leaf = PayloadRecord::new(
-                        PayloadId::parse(format!(
-                            "context-reasoning-{}",
-                            Digest::from_bytes(reasoning.as_bytes()).as_str()
-                        ))
-                        .map_err(AppendError::from)?,
-                        "session.reasoning/v1".into(),
-                        reasoning.into_bytes(),
-                    )
-                    .map_err(AppendError::from)?;
-                    reasoning_ref = Some(StoredPayloadRef::from(&leaf));
-                    plan.payloads.push(leaf);
-                }
+            if reasoning_ref.is_none()
+                && let Some(reasoning) = chat.reasoning_content
+            {
+                let leaf = PayloadRecord::new(
+                    PayloadId::parse(format!(
+                        "context-reasoning-{}",
+                        Digest::from_bytes(reasoning.as_bytes()).as_str()
+                    ))
+                    .map_err(AppendError::from)?,
+                    "session.reasoning/v1".into(),
+                    reasoning.into_bytes(),
+                )
+                .map_err(AppendError::from)?;
+                reasoning_ref = Some(StoredPayloadRef::from(&leaf));
+                plan.payloads.push(leaf);
             }
             let content = super::retry::payload(
                 creation,

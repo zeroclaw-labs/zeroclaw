@@ -1606,19 +1606,6 @@ impl Agent {
             .and_then(|cfg| cfg.config.as_deref())
     }
 
-    /// Whether this agent's turns carry the recalled `[Memory context]` block
-    /// (`[agents.<alias>.memory] auto_recall`). Read from the config generation
-    /// that `sync_config_generation` republishes at each turn boundary, so a
-    /// mid-session change applies from the next turn; agents built without a
-    /// full config, or whose alias it does not list, keep their own copy.
-    fn memory_auto_recall(&self) -> bool {
-        self.full_config()
-            .and_then(|config| config.agents.get(self.agent_alias.as_str()))
-            .map_or(self.config.memory.auto_recall, |agent| {
-                agent.memory.auto_recall
-            })
-    }
-
     fn turn_pacing(&self) -> zeroclaw_config::schema::PacingConfig {
         self.provider_switch_config
             .as_ref()
@@ -1936,10 +1923,6 @@ impl Agent {
     /// agents whose model generation stays pinned until reconnect: a reload
     /// that disables recall must not send memory to a newly configured
     /// external endpoint. Agents with no live config keep their built settings.
-    fn memory_inject_cfg_for_turn(&self) -> crate::agent::memory_inject::MemoryInjectConfig {
-        self.memory_injection_for_turn().0
-    }
-
     fn memory_injection_for_turn(&self) -> (crate::agent::memory_inject::MemoryInjectConfig, bool) {
         let auto_recall = |config: Option<&zeroclaw_config::schema::Config>| {
             config
@@ -5181,12 +5164,11 @@ impl Agent {
             &self.config.resolved.tool_receipts,
         );
         let agent_alias_for_loop = self.observer_agent_alias();
-        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
+        let (turn_memory_inject_cfg, memory_auto_recall) = self.memory_injection_for_turn();
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
         let native_level = self.native_thinking_level();
-        let memory_auto_recall = self.memory_auto_recall();
         let turn_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
             Some(cost_context.clone()),
             crate::agent::tool_receipts::scope_receipts(
@@ -5664,6 +5646,11 @@ impl Agent {
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
         bridge_profile_effort: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        let generation_pinned = std::mem::take(&mut self.stream_generation_pin).strong_count() > 0
+            || (bridge_profile_effort && Self::bridge_has_prompt_budget());
+        if !generation_pinned {
+            self.sync_config_generation();
+        }
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
         // narrate the trailing prompt-template sentinel instead of replying.
@@ -5981,8 +5968,7 @@ impl Agent {
                 crate::agent::turn::InitialIngressSubject::AlreadyAdmitted
             };
             let sop_memory_owner = self.sop_step_memory_owner();
-            let memory_auto_recall = self.memory_auto_recall();
-            let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 Some(cost_context.clone()),
                 crate::agent::tool_receipts::scope_receipts(
                     receipt_scope.clone(),

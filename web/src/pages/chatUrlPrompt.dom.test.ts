@@ -226,6 +226,8 @@ async function mountChat(prompt: string | null, hydration?: Promise<void>) {
   const render = (showChat: boolean) => root.render(createElement(React.StrictMode, null,
     createElement(MemoryRouter, null,
       createElement(DraftContext.Provider, { value: {
+        getAttachments: () => [],
+        setAttachments: () => {},
         getDraft: (key: string) => drafts.get(key) ?? '',
         setDraft: (key: string, value: string) => { drafts.set(key, value); },
         clearDraft: (key: string) => { drafts.delete(key); },
@@ -478,6 +480,8 @@ async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 
   dom.history.replaceState(null, '', `${prefix}${path}`);
   const drafts = new Map([[`agent-chat.ops.${previousOps}`, 'Earlier draft']]);
   const draftStore = {
+    getAttachments: () => [],
+    setAttachments: () => {},
     getDraft: (key: string) => drafts.get(key) ?? '',
     setDraft: (key: string, value: string) => { drafts.set(key, value); },
     clearDraft: (key: string) => { drafts.delete(key); },

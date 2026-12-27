@@ -6075,14 +6075,20 @@ impl DelegateTool {
                         config.delegate.agentic_timeout_secs
                     })
                 });
-            // Background delegations report the loop's events to their progress
-            // sink; every other delegation keeps the inert observer.
-            let loop_observer: &dyn Observer = match self.progress.as_deref() {
-                Some(sink) => {
+            // Background tasks own their progress sink; only foreground work
+            // can report activity to the turn that dispatched it.
+            let parent_turn_events = crate::agent::tool_execution::current_parent_turn_events()
+                .filter(|_| self.progress.is_none());
+            let activity_forwarder = parent_turn_events.clone().map(|parent| {
+                super::delegate_activity::DelegateActivityForwarder::new(parent, agent_name)
+            });
+            let loop_observer: &dyn Observer = match (self.progress.as_deref(), &activity_forwarder) {
+                (Some(sink), _) => {
                     sink.set_timeout_budget(agentic_timeout_secs);
                     sink
                 }
-                None => &noop_observer,
+                (None, Some(forwarder)) => forwarder,
+                (None, None) => &noop_observer,
             };
             let receipt_scope = crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
                 .try_with(Clone::clone)
@@ -6206,6 +6212,10 @@ impl DelegateTool {
                 .instrument(::zeroclaw_log::attribution_span!(
                     &crate::agent::AgentAttribution(agent_name)
                 )),
+            );
+            let execution = crate::agent::tool_execution::scope_parent_turn_events(
+                parent_turn_events.map(super::delegate_activity::one_level_deeper),
+                execution,
             );
             let execution =
                 ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(execution));
@@ -11107,8 +11117,8 @@ mod tests {
     #[tokio::test]
     async fn an_agentic_delegate_asks_the_owners_source_for_the_vision_route() {
         use crate::composition::test_support::{
-            StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
-            capabilities_with_providers, IMAGE_TURN,
+            IMAGE_TURN, StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
+            capabilities_with_providers,
         };
 
         let principal =

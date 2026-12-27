@@ -27,6 +27,7 @@ pub mod shell_env;
 #[doc(hidden)]
 pub use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
+#[cfg(test)]
 mod subprocess_memory;
 mod task_ssh_sandbox;
 pub mod todo_write;
@@ -9070,14 +9071,10 @@ mod native_memory_binding_tests {
 /// Compatibility marker for legacy ACP tool assembly. ACP execution now uses
 /// the native session event store; this value carries no independent storage.
 #[derive(Clone)]
-pub struct AcpSessionReadView {
-    pub(crate) agent_alias: String,
-}
+pub struct AcpSessionReadView;
 
 impl AcpSessionReadView {
-    pub fn new<T>(_store: std::sync::Arc<T>, agent_alias: &str) -> Self {
-        Self {
-            agent_alias: agent_alias.to_owned(),
-        }
+    pub fn new<T>(_store: std::sync::Arc<T>, _agent_alias: &str) -> Self {
+        Self
     }
 }

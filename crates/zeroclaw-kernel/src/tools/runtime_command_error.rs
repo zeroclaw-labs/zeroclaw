@@ -39,38 +39,6 @@ pub fn memory_watchdog_support_error(
     None
 }
 
-pub(super) fn format_memory_wait_error(
-    error: &super::subprocess_memory::MemoryWaitError,
-) -> String {
-    use super::subprocess_memory::MemoryWaitError;
-    match error {
-        MemoryWaitError::Exceeded {
-            limit_mb,
-            rss_bytes,
-        } => {
-            let limit = limit_mb.to_string();
-            let rss = rss_bytes.div_ceil(1024 * 1024).to_string();
-            crate::i18n::get_required_cli_string_with_args(
-                "tool-shell-memory-exceeded",
-                &[("limit", limit.as_str()), ("rss", rss.as_str())],
-            )
-        }
-        MemoryWaitError::Unavailable { diagnostic } => {
-            crate::i18n::get_required_cli_string_with_args(
-                "tool-shell-memory-unavailable",
-                &[("error", diagnostic.as_str())],
-            )
-        }
-        MemoryWaitError::Io(error) => {
-            let message = error.to_string();
-            crate::i18n::get_required_cli_string_with_args(
-                "tool-runtime-command-wait-failed",
-                &[("error", message.as_str())],
-            )
-        }
-    }
-}
-
 pub fn format_runtime_command_error(error: &anyhow::Error) -> String {
     if let Some(error) = error.downcast_ref::<DockerWorkspaceMountError>() {
         let (key, path, cause) = match error {

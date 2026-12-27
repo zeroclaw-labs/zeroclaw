@@ -44,12 +44,16 @@ pub use crate::linq::LinqChannel;
 pub use crate::mattermost::MattermostChannel;
 #[cfg(feature = "channel-mochat")]
 pub use crate::mochat::MochatChannel;
+#[cfg(feature = "channel-msteams")]
+pub use crate::msteams::MsTeamsChannel;
 #[cfg(feature = "channel-nextcloud")]
 pub use crate::nextcloud_talk::NextcloudTalkChannel;
 #[cfg(feature = "channel-nostr")]
 pub use crate::nostr::NostrChannel;
 #[cfg(feature = "channel-notion")]
 pub use crate::notion::NotionChannel;
+#[cfg(feature = "channel-zulip")]
+pub use crate::zulip::ZulipChannel;
 #[cfg(feature = "channel-qq")]
 pub use crate::qq::QQChannel;
 #[cfg(feature = "channel-reddit")]
@@ -1831,6 +1835,23 @@ fn conversation_history_key_in_scope(
     };
     sanitize_session_key(&raw)
 }
+
+#[cfg(feature = "channel-zulip")]
+fn zulip_agent_topic_prefixes(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .zulip
+            .get(&alias)
+            .map(|zc| zc.agent_topic_prefixes.clone())
+            .unwrap_or_default()
+    })
 
 pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
     conversation_history_key_in_scope(msg, &channel_scope(msg))
@@ -14011,6 +14032,68 @@ fn build_channel_by_id(
         "mattermost" => {
             anyhow::bail!("Mattermost channel requires the `channel-mattermost` feature");
         }
+        #[cfg(feature = "channel-msteams")]
+        "msteams" => {
+            config
+                .channels
+                .msteams
+                .get("default")
+                .context("Microsoft Teams channel is not configured")?;
+            let alias = "default".to_string();
+            let config_resolver: crate::msteams::ConfigResolver = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channels.msteams.get(&alias).cloned())
+            };
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("msteams", &alias))
+            };
+            Ok(Arc::new(MsTeamsChannel::new(
+                alias,
+                config_resolver,
+                peer_resolver,
+            )))
+        }
+        #[cfg(not(feature = "channel-msteams"))]
+        "msteams" => {
+            anyhow::bail!("Microsoft Teams channel requires the `channel-msteams` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get("default")
+                .context("Zulip channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+            };
+            Ok(Arc::new(
+                ZulipChannel::new(
+                    zc.site.clone(),
+                    zc.email.clone(),
+                    zc.api_key.clone(),
+                    alias,
+                    peer_resolver,
+                    zc.mention_only.unwrap_or(false),
+                )
+                .with_stream_ids(&zc.stream_ids)?
+                .with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, "default"))
+                .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?
+                .with_approval_timeout_secs(zc.approval_timeout_secs),
+            ))
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
+        }
         #[cfg(feature = "channel-signal")]
         "signal" => {
             let sg = config
@@ -15712,6 +15795,120 @@ fn collect_configured_channels_with_authority(
         );
     }
 
+    #[cfg(feature = "channel-zulip")]
+    for (alias, zc) in &config.channels.zulip {
+        if !active_channel_aliases.contains(&format!("zulip.{alias}")) {
+            continue;
+        }
+        if !zc.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+        };
+        let built = ZulipChannel::new(
+            zc.site.clone(),
+            zc.email.clone(),
+            zc.api_key.clone(),
+            alias.clone(),
+            peer_resolver,
+            zc.mention_only.unwrap_or(false),
+        )
+        .with_stream_ids(&zc.stream_ids)
+        .map(|c| {
+            c.with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, alias))
+        })
+        .and_then(|c| c.with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref()));
+        let channel = match built {
+            Ok(channel) => channel.with_approval_timeout_secs(zc.approval_timeout_secs),
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"alias": alias, "error": format!("{error:#}")})
+                        ),
+                    "Zulip channel skipped: invalid configuration"
+                );
+                continue;
+            }
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Zulip",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(Arc::new(channel), zc),
+        });
+    }
+
+    #[cfg(not(feature = "channel-zulip"))]
+    if !config.channels.zulip.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Zulip channel is configured but this build was compiled without \
+             `channel-zulip`; skipping Zulip."
+        );
+    }
+
+    #[cfg(not(feature = "channel-mattermost"))]
+    if !config.channels.mattermost.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Mattermost channel is configured but this build was compiled without \
+             `channel-mattermost`; skipping Mattermost."
+        );
+    }
+
+    #[cfg(feature = "channel-msteams")]
+    for (alias, ms) in &config.channels.msteams {
+        if !active_channel_aliases.contains(&format!("msteams.{alias}")) {
+            continue;
+        }
+        if !ms.enabled {
+            continue;
+        }
+        let config_resolver: crate::msteams::ConfigResolver = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channels.msteams.get(&alias).cloned())
+        };
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("msteams", &alias))
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Microsoft Teams",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(
+                Arc::new(MsTeamsChannel::new(
+                    alias.clone(),
+                    config_resolver,
+                    peer_resolver,
+                )),
+                ms,
+            ),
+        });
+    }
+
+    #[cfg(not(feature = "channel-msteams"))]
+    if !config.channels.msteams.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Microsoft Teams channel is configured but this build was compiled without \
+             `channel-msteams`; skipping Microsoft Teams."
+        );
+    }
     #[cfg(feature = "channel-imessage")]
     for (alias, im) in &config.channels.imessage {
         if !active_channel_aliases.contains(&format!("imessage.{alias}")) {
@@ -18754,6 +18951,57 @@ pub async fn deliver_announcement(
         #[cfg(not(feature = "whatsapp-web"))]
         "whatsapp" | "whatsapp-web" | "whatsapp_web" => {
             anyhow::bail!("WhatsApp channel requires the `whatsapp-web` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get(alias)
+                .ok_or_else(not_configured)?;
+            let peers = config.channel_external_peers("zulip", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = ZulipChannel::new(
+                zc.site.clone(),
+                zc.email.clone(),
+                zc.api_key.clone(),
+                alias,
+                peer_resolver,
+                zc.mention_only.unwrap_or(false),
+            )
+            .with_stream_ids(&zc.stream_ids)?
+            .with_proxy_url(zc.proxy_url.clone())
+            .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+            .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
+        }
+        #[cfg(feature = "channel-msteams")]
+        "msteams" => {
+            let ms = config
+                .channels
+                .msteams
+                .get(alias)
+                .ok_or_else(not_configured)?
+                .clone();
+            // One-shot delivery from a `&Config`, so the resolver serves this
+            // snapshot rather than reading a live handle the caller does not
+            // have. The listening channel keeps its own live resolver.
+            let config_resolver: crate::msteams::ConfigResolver =
+                Arc::new(move || Some(ms.clone()));
+            let peers = config.channel_external_peers("msteams", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = MsTeamsChannel::new(alias.to_string(), config_resolver, peer_resolver);
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+        }
+        #[cfg(not(feature = "channel-msteams"))]
+        "msteams" => {
+            anyhow::bail!("Microsoft Teams channel requires the `channel-msteams` feature");
         }
         other => anyhow::bail!("unsupported delivery channel: {other}"),
     }

@@ -2399,24 +2399,8 @@ async fn run_tool_call_loop_scoped<'a>(
         && let Some(tool_name) = state.decision
     {
         hint_call_recorded = state.call_recorded;
-        if !state.injected
-            && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
-        {
-            let existing = &turn_state.history[last_user_idx].content;
-            turn_state.history[last_user_idx].content =
-                format!("{existing}\n\n{}", elicitation::hint_message(&tool_name));
-            elicitation::mark_injected(turn_id);
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_category(::zeroclaw_log::EventCategory::Agent)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "tool": tool_name,
-                        "trace_id": turn_id,
-                    })),
-                "hint_injected"
-            );
+        if !state.injected {
+            elicitation::project_hint(turn_state.history, &tool_name, turn_id);
         }
         hinted_tool = Some(tool_name);
     }
@@ -4190,19 +4174,17 @@ async fn run_tool_call_loop_scoped<'a>(
             }
         }
 
-        // ── Progress: LLM responded ─────────────────────────────
-        // Emitted AFTER the narration relay above: draft updaters flush on
-        // Status boundaries, and flushing before the turn's narration Text is
-        // queued would deliver the pre-tool message a boundary late for
-        // multi_message channels.
+        // Flush narration even when tool status text is disabled.
         if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
-            let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
-                .await;
+            let _ = tx.send(StreamDelta::NarrationBoundary).await;
+            if let Some(status) = progress::render_tool_round_status(
+                knobs.tool_status_mode,
+                iteration,
+                tool_calls.len(),
+                llm_started_at.elapsed().as_secs(),
+            ) {
+                let _ = tx.send(StreamDelta::Status(status)).await;
+            }
         }
 
         // A cancel that lands while a call waits for approval ends preparation

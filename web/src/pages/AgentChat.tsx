@@ -31,7 +31,6 @@ import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
 import RouteUsage from '@/components/RouteUsage';
-import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -318,6 +317,9 @@ export function AgentChatInner({
   const [showModelDropdown, setShowModelDropdown] = useState(false);
   // Slash-command autocomplete popover. Shown while the input begins
   // with a single '/' and the token still matches at least one command.
+  const commandHintFor = useCallback((value: string): boolean => (
+    /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0
+  ), [commands]);
   const [showCommandHint, setShowCommandHint] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [compact, setCompact] = useState(() => {
@@ -749,8 +751,7 @@ export function AgentChatInner({
     // Show the command popover while typing the command token (a single
     // leading '/' with no space yet). Hide once the user moves to arguments or
     // the token no longer matches any command.
-    const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
-    setShowCommandHint(showHint);
+    setShowCommandHint(commandHintFor(value));
     fitComposerHeight(e.target);
   };
 

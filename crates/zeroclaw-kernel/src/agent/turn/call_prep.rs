@@ -486,15 +486,6 @@ pub(crate) async fn prepare_tool_calls(
                         ordered_results,
                     });
                 }
-                ApprovalGateOutcome::Error(error) => {
-                    if let Some(hook_context) = hook_context.as_ref() {
-                        abandon_prepared_context(ctx, hook_context, &tool_name).await;
-                    }
-                    return Err(PreparationAborted {
-                        error,
-                        ordered_results,
-                    });
-                }
             };
         // An approved call is not an approval loop: drop its signature from
         // the turn-scoped guard so a later identical call (a rerun the user

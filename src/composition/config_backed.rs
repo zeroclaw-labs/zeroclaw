@@ -202,6 +202,7 @@ pub fn native_compat_registry(
         sop_audit,
         live_config,
         execution_capability,
+        ..
     } = inputs;
     let config = request.config.as_ref();
     let risk_profile = config

@@ -117,9 +117,6 @@ pub const TIMESTAMP_ORIENTATION: &str = "This is an interactive conversation wit
 const SESSION_PROMPTS_EXPORT_MARKER: &str = "\n\n[Persistent session prompts omitted from export]";
 const SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER: &str =
     "[Session-prompt tool exchange omitted from export]";
-/// Reserved host result-envelope metadata, derived from the executed identity.
-/// Reserved metadata inside the existing host-authored text-result carrier.
-
 /// Return an observability-safe view of a host system prompt.
 ///
 /// Session-prompt attachments are appended as the final host-owned section.

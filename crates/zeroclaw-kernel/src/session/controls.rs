@@ -572,7 +572,7 @@ impl EngineSession {
         let mut changed = SessionEvent::typed(
             self.stream,
             EventData::SessionMetadataChanged {
-                field: field.into(),
+                field,
                 new_value_ref: StoredPayloadRef::from(&value),
             },
             self.actor.clone(),

@@ -15,7 +15,6 @@ pub(crate) enum ApprovalGateOutcome {
     Deny(ToolExecutionOutcome),
     Replace(ToolExecutionOutcome),
     Cancelled,
-    Error(anyhow::Error),
 }
 
 /// Run the approval flow for one tool call (upstream loop body, approval
@@ -945,7 +944,6 @@ mod tests {
             }
             ApprovalGateOutcome::Replace(_) => panic!("listed Full tool must not be replaced"),
             ApprovalGateOutcome::Cancelled => panic!("unexpected cancellation"),
-            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
 
         match gate_tool_approval(
@@ -966,7 +964,6 @@ mod tests {
             | ApprovalGateOutcome::Cancelled => {
                 panic!("uncovered Full tool must still auto-approve")
             }
-            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
     }
 
@@ -1004,7 +1001,6 @@ mod tests {
             }
             ApprovalGateOutcome::Replace(_) => panic!("unexpected replace"),
             ApprovalGateOutcome::Cancelled => panic!("unexpected cancellation"),
-            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -1028,7 +1024,6 @@ mod tests {
             | ApprovalGateOutcome::Cancelled => {
                 panic!("uncovered Full tool must still auto-approve")
             }
-            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
         assert_eq!(
             requests.load(Ordering::SeqCst),
