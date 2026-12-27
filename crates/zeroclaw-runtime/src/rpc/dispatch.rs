@@ -1090,6 +1090,19 @@ struct DurableDeletionSelection {
     acp: Option<zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
 }
 
+struct GoalRemovalOutcome {
+    durable_changed: bool,
+    live_removed: bool,
+    deferred_error: Option<JsonRpcError>,
+}
+
+struct GoalDeletion {
+    selection: DurableDeletionSelection,
+    mode: crate::rpc::types::ChatMode,
+    agent: Option<Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>>,
+    owner: Option<String>,
+}
+
 /// An unqualified, reaped deletion must keep both durable domains stable.
 /// ACP is reserved first; the Chat reservation is attempted without waiting
 /// so contention can release the first store before the caller retries.
@@ -1406,6 +1419,7 @@ impl GoalCloseAttempt {
                 Method::SessionClose,
                 self.host.clone(),
                 &self.task,
+                None,
             )
             .map_err(|error| self.dispatcher.goal_disposition_rpc_error(&error))
     }
@@ -4102,7 +4116,14 @@ impl RpcDispatcher {
         let session_id = session_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _fence = fence;
-            dispatcher.commit_goal_live_removal(&session_id, generation, method, host, &target)?;
+            dispatcher.commit_goal_live_removal(
+                &session_id,
+                generation,
+                method,
+                host,
+                &target,
+                None,
+            )?;
             Ok::<_, anyhow::Error>((true, admission))
         })
         .await
@@ -4181,6 +4202,7 @@ impl RpcDispatcher {
         method: Method,
         host: super::session_disposition::DispositionHost,
         task: &zeroclaw_api::task::TaskRecord,
+        deletion: Option<&GoalDeletion>,
     ) -> anyhow::Result<()> {
         use super::session_disposition::ResolvedEffect;
         use crate::control_plane::task_store_sqlite::session_disposition::{
@@ -4203,16 +4225,21 @@ impl RpcDispatcher {
             SessionDispositionOrigin::Live,
             Some(generation),
         )?;
-        let removal =
-            self.remove_goal_generation(session_id, generation, method, || {
-                match operation
-                    .store()
-                    .commit_live_session_disposition(&operation.record)?
-                {
-                    DispositionResult::Applied => Ok(()),
-                    _ => Err(SessionEffectDenied(self.stale_goal_lifecycle_error()).into()),
-                }
-            });
+        let commit = || -> anyhow::Result<()> {
+            match operation
+                .store()
+                .commit_live_session_disposition(&operation.record)?
+            {
+                DispositionResult::Applied => Ok(()),
+                _ => Err(SessionEffectDenied(self.stale_goal_lifecycle_error()).into()),
+            }
+        };
+        let removal = match deletion {
+            Some(delete) => {
+                self.remove_live_goal_under_admission(session_id, generation, delete, commit)
+            }
+            None => self.remove_goal_generation(session_id, generation, method, commit),
+        };
         match removal {
             Ok(()) => Ok(()),
             Err(rejection) => match operation.resolve_effect()? {
@@ -4222,6 +4249,85 @@ impl RpcDispatcher {
                 }
             },
         }
+    }
+
+    /// Keep the original absence reservation through both the live disposition
+    /// commit and removal. Contended live locks release storage before retry.
+    fn remove_live_goal_under_admission(
+        &self,
+        session_id: &str,
+        generation: u64,
+        delete: &GoalDeletion,
+        commit: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use crate::rpc::types::ChatMode;
+        let owner = delete.owner.as_deref();
+        let agent = delete
+            .agent
+            .as_ref()
+            .ok_or_else(|| SessionEffectDenied(self.stale_goal_lifecycle_error()))?;
+        self.ctx.sessions.wait_test_goal_live_commit_before_map();
+        let mut remove = || -> std::io::Result<()> {
+            let removed = self.ctx.sessions.try_remove_generation_with_commit(
+                session_id,
+                generation,
+                agent,
+                owner,
+                || {
+                    if self.connection_cancel.is_cancelled() {
+                        return Err(std::io::Error::other(SessionEffectDenied(rpc_err(
+                            SESSION_BUSY,
+                            "Connection closed before session removal",
+                        ))));
+                    }
+                    commit().map_err(session_effect_io_error)
+                },
+            )?;
+            if !removed {
+                return Err(std::io::Error::other(SessionEffectDenied(
+                    self.stale_goal_lifecycle_error(),
+                )));
+            }
+            Ok(())
+        };
+        retry_deletion_contention(|| {
+            match delete.mode {
+                ChatMode::Chat => {
+                    if let Some(chat) = &delete.selection.chat {
+                        if chat.selected_key().is_some() {
+                            return Err(std::io::Error::other(SessionEffectDenied(
+                                self.stale_goal_lifecycle_error(),
+                            )));
+                        }
+                        return chat.with_current(
+                            &|rows| self.deletion_storage_guard(Some(owner), rows),
+                            &mut remove,
+                        );
+                    }
+                }
+                ChatMode::Acp => {
+                    if let Some(store) = &self.ctx.acp_session_store {
+                        return store
+                            .with_deletion_reservation(session_id, None, |actual, _, _| {
+                                if actual.is_some() || delete.selection.acp.is_some() {
+                                    return Err(SessionEffectDenied(
+                                        self.stale_goal_lifecycle_error(),
+                                    )
+                                    .into());
+                                }
+                                let _lease = self
+                                    .deletion_effect_lease(Some(owner), &[])
+                                    .map_err(SessionEffectDenied)?;
+                                Ok(remove())
+                            })
+                            .map_err(session_effect_io_error)?;
+                    }
+                }
+            }
+            let _lease = self.deletion_storage_guard(Some(owner), &[])?;
+            remove()
+        })?;
+        Ok(())
     }
 
     fn remove_goal_generation(
@@ -4361,8 +4467,8 @@ impl RpcDispatcher {
         record: Option<&super::session::SessionRecord>,
         admission: &Arc<zeroclaw_infra::session_queue::SessionGuard>,
         fence: Option<&Arc<super::session::GoalLifecycleFence>>,
-        deletion: Option<DurableDeletionSelection>,
-    ) -> Result<Option<(bool, bool)>, JsonRpcError> {
+        deletion: Option<GoalDeletion>,
+    ) -> Result<Option<GoalRemovalOutcome>, JsonRpcError> {
         use super::session_disposition::{
             ResolvedEffect,
             durable::{DurableRemoval, DurableRemovalOutcome},
@@ -4443,16 +4549,30 @@ impl RpcDispatcher {
                     ))
                     .into());
                 }
-                dispatcher.finish_goal_removal(operation)?;
-                if let Err(error) = applied {
-                    dispatcher.goal_disposal_error(&error);
-                    return Err(SessionEffectDenied(rpc_err(
-                        INTERNAL_ERROR,
-                        "The session change committed, but its backend reported an error.",
-                    ))
-                    .into());
-                }
-                Ok::<_, anyhow::Error>((true, generation.is_some()))
+                // Once the predecessor is gone, delete must fence queued work
+                // and detach its handles even if receipt cleanup failed.
+                let cleanup = dispatcher.finish_goal_removal(operation).and_then(|()| {
+                    applied.map(|_| ()).map_err(|error| {
+                        dispatcher.goal_disposal_error(&error);
+                        SessionEffectDenied(rpc_err(
+                            INTERNAL_ERROR,
+                            "The session change committed, but its backend reported an error.",
+                        ))
+                        .into()
+                    })
+                });
+                let deferred_error = match cleanup {
+                    Ok(()) => None,
+                    Err(error) if method == Method::SessionDelete => {
+                        Some(dispatcher.goal_disposition_rpc_error(&error))
+                    }
+                    Err(error) => return Err(error),
+                };
+                Ok::<_, anyhow::Error>(GoalRemovalOutcome {
+                    durable_changed: true,
+                    live_removed: generation.is_some(),
+                    deferred_error,
+                })
             };
             if let Some(operation) = resumed_effect {
                 if operation.record.kind != kind {
@@ -4464,6 +4584,7 @@ impl RpcDispatcher {
                 }
                 return complete(operation, Ok(DurableRemovalOutcome::Changed));
             }
+            let selected = durable.is_some();
             if let Some(durable) = durable
                 && let Some(origin) = durable.origin()?
             {
@@ -4477,7 +4598,7 @@ impl RpcDispatcher {
                 let applied = if let Some(selection) = deletion.as_ref() {
                     dispatcher.apply_admitted_goal_delete(
                         &durable,
-                        selection,
+                        &selection.selection,
                         &witness,
                         expected_owner.as_deref(),
                     )
@@ -4506,6 +4627,11 @@ impl RpcDispatcher {
                     "session removal returned without a receipt"
                 );
             }
+            // A vanished selected row cannot turn a durable delete into a
+            // fresh live-only disposition. Committed retries completed above.
+            if selected && method == Method::SessionDelete {
+                return Err(SessionEffectDenied(dispatcher.stale_goal_lifecycle_error()).into());
+            }
             if let Some(generation) = generation {
                 dispatcher.commit_goal_live_removal(
                     &session_id,
@@ -4513,14 +4639,28 @@ impl RpcDispatcher {
                     method,
                     host,
                     &task,
+                    deletion.as_ref(),
                 )?;
             }
-            Ok((false, generation.is_some()))
+            Ok(GoalRemovalOutcome {
+                durable_changed: false,
+                live_removed: generation.is_some(),
+                deferred_error: None,
+            })
         })
         .await
         .map_err(|_| rpc_err(INTERNAL_ERROR, "Could not complete session removal"))?
         .map(Some)
-        .map_err(|error| self.goal_disposition_rpc_error(&error))
+        .map_err(|error| {
+            if method == Method::SessionDelete
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                return session_effect_error(error, "Failed to delete persistent session");
+            }
+            self.goal_disposition_rpc_error(&error)
+        })
     }
 
     async fn ensure_method_session_access(
@@ -8932,8 +9072,8 @@ impl RpcDispatcher {
                 None,
             )
             .await?;
-        if let Some((durable_changed, _)) = witnessed {
-            durable_kill = Some(durable_changed);
+        if let Some(outcome) = &witnessed {
+            durable_kill = Some(outcome.durable_changed);
         } else if target_is_acp {
             let Some(store) = self.ctx.acp_session_store.clone() else {
                 // Keep the queue permit until the failed kill releases its
@@ -8996,8 +9136,8 @@ impl RpcDispatcher {
             return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
         }
 
-        let live_killed = if let Some((_, removed)) = witnessed {
-            removed
+        let live_killed = if let Some(outcome) = witnessed {
+            outcome.live_removed
         } else {
             match live_generation {
                 Some(generation) => {
@@ -13973,11 +14113,16 @@ impl RpcDispatcher {
                 record.as_ref(),
                 &admission,
                 removal.fence.as_ref(),
-                Some(durable),
+                Some(GoalDeletion {
+                    selection: durable,
+                    mode: chat_mode.clone(),
+                    agent: prepared_live.as_ref().map(|(agent, _)| Arc::clone(agent)),
+                    owner: expected_owner.clone(),
+                }),
             )
             .await?;
-        let durable_deleted = if let Some((deleted, _)) = witnessed {
-            deleted
+        let durable_deleted = if let Some(outcome) = &witnessed {
+            outcome.durable_changed
         } else {
             match chat_mode {
                 ChatMode::Chat => {
@@ -14109,7 +14254,8 @@ impl RpcDispatcher {
                 coordination.queue().advance_generation(key);
             }
         }
-        let live_removed = if let Some((_, removed)) = witnessed {
+        let live_removed = if let Some(outcome) = &witnessed {
+            let removed = outcome.live_removed;
             if removed && let Some((_, handles)) = prepared_live.as_ref() {
                 handles.unregister_channel("rpc");
             }
@@ -14212,6 +14358,9 @@ impl RpcDispatcher {
         }
         if live_removed && let Some(ref hooks) = self.ctx.hooks {
             hooks.fire_session_end(&req.session_id, "rpc").await;
+        }
+        if let Some(error) = witnessed.and_then(|outcome| outcome.deferred_error) {
+            return Err(error);
         }
         to_result(SessionDeleteResult {
             session_id: wire_session_id,
@@ -52065,6 +52214,381 @@ mod tests {
                 assert!(backend.session_exists("gw_alpha"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn goal_delete_committed_before_cleanup_error_fences_the_predecessor() {
+        const SID: &str = "goal-delete-receipt";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let dir = config.data_dir.clone();
+        let (mut dispatcher, sessions, chat, _) = make_persistence_test_dispatcher(config, &dir);
+        let (hook, ends) = EndCountingHook::new();
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(hook));
+        Arc::get_mut(&mut dispatcher.ctx).unwrap().hooks = Some(Arc::new(runner));
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias":"test-agent", "session_id": SID, "chat_mode":"chat"
+            }))
+            .await
+            .unwrap();
+        let registry = connection_test_support::install_paused_goal_control_fixture(
+            &dispatcher.ctx,
+            &dir,
+            SID,
+        )
+        .await;
+        let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SID)
+            .unwrap()
+            .durable_id();
+        let task = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let handles = sessions
+            .get_agent(SID)
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .channel_handles()
+            .clone();
+        assert!(handles.get_channel("rpc").is_some());
+        let (epoch, _lease) = sessions.session_queue.capture_generation(SID).await;
+        let db = rusqlite::Connection::open(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::db_path(&dir),
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_receipt_ack BEFORE DELETE ON session_disposition_receipts
+            BEGIN SELECT RAISE(ABORT, 'fixture receipt detail'); END;",
+        )
+        .unwrap();
+        let error = dispatcher
+            .handle_session_delete(&json!({"session_id":SID}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, INTERNAL_ERROR);
+        assert!(!error.message.contains("fixture receipt detail"));
+        assert!(!chat.session_exists(&key));
+        assert!(sessions.get_agent(SID).await.is_none());
+        assert_ne!(
+            sessions.session_queue.lifecycle_generation(SID).await,
+            epoch
+        );
+        assert!(handles.get_channel("rpc").is_none());
+        assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(registry.get_goal_task(&task.id).await.unwrap().is_some());
+        db.execute_batch("DROP TRIGGER fail_receipt_ack").unwrap();
+        chat.append(&key, &ChatMessage::user("successor")).unwrap();
+        assert!(
+            crate::rpc::session_disposition::reconcile_session(&dispatcher.ctx, SID)
+                .await
+                .unwrap()
+        );
+        assert!(registry.get_goal_task(&task.id).await.unwrap().is_none());
+        assert_eq!(chat.load(&key)[0].content, "successor");
+        assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn goal_delete_missing_or_replaced_selection_preserves_the_binding() {
+        for reaped in [false, true] {
+            for mode in ["acp", "chat"] {
+                for replace in [false, true] {
+                    check_goal_delete_selection(mode, reaped, true, replace).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_delete_live_acp_requires_stable_absence_and_preserves_chat() {
+        for arrival in [false, true] {
+            check_goal_delete_selection("acp", false, false, arrival).await;
+        }
+    }
+
+    async fn check_goal_delete_selection(mode: &str, reaped: bool, selected: bool, arrival: bool) {
+        use zeroclaw_api::task::TaskStatus;
+        use zeroclaw_goal::GoalTransitionResult;
+        const SID: &str = "goal-delete-selection";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, chat, acp) = make_persistence_test_dispatcher(config, &data_dir);
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent", "session_id": SID, "chat_mode": mode
+            }))
+            .await
+            .unwrap();
+        let registry = connection_test_support::install_paused_goal_control_fixture(
+            &dispatcher.ctx,
+            &data_dir,
+            SID,
+        )
+        .await;
+        let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SID)
+            .unwrap()
+            .durable_id();
+        if reaped {
+            let paused = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                registry
+                    .finish_session_goal(
+                        &paused.id,
+                        &key,
+                        paused.execution_epoch,
+                        TaskStatus::Completed,
+                        None
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+            assert!(
+                dispatcher
+                    .ctx
+                    .goal_runtime
+                    .can_retire_session_goal(SID)
+                    .await
+                    .unwrap()
+            );
+            assert!(sessions.remove(SID).await);
+        }
+        if mode == "acp" {
+            chat.append(&key, &ChatMessage::user("unrelated chat"))
+                .unwrap();
+            if !selected {
+                assert!(acp.delete_session(SID).unwrap());
+            }
+        }
+        let before = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let extension = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+        let generation = sessions.get_generation(SID).await;
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let params = json!({"session_id": SID, "chat_mode": mode});
+        let deletion = dispatcher.handle_session_delete(&params);
+        tokio::pin!(deletion);
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => { reached.unwrap(); }
+            result = &mut deletion => panic!("unexpected {mode} preflight result: {result:?}"),
+        }
+        if mode == "acp" {
+            if selected {
+                assert!(acp.delete_session(SID).unwrap());
+            }
+            if arrival {
+                acp.create_session(SID, "test-agent", "/tmp/test-agent", None)
+                    .unwrap();
+            }
+        } else {
+            assert!(chat.delete_session(&key).unwrap());
+            if arrival {
+                chat.append(&key, &ChatMessage::user("replacement"))
+                    .unwrap();
+            }
+        }
+        let current_acp = acp.deletion_candidate(SID).unwrap();
+        release.notify_one();
+        let result = deletion.await;
+        assert_eq!(acp.deletion_candidate(SID).unwrap(), current_acp);
+        if mode == "acp" {
+            assert_eq!(chat.load(&key)[0].content, "unrelated chat");
+        } else if arrival {
+            assert_eq!(chat.load(&key)[0].content, "replacement");
+        }
+        let store = dispatcher
+            .ctx
+            .goal_runtime
+            .current_control_plane()
+            .unwrap()
+            .session_dispositions()
+            .unwrap();
+        assert!(store.session_disposition(&key).unwrap().is_none());
+        if !selected && !arrival {
+            assert_eq!(result.unwrap()["deleted"], true);
+            assert!(sessions.get_agent(SID).await.is_none());
+            assert!(
+                registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get_goal_task(&before.id).await.unwrap().is_none());
+            return;
+        }
+        assert!(
+            result.is_err(),
+            "{mode} reaped={reaped} selected={selected} arrival={arrival}: {result:?}"
+        );
+        assert_eq!(sessions.get_generation(SID).await, generation);
+        let after = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert_eq!(
+            registry.get_goal_task(&before.id).await.unwrap(),
+            Some(extension)
+        );
+    }
+
+    async fn goal_live_only_delete(arrival: Option<(&str, Option<&str>)>) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, sessions, backend, _) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let mut runner = crate::hooks::HookRunner::new();
+        let (hook, ends) = EndCountingHook::new();
+        runner.register(Box::new(hook));
+        Arc::get_mut(&mut fixture.ctx).unwrap().hooks = Some(Arc::new(runner));
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        scoped
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"alpha", "chat_mode":"chat"}),
+            )
+            .await
+            .unwrap();
+        let registry = connection_test_support::install_paused_goal_control_fixture(
+            &fixture.ctx,
+            &data_dir,
+            "alpha",
+        )
+        .await;
+        let key = zeroclaw_goal::control::GoalSessionKey::zero_code("alpha")
+            .unwrap()
+            .durable_id();
+        let before = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let extension = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+        let store = fixture
+            .ctx
+            .goal_runtime
+            .current_control_plane()
+            .unwrap()
+            .session_dispositions()
+            .unwrap();
+        let agent = sessions.get_agent("alpha").await.unwrap();
+        let generation = sessions.get_generation("alpha").await.unwrap();
+        let (epoch, _lease) = sessions.session_queue.capture_generation("alpha").await;
+        assert!(backend.delete_session("rpc_alpha").unwrap());
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let params = json!({"session_id":"alpha"});
+        let deletion = scoped.handle_session_delete(&params);
+        tokio::pin!(deletion);
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => { reached.unwrap(); }
+            result = &mut deletion => panic!("deletion completed before storage: {result:?}"),
+        }
+        if let Some((row, owner)) = arrival {
+            backend
+                .append(row, &ChatMessage::user("successor history"))
+                .unwrap();
+            if let Some(owner) = owner {
+                backend.set_session_principal(row, owner).unwrap();
+            }
+            backend
+                .set_session_prompt(row, "task", "successor prompt")
+                .unwrap();
+        }
+        release.notify_one();
+        let result = deletion.await;
+        assert!(store.session_disposition(&key).unwrap().is_none());
+        if let Some((row, owner)) = arrival {
+            let reopened =
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap();
+            assert_eq!(reopened.load(row)[0].content, "successor history");
+            let prompts = reopened.list_session_prompts(row).unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0].id, "task");
+            assert_eq!(prompts[0].content, "successor prompt");
+            reopened
+                .with_session_owner(row, &mut |actual| {
+                    assert_eq!(actual, owner);
+                    Ok(())
+                })
+                .unwrap();
+            let error = result.expect_err("late durable row must prevent live Goal removal");
+            if owner != Some("user:alice") {
+                assert_eq!(error.code, FORBIDDEN);
+            }
+            assert_eq!(sessions.get_generation("alpha").await, Some(generation));
+            assert!(Arc::ptr_eq(
+                &sessions.get_agent("alpha").await.unwrap(),
+                &agent
+            ));
+            assert_eq!(
+                sessions.session_queue.lifecycle_generation("alpha").await,
+                epoch
+            );
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let after = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert_eq!(
+                registry.get_goal_task(&before.id).await.unwrap(),
+                Some(extension)
+            );
+        } else {
+            assert_eq!(result.unwrap()["deleted"], true);
+            assert!(sessions.get_agent("alpha").await.is_none());
+            assert!(
+                registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get_goal_task(&before.id).await.unwrap().is_none());
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_preserves_same_owner_arrival() {
+        goal_live_only_delete(Some(("rpc_alpha", Some("user:alice")))).await;
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_preserves_foreign_arrival() {
+        goal_live_only_delete(Some(("gw_alpha", Some("user:bob")))).await;
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_preserves_unowned_arrival() {
+        goal_live_only_delete(Some(("gw_alpha", None))).await;
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_accepts_unchanged_absence() {
+        goal_live_only_delete(None).await;
     }
 
     #[tokio::test]

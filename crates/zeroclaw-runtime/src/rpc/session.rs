@@ -2343,7 +2343,7 @@ impl SessionStore {
     }
 
     #[cfg(test)]
-    fn wait_test_goal_live_commit_before_map(&self) {
+    pub(super) fn wait_test_goal_live_commit_before_map(&self) {
         let pause = self
             .test_goal_live_commit_before_map_pause
             .lock()
@@ -2357,7 +2357,7 @@ impl SessionStore {
 
     #[cfg(not(test))]
     #[inline(always)]
-    fn wait_test_goal_live_commit_before_map(&self) {}
+    pub(super) fn wait_test_goal_live_commit_before_map(&self) {}
 
     #[cfg(test)]
     pub(crate) async fn hold_test_session_map(&self) -> impl Drop + '_ {
@@ -2995,6 +2995,19 @@ impl SessionStore {
         agent: &Arc<Mutex<Agent>>,
         expected_owner: Option<&str>,
     ) -> std::io::Result<bool> {
+        self.try_remove_generation_with_commit(id, generation, agent, expected_owner, || Ok(()))
+    }
+
+    /// The caller retains storage admission and authority through this effect.
+    /// Never wait for a live lock under storage or mutate before commit succeeds.
+    pub(super) fn try_remove_generation_with_commit(
+        &self,
+        id: &str,
+        generation: u64,
+        agent: &Arc<Mutex<Agent>>,
+        expected_owner: Option<&str>,
+        commit: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
         let busy = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
         let mut sessions = self.sessions.try_lock().map_err(|_| busy())?;
         if !sessions.get(id).is_some_and(|session| {
@@ -3014,6 +3027,7 @@ impl SessionStore {
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
         };
+        commit()?;
         if tokens
             .get(id)
             .is_some_and(|registration| registration.session_generation == Some(generation))
@@ -4796,6 +4810,64 @@ mod tests {
             &original,
             &store.get_agent("s").await.unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn deletion_commit_runs_only_after_exact_admission_and_before_removal() {
+        let store = make_store(1);
+        store
+            .insert_if_absent(
+                "s".into(),
+                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
+            )
+            .await
+            .unwrap();
+        let agent = store.get_agent("s").await.unwrap();
+        let generation = store.get_generation("s").await.unwrap();
+        let calls = std::cell::Cell::new(0);
+        let commit = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        {
+            let _busy = store.cancel_causes.lock().unwrap();
+            assert_eq!(
+                store
+                    .try_remove_generation_with_commit("s", generation, &agent, None, commit)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        let other = Arc::new(Mutex::new(make_agent()));
+        for (epoch, expected, owner) in [
+            (generation + 1, &agent, None),
+            (generation, &other, None),
+            (generation, &agent, Some("other")),
+        ] {
+            assert!(
+                !store
+                    .try_remove_generation_with_commit("s", epoch, expected, owner, commit)
+                    .unwrap()
+            );
+        }
+        assert_eq!(calls.get(), 0);
+        let rejected =
+            store.try_remove_generation_with_commit("s", generation, &agent, None, || {
+                calls.set(calls.get() + 1);
+                Err(std::io::Error::other("commit refused"))
+            });
+        assert_eq!(rejected.unwrap_err().kind(), std::io::ErrorKind::Other);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(store.get_generation("s").await, Some(generation));
+        assert!(Arc::ptr_eq(&agent, &store.get_agent("s").await.unwrap()));
+        assert!(
+            store
+                .try_remove_generation_with_commit("s", generation, &agent, None, commit)
+                .unwrap()
+        );
+        assert_eq!(calls.get(), 2);
+        assert!(store.get_generation("s").await.is_none());
     }
 
     #[tokio::test]
