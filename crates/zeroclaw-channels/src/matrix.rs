@@ -819,6 +819,22 @@ mod context {
         threads_seen.write().await.insert(thread_id);
     }
 
+    /// Strips a rich-reply fallback (the parent quoted as leading `> ` lines)
+    /// from a reply's plain-text `body`. Matrix v1.13 dropped the fallback,
+    /// but older clients and bridges still send it and the spec asks
+    /// receivers to remove it: drop leading lines that start with `> `, plus
+    /// the blank separator line that follows them.
+    pub(super) fn strip_reply_fallback(body: &str) -> &str {
+        let mut rest = body;
+        while let Some(quoted) = rest.strip_prefix("> ") {
+            rest = quoted.split_once('\n').map_or("", |(_, tail)| tail);
+        }
+        if rest.len() == body.len() {
+            return body;
+        }
+        rest.strip_prefix('\n').unwrap_or(rest)
+    }
+
     pub(super) fn body_for(msg: &MessageType) -> String {
         match msg {
             MessageType::Text(t) => t.body.clone(),
@@ -3246,7 +3262,13 @@ mod inbound {
             return Ok(());
         }
 
+        let reply_target = extract_in_reply_to(&raw);
         let body = ctx_mod::body_for(&ev.content.msgtype);
+        let body = if reply_target.is_some() {
+            ctx_mod::strip_reply_fallback(&body).to_owned()
+        } else {
+            body
+        };
         let sender = ev.sender.as_str();
         let room_id = room.room_id().as_str();
         let allowed_peers = (ctx.peer_resolver)();
@@ -3311,7 +3333,6 @@ mod inbound {
 
         // Fetch the reply parent at most once for the mention_only gate and
         // the parent-media path below (Room::event always hits the homeserver).
-        let reply_target = extract_in_reply_to(&raw);
         let mut cached_reply_parent = None;
 
         if ctx.config.mention_only && is_group_room(&room).await {
@@ -9409,6 +9430,31 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn reply_fallback_is_stripped_from_forwarded_content() {
+            let parent = text_event(
+                "$parent:localhost",
+                "first line\nsecond line",
+                serde_json::Value::Null,
+            );
+            let reply = text_event(
+                "$reply:localhost",
+                "> <@bob:localhost> first line\n> second line\n\nwhat about this?",
+                serde_json::json!({ "m.in_reply_to": { "event_id": "$parent:localhost" } }),
+            );
+            let forwarded = forward_events(
+                &parent,
+                &[reply],
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].content, "what about this?",
+                "the quoted reply fallback must not reach the agent"
+            );
+        }
+
+        #[tokio::test]
         async fn thread_command_reaches_runtime_without_root_preamble() {
             let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
             let in_thread =
@@ -14927,6 +14973,22 @@ mod tests {
             }));
             let id = extract_in_reply_to(&r).expect("some");
             assert_eq!(id.as_str(), "$parent:server");
+        }
+
+        #[test]
+        fn reply_fallback_strip_follows_spec() {
+            use super::super::context::strip_reply_fallback;
+            assert_eq!(
+                strip_reply_fallback("> <@a:s> quoted\n> more\n\nreply"),
+                "reply"
+            );
+            // Only the leading quote block is the fallback.
+            assert_eq!(
+                strip_reply_fallback("> <@a:s> quoted\n\nreply\n> not fallback"),
+                "reply\n> not fallback"
+            );
+            assert_eq!(strip_reply_fallback("no fallback"), "no fallback");
+            assert_eq!(strip_reply_fallback(">no space"), ">no space");
         }
 
         #[test]

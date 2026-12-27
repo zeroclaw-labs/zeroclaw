@@ -676,10 +676,15 @@ struct ConverseResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BedrockUsage {
+    /// Only the uncached part of the prompt when prompt caching is active.
     #[serde(default)]
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1215,7 +1220,10 @@ impl BedrockModelProvider {
             )
         );
 
-        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
+        // Leave an incomplete marker and its prefix together for the trailing text block.
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:")
+            && let Some((src, after_marker)) = after.split_once(']')
+        {
             // Add any text before the marker
             if !text_before.trim().is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock {
@@ -1223,36 +1231,28 @@ impl BedrockModelProvider {
                 }));
             }
 
-            if let Some((src, after_marker)) = after.split_once(']') {
-                remaining = after_marker;
+            remaining = after_marker;
 
-                // Only handle data URIs (base64 encoded images)
-                if let Some(rest) = src.strip_prefix("data:")
-                    && let Some((mime, after_semi)) = rest.split_once(';')
-                    && let Some(b64) = after_semi.strip_prefix("base64,")
-                {
-                    let format = Self::image_format_for_mime(mime);
-                    blocks.push(ContentBlock::Image(ImageWrapper {
-                        image: ImageBlock {
-                            format: format.to_string(),
-                            source: ImageSource {
-                                bytes: b64.to_string(),
-                            },
+            // Only handle data URIs (base64 encoded images)
+            if let Some(rest) = src.strip_prefix("data:")
+                && let Some((mime, after_semi)) = rest.split_once(';')
+                && let Some(b64) = after_semi.strip_prefix("base64,")
+            {
+                let format = Self::image_format_for_mime(mime);
+                blocks.push(ContentBlock::Image(ImageWrapper {
+                    image: ImageBlock {
+                        format: format.to_string(),
+                        source: ImageSource {
+                            bytes: b64.to_string(),
                         },
-                    }));
-                    continue;
-                }
-                // Non-data-uri image: just include as text reference
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: format!("[image: {}]", src),
+                    },
                 }));
-            } else {
-                // No closing bracket, treat rest as text
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: remaining.to_string(),
-                }));
-                break;
+                continue;
             }
+            // Non-data-uri image: just include as text reference
+            blocks.push(ContentBlock::Text(TextBlock {
+                text: format!("[image: {}]", src),
+            }));
         }
 
         // Add any remaining text
@@ -1489,11 +1489,17 @@ impl BedrockModelProvider {
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
 
+        // Converse reports cache reads and writes outside `inputTokens`;
+        // `TokenUsage::input_tokens` is the whole prompt.
         let usage = response.usage.map(|u| TokenUsage {
-            input_tokens: u.input_tokens,
+            input_tokens: u.input_tokens.map(|uncached| {
+                uncached
+                    .saturating_add(u.cache_read_input_tokens.unwrap_or(0))
+                    .saturating_add(u.cache_write_input_tokens.unwrap_or(0))
+            }),
             output_tokens: u.output_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
+            cached_input_tokens: u.cache_read_input_tokens,
+            cache_creation_input_tokens: u.cache_write_input_tokens,
             ..Default::default()
         });
 
@@ -2394,6 +2400,31 @@ mod tests {
     }
 
     #[test]
+    fn convert_messages_keeps_unclosed_image_marker_as_literal_text_once() {
+        for text in [
+            "[IMAGE:",
+            "Keep this literal: [IMAGE:https://example.org/plot.png",
+        ] {
+            let (_, msgs) = BedrockModelProvider::convert_messages(&[ChatMessage::user(text)]);
+            assert_eq!(
+                serde_json::to_value(&msgs[0].content).unwrap(),
+                serde_json::json!([{ "text": text }])
+            );
+        }
+    }
+
+    #[test]
+    fn convert_messages_keeps_unclosed_suffix_after_an_image() {
+        let tail = " caption [IMAGE:unfinished";
+        let content = format!("[IMAGE:data:image/png;base64,iVBORw0KGgo=]{tail}");
+        let (_, msgs) = BedrockModelProvider::convert_messages(&[ChatMessage::user(content)]);
+        assert!(matches!(
+            msgs[0].content.as_slice(),
+            [ContentBlock::Image(_), ContentBlock::Text(block)] if block.text == tail
+        ));
+    }
+
+    #[test]
     fn convert_messages_tool_role_to_tool_result() {
         let tool_json = r#"{"tool_call_id": "call_123", "content": "Result data"}"#;
         let messages = vec![ChatMessage::tool(tool_json)];
@@ -2819,6 +2850,46 @@ mod tests {
         let usage = resp.usage.unwrap();
         assert_eq!(usage.input_tokens, Some(500));
         assert_eq!(usage.output_tokens, Some(100));
+    }
+
+    #[test]
+    fn converse_usage_counts_prompt_cache_reads_and_writes() {
+        // With prompt caching, Converse reports `inputTokens` as only the
+        // uncached part; cache reads and writes come in separate fields.
+        let json = r#"{
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}]}},
+            "usage": {
+                "inputTokens": 20,
+                "outputTokens": 100,
+                "totalTokens": 2120,
+                "cacheReadInputTokens": 1800,
+                "cacheWriteInputTokens": 200
+            }
+        }"#;
+        let resp: ConverseResponse = serde_json::from_str(json).unwrap();
+        let usage = BedrockModelProvider::parse_converse_response(resp)
+            .usage
+            .expect("usage should propagate");
+        assert_eq!(usage.input_tokens, Some(2020));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.cached_input_tokens, Some(1800));
+        assert_eq!(usage.cache_creation_input_tokens, Some(200));
+    }
+
+    #[test]
+    fn converse_usage_without_cache_fields_is_unchanged() {
+        let json = r#"{
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}]}},
+            "usage": {"inputTokens": 500, "outputTokens": 100}
+        }"#;
+        let resp: ConverseResponse = serde_json::from_str(json).unwrap();
+        let usage = BedrockModelProvider::parse_converse_response(resp)
+            .usage
+            .expect("usage should propagate");
+        assert_eq!(usage.input_tokens, Some(500));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.cached_input_tokens, None);
+        assert_eq!(usage.cache_creation_input_tokens, None);
     }
 
     #[test]

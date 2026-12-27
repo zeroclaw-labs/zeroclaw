@@ -1832,10 +1832,8 @@ mod run_model_query_tests {
             assert_eq!(event.model, summary.model);
             assert_eq!(event.usage.input_tokens, summary.input_tokens);
             assert_eq!(event.usage.output_tokens, summary.output_tokens);
-            // The summary keeps the provider's absent cache count; the canonical
-            // Goal event records a valid absent cache partition as explicit zeros.
             assert_eq!(summary.cached_input_tokens, None);
-            assert_eq!(event.usage.cached_input_tokens, Some(0));
+            assert_eq!(event.usage.cached_input_tokens, summary.cached_input_tokens);
             assert_eq!(event.usage.cache_creation_input_tokens, Some(0));
             assert_eq!(
                 event.pricing,

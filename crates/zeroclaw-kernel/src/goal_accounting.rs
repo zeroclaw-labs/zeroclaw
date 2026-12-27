@@ -571,9 +571,15 @@ impl GoalOperationAccountant {
         tokio::task::spawn_blocking(move || {
             let events = events
                 .into_iter()
-                .map(|(event, usage)| (usage, event.provider_ref))
+                .map(|(event, usage)| {
+                    (
+                        usage,
+                        event.provider_ref,
+                        event.usage.cached_input_tokens.is_some(),
+                    )
+                })
                 .collect();
-            tracker.record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+            tracker.record_scoped_provider_usage_batch(
                 events,
                 Some(&agent_alias),
                 Some(task_id),
