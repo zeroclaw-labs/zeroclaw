@@ -1758,7 +1758,8 @@ mod tests {
             .await;
         let stored = std::fs::read_to_string(
             zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl").unwrap(),
-        );
+        )
+        .unwrap();
         let rows: Vec<serde_json::Value> = stored
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())

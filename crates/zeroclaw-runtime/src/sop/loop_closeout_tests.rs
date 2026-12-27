@@ -302,6 +302,7 @@ async fn a_loop_note_waits_until_a_nested_step_reply_is_no_longer_last() {
         tool_calls,
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     };
     let mut first: Vec<_> = (0..3)
         .map(|i| tool_call(&format!("repeat-{i}"), "repeat", serde_json::json!({"n":1})))

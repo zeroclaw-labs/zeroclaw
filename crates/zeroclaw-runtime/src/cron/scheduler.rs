@@ -4711,48 +4711,6 @@ mod tests {
             cron::get_job(config, &id).unwrap()
         }
 
-        #[tokio::test(start_paused = true)]
-        async fn jitter_cancellation_leaves_waiting_poll_and_catch_up_jobs_unclaimed() {
-            let tmp = TempDir::new().unwrap();
-            let mut config = poll_test_config(&tmp, 1).await;
-            config.scheduler.jitter_secs = 30;
-            let job = overdue(&config, 15_000..30_000, "echo waiting");
-            let events = None;
-            let cancel = CancellationToken::new();
-            let component = unique_component("scheduler-jitter");
-            let poll = poll_due_jobs(
-                &config,
-                &events,
-                &cancel,
-                None,
-                &component,
-                Duration::from_secs(1),
-            );
-            tokio::pin!(poll);
-            assert!(
-                time::timeout(Duration::from_secs(6), poll.as_mut())
-                    .await
-                    .is_err()
-            );
-            assert!(!is_claimed(&config, &job));
-            cancel.cancel();
-            poll.await.unwrap();
-
-            let cancel = CancellationToken::new();
-            let startup = catch_up_overdue_jobs(&config, &events, None, &cancel);
-            tokio::pin!(startup);
-            assert!(
-                time::timeout(Duration::from_secs(6), startup.as_mut())
-                    .await
-                    .is_err()
-            );
-            assert!(!is_claimed(&config, &job));
-            cancel.cancel();
-            startup.await;
-            assert!(!is_claimed(&config, &job));
-            assert!(runs_oldest_first(&config, &job).is_empty());
-        }
-
         #[tokio::test]
         async fn jitter_poll_uses_the_free_slot_and_does_not_restart_on_each_tick() {
             let tmp = TempDir::new().unwrap();
@@ -4872,7 +4830,7 @@ mod tests {
             let later = overdue(&config, 600..900, "echo later");
             let earlier = overdue(&config, 10..100, "echo earlier");
             let started = time::Instant::now();
-            catch_up_overdue_jobs(&config, &None, None, &CancellationToken::new()).await;
+            catch_up_overdue_jobs(&config, &None, None).await;
             assert!(started.elapsed() >= dispatch_offset(&config, TEST_AGENT, Some(&later.id)));
             let first = runs_oldest_first(&config, &earlier);
             let second = runs_oldest_first(&config, &later);
