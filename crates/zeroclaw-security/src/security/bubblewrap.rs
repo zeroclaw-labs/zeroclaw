@@ -53,10 +53,12 @@ struct BubblewrapHardeningSupport {
 
 /// Bubblewrap sandbox backend.
 ///
-/// Deliberately not `Default`: `with_roots` is the only constructor, and a
-/// default-built backend would be exactly the state this type exists to
-/// prevent — no workspace bound, the write-only refusal skipped and the
-/// namespace never probed.
+/// Deliberately not `Default`: `with_roots` is the only constructor that
+/// yields a backend commands may be wrapped with, and a default-built backend
+/// would be exactly the state this type exists to prevent — no workspace
+/// bound, the write-only refusal skipped and the namespace never probed.
+/// `for_capability_checks` builds that same bare state on purpose, for callers
+/// that only ask what every bubblewrap backend declares.
 #[derive(Debug, Clone)]
 pub struct BubblewrapSandbox {
     workspace_dir: Option<PathBuf>,
@@ -95,6 +97,21 @@ impl BubblewrapSandbox {
         };
         sandbox.probe_namespace()?;
         Ok(sandbox)
+    }
+
+    /// A backend that binds nothing and has not entered its namespace, for
+    /// asking the capability declarations every bubblewrap backend shares
+    /// (`name`, `coding_cli_unsupported_reason`) without depending on whether
+    /// `bwrap` is installed on the host asking. `is_available` still probes,
+    /// so the answer stays honest; `with_roots` remains the only constructor
+    /// that yields a backend bound to a policy's roots, which is what wrapping
+    /// a command depends on.
+    pub fn for_capability_checks() -> Self {
+        Self {
+            workspace_dir: None,
+            allowed_roots: Vec::new(),
+            allowed_roots_read_only: Vec::new(),
+        }
     }
 
     /// Decide availability by entering the namespace execution will enter.
@@ -169,7 +186,7 @@ impl BubblewrapSandbox {
 
     #[cfg(test)]
     fn for_test() -> Self {
-        Self::for_test_with_roots(None, Vec::new(), Vec::new())
+        Self::for_capability_checks()
     }
 
     #[cfg(test)]

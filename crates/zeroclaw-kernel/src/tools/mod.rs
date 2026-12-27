@@ -6078,7 +6078,7 @@ permissions = ["http_client"]
     #[cfg(feature = "sandbox-bubblewrap")]
     #[test]
     fn coding_cli_registration_checks_bubblewrap() {
-        let backend = crate::security::bubblewrap::BubblewrapSandbox;
+        let backend = crate::security::bubblewrap::BubblewrapSandbox::for_capability_checks();
         let warning = coding_cli_registration_warning(&backend, &Default::default()).unwrap();
         assert!(warning.contains(backend.name()));
         assert!(warning.contains(backend.coding_cli_unsupported_reason().unwrap()));
@@ -6216,7 +6216,7 @@ permissions = ["http_client"]
     ))]
     #[tokio::test]
     async fn bubblewrap_omits_coding_cli_tools_with_writable_workspace() {
-        if crate::security::bubblewrap::BubblewrapSandbox.is_available() {
+        if crate::security::bubblewrap::BubblewrapSandbox::for_capability_checks().is_available() {
             assert_coding_cli_tools_omitted(true, "bubblewrap");
         }
     }
