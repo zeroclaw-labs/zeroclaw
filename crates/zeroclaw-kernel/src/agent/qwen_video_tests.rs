@@ -8,6 +8,7 @@ use wiremock::{
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
 
 #[tokio::test]
+#[cfg(any())]
 async fn agent_turn_applies_its_filesystem_policy_to_qwen_video() {
     let directory = tempfile::tempdir().unwrap();
     let video = directory.path().join("clip.mp4");

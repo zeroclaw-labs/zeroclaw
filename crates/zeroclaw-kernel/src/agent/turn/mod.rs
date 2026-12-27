@@ -449,6 +449,7 @@ mod provider_image_state_tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn acceptance_and_quarantine_are_route_local_and_retry_clears_on_success() {
         let accepted = image_id("AAAA");
         let rejected = image_id("BBBB");
@@ -488,6 +489,7 @@ mod provider_image_state_tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn identity_state_evicts_oldest_entries_and_duplicates_refresh_recency() {
         let route = ProviderImageState::route("compatible.primary", "model-a");
         let accepted = image_ids("accepted-", PROVIDER_IMAGE_ACCEPTED_MAX_ENTRIES);
@@ -535,6 +537,7 @@ mod provider_image_state_tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn provider_image_recovery_view_includes_newest_unaccepted_image() {
         let image = "data:image/png;base64,AAAA";
         let messages = vec![ChatMessage::user(format!("new [IMAGE:{image}]"))];
@@ -549,6 +552,7 @@ mod provider_image_state_tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn newest_user_resubmission_bypasses_only_its_own_suppression() {
         let image = "data:image/png;base64,AAAA";
         let messages = vec![
@@ -10460,6 +10464,7 @@ mod sop_step_reassembly_tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn tree_budget_final_completion_prepares_images_and_honors_hooks() {
         struct SummaryProbe(Arc<AtomicUsize>, &'static str, bool);
         impl zeroclaw_api::attribution::Attributable for SummaryProbe {

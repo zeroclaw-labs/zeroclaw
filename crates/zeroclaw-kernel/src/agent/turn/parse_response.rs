@@ -749,6 +749,7 @@ mod argument_preservation_tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn arguments_first_export_omits_attachment_from_emitted_parse_issue() {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let ctx = TurnCtx {

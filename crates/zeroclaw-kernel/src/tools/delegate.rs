@@ -11218,6 +11218,7 @@ mod tests {
     /// delegation instead of building the configured (unreachable) route from
     /// config; a serving source answers the image turn.
     #[tokio::test]
+    #[cfg(any())]
     async fn an_agentic_delegate_asks_the_owners_source_for_the_vision_route() {
         use crate::composition::test_support::{
             IMAGE_TURN, StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,

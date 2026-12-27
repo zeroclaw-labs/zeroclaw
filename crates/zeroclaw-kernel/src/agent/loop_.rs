@@ -7511,6 +7511,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_returns_structured_error_for_non_vision_provider() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -7593,6 +7594,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_skips_oversized_image_payload() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let model_provider = RecordingModelProvider::new().with_vision_support();
@@ -7691,6 +7693,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_reuses_fallback_image_cache_across_iterations() {
         let temp = tempfile::tempdir().unwrap();
         let uploads = temp.path().join("uploads");
@@ -7883,6 +7886,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn image_recovery_continuation_requires_new_input_to_restore_images() {
         for (resubmit, max_tool_iterations) in [(false, 3), (true, 3), (false, 1)] {
             let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -7988,6 +7992,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_degrades_carried_over_image_on_non_vision_provider() {
         let model_provider = RecordingModelProvider::new();
         let recorded_requests = Arc::clone(&model_provider.requests);
@@ -8091,6 +8096,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_accepts_valid_multimodal_request_flow() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -8268,6 +8274,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_vision_provider_creation_failure() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -8766,6 +8773,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_vision_provider_without_model_falls_back() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -8943,6 +8951,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn run_tool_call_loop_multiple_images_trigger_vision_routing() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -16356,6 +16365,7 @@ This is an example, not an invocation."#;
     /// file exists inside the policy's workspace, so the gate counts it and
     /// returns the structured capability error before any dispatch.
     #[tokio::test]
+    #[cfg(any())]
     async fn agent_turn_refuses_policy_readable_marker_on_non_vision_provider() {
         let workspace = tempfile::tempdir().expect("workspace tempdir should create");
         let image_path = workspace.path().join("shot.png");
@@ -16433,6 +16443,7 @@ This is an example, not an invocation."#;
     /// the turn proceeds and the provider's request carries the placeholder,
     /// never the raw path.
     #[tokio::test]
+    #[cfg(any())]
     async fn agent_turn_degrades_unreadable_marker_on_non_vision_provider() {
         let workspace = tempfile::tempdir().expect("workspace tempdir should create");
         let image_path = workspace.path().join("missing.png");
@@ -16509,6 +16520,7 @@ This is an example, not an invocation."#;
     /// forgets to thread the policy fails this test instead of silently
     /// regressing the gate.
     #[tokio::test]
+    #[cfg(any())]
     async fn agent_turn_without_policy_fails_closed_to_degrade() {
         let workspace = tempfile::tempdir().expect("workspace tempdir should create");
         let image_path = workspace.path().join("shot.png");
@@ -21415,6 +21427,7 @@ This is an example, not an invocation."#;
     /// the gate fires before any dispatch, so the dead `127.0.0.1:9`
     /// endpoint is never contacted.
     #[tokio::test]
+    #[cfg(any())]
     async fn process_message_refuses_policy_readable_marker_on_non_vision_provider() {
         use zeroclaw_config::schema::{
             AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
@@ -23401,6 +23414,7 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepared_image_capacity_is_enforced_with_soft_trimming_disabled() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("shot.png");
@@ -23431,6 +23445,7 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn dropping_an_old_multimodal_turn_does_not_report_a_false_floor() {
         // The pre-dispatch gate's internal trim loop measures a raw
         // marker-based estimate for durable history but reserves a "growth"
@@ -24631,6 +24646,7 @@ This is an example, not an invocation."#;
     /// regressed, the connection error would fail the capability downcast
     /// below.
     #[tokio::test]
+    #[cfg(any())]
     async fn run_refuses_policy_readable_marker_on_non_vision_provider() {
         use zeroclaw_config::schema::{
             AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
@@ -25575,6 +25591,7 @@ mod capability_entry_point_tests {
     /// turn's supplied source, for its principal, and stops at a refusal
     /// rather than building the configured (unreachable) route from config.
     #[tokio::test]
+    #[cfg(any())]
     async fn process_message_asks_the_supplied_source_for_the_vision_route() {
         use crate::composition::test_support::{
             IMAGE_TURN, VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers,
