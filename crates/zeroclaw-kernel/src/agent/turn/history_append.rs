@@ -49,6 +49,7 @@ mod tests {
         attachments: Vec<AttachmentReference>,
     ) -> ToolRoundResult {
         ToolRoundResult {
+            sensitive_session_prompt: false,
             tool_call_id: id.map(str::to_string),
             tool_name: "test_tool".into(),
             success: true,

@@ -12932,6 +12932,7 @@ path = "{trigger_path}"
                 runtime_profile: "fixture".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::None,
+                    auto_recall: false,
                 },
                 workspace: AgentWorkspaceConfig {
                     path: Some(workspace),

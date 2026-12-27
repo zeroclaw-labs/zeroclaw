@@ -401,7 +401,7 @@ async fn interleaved_device_and_browser_sign_ins_attach_only_their_own_grants() 
     f.mount_enrollment().await;
     seed_current_provider(&f);
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
-    let router = crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff))
+    let router = super::routes(f.inbound.clone(), Some(f.audit.clone()), Some(handoff))
         .with_state(f.state.clone());
 
     device_start(&router).await;
@@ -468,9 +468,12 @@ async fn device_poll_without_a_live_start_still_returns_the_access_token() {
     f.mount_enrollment().await;
     seed_current_provider(&f);
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
-    let router =
-        crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
-            .with_state(f.state.clone());
+    let router = super::routes(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(handoff.clone()),
+    )
+    .with_state(f.state.clone());
     device_poll(&router).await;
     assert!(handoff.pending.is_empty());
     let id = f.issue(&router, "at-laptop").await;
@@ -484,9 +487,12 @@ async fn production_policy_discards_enrollment_refresh_tokens_despite_encryption
     seed_current_provider(&f);
     assert!(f.state.config.read().secrets.encrypt);
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
-    let router =
-        crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
-            .with_state(f.state.clone());
+    let router = super::routes(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(handoff.clone()),
+    )
+    .with_state(f.state.clone());
     device_start(&router).await;
     device_poll(&router).await;
     assert!(handoff.pending.is_empty());
@@ -511,9 +517,12 @@ async fn device_poll_keeps_the_access_token_when_verification_refuses_staging() 
         .mount(&f._idp)
         .await;
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
-    let router =
-        crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
-            .with_state(f.state.clone());
+    let router = super::routes(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(handoff.clone()),
+    )
+    .with_state(f.state.clone());
     device_start(&router).await;
     device_poll(&router).await;
     assert!(handoff.pending.is_empty());
@@ -590,9 +599,12 @@ async fn profile_unmapped_after_token_verification_cannot_stage_a_grant() {
     f.mount_enrollment().await;
     seed_current_provider(&f);
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
-    let router =
-        crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
-            .with_state(f.state.clone());
+    let router = super::routes(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(handoff.clone()),
+    )
+    .with_state(f.state.clone());
     device_start(&router).await;
     let writer = f.state.begin_config_commit().await.unwrap();
     let verified = Arc::new(tokio::sync::Notify::new());
@@ -640,10 +652,13 @@ async fn dashboard_sign_in_does_not_stage_a_grant_for_an_eligible_provider() {
         Arc::new(DashboardSessions::default()),
         f.inbound.clone(),
     ));
-    let router =
-        crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
-            .layer(Extension(auth))
-            .with_state(state);
+    let router = super::routes(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(handoff.clone()),
+    )
+    .layer(Extension(auth))
+    .with_state(state);
     let login = send_enrollment(&router, "GET", "/auth/sign-in/corp", Body::empty(), None).await;
     assert_eq!(login.status(), StatusCode::TEMPORARY_REDIRECT);
     let location =
@@ -719,7 +734,7 @@ async fn restoring_a_provider_cannot_claim_an_older_pending_grant() {
         .expect("the flow starts against a current incarnation");
     f.enable_device_refresh();
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
-    let router = crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff))
+    let router = super::routes(f.inbound.clone(), Some(f.audit.clone()), Some(handoff))
         .with_state(f.state.clone());
     device_start(&router).await;
 

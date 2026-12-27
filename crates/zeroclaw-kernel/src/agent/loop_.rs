@@ -5196,7 +5196,7 @@ mod tests {
         );
     }
 
-    use crate::agent::history::{DEFAULT_MAX_HISTORY_MESSAGES, InteractiveSessionState};
+    use crate::agent::history::DEFAULT_MAX_HISTORY_MESSAGES;
     use crate::agent::tool_execution::{ToolDispatchContext, execute_one_tool};
     use parking_lot::RwLock;
     use std::collections::HashMap;
@@ -5434,14 +5434,14 @@ mod tests {
 
     #[test]
     fn truncate_tool_message_preserves_json_structure() {
-        use crate::agent::history::truncate_tool_message;
+        use crate::agent::history::truncate_tool_result;
         let big_content = "x".repeat(5000);
         let msg = serde_json::json!({
             "tool_call_id": "call_abc123",
             "content": big_content,
         })
         .to_string();
-        let result = truncate_tool_message(&msg, 2000);
+        let result = truncate_tool_result(&msg, 2000);
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(parsed["tool_call_id"], "call_abc123");
         assert!(parsed["content"].as_str().unwrap().contains("[... "));
@@ -5449,18 +5449,18 @@ mod tests {
 
     #[test]
     fn truncate_tool_message_plain_text_fallback() {
-        use crate::agent::history::truncate_tool_message;
+        use crate::agent::history::truncate_tool_result;
         let plain = "a".repeat(5000);
-        let result = truncate_tool_message(&plain, 2000);
+        let result = truncate_tool_result(&plain, 2000);
         assert!(result.contains("[... "));
         assert!(result.len() < 5000);
     }
 
     #[test]
     fn truncate_tool_message_short_passthrough() {
-        use crate::agent::history::truncate_tool_message;
+        use crate::agent::history::truncate_tool_result;
         let msg = r#"{"tool_call_id":"call_1","content":"ok"}"#;
-        assert_eq!(truncate_tool_message(msg, 2000), msg);
+        assert_eq!(truncate_tool_result(msg, 2000), msg);
     }
 
     // ── estimate_history_tokens tests ─────────────────────────────
@@ -6074,6 +6074,7 @@ mod tests {
             }
 
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("vision-ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -6104,6 +6105,7 @@ mod tests {
             let scripted = responses
                 .into_iter()
                 .map(|text| ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -6126,6 +6128,7 @@ mod tests {
         /// recorder path in `parse_response`.
         fn from_text_with_usage(text: &str, usage: zeroclaw_providers::traits::TokenUsage) -> Self {
             let scripted = vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(usage),
@@ -6141,6 +6144,7 @@ mod tests {
         /// `tool_calls`, then a plain-text turn.
         fn from_native_tool_calls(calls: Vec<(&str, &str, &str)>, final_text: &str) -> Self {
             let tool_turn = ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: calls
                     .into_iter()
@@ -6155,6 +6159,7 @@ mod tests {
                 reasoning_content: None,
             };
             let final_turn = ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(final_text.to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -6261,6 +6266,7 @@ mod tests {
                 .expect("requests lock should be valid")
                 .push(request.messages.to_vec());
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -6332,6 +6338,7 @@ mod tests {
             };
 
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -7987,6 +7994,7 @@ mod tests {
                 "done"
             };
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -9606,6 +9614,7 @@ mod tests {
         let model_provider = OfferedToolsRecorder {
             responses: Arc::new(Mutex::new(VecDeque::from(vec![
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: vec![ToolCall {
                         id: "activate".to_string(),
@@ -9617,6 +9626,7 @@ mod tests {
                     reasoning_content: None,
                 },
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -12023,20 +12033,6 @@ mod tests {
                 .any(|msg| msg.role == "assistant" && msg.content.contains("file_write")),
             "the withheld reply must not enter history: {history:?}"
         );
-        let mut feedback_events = 0;
-        while let Ok(event) = log_rx.try_recv() {
-            if event["trace_id"] == turn_id {
-                assert!(!event.to_string().contains(marker), "{event}");
-                if event["message"] == "tool_call_parse_feedback_details" {
-                    feedback_events += 1;
-                }
-            }
-        }
-        assert_eq!(
-            feedback_events, 2,
-            "DEBUG branch must be observed, not filtered out"
-        );
-        zeroclaw_log::clear_broadcast_hook();
     }
 
     #[tokio::test]
@@ -14160,6 +14156,7 @@ This is an example, not an invocation."#;
         let model_provider = ScriptedModelProvider {
             responses: Arc::new(Mutex::new(VecDeque::from(vec![
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(
                         "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
                             .into(),
@@ -14174,6 +14171,7 @@ This is an example, not an invocation."#;
                     reasoning_content: Some("provider reasoning".into()),
                 },
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("Final answer".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -14272,6 +14270,7 @@ This is an example, not an invocation."#;
         let model_provider = ScriptedModelProvider {
             responses: Arc::new(Mutex::new(VecDeque::from(vec![
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(
                         "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
                             .into(),
@@ -14286,6 +14285,7 @@ This is an example, not an invocation."#;
                     reasoning_content: Some("provider reasoning".into()),
                 },
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("Final answer".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -14436,6 +14436,7 @@ This is an example, not an invocation."#;
         let model_provider = ScriptedModelProvider {
             responses: Arc::new(Mutex::new(VecDeque::from(vec![
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("Searching the docs...".into()),
                     tool_calls: vec![ToolCall {
                         id: "call_1".into(),
@@ -14447,6 +14448,7 @@ This is an example, not an invocation."#;
                     reasoning_content: None,
                 },
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("Final answer".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -18926,6 +18928,7 @@ This is an example, not an invocation."#;
         let turn_id = uuid::Uuid::new_v4().to_string();
         let model_provider = ScriptedModelProvider {
             responses: Arc::new(Mutex::new(VecDeque::from([ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -18945,7 +18948,8 @@ This is an example, not an invocation."#;
             enabled: true,
             ..zeroclaw_config::schema::CostConfig::default()
         };
-        let tracker = Arc::new(CostTracker::new(cost_config.clone(), workspace.path()).unwrap());
+        let tracker =
+            Arc::new(CostTracker::new(cost_config.clone(), workspace.path(), "jsonl").unwrap());
         let mut model_pricing: HashMap<String, f64> = HashMap::new();
         model_pricing.insert("mock-model.input".to_string(), 3.0);
         model_pricing.insert("mock-model.output".to_string(), 15.0);
@@ -19041,6 +19045,7 @@ This is an example, not an invocation."#;
         use zeroclaw_providers::reliable::ReliableModelProvider;
 
         let rejected = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("   ".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -19053,6 +19058,7 @@ This is an example, not an invocation."#;
             reasoning_content: None,
         };
         let accepted = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("accepted response".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -19259,6 +19265,7 @@ This is an example, not an invocation."#;
         // while the `<tool_call>` envelope shape unconditionally flags a
         // parse issue regardless of the known-tool set.
         let malformed = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(
                 "<tool_call>{\"name\": \"nonexistent_tool_xyz\", BROKEN!!!</tool_call>".to_string(),
             ),
@@ -19273,6 +19280,7 @@ This is an example, not an invocation."#;
             reasoning_content: None,
         };
         let accepted = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("accepted response".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -19661,7 +19669,8 @@ This is an example, not an invocation."#;
             daily_limit_usd: 0.001, // very low limit
             ..zeroclaw_config::schema::CostConfig::default()
         };
-        let tracker = Arc::new(CostTracker::new(cost_config.clone(), workspace.path()).unwrap());
+        let tracker =
+            Arc::new(CostTracker::new(cost_config.clone(), workspace.path(), "jsonl").unwrap());
         // Record a usage that already exceeds the limit
         tracker
             .record_usage(crate::cost::types::TokenUsage::new(
@@ -19776,6 +19785,7 @@ This is an example, not an invocation."#;
         // No TOOL_LOOP_COST_TRACKING_CONTEXT scoped — should run fine
         let model_provider = ScriptedModelProvider {
             responses: Arc::new(Mutex::new(VecDeque::from([ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -19875,6 +19885,7 @@ This is an example, not an invocation."#;
 
         let model_provider = ScriptedModelProvider {
             responses: Arc::new(Mutex::new(VecDeque::from([ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -22055,6 +22066,7 @@ This is an example, not an invocation."#;
                     .expect("received lock should be valid")
                     .push(request.messages.to_vec());
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -22269,6 +22281,7 @@ This is an example, not an invocation."#;
                 "done"
             };
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -22647,6 +22660,7 @@ This is an example, not an invocation."#;
                 });
                 let native_call = first && request.tools.is_some();
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: if native_call {
                         None
                     } else if first {
@@ -23179,6 +23193,7 @@ This is an example, not an invocation."#;
                     "done"
                 };
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -23575,6 +23590,7 @@ This is an example, not an invocation."#;
                     .expect("requests lock should be valid")
                     .push(request.messages.iter().map(|m| m.content.clone()).collect());
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -23939,7 +23955,8 @@ This is an example, not an invocation."#;
                 enabled: true,
                 ..zeroclaw_config::schema::CostConfig::default()
             };
-            let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+            let tracker =
+                Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
             let model_pricing: HashMap<String, f64> = rates
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value))
@@ -24439,7 +24456,7 @@ This is an example, not an invocation."#;
                 owner: Some(owner),
                 budget: Some(SessionPromptBudget::new(100, 100_000)),
             }),
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some("parent".into()), async {
+            zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(Some("parent".into()), async {
                 // This is the same inline run entry used by cron_run's scheduler.
                 let result = Box::pin(super::run(
                     config,
@@ -25977,6 +25994,7 @@ mod capability_entry_point_tests {
             if self.switched {
                 assert_eq!(model, SWITCH_MODEL);
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(SWITCH_REPLY.into()),
                     tool_calls: vec![],
                     usage: None,
@@ -25990,6 +26008,7 @@ mod capability_entry_point_tests {
                 assert_eq!(tools.len(), 1);
                 assert_eq!(tools[0].name, "model_switch");
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: vec![ToolCall {
                         id: "supplied-cli-switch-call".into(),

@@ -1341,7 +1341,7 @@ mod graceful_summary_metering_tests {
                 ChatMessage::user("obsolete context ".repeat(800)),
                 ChatMessage::assistant("obsolete answer"),
                 ChatMessage::user("capture the screenshot"),
-                assistant_content,
+                assistant_content.into(),
                 ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                     tool_call_id: ("toolu_image").to_string(),
                     tool_name: String::new(),
@@ -1955,7 +1955,7 @@ mod graceful_summary_metering_tests {
         );
         let mut history = vec![
             ChatMessage::user("run the tool"),
-            assistant_content.clone(),
+            assistant_content.clone().into(),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: ("toolu_think").to_string(),
                 tool_name: String::new(),
@@ -2012,7 +2012,7 @@ mod graceful_summary_metering_tests {
         assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
         let captured = seen.lock().unwrap().join("\n");
         assert!(
-            captured.contains(&assistant_content.content),
+            captured.contains(&assistant_content),
             "the assistant envelope (signed thinking included) must reach the provider byte-for-byte: {captured}"
         );
         assert!(
@@ -2052,7 +2052,7 @@ mod graceful_summary_metering_tests {
                     kind: zeroclaw_api::media::AttachmentKind::Image,
                 },
             ]),
-            assistant_content.clone(),
+            assistant_content.clone().into(),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: ("toolu_think").to_string(),
                 tool_name: String::new(),
@@ -2110,7 +2110,7 @@ mod graceful_summary_metering_tests {
         assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
         let captured = seen.lock().unwrap().join("\n");
         assert!(
-            captured.contains(&assistant_content.content),
+            captured.contains(&assistant_content),
             "the assistant envelope (signed thinking included) must survive the degrade path byte-for-byte: {captured}"
         );
         assert!(

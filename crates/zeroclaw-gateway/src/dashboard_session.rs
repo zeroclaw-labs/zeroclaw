@@ -2142,6 +2142,17 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) fn loopback_ws_request(
+        addr: SocketAddr,
+        path: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        assert!(addr.ip().is_loopback(), "test gateway must use loopback");
+        format!("ws://{addr}{path}")
+            .into_client_request()
+            .expect("valid loopback WebSocket request")
+    }
+
     /// Read frames until the server closes; the close code, or `None` when
     /// the deadline passes with the socket still open. Text frames seen on
     /// the way are returned too.

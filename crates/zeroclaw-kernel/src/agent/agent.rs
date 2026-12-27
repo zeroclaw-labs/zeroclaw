@@ -6728,8 +6728,7 @@ mod tests {
             attachments: Vec::new(),
 
             session_prompt_tool_result: false,
-        })
-        .with_attachments(vec![attachment.clone()]);
+        });
         let replayed = Agent::replay_loop_messages(&[message], None);
         let ConversationMessage::ToolResults(results) = &replayed[0] else {
             panic!("typed tool results expected");
@@ -6992,6 +6991,7 @@ mod tests {
             let mut guard = self.responses.lock();
             if guard.is_empty() {
                 return Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -7051,6 +7051,7 @@ mod tests {
                 },
             ));
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("accepted response".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -7552,7 +7553,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
@@ -7777,6 +7777,7 @@ mod tests {
         let mut agent = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -7874,7 +7875,6 @@ mod tests {
             &config,
             None,
             false,
-            None,
             None,
             None,
             None,
@@ -9126,6 +9126,7 @@ mod tests {
                 anyhow::bail!("chat path must not be used for this probe");
             };
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -9416,6 +9417,7 @@ mod tests {
                     "fallback".to_string(),
                     Box::new(MockModelProvider {
                         responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some("fallback final".to_string()),
                             tool_calls: vec![],
                             usage: None,
@@ -9505,6 +9507,7 @@ mod tests {
                     anyhow::bail!("primary unavailable for first tool request");
                 }
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("primary final".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -9530,6 +9533,7 @@ mod tests {
                 _: Option<f64>,
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("tool request".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "fallback-tool".into(),
@@ -9643,6 +9647,7 @@ mod tests {
             let mut guard = self.responses.lock();
             if guard.is_empty() {
                 return Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -9704,6 +9709,7 @@ mod tests {
                 ),
             });
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -9872,6 +9878,7 @@ mod tests {
             let mut responses = self.responses.lock();
             if responses.is_empty() {
                 return Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -9965,6 +9972,7 @@ mod tests {
                 anyhow::bail!("input exceeds the context window of this model")
             }
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(self.answer.clone()),
                 tool_calls: vec![],
                 usage: None,
@@ -10057,6 +10065,7 @@ mod tests {
                 },
             ));
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(self.answer.clone()),
                 tool_calls: vec![],
                 usage: None,
@@ -10274,6 +10283,7 @@ mod tests {
                 request.messages.to_vec(),
             ));
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("routed response".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -10342,6 +10352,7 @@ mod tests {
                 anyhow::bail!("synthetic provider failure after delta on call {call}");
             }
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(if call == 1 { "draft" } else { "final" }.into()),
                 tool_calls: vec![],
                 usage: None,
@@ -10453,6 +10464,7 @@ mod tests {
                 .expect("final-completion test should still be observing the provider");
             self.release.notified().await;
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("root-final".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -10528,6 +10540,7 @@ mod tests {
                 self.seen_user_messages.lock().push(message.content.clone());
             }
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -10741,6 +10754,7 @@ mod tests {
         input_tokens: u64,
     ) -> zeroclaw_providers::ChatResponse {
         zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(text.into()),
             tool_calls: ids
                 .iter()
@@ -11332,6 +11346,7 @@ mod tests {
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("intermediate native narration".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "tc1".into(),
@@ -11343,6 +11358,7 @@ mod tests {
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("final answer".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -11848,6 +11864,7 @@ mod tests {
         ) -> Result<zeroclaw_providers::ChatResponse> {
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 return Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("running tool".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "error-path-call".into(),
@@ -12003,6 +12020,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let response = |names: &[&str]| zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls: names
                 .iter()
@@ -12018,6 +12036,7 @@ mod tests {
             reasoning_content: None,
         };
         let done = || zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".into()),
             tool_calls: vec![],
             usage: None,
@@ -12310,16 +12329,11 @@ mod tests {
             );
             let tools: Vec<Box<dyn Tool>> = vec![
                 Box::new(crate::tools::ArcToolRef(Arc::clone(&history))),
-                Box::new(zeroclaw_tools::sessions::SessionsListTool::new(Arc::clone(
-                    &sessions,
+                Box::new(zeroclaw_tools::sessions::SessionsListTool::new()),
+                Box::new(zeroclaw_tools::sessions::SessionsSendTool::new(Arc::clone(
+                    &send_security,
                 ))),
-                Box::new(zeroclaw_tools::sessions::SessionsSendTool::new(
-                    Arc::clone(&sessions),
-                    Arc::clone(&send_security),
-                )),
-                Box::new(zeroclaw_tools::sessions::SessionsCurrentTool::new(
-                    Arc::clone(&sessions),
-                )),
+                Box::new(zeroclaw_tools::sessions::SessionsCurrentTool::new()),
                 Box::new(alias),
                 Box::new(pipeline),
                 Box::new(crate::tools::ArcToolRef(registered)),
@@ -12439,6 +12453,7 @@ mod tests {
     async fn turn_without_tools_returns_text() {
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("hello".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -12476,6 +12491,7 @@ mod tests {
     async fn direct_agent_strict_tool_parsing_ignores_xml_dispatcher_calls() {
         let provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(
                     r#"<tool_call>{"name":"echo","arguments":{"value":"ignored"}}</tool_call>"#
                         .into(),
@@ -12707,6 +12723,7 @@ mod tests {
                 let mut guard = self.responses.lock();
                 if guard.is_empty() {
                     return Ok(zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("done".into()),
                         tool_calls: vec![],
                         usage: None,
@@ -12862,6 +12879,7 @@ mod tests {
             let captured_specs = Arc::new(Mutex::new(Vec::new()));
             let tool_response = |name: &str, arguments: serde_json::Value| {
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: (!supports_native).then(|| {
                         format!("<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>")
                     }),
@@ -14405,6 +14423,7 @@ mod tests {
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(String::new()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "tc1".into(),
@@ -14416,6 +14435,7 @@ mod tests {
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -14461,6 +14481,7 @@ mod tests {
         let seen_models = Arc::new(Mutex::new(Vec::new()));
         let model_provider = Box::new(ModelCaptureModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("classified".into()),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -15134,7 +15155,7 @@ mod tests {
                     .iter()
                     .all(|name| { !zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.contains(name) })
             );
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
                 .scope(Some(current.to_string()), async {
                     let listed = agent
                         .execute_tool_for_test("sessions_list", serde_json::json!({}))
@@ -15243,7 +15264,14 @@ mod tests {
         let agent = Agent::from_config(&config, "test-agent").await.unwrap();
         assert_eq!(agent.model_provider_name, "openai.fast");
 
-        let tracker = Arc::new(CostTracker::new(config.cost.clone(), &config.data_dir).unwrap());
+        let tracker = Arc::new(
+            CostTracker::new(
+                config.cost.clone(),
+                &config.data_dir,
+                &config.channels.session_backend,
+            )
+            .unwrap(),
+        );
         let context = ToolLoopCostTrackingContext::new(
             Arc::clone(&tracker),
             Arc::new(build_model_provider_pricing(&config)),
@@ -15517,8 +15545,8 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
-
-                session_prompt_tool_result: false,
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -15605,8 +15633,8 @@ mod tests {
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
-
-                session_prompt_tool_result: false,
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("new answer")),
         ]);
@@ -16034,6 +16062,7 @@ mod tests {
             *count += 1;
             if *count == 1 {
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(String::new()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "00000000-0000-0000-0000-000000000001".into(),
@@ -16046,6 +16075,7 @@ mod tests {
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("stream-done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -16426,6 +16456,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -16596,6 +16627,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(String::new()),
                 tool_calls: vec![],
                 usage: None,
@@ -16622,24 +16654,28 @@ mod tests {
             stream::iter(vec![
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
+                        provider_call_id: None,
                         name: "file_read".into(),
                         args: "{\"path\":\"a.txt\"}".into(),
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
+                        provider_call_id: None,
                         name: "shell".into(),
                         args: "{\"command\":\"pwd\"}".into(),
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
+                        provider_call_id: None,
                         name: "file_read".into(),
                         output: "a".into(),
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
+                        provider_call_id: None,
                         name: "shell".into(),
                         output: "b".into(),
                     },
@@ -16957,8 +16993,8 @@ mod tests {
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
-
-                session_prompt_tool_result: false,
+                success: None,
+                attachments: Vec::new(),
             }]));
     }
 
@@ -17555,6 +17591,7 @@ mod tests {
 
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("I will echo the message.".into()),
                 tool_calls: vec![zeroclaw_providers::ToolCall {
                     id: "tc1".into(),
@@ -17624,6 +17661,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -17771,6 +17809,7 @@ mod tests {
         let provider_a = Box::new(TranscriptCaptureModelProvider {
             alias: "transcript-a".into(),
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("from prior transcript".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -17781,6 +17820,7 @@ mod tests {
         let provider_b = Box::new(TranscriptCaptureModelProvider {
             alias: "transcript-b".into(),
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("from fresh transcript".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -17863,6 +17903,7 @@ mod tests {
             .model_provider(Box::new(TranscriptCaptureModelProvider {
                 alias: "shared-provider-alias".into(),
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("cached answer".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -17897,6 +17938,7 @@ mod tests {
             .model_provider(Box::new(TranscriptCaptureModelProvider {
                 alias: "shared-provider-alias".into(),
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("must not be returned".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -17970,6 +18012,7 @@ mod tests {
                 self.seen_messages.lock().push(request.messages.to_vec());
                 self.seen_models.lock().push(model.to_string());
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("provider answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -18384,6 +18427,7 @@ mod tests {
                     .model_provider(Box::new(TranscriptCaptureModelProvider {
                         alias: provider_alias.into(),
                         responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some(answer.into()),
                             tool_calls: vec![],
                             usage: None,
@@ -18900,6 +18944,7 @@ mod tests {
                 .inner(Box::new(TranscriptCaptureModelProvider {
                     alias: "shared-child".into(),
                     responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some(answer.into()),
                         tool_calls: vec![],
                         usage: None,
@@ -18979,6 +19024,7 @@ mod tests {
                     Box::new(TranscriptCaptureModelProvider {
                         alias: "shared-child".into(),
                         responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some(answer.into()),
                             tool_calls: vec![],
                             usage: None,
@@ -19099,6 +19145,7 @@ mod tests {
         ) -> Result<zeroclaw_providers::ChatResponse> {
             self.record(request, false);
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("native context complete".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -19371,6 +19418,7 @@ mod tests {
                     .model_provider(Box::new(TranscriptCaptureModelProvider {
                         alias: "thinking-provider".into(),
                         responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some(answer.into()),
                             tool_calls: vec![],
                             usage: None,
@@ -19450,6 +19498,7 @@ mod tests {
                     .model_provider(Box::new(TranscriptCaptureModelProvider {
                         alias: "tool-capable".into(),
                         responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some(answer.into()),
                             tool_calls: vec![],
                             usage: None,
@@ -19614,6 +19663,7 @@ mod tests {
                 let provider = Box::new(TranscriptCaptureModelProvider {
                     alias: "memory-regression".into(),
                     responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("answer".into()),
                         tool_calls: vec![],
                         usage: None,
@@ -19930,6 +19980,7 @@ mod tests {
         let mut responses = Vec::new();
         for (round, urls) in batches.iter().enumerate() {
             responses.push(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: urls
                     .iter()
@@ -19946,6 +19997,7 @@ mod tests {
             });
         }
         responses.push(zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("answer".into()),
             tool_calls: Vec::new(),
             usage: None,
@@ -20516,6 +20568,7 @@ mod tests {
                 responses: Mutex::new(
                     (0..2)
                         .map(|_| zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some("done".into()),
                             tool_calls: vec![],
                             usage: None,
@@ -20631,6 +20684,7 @@ mod tests {
         zeroclaw_api::mock_tool_attribution!(SteerDuringTool);
 
         let tool_step = |id: &str| zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(String::new()),
             tool_calls: vec![zeroclaw_providers::ToolCall {
                 id: id.into(),
@@ -20650,6 +20704,7 @@ mod tests {
                 tool_step("call-1"),
                 tool_step("call-2"),
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("final".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -20804,6 +20859,7 @@ mod tests {
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
                     return Ok(zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("final".into()),
                         tool_calls: vec![],
                         usage: None,
@@ -20815,6 +20871,7 @@ mod tests {
                         .tools
                         .map_or(0, crate::agent::history::estimate_tool_schema_tokens);
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(String::new()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "call-1".into(),
@@ -22258,6 +22315,7 @@ mod tests {
         let mut agent_a = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("cached answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -22292,6 +22350,7 @@ mod tests {
         let mut agent_b = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("uncached answer".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -22341,6 +22400,7 @@ mod tests {
         let mut agent = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("I will echo.".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "tc1".into(),
@@ -22435,6 +22495,7 @@ mod tests {
                     ..zeroclaw_config::schema::CostConfig::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .expect("cost tracker should initialize"),
         );
@@ -22452,6 +22513,7 @@ mod tests {
         let mut agent = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("turn cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -22538,6 +22600,7 @@ mod tests {
                     ..zeroclaw_config::schema::CostConfig::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .expect("cost tracker should initialize"),
         );
@@ -22555,6 +22618,7 @@ mod tests {
         let mut agent = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("streamed cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -22673,6 +22737,7 @@ mod tests {
 
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -22721,6 +22786,7 @@ mod tests {
 
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -22777,6 +22843,7 @@ mod tests {
         // Single response with no token usage.
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -22851,6 +22918,7 @@ mod tests {
         // Single response carrying usage WITHOUT token counts (kilocli-style).
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage::default()),
@@ -22906,6 +22974,7 @@ mod tests {
         let model_provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("calling tool".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "tc1".into(),
@@ -22923,6 +22992,7 @@ mod tests {
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("final answer".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -23082,6 +23152,7 @@ vision_model_provider = "custom.vision"
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "c1".into(),
@@ -23419,6 +23490,7 @@ model_provider = "custom.primary"
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("backup answered".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -23634,6 +23706,7 @@ model_provider = "custom.only"
                 if model == "small-model" {
                     self.small_calls.fetch_add(1, Ordering::SeqCst);
                     return Ok(zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("fallback model answered".to_string()),
                         tool_calls: Vec::new(),
                         usage: None,
@@ -25045,6 +25118,7 @@ model_provider = "custom.only"
             *count += 1;
             if *count == 1 {
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(String::new()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "00000000-0000-0000-0000-000000000002".into(),
@@ -25059,6 +25133,7 @@ model_provider = "custom.only"
                 // Should not be reached: after the switch, the next call goes
                 // to the switched provider, not this one.
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("original-provider-should-not-be-reused".into()),
                     tool_calls: vec![],
                     usage: None,

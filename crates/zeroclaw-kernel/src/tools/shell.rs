@@ -846,8 +846,9 @@ fn android_child_path(tui_path: Option<&str>, ambient_path: &str) -> String {
 /// Doubles for the regressions that hold a command's grammar to the shell
 /// that runs it, shared by the shell tool, the shell-backed skill tool and
 /// the cron scheduler.
-#[cfg(all(test, unix))]
-pub(crate) mod shell_grammar_test_support {
+#[cfg(all(any(test, feature = "test-util"), unix))]
+#[doc(hidden)]
+pub mod shell_grammar_test_support {
     use crate::platform::RuntimeAdapter;
     use crate::security::SecurityPolicy;
     use std::ffi::OsStr;
@@ -859,18 +860,18 @@ pub(crate) mod shell_grammar_test_support {
     /// heredoc body. Any other POSIX shell ends it at the literal `$EOF`
     /// line and runs the `echo`, printing [`RAN_OUTSIDE_BASH`]. The portable
     /// grammar refuses it.
-    pub(crate) const BASH_ONLY_HEREDOC: &str =
+    pub const BASH_ONLY_HEREDOC: &str =
         "cat <<$'EOF'\nheredoc body\n$EOF\necho OUTSIDE_BASH_$((40+2))\nEOF";
     /// Printed only when [`BASH_ONLY_HEREDOC`] runs outside bash.
-    pub(crate) const RAN_OUTSIDE_BASH: &str = "OUTSIDE_BASH_42";
+    pub const RAN_OUTSIDE_BASH: &str = "OUTSIDE_BASH_42";
 
     /// The host's canonical bash.
-    pub(crate) fn host_bash() -> Option<PathBuf> {
+    pub fn host_bash() -> Option<PathBuf> {
         zeroclaw_config::platform::resolve_executable(OsStr::new("bash")).ok()
     }
 
     /// A canonical POSIX shell on this host that is not bash.
-    pub(crate) fn host_shell_other_than_bash() -> Option<PathBuf> {
+    pub fn host_shell_other_than_bash() -> Option<PathBuf> {
         ["/bin/sh", "dash", "zsh", "ksh", "mksh"]
             .into_iter()
             .find_map(|shell| {
@@ -881,7 +882,7 @@ pub(crate) mod shell_grammar_test_support {
     }
 
     /// A wildcard policy with no sandbox, rooted at `workspace`.
-    pub(crate) fn wildcard_policy(workspace: &Path) -> SecurityPolicy {
+    pub fn wildcard_policy(workspace: &Path) -> SecurityPolicy {
         SecurityPolicy {
             autonomy: zeroclaw_config::policy::AutonomyLevel::Full,
             workspace_dir: workspace.to_path_buf(),
@@ -894,14 +895,14 @@ pub(crate) mod shell_grammar_test_support {
 
     /// A runtime that reports one shell program and builds another, as one
     /// whose shell was resolved earlier, on another `PATH`, can.
-    pub(crate) struct MispredictingRuntime {
+    pub struct MispredictingRuntime {
         reported: PathBuf,
         built: PathBuf,
         builds: AtomicUsize,
     }
 
     impl MispredictingRuntime {
-        pub(crate) fn new(reported: PathBuf, built: PathBuf) -> Self {
+        pub fn new(reported: PathBuf, built: PathBuf) -> Self {
             Self {
                 reported,
                 built,
@@ -909,7 +910,7 @@ pub(crate) mod shell_grammar_test_support {
             }
         }
 
-        pub(crate) fn builds(&self) -> usize {
+        pub fn builds(&self) -> usize {
             self.builds.load(Ordering::SeqCst)
         }
     }

@@ -3169,14 +3169,14 @@ pub(crate) mod tests {
                     15.0,
                     0.5,
                 );
-                let record = zeroclaw_config::cost::types::CostRecord::new("tracker", usage)
-                    .with_conversation_id(Some(conversation.into()));
+                let record = zeroclaw_config::cost::types::CostRecord::new(conversation, usage);
                 format!("{}\n", serde_json::to_string(&record).unwrap())
             })
             .collect();
         std::fs::write(&ledger, lines).unwrap();
         let tracker =
-            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path(), "jsonl")
+                .unwrap();
         let mut state = test_state(config);
         state.cost_tracker = Some(Arc::new(tracker));
 
@@ -3211,7 +3211,8 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config = zeroclaw_config::schema::Config::default();
         let tracker =
-            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path(), "jsonl")
+                .unwrap();
         for (model, price) in [("paid/model", 2.0), ("local/model", 0.0)] {
             tracker
                 .record_usage(zeroclaw_config::cost::types::TokenUsage::new(
@@ -3281,7 +3282,8 @@ pub(crate) mod tests {
         config.cost.monthly_limit_usd = 55.5;
         config.cost.warn_at_percent = 150;
         let tracker =
-            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path(), "jsonl")
+                .unwrap();
         let mut state = test_state(config.clone());
         state.cost_tracker = Some(Arc::new(tracker));
         let json = cost_response(state).await;
@@ -3298,7 +3300,8 @@ pub(crate) mod tests {
 
         config.cost.enabled = false;
         let tracker =
-            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path(), "jsonl")
+                .unwrap();
         let mut state = test_state(config);
         state.cost_tracker = Some(Arc::new(tracker));
         let json = cost_response(state).await;
@@ -5873,6 +5876,8 @@ pub(crate) mod tests {
                 to: Some("123456".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             true,
         )

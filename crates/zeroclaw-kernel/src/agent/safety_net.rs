@@ -3343,7 +3343,12 @@ async fn usage_event_coherent_tuple_vision_route() {
             TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(
                     Some(cost_ctx.clone()),
-                    capture_agent.turn_streamed_with_steering_state(&prompt, tx, None, None),
+                    capture_agent.turn_streamed_with_steering_state(
+                        &prompt.content,
+                        tx,
+                        None,
+                        None,
+                    ),
                 )
                 .await
         });

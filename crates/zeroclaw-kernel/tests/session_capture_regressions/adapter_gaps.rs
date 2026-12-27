@@ -32,6 +32,7 @@ async fn chat(h: &Harness, provider: &dyn ModelProvider) -> anyhow::Result<ChatR
         h.admission.clone(),
         ProviderDispatch::from_ref(provider).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,

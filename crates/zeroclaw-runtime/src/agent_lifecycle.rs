@@ -724,9 +724,9 @@ mod tests {
         let report = cascade_owned_state(
             &config,
             &memory,
-            None,
             "cascade",
             &directory.path().join("archive"),
+            Err("session store unavailable in this fixture".into()),
         )
         .await;
 

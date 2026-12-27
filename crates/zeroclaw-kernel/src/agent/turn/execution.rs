@@ -357,6 +357,9 @@ mod run_model_query_tests {
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    provider_cost_usd: None,
+                    provider_total_tokens: None,
+                    reasoning_tokens: None,
                     input_tokens: Some(100),
                     output_tokens: Some(20),
                     cached_input_tokens: None,
@@ -406,6 +409,9 @@ mod run_model_query_tests {
                 text: (!rejected).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    provider_cost_usd: None,
+                    provider_total_tokens: None,
+                    reasoning_tokens: None,
                     input_tokens: Some(80),
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
@@ -492,6 +498,7 @@ mod run_model_query_tests {
         let resp = access(&provider)
             .run_model_query(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -518,6 +525,7 @@ mod run_model_query_tests {
                 access(&provider)
                     .run_model_query(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -566,6 +574,7 @@ mod run_model_query_tests {
                 }
                 .run_model_query(
                     ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -627,6 +636,7 @@ mod run_model_query_tests {
                 }
                 .run_model_query(
                     ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -684,6 +694,9 @@ mod run_model_query_tests {
                 text: Some(String::new()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    provider_cost_usd: None,
+                    provider_total_tokens: None,
+                    reasoning_tokens: None,
                     input_tokens: Some(5_000),
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
@@ -699,6 +712,7 @@ mod run_model_query_tests {
                 direct_access(&provider)
                     .run_model_query(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -754,6 +768,9 @@ mod run_model_query_tests {
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
+                        provider_cost_usd: None,
+                        provider_total_tokens: None,
+                        reasoning_tokens: None,
                         input_tokens: Some(80),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -769,6 +786,7 @@ mod run_model_query_tests {
                     direct_access(&provider)
                         .run_model_query(
                             ChatRequest {
+                                thinking_level: None,
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
@@ -805,6 +823,9 @@ mod run_model_query_tests {
                     extra_content: None,
                 }],
                 usage: Some(TokenUsage {
+                    provider_cost_usd: None,
+                    provider_total_tokens: None,
+                    reasoning_tokens: None,
                     input_tokens: Some(80),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
@@ -822,6 +843,7 @@ mod run_model_query_tests {
                 direct_access(&provider)
                     .run_model_query(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,

@@ -88,19 +88,20 @@ type CapturedInputs = Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>;
 
 #[test]
 fn session_prompt_result_format_and_replay_use_executed_result_identity() {
-    use crate::agent::dispatcher::ToolExecutionResult;
-
     for name in ["session_prompt_list", "ordinary_tool"] {
         for dispatcher in [
             &NativeToolDispatcher as &dyn ToolDispatcher,
             &XmlToolDispatcher as &dyn ToolDispatcher,
         ] {
-            let result = dispatcher.format_results(&[ToolExecutionResult {
-                name: name.into(),
-                output: "synthetic-result-control".into(),
-                success: true,
-                tool_call_id: Some("result-control".into()),
-            }]);
+            let result =
+                ConversationMessage::ToolResults(vec![zeroclaw_providers::ToolResultMessage {
+                    tool_call_id: "result-control".into(),
+                    tool_name: name.into(),
+                    content: "synthetic-result-control".into(),
+                    success: Some(true),
+                    attachments: Vec::new(),
+                    session_prompt_tool_result: name == "session_prompt_list",
+                }]);
             let request = dispatcher.to_provider_messages(&[result]);
             assert!(request[0].content.contains("synthetic-result-control"));
             let exported = redact_session_prompt_history_for_export(&request, false);
@@ -173,6 +174,7 @@ impl ModelProvider for ReplayProvider {
     ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
         self.0.lock().push(request.messages.to_vec());
         Ok(zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".into()),
             tool_calls: Vec::new(),
             usage: None,

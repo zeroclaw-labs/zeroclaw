@@ -239,6 +239,7 @@ async fn compatible_multimodal_streams_capture_before_completion_eof_and_error()
                                         .boxed(),
                                     _ => $dispatch.stream_chat(
                                         ChatRequest {
+                                            thinking_level: None,
                                             messages: &messages,
                                             tools: None,
                                             thinking: None,
@@ -524,6 +525,7 @@ async fn compatible_stream_decode_failures_preserve_valid_prefix_and_signed_reas
                             .boxed(),
                         _ => dispatch.stream_chat(
                             ChatRequest {
+                                thinking_level: None,
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,

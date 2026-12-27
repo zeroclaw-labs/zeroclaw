@@ -212,6 +212,7 @@ async fn codex_crlf_frames_are_durable_before_connection_close_both_backends() {
                         let messages = [ChatMessage::user("fixture")];
                         let dispatch = ProviderDispatch::from_ref(&provider);
                         let request = ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -419,6 +420,7 @@ async fn audit(backend: &str, mode: &'static str, ending: &str, streaming: bool)
     let result = scope_provider_capture(h.admission.clone(), async {
         let dispatch = ProviderDispatch::from_ref(&provider);
         let request = ChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,

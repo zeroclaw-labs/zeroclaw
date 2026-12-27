@@ -33,6 +33,7 @@ async fn chat(
             let response = dispatch
                 .chat(
                     ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -293,9 +294,12 @@ async fn cli_capture_failure_stops_and_reaps_owned_child_both_backends() {
                 .trim()
                 .parse()
                 .expect("numeric PID");
+            let probe = unsafe { libc::kill(pid, 0) };
+            assert_eq!(probe, -1, "the cancelled CLI process must have exited");
             assert_eq!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "the cancelled CLI process must no longer exist"
             );
             assert!(
                 !h.events()

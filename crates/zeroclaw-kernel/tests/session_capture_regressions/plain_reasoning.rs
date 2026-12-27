@@ -86,6 +86,7 @@ async fn audit(backend: &str, adapter: &str, field: &str, reasoning: &str) {
         h.admission.clone(),
         ProviderDispatch::from_ref(&*provider).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,

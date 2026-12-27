@@ -103,8 +103,9 @@ impl LiveConfigAuthority {
     /// parallel runs queue timing-bounded tests behind unrelated ones.
     /// Clones of this authority still share its lock, as they do in
     /// production.
-    #[cfg(test)]
-    pub(crate) fn for_tests(config: Config) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn for_tests(config: Config) -> Self {
         Self {
             config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             ..Self::new(config)
@@ -115,8 +116,9 @@ impl LiveConfigAuthority {
     /// serializes on `writer`'s config write lock: another connection to the
     /// daemon `writer` belongs to, for a fixture that needs a different
     /// config than the first connection's.
-    #[cfg(test)]
-    pub(crate) fn for_tests_sharing_writer(config: Config, writer: &Self) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn for_tests_sharing_writer(config: Config, writer: &Self) -> Self {
         Self {
             config_write_lock: Arc::clone(&writer.config_write_lock),
             ..Self::new(config)
@@ -1548,6 +1550,40 @@ pub struct ConfigCommit {
 }
 
 impl ConfigCommit {
+    /// Bind the port of a port-only edit on the running gateway. `None` leaves
+    /// the edit to the next gateway start or the reload.
+    #[doc(hidden)]
+    pub fn prepare_gateway_port(
+        &self,
+        candidate: &Config,
+    ) -> Result<Option<GatewayPortActivation>, GatewayPortUnavailable> {
+        if !only_gateway_port_changed(&self.live.handle().read(), candidate) {
+            return Ok(None);
+        }
+        let Some(owner) = self
+            .gateway
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return Ok(None);
+        };
+        owner.prepare(candidate).map_err(|error| {
+            let port = candidate.gateway.port;
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "port": port,
+                        "error": format!("{error:#}"),
+                    })),
+                "gateway port change refused; the saved config and the listener are unchanged"
+            );
+            GatewayPortUnavailable { port }
+        })
+    }
+
     pub fn register_application(
         &mut self,
         target: ConfigApplicationTarget,

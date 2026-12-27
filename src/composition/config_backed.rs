@@ -1,10 +1,10 @@
-//! Capabilities built from config by today's `create_*` factories.
-//!
-//! These sources reproduce the construction the entry points performed inline
-//! before they took capabilities, so an adapter that routes through them
-//! builds the same provider, memory and observer it did before. They are
-//! public through [`super::defaults`] so the application layer composes the
-//! same recipe instead of copying it.
+// Capabilities built from config by today's `create_*` factories.
+//
+// These sources reproduce the construction the entry points performed inline
+// before they took capabilities, so an adapter that routes through them
+// builds the same provider, memory and observer it did before. They are
+// public through [`super::defaults`] so the application layer composes the
+// same recipe instead of copying it.
 
 use std::sync::Arc;
 

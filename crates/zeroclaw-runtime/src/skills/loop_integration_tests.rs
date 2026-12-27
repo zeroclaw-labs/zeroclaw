@@ -209,7 +209,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
         enabled: true,
         ..zeroclaw_config::schema::CostConfig::default()
     };
-    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
     let ctx =
         ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(review_test_pricing()));
 
@@ -286,7 +286,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
         daily_limit_usd: 0.001, // very low limit
         ..zeroclaw_config::schema::CostConfig::default()
     };
-    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
     // Record usage that already exceeds the daily limit.
     tracker
         .record_usage(crate::cost::types::TokenUsage::new(
@@ -503,7 +503,7 @@ async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
         enabled: true,
         ..zeroclaw_config::schema::CostConfig::default()
     };
-    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
     let ctx =
         ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(review_test_pricing()));
 

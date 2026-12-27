@@ -516,7 +516,7 @@ async fn persist_and_swap_retaining(
 }
 
 #[cfg(test)]
-mod test_pre_save_pause_gate {
+pub(crate) mod test_pre_save_pause_gate {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -542,16 +542,16 @@ mod test_pre_save_pause_gate {
             .retain(|registered| !Arc::ptr_eq(registered, gate));
     }
 
-    pub(super) struct GateHandle {
+    pub(crate) struct GateHandle {
         gate: Arc<Gate>,
     }
 
     impl GateHandle {
-        pub(super) async fn wait_paused(&self) {
+        pub(crate) async fn wait_paused(&self) {
             self.gate.reached.notified().await;
         }
 
-        pub(super) fn release(&self) {
+        pub(crate) fn release(&self) {
             disarm(&self.gate);
         }
     }
@@ -562,7 +562,7 @@ mod test_pre_save_pause_gate {
         }
     }
 
-    pub(super) fn arm(target: PathBuf) -> GateHandle {
+    pub(crate) fn arm(target: PathBuf) -> GateHandle {
         let gate = Arc::new(Gate {
             target,
             reached: Notify::new(),

@@ -63,6 +63,7 @@ async fn capture(
         let dispatch = ProviderDispatch::from_ref(&provider);
         let messages = [ChatMessage::user("fixture")];
         let request = ChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,

@@ -1452,6 +1452,13 @@ impl SessionStore {
         pause
     }
 
+    /// Compatibility name for the config-edit tests; the pause is the same
+    /// pre-execution effect boundary used by the unified session path.
+    #[cfg(test)]
+    pub fn set_test_prompt_execution_pause(&self) -> RehydrateSeedPause {
+        self.set_test_effect_pause("prompt-execution")
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_test_effect_pause(&self, boundary: &'static str) {
         let pause = self.test_effect_pauses.lock().unwrap().remove(boundary);

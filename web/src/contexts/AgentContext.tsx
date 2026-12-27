@@ -1682,8 +1682,6 @@ export function AgentProvider({
   }, [modelInfoVersion, agentAlias]);
 
   const sendMessage = useCallback((content: string, attachments: AttachmentReference[] = []) => {
-    if (perSocket && pendingSendRef.current !== null) return;
-  const sendMessage = useCallback((content: string) => {
     if (perSocket && (pendingSendRef.current !== null || closingScopedSocketRef.current !== null)) return;
     if (perSocket && !wsRef.current?.connected) {
       // No conversation is open: this message starts one on a new socket.

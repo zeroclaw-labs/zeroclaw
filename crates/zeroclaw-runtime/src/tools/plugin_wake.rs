@@ -2020,7 +2020,7 @@ mod tests {
         config.plugins.auto_discover = true;
         config.plugins.plugins_dir = plugins.path().to_string_lossy().into_owned();
         config.plugins.entries = vec![entry(&key, &["recipient"], Some(2))];
-        let authority = crate::LiveConfigAuthority::for_tests(config);
+        let authority = crate::LiveConfigAuthority::new(config);
         let capability = authority.execution_capability();
         let witness = SopExecutionWitness::capture(&capability);
         let admission = witness.admit("stepper").unwrap();

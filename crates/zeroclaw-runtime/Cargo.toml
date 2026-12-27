@@ -205,6 +205,11 @@ zeroclaw-tools = { workspace = true, features = ["test-helpers"] }
 # Test-only config fault injection for the config/set post-rename sync
 # regression. Same pattern as zeroclaw-tools above.
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
+# Test-only fault-injection hooks and probes for AuditLogger, CertLedger,
+# ingress policy, and DockerSandbox.
+zeroclaw-security = { workspace = true, features = ["test-util"] }
+# Test-only kernel helpers used by cross-subsystem runtime tests.
+zeroclaw-kernel = { workspace = true, features = ["test-util"] }
 
 # Channel features (forwarded to zeroclaw-channels)
 

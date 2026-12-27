@@ -945,6 +945,7 @@ mod tests {
             }
             ApprovalGateOutcome::Replace(_) => panic!("listed Full tool must not be replaced"),
             ApprovalGateOutcome::Cancelled => panic!("unexpected cancellation"),
+            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
 
         match gate_tool_approval(
@@ -965,6 +966,7 @@ mod tests {
             | ApprovalGateOutcome::Cancelled => {
                 panic!("uncovered Full tool must still auto-approve")
             }
+            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
     }
 
@@ -1002,6 +1004,7 @@ mod tests {
             }
             ApprovalGateOutcome::Replace(_) => panic!("unexpected replace"),
             ApprovalGateOutcome::Cancelled => panic!("unexpected cancellation"),
+            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -1025,6 +1028,7 @@ mod tests {
             | ApprovalGateOutcome::Cancelled => {
                 panic!("uncovered Full tool must still auto-approve")
             }
+            ApprovalGateOutcome::Error(error) => panic!("unexpected approval error: {error}"),
         }
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -1644,6 +1648,7 @@ mod tests {
             assert_eq!(stored, content);
             let rendered = zeroclaw_infra::session_prompts::render_session_prompts(&[
                 zeroclaw_infra::session_prompts::SessionPrompt {
+                    updated_at: String::new(),
                     id: "task".into(),
                     content: stored,
                 },

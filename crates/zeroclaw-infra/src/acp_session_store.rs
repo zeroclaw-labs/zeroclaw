@@ -4745,6 +4745,9 @@ mod tests {
                 "turn",
                 &[
                     ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        success: None,
+
+                        attachments: Vec::new(),
                         session_prompt_tool_result: false,
                         tool_call_id: "retained-call".into(),
                         tool_name: "read".into(),
@@ -5702,6 +5705,9 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+
+                attachments: Vec::new(),
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
@@ -5925,6 +5931,9 @@ mod tests {
             reasoning_content: None,
         };
         let result = ConversationMessage::ToolResults(vec![ToolResultMessage {
+            success: None,
+
+            attachments: Vec::new(),
             session_prompt_tool_result: false,
             tool_call_id: "call-1".to_string(),
             tool_name: "shell".to_string(),
@@ -6125,6 +6134,9 @@ mod tests {
             .unwrap();
 
         let invalid_terminal = vec![ConversationMessage::ToolResults(vec![ToolResultMessage {
+            success: None,
+
+            attachments: Vec::new(),
             session_prompt_tool_result: false,
             tool_call_id: "missing".to_string(),
             tool_name: "shell".to_string(),
@@ -6209,12 +6221,18 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+
+                attachments: Vec::new(),
                 session_prompt_tool_result: false,
                 tool_call_id: "paired".to_string(),
                 tool_name: "shell".to_string(),
                 content: "first".to_string(),
             }]),
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+
+                attachments: Vec::new(),
                 session_prompt_tool_result: false,
                 tool_call_id: "orphan".to_string(),
                 tool_name: "shell".to_string(),
@@ -6249,6 +6267,9 @@ mod tests {
             extra_content: None,
         };
         let result = |id: &str| ToolResultMessage {
+            success: None,
+
+            attachments: Vec::new(),
             session_prompt_tool_result: false,
             tool_call_id: id.into(),
             tool_name: "shell".into(),
@@ -6339,6 +6360,9 @@ mod tests {
                             reasoning_content: None,
                         },
                         ConversationMessage::ToolResults(vec![ToolResultMessage {
+                            success: None,
+
+                            attachments: Vec::new(),
                             tool_call_id: "call-1".into(),
                             tool_name: "probe".into(),
                             content: output,
@@ -6396,6 +6420,9 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+
+                attachments: Vec::new(),
                 session_prompt_tool_result: false,
                 tool_call_id: "call-1".to_string(),
                 tool_name: "shell".to_string(),
@@ -6447,6 +6474,9 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 zeroclaw_api::model_provider::ToolResultMessage {
+                    success: None,
+
+                    attachments: Vec::new(),
                     session_prompt_tool_result: false,
                     tool_call_id: "call-1".into(),
                     content: "old result".into(),
@@ -6504,6 +6534,9 @@ mod tests {
                     },
                     ConversationMessage::ToolResults(vec![
                         zeroclaw_api::model_provider::ToolResultMessage {
+                            success: None,
+
+                            attachments: Vec::new(),
                             session_prompt_tool_result: false,
                             tool_call_id: "call-2".into(),
                             content: "new result".into(),
@@ -6549,12 +6582,18 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    success: None,
+
+                    attachments: Vec::new(),
                     session_prompt_tool_result: false,
                     tool_call_id: "c1".into(),
                     content: "ok".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    success: None,
+
+                    attachments: Vec::new(),
                     session_prompt_tool_result: false,
                     tool_call_id: "c2".into(),
                     content: "ok".into(),
@@ -6751,6 +6790,9 @@ mod tests {
                 reasoning_content: Some("think think".into()),
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+
+                attachments: Vec::new(),
                 session_prompt_tool_result: false,
                 tool_call_id: "tc-1".into(),
                 content: "file.txt\n".into(),
@@ -7037,6 +7079,11 @@ mod tests {
                     ConversationMessage::Chat(ChatMessage {
                         role: "user".into(),
                         content: String::new(),
+                        timestamp: None,
+                        attachments: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_result: None,
+                        reasoning_content: None,
                     }),
                 ],
             )
@@ -7087,18 +7134,27 @@ mod tests {
                     },
                     ConversationMessage::ToolResults(vec![
                         ToolResultMessage {
+                            success: None,
+
+                            attachments: Vec::new(),
                             session_prompt_tool_result: false,
                             tool_call_id: "two".into(),
                             content: "two-result".into(),
                             tool_name: "shell".into(),
                         },
                         ToolResultMessage {
+                            success: None,
+
+                            attachments: Vec::new(),
                             session_prompt_tool_result: false,
                             tool_call_id: "orphan".into(),
                             content: "orphan-result".into(),
                             tool_name: "shell".into(),
                         },
                         ToolResultMessage {
+                            success: None,
+
+                            attachments: Vec::new(),
                             session_prompt_tool_result: false,
                             tool_call_id: "one".into(),
                             content: "one-result".into(),
@@ -7225,6 +7281,9 @@ mod tests {
         };
         let result = |id: &str| {
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+
+                attachments: Vec::new(),
                 session_prompt_tool_result: false,
                 tool_call_id: id.into(),
                 content: "ok".into(),
@@ -7434,6 +7493,9 @@ mod tests {
                         reasoning_content: None,
                     },
                     ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        success: None,
+
+                        attachments: Vec::new(),
                         session_prompt_tool_result: false,
                         tool_call_id: "tc-1".into(),
                         content: "ok".into(),
@@ -7845,6 +7907,9 @@ mod tests {
 
     fn tool_result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
+            success: None,
+
+            attachments: Vec::new(),
             session_prompt_tool_result: false,
             tool_call_id: id.to_string(),
             content: "out".into(),
@@ -8833,6 +8898,9 @@ mod tests {
                         reasoning_content: Some("thinking".into()),
                     },
                     ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        success: None,
+
+                        attachments: Vec::new(),
                         session_prompt_tool_result: false,
                         tool_call_id: "tc-1".into(),
                         content: "done".into(),
@@ -9163,6 +9231,9 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 zeroclaw_api::model_provider::ToolResultMessage {
+                    success: None,
+
+                    attachments: Vec::new(),
                     tool_call_id: "call-1".into(),
                     content: output.into(),
                     tool_name: "tool_a".into(),
@@ -9732,6 +9803,9 @@ mod tests {
             ca_user("q1"),
             ConversationMessage::ToolResults(vec![
                 zeroclaw_api::model_provider::ToolResultMessage {
+                    success: None,
+
+                    attachments: Vec::new(),
                     tool_call_id: "nope".into(),
                     content: "x".into(),
                     tool_name: "t".into(),

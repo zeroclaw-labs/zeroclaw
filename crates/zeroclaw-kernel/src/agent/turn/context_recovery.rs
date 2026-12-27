@@ -307,7 +307,8 @@ mod tests {
                 "",
                 &[call],
                 Some("private reasoning"),
-            ),
+            )
+            .into(),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "listing-call".into(),
                 tool_name: "glob_search".into(),

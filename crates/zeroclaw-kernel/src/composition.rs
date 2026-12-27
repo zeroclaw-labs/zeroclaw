@@ -646,6 +646,7 @@ pub mod test_support {
             _temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
             Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(STUB_REPLY.into()),
                 tool_calls: vec![],
                 usage: None,
@@ -963,6 +964,7 @@ pub mod test_support {
             _temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
             Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(VISION_REPLY.into()),
                 tool_calls: vec![],
                 usage: None,

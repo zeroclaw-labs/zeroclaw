@@ -681,6 +681,7 @@ mod tests {
     use tokio::sync::mpsc;
     use zeroclaw_api::attribution::{Attributable, ToolProvenance};
     use zeroclaw_config::schema::{PacingConfig, StreamReasoningMode};
+    use zeroclaw_providers::ChatMessage;
     use zeroclaw_tool_call_parser::ParsedToolCall;
 
     struct AttributedTool {
@@ -1471,11 +1472,11 @@ mod tests {
             .unwrap();
             super::super::history_append::append_tool_round_to_history(
                 &mut history,
-                serde_json::json!({"tool_calls": [{"name": "ordinary_tool", "arguments": arguments}]}).to_string(),
+                ChatMessage::assistant(
+                    serde_json::json!({"tool_calls": [{"name": "ordinary_tool", "arguments": arguments}]}).to_string(),
+                ),
                 &[],
                 &results.individual_results,
-                &results.tool_results,
-                use_native_tools,
             );
             assert!(
                 history

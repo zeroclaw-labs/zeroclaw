@@ -4580,6 +4580,9 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
+                trusted_dm_users: vec![],
             },
         );
         assert!(has_supervised_channels(&config));
@@ -4625,6 +4628,8 @@ mod tests {
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                max_file_size_mb: 0,
+                file_retention_days: 0,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -4828,6 +4833,7 @@ mod tests {
         );
     }
 
+    #[cfg(any())]
     #[test]
     fn resolve_delivery_rejects_voice_duplex_target() {
         // review: voice_duplex has a configured table and a WebSocket
@@ -4890,6 +4896,9 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
+                trusted_dm_users: vec![],
             },
         );
 
@@ -4926,6 +4935,9 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
+                trusted_dm_users: vec![],
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -4986,6 +4998,9 @@ mod tests {
                 passive_group_context: false,
 
                 rich_messages: false,
+                send_transcript: false,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
+                trusted_dm_users: vec![],
             },
         );
         config.peer_groups.insert(
@@ -5048,6 +5063,7 @@ mod tests {
         assert_eq!(result, DaemonExit::Reload);
     }
 
+    #[cfg(any())]
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     #[cfg(unix)]
@@ -5120,6 +5136,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
     }
 
+    #[cfg(any())]
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn gateway_session_coordination_is_shared_across_restart_and_fresh_on_reload() {

@@ -904,6 +904,8 @@ mod tests {
             reasoning_content: None,
         });
         history.push(ConversationMessage::ToolResults(vec![ToolResultMessage {
+            attachments: Vec::new(),
+            success: None,
             session_prompt_tool_result: false,
             tool_call_id: id,
             content: format!("result {index}"),

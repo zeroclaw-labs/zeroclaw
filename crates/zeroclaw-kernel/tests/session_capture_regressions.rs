@@ -251,6 +251,7 @@ async fn timestamp_rendering_is_request_only_and_capture_retains_structured_time
             h.admission.clone(),
             ProviderDispatch::from_ref(&TimestampEcho).chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -330,6 +331,7 @@ async fn captured_session_regressions_both_backends() {
             h.admission.clone(),
             ProviderDispatch::from_ref(&Mixed).chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -560,6 +562,7 @@ async fn audit_wire(backend: &str) {
         h2.admission.clone(),
         ProviderDispatch::from_ref(&provider).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,
@@ -644,6 +647,7 @@ async fn audit_replay_disclosure(backend: &str) {
         h.admission.clone(),
         ProviderDispatch::from_ref(&ReplayLeaf).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,
@@ -794,6 +798,7 @@ async fn cancelled_provider_attempts_retain_durable_partial_and_never_retry() {
                     ProviderDispatch::from_ref(&Mixed)
                         .chat(
                             ChatRequest {
+                                thinking_level: None,
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
@@ -806,6 +811,7 @@ async fn cancelled_provider_attempts_retain_durable_partial_and_never_retry() {
                 let call = async {
                     let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -1130,6 +1136,7 @@ async fn audit_request_reasoning_disclosure(backend: &str) {
         h.admission.clone(),
         ProviderDispatch::from_ref(&Mixed).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,
@@ -1212,6 +1219,7 @@ async fn summary_policy_retains_system_context_and_captures_the_assembled_reques
                         let response = ProviderDispatch::from_ref(&Mixed)
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -1274,6 +1282,7 @@ async fn audit_summary(backend: &str) {
         let response = ProviderDispatch::from_ref(&Mixed)
             .chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -1381,6 +1390,7 @@ async fn audit_summary(backend: &str) {
         let response = ProviderDispatch::from_ref(&Mixed)
             .chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -1522,6 +1532,7 @@ async fn retry_capture_preserves_requested_route_and_terminal_causality_both_bac
                     h.admission.clone(),
                     scope.scope(ProviderDispatch::from_ref(&provider).chat(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -1714,6 +1725,7 @@ async fn codex_done_only_and_mixed_parts_preserve_order_both_backends() {
                 let text = scope_provider_capture(h.admission.clone(), async {
                     let dispatch = ProviderDispatch::from_ref(&provider);
                     let request = ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,

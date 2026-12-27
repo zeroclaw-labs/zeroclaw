@@ -8320,7 +8320,8 @@ vision_model_provider = "custom.vision"
                     zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
                         kind: zeroclaw_api::media::AttachmentKind::Image,
-                    },
+                    }
+                    .into(),
                 ))
             }
         }
@@ -10141,8 +10142,6 @@ mod sop_step_reassembly_tests {
                 attachments: Vec::new(),
                 sensitive_session_prompt: true,
             }],
-            "LIST_CANARY",
-            true,
         );
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = CaptureProvider {
@@ -10188,10 +10187,12 @@ mod sop_step_reassembly_tests {
         let mut history = vec![ChatMessage::system(&system), ChatMessage::user("old turn")];
         history_append::append_tool_round_to_history(
             &mut history,
-            serde_json::json!({"tool_calls": [{
-                "id": "old-list", "name": "session_prompt_list", "arguments": "{}"
-            }]})
-            .to_string(),
+            ChatMessage::assistant(
+                serde_json::json!({"tool_calls": [{
+                    "id": "old-list", "name": "session_prompt_list", "arguments": "{}"
+                }]})
+                .to_string(),
+            ),
             &[],
             &[results_collect::ToolRoundResult {
                 success: false,
@@ -10201,8 +10202,6 @@ mod sop_step_reassembly_tests {
                 attachments: Vec::new(),
                 sensitive_session_prompt: true,
             }],
-            "RETENTION_LIST_CANARY",
-            true,
         );
         assert!(
             history

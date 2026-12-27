@@ -2861,6 +2861,91 @@ mod tests {
     /// A trim the core makes after the reply survives the scoped chat's
     /// `done`, as it does the in-process chat's, without standing in for the
     /// measured prompt size. The next turn, with no trim, does not inherit it.
+    fn dashboard_ws_request(
+        addr: SocketAddr,
+        cookie: &str,
+        path: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        assert!(
+            addr.ip().is_loopback(),
+            "the test fixture serves only loopback"
+        );
+        let mut request = axum::http::Uri::builder()
+            .scheme("ws")
+            .authority(addr.to_string())
+            .path_and_query(path)
+            .build()
+            .unwrap()
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("cookie", format!("zc_session={cookie}").parse().unwrap());
+        headers.insert("origin", format!("http://{addr}").parse().unwrap());
+        request
+    }
+
+    async fn open_scoped_acp(
+        addr: SocketAddr,
+        cookie: &str,
+        agent: Option<&str>,
+        resume: Option<&str>,
+    ) -> Result<ChatSocket, tokio_tungstenite::tungstenite::Error> {
+        let mut path =
+            agent.map_or_else(|| "/acp".to_owned(), |agent| format!("/acp?agent={agent}"));
+        if let Some(session_id) = resume {
+            path.push_str(&format!("&resumeSession={session_id}"));
+        }
+        let mut request = dashboard_ws_request(addr, cookie, &path);
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", "zeroclaw.acp.v1".parse().unwrap());
+        connect_async(request).await.map(|(socket, _)| socket)
+    }
+
+    async fn send_acp(socket: &mut ChatSocket, id: u64, method: &str, params: Value) {
+        socket
+            .send(ClientMessage::Text(
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn receive_acp(socket: &mut ChatSocket, id: u64) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = socket.next().await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+                if frame["id"] == id {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("ACP response")
+    }
+
+    async fn call_acp(socket: &mut ChatSocket, id: u64, method: &str, params: Value) -> Value {
+        send_acp(socket, id, method, params).await;
+        receive_acp(socket, id).await
+    }
+
+    async fn receive_acp_method(socket: &mut ChatSocket, method: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = socket.next().await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+                if frame["method"] == method {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("ACP method")
+    }
+
     #[tokio::test]
     async fn a_scoped_chats_terminal_trim_survives_done_without_changing_usage_or_next_turn() {
         let fixture = Fixture::with_config(|config| {

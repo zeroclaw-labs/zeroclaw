@@ -1144,7 +1144,6 @@ target = "memory_recall"
         None,
         None,
         None,
-        None,
     )
     .unwrap();
     let parent_tools: Vec<Arc<dyn Tool>> = built

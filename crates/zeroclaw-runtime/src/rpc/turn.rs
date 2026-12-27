@@ -790,6 +790,7 @@ mod tests {
             cached_input_tokens: None,
             output_tokens: Some(output),
             cache_creation_input_tokens: None,
+            ..Default::default()
         }
     }
 
@@ -1300,6 +1301,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(200),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                     output_blocks: Vec::new(),
@@ -1351,7 +1353,6 @@ mod tests {
             .model_provider(Box::new(UsageProvider {
                 expected_execution: native.clone(),
             }))
-            .session_execution(Arc::new(Execution))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 vec![],
             ))
@@ -1375,6 +1376,7 @@ mod tests {
                     model_provider: "mock-provider".into(),
                     model: "test-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
                 cost_context: Some(cost_context),
                 ..Default::default()
@@ -1580,6 +1582,7 @@ mod tests {
                         cached_input_tokens: None,
                         output_tokens: Some(100),
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                     output_blocks: Vec::new(),
@@ -1651,6 +1654,7 @@ mod tests {
                     model_provider: "openai.default".into(),
                     model: "test-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
                 ..Default::default()
             },
@@ -1826,6 +1830,7 @@ mod tests {
                         model_provider: cell.provider_ref.into(),
                         model: "matrix-model".into(),
                         channel: "rpc",
+                        local_file_diffs: false,
                     },
                     ..Default::default()
                 },
@@ -2092,6 +2097,7 @@ mod tests {
                     model_provider: "openai.default".into(),
                     model: "w1-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
                 ..Default::default()
             },
@@ -2370,6 +2376,7 @@ mod tests {
                         model_provider: "held-provider".into(),
                         model: "test-model".into(),
                         channel: "rpc",
+                        local_file_diffs: false,
                     },
                     connection_activity: Some(activity),
                     ..Default::default()

@@ -685,15 +685,16 @@ impl DelegateAction {
     }
 }
 
-pub(crate) struct IndependentTargetTools {
-    pub(crate) tools: crate::tools::scoped::ScopedToolRegistry,
+#[doc(hidden)]
+pub struct IndependentTargetTools {
+    pub tools: crate::tools::scoped::ScopedToolRegistry,
     /// The deferred-MCP + pinned-resources system-prompt section (empty unless
     /// the target has granted MCP bundles under deferred loading).
     deferred_section: String,
     /// Live handle to the deferred-MCP activated set (Some only when a deferred
     /// `tool_search` tool was registered), threaded into the sub-agent turn loop.
     activated_handle: Option<Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
-    workspace_dir: PathBuf,
+    pub workspace_dir: PathBuf,
     skills: Vec<crate::ports::skills::Skill>,
 }
 
@@ -917,7 +918,8 @@ impl DelegateTool {
             .store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn withholds_unrestricted_tools(&self) -> bool {
+    #[doc(hidden)]
+    pub fn withholds_unrestricted_tools(&self) -> bool {
         self.unrestricted_tools.withholds()
     }
 
@@ -1858,8 +1860,114 @@ impl DelegateTool {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn independent_agentic_tools_for_target(
+    // These narrow adapters are exposed only to sibling crate test builds.
+    // Keeping the production methods private avoids widening the delegate
+    // surface while allowing runtime/channel integration tests to exercise the
+    // same construction paths as the agent loop.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_owned_parent_tools_for_test(
+        self,
+        parent_tools: crate::tools::DelegateParentToolsHandle,
+        origins: crate::tools::NativeMemoryOrigins,
+    ) -> Self {
+        self.with_owned_parent_tools(parent_tools, origins)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_principal_admission_for_test(&self, admission: PrincipalAdmission) {
+        self.set_principal_admission(admission);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn withhold_unrestricted_tools_for_test(&self) {
+        self.withhold_unrestricted_tools();
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn bind_principal_scope_for_test(&self, scope: PrincipalScope) -> anyhow::Result<()> {
+        self.bind_principal_scope(scope)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn policy_for_target_for_test(
+        &self,
+        agent_name: &str,
+    ) -> anyhow::Result<Arc<SecurityPolicy>> {
+        self.policy_for_target(agent_name)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn resolve_loop_runtime_for_test(
+        &self,
+        agent_name: &str,
+        agent_config: &AliasedAgentConfig,
+    ) -> zeroclaw_config::schema::ResolvedRuntime {
+        self.resolve_loop_runtime(agent_name, agent_config)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_enriched_system_prompt_for_test(
+        &self,
+        agent_alias: &str,
+        agent_config: &AliasedAgentConfig,
+        model_name: &str,
+        sub_tools: &[Box<dyn Tool>],
+        workspace_dir: &Path,
+        sends_native_tool_specs: bool,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
+        approval_policy: Option<&ApprovalManager>,
+    ) -> Option<String> {
+        self.build_enriched_system_prompt_from_config(
+            self.root_config.as_deref(),
+            agent_alias,
+            agent_config,
+            model_name,
+            sub_tools,
+            None,
+            workspace_dir,
+            sends_native_tool_specs,
+            skills_override,
+            approval_policy,
+            true,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_agentic_for_test(
+        &self,
+        agent_name: &str,
+        agent_config: &AliasedAgentConfig,
+        provider_name: &str,
+        model: &str,
+        provider: &dyn ModelProvider,
+        prompt: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<ToolResult> {
+        self.execute_agentic(
+            agent_name,
+            agent_config,
+            provider_name,
+            model,
+            provider,
+            prompt,
+            temperature,
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub async fn independent_agentic_tools_for_target(
         &self,
         agent_name: &str,
         target_policy: Arc<SecurityPolicy>,
@@ -5407,7 +5515,7 @@ impl DelegateTool {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     async fn execute_agentic(
         &self,
         agent_name: &str,
@@ -6311,6 +6419,8 @@ mod tests {
 
     fn task_record(id: &str, status: TaskStatus) -> TaskRecord {
         TaskRecord {
+            execution_epoch: 0,
+            session_id: None,
             id: id.into(),
             kind: TaskKind::Delegate,
             agent: "main".into(),
@@ -10169,6 +10279,7 @@ mod tests {
         };
         let built = crate::composition::defaults::native_compat_registry(
             crate::composition::NativeRecipeInputs {
+                acp_sessions: None,
                 request: &request,
                 workspace_dir: &security.workspace_dir,
                 canvas_store: None,
@@ -12303,7 +12414,6 @@ mod tests {
         assert!(result.output.contains("memory workflow done"));
         assert_stored_for_target_only(&fixture, "sync-key").await;
     }
-
     #[tokio::test]
     async fn unowned_bounded_memory_aliases_keep_caller_with_canonical_target_siblings() {
         for canonical_siblings in [false, true] {
@@ -12785,7 +12895,6 @@ target = "memory_recall"
                 .is_none()
         );
     }
-
     #[tokio::test]
     async fn factory_delegate_inherits_private_memory_owner_before_any_action() {
         let fixture = delegate_memory_fixture(None).await;
@@ -12953,7 +13062,6 @@ target = "memory_recall"
         assert!(store.list_by_agent("target").await.unwrap().is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
-
     #[tokio::test]
     async fn owned_delegate_management_refuses_same_alias_and_legacy_results() {
         let tmp = TempDir::new().unwrap();
@@ -20731,7 +20839,6 @@ command = "echo hi"
         request.contains(&format!("**{name}**"))
             || request.contains(&format!("\"name\":\"{name}\""))
     }
-
     #[tokio::test]
     async fn withheld_sop_tools_do_not_reach_delegate_children() {
         // Bounded children start from the parent's build list, which still
@@ -20877,7 +20984,6 @@ command = "echo hi"
             );
         }
     }
-
     #[tokio::test]
     async fn withheld_sop_tools_do_not_reach_independent_targets() {
         // Independent targets rebuild their registry. Even without an SOP
@@ -20992,7 +21098,7 @@ target = "spawn_subagent"
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime));
-        let alias = crate::tools::skill_tool::composed_tool_name("peek", "history");
+        let alias = crate::ports::skills::composed_tool_name("peek", "history");
 
         // A credential that is no longer an administrator withholds every
         // tool that requires an unrestricted principal, the session-data
@@ -21406,7 +21512,7 @@ target = "sessions_history"
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime));
-        let alias = crate::tools::skill_tool::composed_tool_name("peek", "history");
+        let alias = crate::ports::skills::composed_tool_name("peek", "history");
 
         let withheld: Vec<&str> = crate::tools::SESSION_DATA_TOOL_NAMES
             .iter()
@@ -24482,6 +24588,9 @@ command = "rm independent-delegate-marker"
             ]),
         )]));
         let usage = TokenUsage {
+            provider_cost_usd: None,
+            provider_total_tokens: None,
+            reasoning_tokens: None,
             input_tokens: Some(1_000),
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
@@ -25870,6 +25979,9 @@ command = "rm independent-delegate-marker"
                     extra_content: None,
                 }],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    provider_cost_usd: None,
+                    provider_total_tokens: None,
+                    reasoning_tokens: None,
                     input_tokens: Some(1_000),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
@@ -25991,6 +26103,9 @@ command = "rm independent-delegate-marker"
                     extra_content: None,
                 }],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    provider_cost_usd: None,
+                    provider_total_tokens: None,
+                    reasoning_tokens: None,
                     input_tokens: Some(4_000),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,

@@ -159,7 +159,6 @@ async fn native_memory_registry(
         None,
         None,
         None,
-        None,
     )
     .unwrap();
     crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {

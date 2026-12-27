@@ -19,24 +19,15 @@ async fn scheduler_and_peer_paths_share_one_delivery_handler() {
     .expect("missing handlers remain a successful no-op");
 
     let (tx, rx) = std::sync::mpsc::channel();
-    let handler: scheduler::DeliveryFn =
-        Box::new(move |_, channel, target, thread, _, output, addressing| {
-            let tx = tx.clone();
-            Box::pin(async move {
-                let fail = thread.is_some();
-                assert_eq!(
-                    addressing,
-                    if fail {
-                        PeerAddressing::Peer
-                    } else {
-                        PeerAddressing::Direct
-                    }
-                );
-                tx.send((channel, target, thread, output)).unwrap();
-                anyhow::ensure!(!fail, "delivery failed");
-                Ok(())
-            })
-        });
+    let handler: scheduler::DeliveryFn = Box::new(move |_, channel, target, thread, output| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            let fail = thread.is_some();
+            tx.send((channel, target, thread, output)).unwrap();
+            anyhow::ensure!(!fail, "delivery failed");
+            Ok(())
+        })
+    });
     scheduler::register_delivery_fn(handler);
     announcement::register_delivery_fn(Box::new(|_, _, _, _, _, _, _| {
         panic!("a second registration must not replace the first")
@@ -54,16 +45,9 @@ async fn scheduler_and_peer_paths_share_one_delivery_handler() {
     .await
     .expect_err("the caller must see delivery failures");
     assert_eq!(error.to_string(), "delivery failed");
-    scheduler::deliver_announcement(
-        &config,
-        "channel",
-        "peer",
-        None,
-        LinkUnfurl::default(),
-        "plain",
-    )
-    .await
-    .expect("the scheduler still uses the shared handler");
+    scheduler::deliver_announcement(&config, "channel", "peer", None, "plain")
+        .await
+        .expect("the scheduler still uses the shared handler");
     let calls: Vec<_> = rx.try_iter().collect();
     assert_eq!(
         calls,

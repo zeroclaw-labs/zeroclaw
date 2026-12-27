@@ -3517,10 +3517,21 @@ mod tests {
         .expect("collect_tool_results must succeed");
 
         assert!(
-            !collected.tool_results.contains(secret)
-                && collected.tool_results.contains("[REDACTED]"),
+            !collected
+                .individual_results
+                .iter()
+                .any(|result| result.output.contains(secret))
+                && collected
+                    .individual_results
+                    .iter()
+                    .any(|result| result.output.contains("[REDACTED]")),
             "prompt-mode <tool_result> block must be scrubbed: {}",
-            collected.tool_results
+            collected
+                .individual_results
+                .iter()
+                .map(|result| result.output.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         for result in &collected.individual_results {
             assert!(
@@ -3534,11 +3545,9 @@ mod tests {
         let mut native_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(
             &mut native_history,
-            "assistant text".to_string(),
+            ChatMessage::assistant("assistant text"),
             &native_calls,
             &collected.individual_results,
-            &collected.tool_results,
-            true,
         );
         assert!(
             native_history.iter().all(|m| !m.content.contains(secret)),
@@ -3552,6 +3561,8 @@ mod tests {
         );
 
         let prompt_results = vec![ToolRoundResult {
+            success: false,
+            tool_name: String::new(),
             tool_call_id: None,
             output: collected.individual_results[0].output.clone(),
             attachments: Vec::new(),
@@ -3560,11 +3571,9 @@ mod tests {
         let mut prompt_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(
             &mut prompt_history,
-            "assistant text".to_string(),
+            ChatMessage::assistant("assistant text"),
             &native_calls,
             &prompt_results,
-            &collected.tool_results,
-            false,
         );
         assert!(
             prompt_history.iter().all(|m| !m.content.contains(secret)),

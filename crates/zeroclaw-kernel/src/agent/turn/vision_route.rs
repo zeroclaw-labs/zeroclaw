@@ -611,10 +611,12 @@ mod tests {
                     kind: zeroclaw_api::media::AttachmentKind::Image,
                 },
             ]),
-            envelope.with_attachments(vec![zeroclaw_api::media::AttachmentReference {
-                target: path.into(),
-                kind: zeroclaw_api::media::AttachmentKind::Image,
-            }]),
+            ChatMessage::assistant(envelope).with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    target: path.into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                },
+            ]),
             tool_result("done"),
         ];
         let cfg = MultimodalConfig::default();

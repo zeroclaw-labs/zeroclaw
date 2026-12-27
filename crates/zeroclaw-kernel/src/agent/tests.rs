@@ -945,6 +945,9 @@ async fn turn_rejects_think_tag_only_response_and_records_usage() {
         text: Some("<think>internal reasoning</think>".to_string()),
         tool_calls: vec![],
         usage: Some(zeroclaw_providers::traits::TokenUsage {
+            provider_cost_usd: None,
+            provider_total_tokens: None,
+            reasoning_tokens: None,
             input_tokens: Some(10),
             output_tokens: Some(5),
             cached_input_tokens: None,
