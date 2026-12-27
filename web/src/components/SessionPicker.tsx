@@ -43,6 +43,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     goToSession,
     removeSession,
     renameConversation,
+    sessionListVersion,
   } = useAgent();
 
   // Conversations another pane of this agent is showing. Opening one here would
@@ -138,7 +139,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
   // separately (see the trigger's onClick) to refresh names and message counts.
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, sessionListVersion]);
 
   // Close on outside click, mirroring the model dropdown in the same header.
   useEffect(() => {

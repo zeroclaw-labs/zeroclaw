@@ -226,6 +226,8 @@ export interface AgentContextValue {
   removeSession: (sessionId: string) => Promise<void>;
   /** Persist the operator's explicit conversation name. */
   renameConversation: (sessionId: string, name: string) => Promise<void>;
+  /** Reload session metadata after the gateway records a generated title. */
+  sessionListVersion: number;
   /**
    * Append a locally-generated info/system message to the transcript without
    * sending anything to the gateway. Used by web slash-command handlers
@@ -459,6 +461,9 @@ export function AgentProvider({
   const [liveConversationUsage, setLiveConversationUsage] = useState(EMPTY_LIVE_USAGE);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelInfoVersion, setModelInfoVersion] = useState(0);
+  // The title is owned by the gateway session index; this is only an
+  // invalidation signal so consumers re-read that canonical value.
+  const [sessionListVersion, setSessionListVersion] = useState(0);
   // Bumped to reload the transcript after a socket that closed mid-turn opens
   // again: the turn may have finished on the server while no socket listened.
   const [transcriptVersion, setTranscriptVersion] = useState(0);
@@ -1307,6 +1312,12 @@ export function AgentProvider({
         });
         break;
       }
+
+      case 'session_title':
+        // Do not copy the title into context. SessionPicker re-reads the
+        // canonical session index on this invalidation signal.
+        setSessionListVersion((version) => version + 1);
+        break;
 
       case 'aborted': {
         // Gateway sends this after a cancelled turn; the parked approval (if
@@ -2216,6 +2227,7 @@ export function AgentProvider({
     goToSession,
     removeSession,
     renameConversation,
+    sessionListVersion,
     addLocalMessage,
     abortSession: async () => {
       // Clear local approval state immediately — the in-flight request_id
