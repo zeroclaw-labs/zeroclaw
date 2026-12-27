@@ -1260,6 +1260,7 @@ const MEDIA_MARKER_KINDS: &[&str] = &[
 /// (file tools read them, and the channel delivery contract has the model
 /// copy them into outbound reply markers), so stripping those would break
 /// document and file delivery.
+#[cfg(test)]
 const AUDIO_MARKER_KINDS: &[&str] = &["VOICE", "AUDIO"];
 
 /// Force-compile this module's lazy regexes on the caller's thread.
