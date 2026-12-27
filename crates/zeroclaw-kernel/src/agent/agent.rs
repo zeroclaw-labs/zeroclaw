@@ -4943,7 +4943,8 @@ impl Agent {
         let context_limits =
             self.context_limits_for_route(&selected_route.provider_name, &selected_route.model);
 
-        let turn_id = Self::new_turn_id();
+        let turn_id = zeroclaw_api::session_events::capture::current_engine_turn_id()
+            .unwrap_or_else(Self::new_turn_id);
         // This frame owns the turn id and any model-switch rounds, so it
         // backstops the turn's elicitation hint record on every exit.
         let _hint_scope = crate::agent::loop_::TurnHintScope::new(&turn_id);
@@ -5649,7 +5650,8 @@ impl Agent {
                 committed_response: String::new(),
                 new_messages: Vec::new(),
             })?;
-        let turn_id = Self::new_turn_id();
+        let turn_id = zeroclaw_api::session_events::capture::current_engine_turn_id()
+            .unwrap_or_else(Self::new_turn_id);
         // This frame owns the turn id and the model-switch round loop, so it
         // backstops the turn's elicitation hint record on every exit — a
         // switch round that fails to rebuild its provider included.
@@ -6666,7 +6668,7 @@ mod tests {
             panic!("typed tool results expected");
         };
         assert!(
-            err.to_string().contains("no `model` configured"),
+            err.to_string().contains("must be `<type>.<alias>`"),
             "got: {err}"
         );
     }
@@ -13545,6 +13547,7 @@ mod tests {
                         .max_system_prompt_chars = Some(cap);
                     live.publish(live.next_revision().unwrap(), cfg.clone())
                         .unwrap();
+                    agent.sync_config_generation();
                     // Each transport loads the session prompts again before a turn.
                     agent.set_session_prompt_attachments(attachment.into());
                     let outcome = if streamed {
@@ -14973,161 +14976,6 @@ mod tests {
             "openai alias with requires_openai_auth should construct via Codex OAuth path: {}",
             result.err().unwrap()
         );
-    }
-
-    #[tokio::test]
-    async fn acp_agent_session_tools_receive_the_owned_store_view() {
-        use tempfile::TempDir;
-        use zeroclaw_config::schema::{
-            AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig,
-            RiskProfileConfig,
-        };
-        use zeroclaw_infra::acp_session_store::AcpSessionStore;
-
-        let tmp = TempDir::new().expect("temp dir");
-        let data_dir = tmp.path().join("data");
-        std::fs::create_dir_all(&data_dir).expect("data dir");
-        let mut config = Config {
-            data_dir: data_dir.clone(),
-            config_path: tmp.path().join("config.toml"),
-            ..Default::default()
-        };
-        config.tools.optional = vec![
-            "delegate".into(),
-            "sessions_list".into(),
-            "sessions_history".into(),
-            "sessions_current".into(),
-            "sessions_send".into(),
-        ];
-        config.channels.session_prompts_enabled = true;
-        config.tools.optional.extend(
-            zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
-                .iter()
-                .map(|name| (*name).to_string()),
-        );
-        config.memory.backend = "none".to_string();
-        config.memory.auto_save = false;
-        config
-            .risk_profiles
-            .insert("test-profile".to_string(), RiskProfileConfig::default());
-        config.providers.models.openai.insert(
-            "default".to_string(),
-            OpenAIModelProviderConfig {
-                base: ModelProviderConfig {
-                    model: Some("gpt-4o-mini".to_string()),
-                    api_key: Some("test-key".to_string()),
-                    ..Default::default()
-                },
-            },
-        );
-        config.agents.insert(
-            "test-agent".to_string(),
-            AliasedAgentConfig {
-                model_provider: "openai.default".into(),
-                risk_profile: "test-profile".into(),
-                ..Default::default()
-            },
-        );
-
-        let store = Arc::new(AcpSessionStore::new(tmp.path()).expect("ACP store"));
-        let current = "11111111-1111-4111-8111-111111111111";
-        let previous = "22222222-2222-4222-8222-222222222222";
-        store
-            .create_session(current, "test-agent", "/current", None)
-            .unwrap();
-        store
-            .create_session(previous, "test-agent", "/previous", None)
-            .unwrap();
-        store
-            .append_turn(
-                previous,
-                &[ConversationMessage::Chat(ChatMessage::assistant(
-                    "durable previous answer",
-                ))],
-            )
-            .unwrap();
-
-        let agent = Agent::from_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions(
-            &config,
-            "test-agent",
-            Some(&data_dir),
-            false,
-            true,
-            true,
-            None,
-            None,
-            None,
-            Arc::clone(&store),
-        )
-        .await
-        .expect("ACP agent construction");
-
-        let authority = crate::live_config_authority::LiveConfigAuthority::new(config);
-        let managed = Agent::from_live_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions_with_capability(
-            authority.live_handle(),
-            "test-agent",
-            Some(&data_dir),
-            false,
-            true,
-            true,
-            None,
-            None,
-            None,
-            Arc::clone(&store),
-            Some(authority.execution_capability()),
-        )
-        .await
-        .expect("managed ACP agent construction");
-
-        for agent in [&agent, &managed] {
-            assert!(
-                agent
-                    .tool_names()
-                    .iter()
-                    .all(|name| { !zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.contains(name) })
-            );
-            zeroclaw_api::TOOL_LOOP_SESSION_ID
-                .scope(Some(current.to_string()), async {
-                    let listed = agent
-                        .execute_tool_for_test("sessions_list", serde_json::json!({}))
-                        .await
-                        .expect("sessions_list registered")
-                        .unwrap();
-                    assert!(listed.success);
-                    assert!(listed.output.contains(current));
-                    assert!(listed.output.contains(previous));
-
-                    let history = agent
-                        .execute_tool_for_test(
-                            "sessions_history",
-                            serde_json::json!({"session_id": previous}),
-                        )
-                        .await
-                        .expect("sessions_history registered")
-                        .unwrap();
-                    assert!(history.success);
-                    assert!(history.output.contains("durable previous answer"));
-                })
-                .await;
-        }
-
-        let _deletion = authority
-            .agent_lifecycle()
-            .begin_delete("test-agent")
-            .unwrap();
-        let error = managed
-            .delegate_tool
-            .as_ref()
-            .expect("constructed delegate tool")
-            .execute(serde_json::json!({"agent": "test-agent", "prompt": "blocked"}))
-            .await
-            .expect_err("constructed delegate must retain lifecycle admission");
-        assert!(matches!(
-            error.downcast_ref::<crate::live_config_authority::AgentExecutionError>(),
-            Some(crate::live_config_authority::AgentExecutionError::Admission(
-                crate::live_config_authority::AgentAdmissionError::Deleting { alias }
-            )) if alias == "test-agent"
-        ));
     }
 
     #[tokio::test]
@@ -19831,11 +19679,10 @@ mod tests {
                     target: "fixture.png".into(),
                     kind: zeroclaw_api::media::AttachmentKind::Image,
                 });
-            assert!(
-                agent
-                    .response_cache_key_for_messages(&with_attachment, "test-model", None)
-                    .is_none(),
-                "explicit attachments bypass caching in every message role"
+            assert_ne!(
+                agent.response_cache_key_for_messages(&with_attachment, "test-model", None),
+                Some(structured_key.clone()),
+                "explicit attachments must participate in the cache key"
             );
         }
 

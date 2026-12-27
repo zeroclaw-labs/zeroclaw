@@ -3341,15 +3341,12 @@ async fn usage_event_coherent_tuple_vision_route() {
         let mut capture_agent = agent;
         let handle = zeroclaw_spawn::spawn!(async move {
             TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(
-                    Some(cost_ctx.clone()),
-                    capture_agent.turn_streamed_with_steering_state(
-                        &prompt.content,
-                        tx,
-                        None,
-                        None,
-                    ),
-                )
+                .scope(Some(cost_ctx.clone()), async {
+                    capture_agent.seed_history(std::slice::from_ref(&prompt));
+                    capture_agent
+                        .turn_streamed_with_steering_state(&prompt.content, tx, None, None)
+                        .await
+                })
                 .await
         });
         let mut events: Vec<TurnEvent> = Vec::new();
