@@ -337,13 +337,20 @@ impl Clone for PerSenderTracker {
     }
 }
 
+/// Equal when they count into the same buckets.
+impl PartialEq for PerSenderTracker {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.buckets, &other.buckets)
+    }
+}
+
 impl Default for PerSenderTracker {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SecurityPolicy {
     pub autonomy: AutonomyLevel,
     /// Name of the risk profile this policy was built from. Used to gate

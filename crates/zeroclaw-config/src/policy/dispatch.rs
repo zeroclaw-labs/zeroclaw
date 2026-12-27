@@ -426,10 +426,16 @@ impl DispatchPolicy {
             effective: Arc::clone(installed),
         };
         scope.restrict(&published.allowed_commands, &published.forbidden_paths);
-        scope
-            .effective
-            .ensure_no_escalation_beyond(&published)
-            .map_err(|_| DispatchPolicyError::BindingChanged)?;
+        // The full comparison looks every path up on disk, several times. An
+        // unchanged policy can't exceed itself, wherever its paths lead now.
+        // Never remember an answer instead: a moved link publishes nothing.
+        published.tracker = installed.tracker.clone();
+        if *scope.effective != published {
+            scope
+                .effective
+                .ensure_no_escalation_beyond(&published)
+                .map_err(|_| DispatchPolicyError::BindingChanged)?;
+        }
         Ok(scope)
     }
 
@@ -1023,6 +1029,53 @@ mod tests {
         let profile = mixed.risk_profiles.get_mut("bounded").unwrap();
         profile.auto_approve = vec!["file_read".into()];
         assert!(refused(&loose, &mixed));
+    }
+
+    /// A root can stay inside the published ones only because of where a link
+    /// leads. Moving the link publishes nothing, and has to count all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_moved_between_two_dispatches_is_noticed_without_a_publication() {
+        let (tmp, live, _) = fixture();
+        let link = tmp.path().join("link");
+        for name in ["granted", "elsewhere"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        let lead_to = |name: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(tmp.path().join(name), &link).unwrap();
+        };
+        let with_root = |root: &std::path::Path| {
+            let mut config = live.handle().snapshot();
+            config
+                .risk_profiles
+                .get_mut("bounded")
+                .unwrap()
+                .allowed_roots = vec![root.display().to_string()];
+            config
+        };
+        lead_to("granted");
+        let original = with_root(&link);
+        let installed = Arc::new(SecurityPolicy::for_agent(&original, "worker").unwrap());
+        let source =
+            super::NativeToolPolicy::new(live.handle(), "worker", &original, installed.clone());
+        live.publish(
+            live.next_revision().unwrap(),
+            with_root(&tmp.path().join("granted")),
+        )
+        .unwrap();
+        source.admit(&installed).unwrap();
+
+        lead_to("elsewhere");
+        let outside = tmp.path().canonicalize().unwrap().join("elsewhere/file");
+        assert!(installed.is_resolved_path_readable(&outside));
+        assert_eq!(
+            source.admit(&installed).err(),
+            Some(Refusal::BindingChanged)
+        );
+
+        lead_to("granted");
+        source.admit(&installed).unwrap();
     }
 
     #[test]
