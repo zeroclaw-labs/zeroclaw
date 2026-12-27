@@ -25,6 +25,15 @@ use zeroclaw_config::schema::{CronJobDecl, CronScheduleDecl, CronShellOutputForm
 use zeroclaw_log::Instrument;
 
 const MIN_POLL_SECONDS: u64 = 5;
+
+// Tokio advances an interval by adding the period to an Instant. Keep the
+// conversion representable even for u64::MAX from an edited file.
+fn scheduler_period(seconds: u64) -> Duration {
+    // Tokio shortens a longer period to this, about 30 years. Use the same
+    // bound, or a live edit past it would never match the interval's period.
+    const MAX_TIMER_SECONDS: u64 = 30 * 365 * 24 * 60 * 60;
+    Duration::from_secs(seconds.clamp(MIN_POLL_SECONDS, MAX_TIMER_SECONDS))
+}
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
 const SCHEDULER_COMPONENT: &str = "scheduler";
 const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
@@ -486,15 +495,69 @@ pub async fn run(
     run_with_capability(config, event_tx, cancel, None).await
 }
 
+// Keep the existing interval (including its skip policy) for ordinary
+// publications. A changed cadence is measured from the last actual poll,
+// never from the time an unrelated setting was saved.
+async fn next_scheduler_tick(
+    interval: &mut time::Interval,
+    last_poll: Option<time::Instant>,
+    live: Option<&zeroclaw_config::live::LiveConfigHandle>,
+) -> time::Instant {
+    let (Some(last_poll), Some(live)) = (last_poll, live) else {
+        return interval.tick().await;
+    };
+    let mut reanchor = false;
+    loop {
+        let (period, revision) = {
+            let config = live.read();
+            (
+                scheduler_period(config.reliability.scheduler_poll_secs),
+                config.revision(),
+            )
+        };
+        if reanchor || interval.period() != period {
+            let now = time::Instant::now();
+            let due = last_poll + period;
+            let overdue = due <= now;
+            let next = if overdue { now + period } else { due };
+            *interval = time::interval_at(next, period);
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            // Waiting for a timer here would let the next edit put the poll off
+            // again.
+            if overdue {
+                return now;
+            }
+            reanchor = false;
+        }
+        tokio::select! {
+            tick = interval.tick() => {
+                // A longer period may have been published just as the old
+                // deadline fired. Check the cadence again before claiming.
+                if scheduler_period(live.read().reliability.scheduler_poll_secs) == period {
+                    return tick;
+                }
+                // tick() already advanced the old timer. If another edit
+                // restores the period, this skipped tick still needs repair.
+                reanchor = true;
+            }
+            changed = live.changed_since(revision) => {
+                if changed.is_none() {
+                    return interval.tick().await;
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_with_capability(
     config: Config,
     event_tx: EventBroadcast,
     cancel: CancellationToken,
     execution_capability: Option<AgentExecutionCapability>,
 ) -> Result<()> {
-    let poll_secs = config.reliability.scheduler_poll_secs.max(MIN_POLL_SECONDS);
-    let mut interval = time::interval(Duration::from_secs(poll_secs));
-    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    *SCHEDULER_STARTED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
 
     crate::health::mark_component_ok(SCHEDULER_COMPONENT);
 
@@ -578,51 +641,302 @@ pub async fn run_with_capability(
         skip_missed_jobs_on_startup(&config).await;
     }
 
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                // Keep scheduler liveness fresh even when there are no due jobs.
-                crate::health::mark_component_ok(SCHEDULER_COMPONENT);
+    poll_due_jobs(
+        &config,
+        &event_tx,
+        &cancel,
+        execution_capability.as_ref(),
+        SCHEDULER_COMPONENT,
+        scheduler_period(config.reliability.scheduler_poll_secs),
+    )
+    .await
+}
 
-                let execution_selection = execution_capability.as_ref()
-                    .map(AgentExecutionCapability::capture_selection);
-                let selection_config = execution_selection.as_ref()
-                    .map(|selection| selection.config_handle().read().clone());
-                let config = selection_config.as_ref().unwrap_or(&config);
-                let jobs = match due_jobs(config, Utc::now()) {
-                    Ok(jobs) => jobs,
-                    Err(e) => {
-                        crate::health::mark_component_error(SCHEDULER_COMPONENT, e.to_string());
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Scheduler query failed"
-                        );
-                        continue;
-                    }
-                };
+/// Stable across polls and restarts. Include the installation so copies of
+/// the same declarative job on one host need not fire in phase.
+pub(crate) fn dispatch_offset(config: &Config, agent: &str, job_id: Option<&str>) -> Duration {
+    use sha2::{Digest, Sha256};
+    let window = u64::from(config.scheduler.jitter_secs) * 1000;
+    if window == 0 {
+        return Duration::ZERO;
+    }
+    let mut hash = Sha256::new();
+    hash.update(config.data_dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(agent.as_bytes());
+    if let Some(id) = job_id {
+        hash.update([0]);
+        hash.update(id.as_bytes());
+    }
+    let [a, b, c, d, ..]: [u8; 32] = hash.finalize().into();
+    Duration::from_millis(u64::from(u32::from_le_bytes([a, b, c, d])) % (window + 1))
+}
 
-                let jobs = claim_due_jobs(config, jobs);
-                process_due_jobs(
-                    config,
-                    jobs,
-                    SCHEDULER_COMPONENT,
-                    &event_tx,
-                    execution_selection,
-                )
-                .await;
+/// Only remember the occurrence and its deadline. Never retain a job's
+/// command, an admission or an in-flight claim while waiting for jitter.
+struct ScheduledStart {
+    id: String,
+    owner: Option<String>,
+    created_at: DateTime<Utc>,
+    due: DateTime<Utc>,
+    observed: time::Instant,
+    offset: Duration,
+}
+
+impl ScheduledStart {
+    fn deadline(&self) -> time::Instant {
+        self.observed + self.offset
+    }
+
+    fn current_job(&self, config: &Config) -> Option<CronJob> {
+        let job = match crate::cron::get_job(config, &self.id) {
+            Ok(job) => job,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(
+                            ::serde_json::json!({"job_id": self.id, "error": error.to_string()})
+                        ),
+                    "Delayed cron job no longer available"
+                );
+                return None;
             }
+        };
+        (job.enabled
+            && job.created_at == self.created_at
+            && job.next_run == self.due
+            && resolve_owning_agent(config, &job) == self.owner.as_deref()
+            && (job.source != "declarative"
+                || super::store::is_valid_declarative_owner(config, &job.id)))
+        .then_some(job)
+    }
+
+    fn log_start(&self) {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "job_id": self.id,
+                    "jitter_ms": self.offset.as_millis(),
+                    "elapsed_ms": self.observed.elapsed().as_millis()
+                })
+            ),
+            "Scheduled cron dispatch"
+        );
+    }
+}
+
+#[derive(Default)]
+struct PendingStarts(std::collections::VecDeque<ScheduledStart>);
+
+impl PendingStarts {
+    fn refresh(&mut self, config: &Config, jobs: Vec<CronJob>) {
+        // A poll or slot refill must not restart the window. Drop entries
+        // that disappeared from the selection and reset rescheduled ones.
+        let mut previous: std::collections::HashMap<_, _> = self
+            .0
+            .drain(..)
+            .map(|s| (s.id, (s.created_at, s.due, s.observed)))
+            .collect();
+        let now = time::Instant::now();
+        for job in jobs {
+            let observed = previous
+                .remove(&job.id)
+                .filter(|(created, due, _)| *created == job.created_at && *due == job.next_run)
+                .map_or(now, |(_, _, instant)| instant);
+            let owner = resolve_owning_agent(config, &job);
+            let offset = dispatch_offset(config, owner.unwrap_or_default(), Some(&job.id));
+            self.0.push_back(ScheduledStart {
+                owner: owner.map(str::to_owned),
+                id: job.id,
+                created_at: job.created_at,
+                due: job.next_run,
+                observed,
+                offset,
+            });
+        }
+        self.0
+            .make_contiguous()
+            .sort_by_key(ScheduledStart::deadline);
+    }
+
+    fn ready(
+        &mut self,
+        config: &Config,
+    ) -> impl Iterator<Item = (CronJob, Option<ScheduledStart>)> {
+        std::iter::from_fn(|| {
+            while self
+                .0
+                .front()
+                .is_some_and(|s| s.deadline() <= time::Instant::now())
+            {
+                let start = self.0.pop_front()?;
+                if let Some(job) = start.current_job(config) {
+                    return Some((job, Some(start)));
+                }
+            }
+            None
+        })
+    }
+}
+
+/// Poll for due jobs every `poll_every` until `cancel` fires, running at most
+/// `scheduler.max_concurrent` jobs at once across polls. With an execution
+/// capability, the period follows the published `scheduler_poll_secs`.
+///
+/// Polling goes on while jobs run, so a long job holds one slot and the other
+/// due jobs start in the free ones. When a job finishes, its slot goes at once
+/// to a job that was already due at the last poll; a job that falls due later,
+/// the finished one included, waits for the next poll. At most
+/// `scheduler.max_tasks` jobs start per poll, the refills after it included.
+/// Jobs are claimed one at a time for free slots, and each claimed job starts
+/// or is released right away, so no claim waits unstarted. A job that cannot
+/// start is released and leaves its slot to the next due job. The runs live in
+/// this future, not in spawned tasks: dropping the scheduler drops them, as
+/// the daemon does when its shutdown grace ends. On cancellation no new job
+/// starts, and the running jobs are driven to completion before the loop
+/// returns.
+async fn poll_due_jobs(
+    config: &Config,
+    event_tx: &EventBroadcast,
+    cancel: &CancellationToken,
+    execution_capability: Option<&AgentExecutionCapability>,
+    component: &str,
+    poll_every: Duration,
+) -> Result<()> {
+    let mut interval = time::interval(poll_every);
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let live = execution_capability.map(AgentExecutionCapability::config_handle);
+    let mut last_tick = None;
+    let mut running = FuturesUnordered::new();
+    let mut last_poll = Utc::now();
+    // The jobs this poll may still start: each tick resets it to
+    // `scheduler.max_tasks`, and the refills after a finished run draw on it.
+    // The first tick fires at once, so it is set before anything starts.
+    let mut poll_allowance = 0;
+    let mut pending = PendingStarts::default();
+    let mut wake_at = None;
+    let mut execution_selection = None;
+    enum Wake {
+        Poll,
+        Refill,
+        Deadline,
+    }
+
+    loop {
+        let wake = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
-                crate::health::mark_component_ok(SCHEDULER_COMPONENT);
+                crate::health::mark_component_ok(component);
                 ::zeroclaw_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"running": running.len()})),
                     "Cron scheduler shutting down via cancellation token"
                 );
+                while let Some((result, _execution_admission)) = running.next().await {
+                    report_job_result(event_tx, result);
+                }
                 return Ok(());
             }
+            Some((result, _execution_admission)) = running.next(), if !running.is_empty() => {
+                report_job_result(event_tx, result);
+                Wake::Refill
+            }
+            _ = next_scheduler_tick(&mut interval, last_tick, live.as_ref()) => {
+                last_tick = Some(time::Instant::now());
+                // Keep scheduler liveness fresh even when there are no due jobs.
+                crate::health::mark_component_ok(component);
+                last_poll = Utc::now();
+                Wake::Poll
+            }
+            () = async {
+                if let Some(at) = wake_at {
+                    time::sleep_until(at).await;
+                }
+            }, if wake_at.is_some() => Wake::Deadline,
+        };
+        // Re-arm only if a pending start can use a free slot and allowance.
+        wake_at = None;
+
+        // A timer continues the last selection. Preserve the generation
+        // witness so a deleted and recreated agent cannot inherit the run.
+        if !matches!(wake, Wake::Deadline) {
+            execution_selection =
+                execution_capability.map(AgentExecutionCapability::capture_selection);
+        }
+        let selection_config = execution_selection
+            .as_ref()
+            .map(|selection| selection.config_handle().read().clone());
+        let config = selection_config.as_ref().unwrap_or(config);
+        if matches!(wake, Wake::Poll) {
+            poll_allowance = config.scheduler.max_tasks.max(1);
+        }
+        let free_slots = config
+            .scheduler
+            .max_concurrent
+            .max(1)
+            .saturating_sub(running.len());
+        let to_start = free_slots.min(poll_allowance);
+        if to_start == 0 {
+            continue;
+        }
+        let timer = matches!(wake, Wake::Deadline);
+        let mut jobs = if timer && config.scheduler.jitter_secs != 0 {
+            // Deadline wakes look up just the ready rows. Only polls and
+            // refills need a new selection, and only polls renew allowance.
+            Vec::new()
+        } else {
+            match due_jobs(config, last_poll) {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    crate::health::mark_component_error(component, e.to_string());
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "Scheduler query failed"
+                    );
+                    continue;
+                }
+            }
+        };
+        if config.scheduler.jitter_secs == 0 {
+            pending.0.clear();
+        } else if !timer {
+            pending.refresh(config, std::mem::take(&mut jobs));
+        }
+        // Count the jobs that start, not the rows picked. A job that is
+        // refused (its target is not admitted, or its agent has no security
+        // policy) is released inside `prepare_due_job` and leaves the slot to
+        // the next due job. Each event scans the selection once, so a refused
+        // job is claimed and released at most once per poll or finished run.
+        let mut started = 0;
+        for (job, delayed) in jobs
+            .into_iter()
+            .map(|job| (job, None))
+            .chain(pending.ready(config))
+        {
+            if !claim_due_job(config, &job) {
+                continue;
+            }
+            if let Some(run) = prepare_due_job(config, job, component, execution_selection.as_ref())
+            {
+                if let Some(start) = delayed {
+                    start.log_start();
+                }
+                running.push(run);
+                started += 1;
+                if started == to_start {
+                    break;
+                }
+            }
+        }
+        poll_allowance -= started;
+        if started < to_start {
+            wake_at = pending.0.front().map(ScheduledStart::deadline);
         }
     }
 }
@@ -2085,6 +2399,101 @@ mod tests {
     use zeroclaw_config::schema::{Config, RuntimeKind};
 
     const TEST_AGENT: &str = "test-agent";
+
+    #[tokio::test]
+    async fn schedule_period_accepts_the_full_range_without_instant_overflow() {
+        assert_eq!(scheduler_period(0), Duration::from_secs(MIN_POLL_SECONDS));
+        let over_a_year = 366 * 24 * 60 * 60;
+        assert_eq!(
+            scheduler_period(over_a_year),
+            Duration::from_secs(over_a_year)
+        );
+        let longest = scheduler_period(u64::MAX);
+        assert!(time::Instant::now().checked_add(longest).is_some());
+        // Tokio shortens a longer period, which would then never match.
+        assert_eq!(time::interval(longest).period(), longest);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_scheduler_period_anchors_to_last_poll() {
+        let mut config = Config::default();
+        config.reliability.scheduler_poll_secs = 60;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let handle = authority.live_handle();
+        let mut interval = time::interval(Duration::from_secs(60));
+        let start = interval.tick().await;
+        let mut pending = std::pin::pin!(next_scheduler_tick(
+            &mut interval,
+            Some(start),
+            Some(&handle)
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        time::advance(Duration::from_secs(2)).await;
+        config.reliability.scheduler_poll_secs = 1;
+        authority.publish_for_test(config.clone());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        time::advance(Duration::from_secs(2)).await;
+        config.scheduler.max_tasks = 1;
+        authority.publish_for_test(config);
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let next = pending.await;
+        assert_eq!(next - start, Duration::from_secs(MIN_POLL_SECONDS));
+    }
+
+    /// A timer rounds up to a whole millisecond, so one set for the current
+    /// instant is seldom ready at once. Waiting for it would let the next edit
+    /// put an overdue poll off again.
+    #[tokio::test(start_paused = true)]
+    async fn live_scheduler_period_takes_an_overdue_poll_at_once() {
+        let mut config = Config::default();
+        config.reliability.scheduler_poll_secs = 60;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let handle = authority.live_handle();
+        let mut interval = time::interval(Duration::from_secs(60));
+        let start = interval.tick().await;
+        time::advance(Duration::from_micros(10_000_500)).await;
+        config.reliability.scheduler_poll_secs = 5;
+        authority.publish_for_test(config);
+        let now = time::Instant::now();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut tick = std::pin::pin!(next_scheduler_tick(
+                &mut interval,
+                Some(start),
+                Some(&handle)
+            ));
+            assert_eq!(tick.as_mut().poll(&mut cx), std::task::Poll::Ready(now));
+        }
+        assert_eq!(interval.tick().await - now, Duration::from_secs(5));
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            time::MissedTickBehavior::Skip
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_scheduler_period_can_lengthen_or_shorten_past_a_busy_batch() {
+        let mut config = Config::default();
+        config.reliability.scheduler_poll_secs = 30;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let handle = authority.live_handle();
+        let mut interval = time::interval(Duration::from_secs(5));
+        let start = next_scheduler_tick(&mut interval, None, Some(&handle)).await;
+        let next = next_scheduler_tick(&mut interval, Some(start), Some(&handle)).await;
+        assert_eq!(next - start, Duration::from_secs(30));
+        time::advance(Duration::from_secs(45)).await;
+        config.reliability.scheduler_poll_secs = 10;
+        authority.publish_for_test(config);
+        let ready = time::Instant::now();
+        let next = next_scheduler_tick(&mut interval, Some(next), Some(&handle)).await;
+        assert_eq!(next, ready);
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            time::MissedTickBehavior::Skip
+        );
+        assert_eq!(interval.tick().await - ready, Duration::from_secs(10));
+    }
 
     fn build_configured_shell_command(
         config: &Config,
@@ -4073,6 +4482,568 @@ mod tests {
         let snapshot = crate::health::snapshot_json();
         let entry = &snapshot["components"][component.as_str()];
         assert_eq!(entry["status"], "ok");
+    }
+
+    /// The poll loop, driven with shell jobs that `sleep`, which the Windows
+    /// shells do not have.
+    #[cfg(not(target_os = "windows"))]
+    mod poll_loop {
+        use super::*;
+
+        /// A config whose test agent may run `sleep` and `echo` as often as the
+        /// poll-loop tests need, with `max_concurrent` scheduler slots.
+        async fn poll_test_config(tmp: &TempDir, max_concurrent: usize) -> Config {
+            let mut config = test_config(tmp).await;
+            config.scheduler.max_concurrent = max_concurrent;
+            config.scheduler.max_run_history = 1_000;
+            config
+                .risk_profiles
+                .entry(TEST_AGENT.into())
+                .or_default()
+                .allowed_commands = vec!["sleep".into(), "echo".into()];
+            config
+                .runtime_profiles
+                .entry(TEST_AGENT.into())
+                .or_default()
+                .max_actions_per_hour = u32::MAX;
+            config
+        }
+
+        /// A recurring shell job first due `every_ms` from now, and again
+        /// `every_ms` after each run.
+        fn add_every_job(config: &Config, every_ms: u64, command: &str) -> CronJob {
+            cron::add_shell_job(
+                config,
+                TEST_AGENT,
+                None,
+                Schedule::Every { every_ms },
+                command,
+            )
+            .unwrap()
+        }
+
+        /// The job's finished runs, oldest first.
+        fn runs_oldest_first(config: &Config, job: &CronJob) -> Vec<cron::CronRun> {
+            let mut runs = cron::list_runs(config, &job.id, 1_000).unwrap();
+            runs.reverse();
+            runs
+        }
+
+        const TEST_POLL_EVERY: Duration = Duration::from_millis(50);
+
+        /// Whether the job holds its in-flight claim: it is due within a second,
+        /// yet `due_jobs` does not offer it.
+        fn is_claimed(config: &Config, job: &CronJob) -> bool {
+            !due_jobs(config, Utc::now() + ChronoDuration::seconds(1))
+                .unwrap()
+                .iter()
+                .any(|due| due.id == job.id)
+        }
+
+        /// Drive `poll` until `done` holds or `within` passes, and return whether
+        /// `done` held. The poll loop must not return meanwhile.
+        async fn drive_until<F: std::future::Future<Output = Result<()>>>(
+            mut poll: std::pin::Pin<&mut F>,
+            within: Duration,
+            mut done: impl FnMut() -> bool,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                tokio::select! {
+                    result = poll.as_mut() => panic!("the poll loop returned early: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        if done() {
+                            return true;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Run the poll loop until `done` holds or `within` passes, then drop it,
+        /// which drops any job still running. Returns whether `done` held.
+        async fn poll_until(
+            config: &Config,
+            poll_every: Duration,
+            within: Duration,
+            done: impl FnMut() -> bool,
+        ) -> bool {
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-poll");
+            let poll = poll_due_jobs(config, &events, &cancel, None, &component, poll_every);
+            tokio::pin!(poll);
+            drive_until(poll.as_mut(), within, done).await
+        }
+
+        // Pick an id in a known part of the window without depending on
+        // the randomly named temporary installation or on wall-clock sleeps.
+        fn overdue(config: &Config, range: std::ops::Range<u64>, command: &str) -> CronJob {
+            let job = add_every_job(config, 60_000, command);
+            let id = (0..10_000)
+                .map(|i| format!("job-{i}"))
+                .find(|id| {
+                    range.contains(
+                        &(dispatch_offset(config, TEST_AGENT, Some(id)).as_millis() as u64),
+                    )
+                })
+                .unwrap();
+            crate::cron::store::with_initialized_connection(config, |conn| {
+                conn.execute(
+                    "UPDATE cron_jobs SET id = ?1, next_run = '2000-01-01T00:00:00Z' WHERE id = ?2",
+                    [&id, &job.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            cron::get_job(config, &id).unwrap()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn jitter_cancellation_leaves_waiting_poll_and_catch_up_jobs_unclaimed() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.jitter_secs = 30;
+            let job = overdue(&config, 15_000..30_000, "echo waiting");
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-jitter");
+            let poll = poll_due_jobs(
+                &config,
+                &events,
+                &cancel,
+                None,
+                &component,
+                Duration::from_secs(1),
+            );
+            tokio::pin!(poll);
+            assert!(
+                time::timeout(Duration::from_secs(6), poll.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert!(!is_claimed(&config, &job));
+            cancel.cancel();
+            poll.await.unwrap();
+
+            let cancel = CancellationToken::new();
+            let startup = catch_up_overdue_jobs(&config, &events, None, &cancel);
+            tokio::pin!(startup);
+            assert!(
+                time::timeout(Duration::from_secs(6), startup.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert!(!is_claimed(&config, &job));
+            cancel.cancel();
+            startup.await;
+            assert!(!is_claimed(&config, &job));
+            assert!(runs_oldest_first(&config, &job).is_empty());
+        }
+
+        #[tokio::test]
+        async fn jitter_poll_uses_the_free_slot_and_does_not_restart_on_each_tick() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.jitter_secs = 1;
+            let later = overdue(&config, 600..900, "echo later");
+            let earlier = overdue(&config, 10..100, "sleep 1");
+            assert!(
+                poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(15), || {
+                    !runs_oldest_first(&config, &later).is_empty()
+                })
+                .await
+            );
+            let first = runs_oldest_first(&config, &earlier);
+            let second = runs_oldest_first(&config, &later);
+            assert_eq!((first.len(), second.len()), (1, 1));
+            assert!(first[0].finished_at <= second[0].started_at);
+        }
+
+        #[tokio::test]
+        async fn jitter_deadline_does_not_renew_the_poll_allowance() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 2).await;
+            config.scheduler.max_tasks = 1;
+            config.scheduler.jitter_secs = 1;
+            let one = overdue(&config, 10..100, "echo one");
+            let two = overdue(&config, 200..400, "echo two");
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-jitter-limit");
+            let events = None;
+            let poll = poll_due_jobs(
+                &config,
+                &events,
+                &cancel,
+                None,
+                &component,
+                Duration::from_secs(60),
+            );
+            tokio::pin!(poll);
+            let total =
+                || runs_oldest_first(&config, &one).len() + runs_oldest_first(&config, &two).len();
+            assert!(drive_until(poll.as_mut(), Duration::from_secs(10), || total() == 1).await);
+            assert!(!drive_until(poll.as_mut(), Duration::from_secs(1), || total() > 1).await);
+            cancel.cancel();
+            poll.await.unwrap();
+            assert_eq!(total(), 1);
+        }
+
+        /// The running loop follows a published cadence, counted from its last
+        /// poll and not from the delayed start that woke it since. That start
+        /// keeps its deadline through an unrelated edit.
+        #[tokio::test(start_paused = true)]
+        async fn a_published_cadence_counts_from_the_last_poll_and_keeps_jitter_deadlines() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.jitter_secs = 30;
+            config.reliability.scheduler_poll_secs = 3_600;
+            let job = overdue(&config, 1_000..2_000, "echo delayed");
+            let offset = dispatch_offset(&config, TEST_AGENT, Some(&job.id));
+            // A refused run is recorded without a process, which would race
+            // the paused clock.
+            config
+                .risk_profiles
+                .entry(TEST_AGENT.into())
+                .or_default()
+                .level = crate::security::AutonomyLevel::ReadOnly;
+            let mut edited = config.clone();
+            let authority = crate::LiveConfigAuthority::new(config.clone());
+            let capability = authority.execution_capability();
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-cadence");
+            let start = time::Instant::now();
+            let poll = poll_due_jobs(
+                &config,
+                &events,
+                &cancel,
+                Some(&capability),
+                &component,
+                scheduler_period(config.reliability.scheduler_poll_secs),
+            );
+            tokio::pin!(poll);
+
+            assert!(!drive_until(poll.as_mut(), Duration::from_millis(500), || false).await);
+            edited.scheduler.max_run_history = 900;
+            authority.publish_for_test(edited.clone());
+            let ran = || !runs_oldest_first(&config, &job).is_empty();
+            assert!(drive_until(poll.as_mut(), Duration::from_secs(5), ran).await);
+            let late = start.elapsed() - offset;
+            assert!(late < Duration::from_millis(50), "{late:?}");
+
+            let rest = Duration::from_secs(3) - start.elapsed();
+            assert!(!drive_until(poll.as_mut(), rest, || false).await);
+            edited.reliability.scheduler_poll_secs = 5;
+            authority.publish_for_test(edited);
+            let last_poll = || {
+                crate::health::snapshot().components[&component]
+                    .last_ok
+                    .clone()
+            };
+            let before = last_poll();
+            let polled = || last_poll() != before;
+            assert!(drive_until(poll.as_mut(), Duration::from_secs(60), polled).await);
+            let next = start.elapsed();
+            assert!(
+                (Duration::from_secs(5)..Duration::from_millis(5_050)).contains(&next),
+                "{next:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn jitter_catch_up_staggers_all_overdue_jobs_even_with_one_slot() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.max_tasks = 1;
+            config.scheduler.jitter_secs = 1;
+            let later = overdue(&config, 600..900, "echo later");
+            let earlier = overdue(&config, 10..100, "echo earlier");
+            let started = time::Instant::now();
+            catch_up_overdue_jobs(&config, &None, None, &CancellationToken::new()).await;
+            assert!(started.elapsed() >= dispatch_offset(&config, TEST_AGENT, Some(&later.id)));
+            let first = runs_oldest_first(&config, &earlier);
+            let second = runs_oldest_first(&config, &later);
+            assert_eq!((first.len(), second.len()), (1, 1));
+            assert!(first[0].finished_at <= second[0].started_at);
+        }
+
+        #[tokio::test]
+        async fn a_long_job_does_not_hold_back_other_due_jobs() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            let long = add_every_job(&config, 50, "sleep 30");
+            let short = add_every_job(&config, 50, "echo short");
+
+            let short_ran_three_times =
+                poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(20), || {
+                    runs_oldest_first(&config, &short).len() >= 3
+                })
+                .await;
+
+            assert!(
+                short_ran_three_times,
+                "a due job must start while a long job from an earlier poll still runs"
+            );
+            assert!(
+                runs_oldest_first(&config, &long).is_empty(),
+                "the long job is still on its first run"
+            );
+        }
+
+        #[tokio::test]
+        async fn max_concurrent_caps_running_jobs_across_polls() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 2).await;
+            // `first` takes a slot; `second` falls due in a later poll and takes
+            // the other; `third` falls due while both run and has to wait.
+            let first = add_every_job(&config, 50, "sleep 3");
+            let second = add_every_job(&config, 400, "sleep 3");
+            let third = add_every_job(&config, 800, "echo third");
+
+            let all_ran = poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(40), || {
+                [&first, &second, &third]
+                    .iter()
+                    .all(|job| !runs_oldest_first(&config, job).is_empty())
+            })
+            .await;
+            assert!(all_ran, "every job runs once");
+
+            let first = &runs_oldest_first(&config, &first)[0];
+            let second = &runs_oldest_first(&config, &second)[0];
+            let third = &runs_oldest_first(&config, &third)[0];
+            assert!(
+                second.started_at < first.finished_at,
+                "the second job starts in a later poll while the first one runs"
+            );
+            assert!(
+                third.started_at >= first.finished_at.min(second.finished_at),
+                "with both slots busy the third job waits for one to free up, \
+                 although it fell due in a poll of its own"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_freed_slot_goes_at_once_to_a_job_due_at_the_last_poll() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 1).await;
+            let first = add_every_job(&config, 100, "sleep 1");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let waiting = add_every_job(&config, 100, "echo waiting");
+            // Both are due at the first poll; the second poll is a minute away.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let waiting_ran = poll_until(
+                &config,
+                Duration::from_secs(60),
+                Duration::from_secs(20),
+                || !runs_oldest_first(&config, &waiting).is_empty(),
+            )
+            .await;
+            assert!(
+                waiting_ran,
+                "the waiting job takes the slot when the first job ends, not at the next poll"
+            );
+            let first = &runs_oldest_first(&config, &first)[0];
+            let waiting = &runs_oldest_first(&config, &waiting)[0];
+            assert!(
+                waiting.started_at >= first.finished_at,
+                "with one slot the waiting job starts after the first one ends"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_finished_job_does_not_start_again_before_the_next_poll() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            // Due again 1 ms after each run ends, so only the next poll may
+            // start it again; that poll is a minute away.
+            let job = add_every_job(&config, 1, "echo again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let _ = poll_until(
+                &config,
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+                || false,
+            )
+            .await;
+            assert_eq!(
+                runs_oldest_first(&config, &job).len(),
+                1,
+                "a freed slot goes only to jobs that were due at the last poll"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_running_job_is_not_started_again_by_later_polls() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            // `long` is due again 50 ms after it starts, so every poll during its
+            // run would start it again if its claim did not hold.
+            let long = add_every_job(&config, 50, "sleep 2");
+            let short = add_every_job(&config, 200, "echo short");
+
+            let long_ran_twice =
+                poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(40), || {
+                    runs_oldest_first(&config, &long).len() >= 2
+                })
+                .await;
+            assert!(long_ran_twice, "the long job runs twice in a row");
+
+            let long_runs = runs_oldest_first(&config, &long);
+            for pair in long_runs.windows(2) {
+                assert!(
+                    pair[1].started_at >= pair[0].finished_at,
+                    "a run of the long job started before its previous run ended: {long_runs:?}"
+                );
+            }
+            let short_runs_during_first_long_run = runs_oldest_first(&config, &short)
+                .iter()
+                .filter(|run| run.started_at < long_runs[0].finished_at)
+                .count();
+            assert!(
+                short_runs_during_first_long_run >= 3,
+                "polls kept starting the short job during the long run, \
+                 got {short_runs_during_first_long_run} runs"
+            );
+        }
+
+        #[tokio::test]
+        async fn cancellation_starts_nothing_new_and_lets_running_jobs_finish() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            let running = add_every_job(&config, 50, "sleep 1");
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-cancel");
+            let poll = poll_due_jobs(&config, &events, &cancel, None, &component, TEST_POLL_EVERY);
+            tokio::pin!(poll);
+
+            let claimed = drive_until(poll.as_mut(), Duration::from_secs(20), || {
+                is_claimed(&config, &running)
+            })
+            .await;
+            assert!(claimed, "the first job is claimed and running");
+            // Due within two polls, while the first job still has most of its
+            // second to go.
+            let late = add_every_job(&config, 100, "echo late");
+            cancel.cancel();
+
+            tokio::time::timeout(Duration::from_secs(20), poll)
+                .await
+                .expect("the loop returns once the running job ends")
+                .unwrap();
+            assert_eq!(
+                runs_oldest_first(&config, &running).len(),
+                1,
+                "the running job finishes and is recorded"
+            );
+            assert!(
+                runs_oldest_first(&config, &late).is_empty(),
+                "no job starts after cancellation"
+            );
+        }
+
+        #[tokio::test]
+        async fn dropping_the_scheduler_leaves_a_running_job_for_startup_recovery() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            let job = add_every_job(&config, 50, "sleep 30");
+
+            let claimed = poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(20), || {
+                is_claimed(&config, &job)
+            })
+            .await;
+            assert!(
+                claimed,
+                "the job is claimed and running when the loop drops"
+            );
+
+            assert!(runs_oldest_first(&config, &job).is_empty());
+            assert_eq!(clear_stale_locks(&config).unwrap(), 1);
+            assert!(
+                due_jobs(&config, Utc::now())
+                    .unwrap()
+                    .iter()
+                    .any(|due| due.id == job.id),
+                "after startup recovery the dropped run is due again"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_job_that_cannot_start_leaves_its_slot_to_the_next_due_job() {
+            const BLOCKED_AGENT: &str = "blocked-agent";
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            let blocked = config.agents[TEST_AGENT].clone();
+            config.agents.insert(BLOCKED_AGENT.into(), blocked);
+            // Due first: every poll picks it before the healthy job.
+            let refused = cron::add_shell_job(
+                &config,
+                BLOCKED_AGENT,
+                None,
+                Schedule::Every { every_ms: 50 },
+                "echo refused",
+            )
+            .unwrap();
+            let healthy = add_every_job(&config, 200, "echo healthy");
+            // A regular file where the blocked agent's workspace directory
+            // goes, so `SecurityPolicy::for_agent` cannot create it.
+            let workspace = config.agent_workspace_dir(BLOCKED_AGENT);
+            if workspace.is_dir() {
+                std::fs::remove_dir_all(&workspace).unwrap();
+            }
+            std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
+            std::fs::write(&workspace, "not a directory").unwrap();
+            assert!(
+                SecurityPolicy::for_agent(&config, BLOCKED_AGENT).is_err(),
+                "the blocked agent has no security policy, so its job is refused"
+            );
+
+            let healthy_ran = poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(10), || {
+                !runs_oldest_first(&config, &healthy).is_empty()
+            })
+            .await;
+            assert!(
+                healthy_ran,
+                "with one slot, a job that cannot start must not keep the job due after it from running"
+            );
+            assert!(runs_oldest_first(&config, &refused).is_empty());
+            assert!(
+                !is_claimed(&config, &refused),
+                "the refused job is released, not left claimed"
+            );
+        }
+
+        #[tokio::test]
+        async fn max_tasks_limits_the_jobs_started_per_poll_refills_included() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 4).await;
+            config.scheduler.max_tasks = 1;
+            let first = add_every_job(&config, 50, "echo first");
+            let second = add_every_job(&config, 50, "echo second");
+            // Both are due at the first poll; the second poll is a minute away.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let _ = poll_until(
+                &config,
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+                || false,
+            )
+            .await;
+            let runs = runs_oldest_first(&config, &first).len()
+                + runs_oldest_first(&config, &second).len();
+            assert_eq!(
+                runs, 1,
+                "with max_tasks = 1 one job starts per poll; a finished run does not start \
+                 the other due job before the next poll"
+            );
+        }
     }
 
     #[tokio::test]

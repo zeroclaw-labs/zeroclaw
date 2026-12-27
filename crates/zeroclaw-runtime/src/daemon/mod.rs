@@ -2518,13 +2518,99 @@ fn heartbeat_decision_turn<'a>(
     )
 }
 
+// The heartbeat period is completion-relative. Shifting every sleep would
+// lengthen the period, so consume the phase only after the first wake.
+// Pin timeout and retention together when the tick is due. A later edit
+// must never interrupt a decision or split the two phases of one tick.
+async fn wait_for_heartbeat_tick(
+    live: &zeroclaw_config::live::LiveConfigHandle,
+    previous: Option<(u64, bool)>,
+    first_offset: &mut Option<Duration>,
+) -> (u64, u32) {
+    let start = tokio::time::Instant::now();
+    loop {
+        let (revision, elapsed, delay, settings) = {
+            let config = live.read();
+            // Measured under the read, so that no edit can land between the
+            // interval and the time it is compared with.
+            let elapsed = start.elapsed();
+            let hb = &config.heartbeat;
+            let base = hb.interval_minutes.max(1);
+            let minutes = if hb.adaptive
+                && let Some((failures, high_priority)) = previous
+            {
+                let min = hb.min_interval_minutes.max(1);
+                crate::heartbeat::engine::compute_adaptive_interval(
+                    base,
+                    min,
+                    hb.max_interval_minutes.max(min),
+                    failures,
+                    high_priority,
+                )
+            } else {
+                base
+            };
+            (
+                config.revision(),
+                elapsed,
+                Duration::from_secs(u64::from(minutes) * 60),
+                (hb.task_timeout_secs, hb.max_run_history),
+            )
+        };
+        let due = delay.saturating_add(first_offset.unwrap_or_default());
+        let remaining = due.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            if let Some(offset) = first_offset.take() {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "jitter_ms": offset.as_millis(),
+                            "elapsed_ms": elapsed.saturating_sub(delay).as_millis()
+                        })),
+                    "First daemon heartbeat dispatch"
+                );
+            }
+            return settings;
+        }
+        // Tokio bounds a relative sleep if an extreme configured interval
+        // exceeds the platform's representable Instant range.
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => {}
+            changed = live.changed_since(revision) => {
+                if changed.is_none() {
+                    tokio::time::sleep(due.saturating_sub(start.elapsed())).await;
+                }
+            }
+        }
+    }
+}
+
+/// Record how a tick ended and return the failure count and priority that set
+/// the next adaptive interval. Every exit that starts another wait goes through
+/// here, so that wait never reads an earlier tick's outcome.
+fn finish_heartbeat_tick(
+    metrics: &parking_lot::Mutex<crate::heartbeat::engine::HeartbeatMetrics>,
+    started: std::time::Instant,
+    failed: bool,
+    has_high_priority: bool,
+) -> Option<(u64, bool)> {
+    #[allow(clippy::cast_precision_loss)]
+    let elapsed = started.elapsed().as_millis() as f64;
+    let mut m = metrics.lock();
+    if failed {
+        m.record_failure(elapsed);
+    } else {
+        m.record_success(elapsed);
+    }
+    Some((m.consecutive_failures, has_high_priority))
+}
+
 async fn run_heartbeat_worker(
     config: Config,
     execution_capability: crate::live_config_authority::AgentExecutionCapability,
 ) -> Result<()> {
-    use crate::heartbeat::engine::{
-        HeartbeatEngine, HeartbeatTask, TaskPriority, TaskStatus, compute_adaptive_interval,
-    };
+    use crate::heartbeat::engine::{HeartbeatEngine, HeartbeatTask, TaskPriority, TaskStatus};
     use std::sync::Arc;
 
     let (agent_alias, heartbeat_workspace_dir) = resolve_heartbeat_workspace_dir(&config)?;
@@ -2549,7 +2635,6 @@ async fn run_heartbeat_worker(
     let metrics = engine.metrics();
     let delivery = resolve_heartbeat_delivery(&config)?;
     let two_phase = config.heartbeat.two_phase;
-    let adaptive = config.heartbeat.adaptive;
     let start_time = std::time::Instant::now();
 
     // ── Deadman watcher ──────────────────────────────────────────
@@ -2583,8 +2668,13 @@ async fn run_heartbeat_worker(
                     } else {
                         continue;
                     };
-                    let delivery_fut = crate::cron::scheduler::deliver_announcement(
-                        &dm_config, &channel, &target, None, &alert,
+                    let delivery_fut = crate::announcement::deliver_announcement(
+                        &dm_config,
+                        &channel,
+                        &target,
+                        None,
+                        zeroclaw_api::channel::LinkUnfurl::default(),
+                        &alert,
                     );
                     match tokio::time::timeout(Duration::from_secs(30), delivery_fut).await {
                         Ok(Err(e)) => {
@@ -2617,11 +2707,14 @@ async fn run_heartbeat_worker(
         });
     }
 
-    let base_interval = config.heartbeat.interval_minutes.max(1);
-    let mut sleep_mins = base_interval;
+    let live = execution_capability.config_handle();
+    let mut previous_tick = None;
+    let mut first_offset = (config.scheduler.jitter_secs != 0)
+        .then(|| crate::cron::scheduler::dispatch_offset(&config, &agent_alias, None));
 
     loop {
-        tokio::time::sleep(Duration::from_secs(u64::from(sleep_mins) * 60)).await;
+        let (task_timeout_secs, max_run_history) =
+            wait_for_heartbeat_tick(&live, previous_tick, &mut first_offset).await;
 
         // Update uptime
         {
@@ -2656,9 +2749,8 @@ async fn run_heartbeat_worker(
                     status: TaskStatus::Active,
                 });
             } else {
-                #[allow(clippy::cast_precision_loss)]
-                let elapsed = tick_start.elapsed().as_millis() as f64;
-                metrics.lock().record_success(elapsed);
+                previous_tick =
+                    finish_heartbeat_tick(&metrics, tick_start, false, has_high_priority);
                 continue;
             }
         }
@@ -2672,12 +2764,8 @@ async fn run_heartbeat_worker(
                 shared_mcp_registry.as_ref(),
                 &execution_capability,
             ));
-            let phase1_result = if config.heartbeat.task_timeout_secs > 0 {
-                match tokio::time::timeout(
-                    Duration::from_secs(config.heartbeat.task_timeout_secs),
-                    phase1_fut,
-                )
-                .await
+            let phase1_result = if task_timeout_secs > 0 {
+                match tokio::time::timeout(Duration::from_secs(task_timeout_secs), phase1_fut).await
                 {
                     Ok(r) => r,
                     Err(_) => {
@@ -2690,13 +2778,13 @@ async fn run_heartbeat_worker(
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "phase": "phase1_decision",
-                                "timeout_secs": config.heartbeat.task_timeout_secs,
+                                "timeout_secs": task_timeout_secs,
                             })),
                             "heartbeat: phase1 decision timed out"
                         );
                         Err(anyhow::Error::msg(format!(
                             "Phase 1 decision timed out ({}s)",
-                            config.heartbeat.task_timeout_secs
+                            task_timeout_secs
                         )))
                     }
                 }
@@ -2716,9 +2804,8 @@ async fn run_heartbeat_worker(
                             "heartbeat phase 1: skip (nothing to do)"
                         );
                         crate::health::mark_component_ok("heartbeat");
-                        #[allow(clippy::cast_precision_loss)]
-                        let elapsed = tick_start.elapsed().as_millis() as f64;
-                        metrics.lock().record_success(elapsed);
+                        previous_tick =
+                            finish_heartbeat_tick(&metrics, tick_start, false, has_high_priority);
                         continue;
                     }
                     ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"selected": indices.len(), "total": tasks.len()})), "heartbeat phase 1: running task subset");
@@ -2798,12 +2885,8 @@ async fn run_heartbeat_worker(
                     ..crate::agent::loop_::AgentRunOverrides::default()
                 },
             ));
-            let phase2_result = if config.heartbeat.task_timeout_secs > 0 {
-                match tokio::time::timeout(
-                    Duration::from_secs(config.heartbeat.task_timeout_secs),
-                    phase2_fut,
-                )
-                .await
+            let phase2_result = if task_timeout_secs > 0 {
+                match tokio::time::timeout(Duration::from_secs(task_timeout_secs), phase2_fut).await
                 {
                     Ok(r) => r,
                     Err(_) => {
@@ -2816,13 +2899,13 @@ async fn run_heartbeat_worker(
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "phase": "phase2_heartbeat",
-                                "timeout_secs": config.heartbeat.task_timeout_secs,
+                                "timeout_secs": task_timeout_secs,
                             })),
                             "heartbeat task timed out"
                         );
                         Err(anyhow::Error::msg(format!(
                             "Heartbeat task timed out ({}s)",
-                            config.heartbeat.task_timeout_secs
+                            task_timeout_secs
                         )))
                     }
                 }
@@ -2844,7 +2927,7 @@ async fn run_heartbeat_worker(
                         "ok",
                         Some(output.as_str()),
                         duration_ms,
-                        config.heartbeat.max_run_history,
+                        max_run_history,
                     );
                     // Consolidate heartbeat output to memory for cross-session awareness.
                     if config.memory.auto_save
@@ -2858,7 +2941,7 @@ async fn run_heartbeat_worker(
                             while end > 0 && !output.is_char_boundary(end) {
                                 end -= 1;
                             }
-                            output.get(..end).unwrap_or(&output)
+                            output.get(..end).unwrap_or_default()
                         } else {
                             &output
                         };
@@ -2889,7 +2972,7 @@ async fn run_heartbeat_worker(
                             )
                             .with_outcome(::zeroclaw_log::EventOutcome::Success)
                             .with_attrs(::serde_json::json!({"task": task.text})),
-                            "Heartbeat task returned NO_REPLY sentinel — skipping delivery"
+                            "Heartbeat task returned a quiet acknowledgement — skipping delivery"
                         );
                     }
                     if let Some((channel, target)) = &delivery
@@ -2897,11 +2980,12 @@ async fn run_heartbeat_worker(
                     {
                         let delivery_result = tokio::time::timeout(
                             Duration::from_secs(30),
-                            crate::cron::scheduler::deliver_announcement(
+                            crate::announcement::deliver_announcement(
                                 &config,
                                 channel,
                                 target,
                                 None,
+                                zeroclaw_api::channel::LinkUnfurl::default(),
                                 &announcement,
                             ),
                         )
@@ -2956,7 +3040,7 @@ async fn run_heartbeat_worker(
                         "error",
                         Some(&e.to_string()),
                         duration_ms,
-                        config.heartbeat.max_run_history,
+                        max_run_history,
                     );
                     crate::health::mark_component_error("heartbeat", e.to_string());
                     ::zeroclaw_log::record!(
@@ -2970,31 +3054,8 @@ async fn run_heartbeat_worker(
             }
         }
 
-        // Update metrics
-        #[allow(clippy::cast_precision_loss)]
-        let tick_elapsed = tick_start.elapsed().as_millis() as f64;
-        {
-            let mut m = metrics.lock();
-            if tick_had_error {
-                m.record_failure(tick_elapsed);
-            } else {
-                m.record_success(tick_elapsed);
-            }
-        }
-
-        // Compute next sleep interval
-        if adaptive {
-            let failures = metrics.lock().consecutive_failures;
-            sleep_mins = compute_adaptive_interval(
-                base_interval,
-                config.heartbeat.min_interval_minutes,
-                config.heartbeat.max_interval_minutes,
-                failures,
-                has_high_priority,
-            );
-        } else {
-            sleep_mins = base_interval;
-        }
+        previous_tick =
+            finish_heartbeat_tick(&metrics, tick_start, tick_had_error, has_high_priority);
     }
 }
 
@@ -3286,6 +3347,254 @@ mod tests {
     use zeroclaw_config::schema::MattermostListenMode;
 
     const DAEMON_DEADLOCK_GUARD: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_retimes_without_resetting_on_unrelated_edits() {
+        let mut config = Config::default();
+        config.heartbeat.interval_minutes = 45;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let live = authority.live_handle();
+        let start = tokio::time::Instant::now();
+        let mut no_offset = None;
+        let mut wait = std::pin::pin!(wait_for_heartbeat_tick(&live, None, &mut no_offset));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        config.heartbeat.interval_minutes = 1;
+        authority.publish_for_test(config.clone());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(20)).await;
+        config.heartbeat.task_timeout_secs = 7;
+        config.heartbeat.max_run_history = 12;
+        authority.publish_for_test(config);
+        assert_eq!(wait.await, (7, 12));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    /// One wait on a fixed interval.
+    async fn wait_for_heartbeat(minutes: u32, first_offset: &mut Option<Duration>) {
+        let mut config = Config::default();
+        config.heartbeat.interval_minutes = minutes;
+        let authority = crate::LiveConfigAuthority::new(config);
+        wait_for_heartbeat_tick(&authority.live_handle(), None, first_offset).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_jitter_only_shifts_the_first_completed_sleep() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        let mut phase = Some(Duration::from_secs(7));
+        let start = tokio::time::Instant::now();
+        wait_for_heartbeat(1, &mut phase).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(67));
+        assert_eq!(phase, None);
+        wait_for_heartbeat(1, &mut phase).await;
+        wait_for_heartbeat(3, &mut phase).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(307));
+        let event = recv_log_event(&mut rx, "First daemon heartbeat dispatch").await;
+        assert_eq!(event["attributes"]["jitter_ms"], 7000);
+        assert_eq!(event["attributes"]["elapsed_ms"], 7000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_jitter_survives_cancelled_wait_and_zero_keeps_cadence() {
+        let mut phase = Some(Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), wait_for_heartbeat(1, &mut phase))
+                .await
+                .is_err()
+        );
+        assert_eq!(phase, Some(Duration::from_secs(5)));
+        let start = tokio::time::Instant::now();
+        wait_for_heartbeat(1, &mut None).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    /// An edit during the first wait moves the interval and keeps the offset.
+    /// A wait that outlives the last config writer still runs its full length.
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_retime_keeps_the_first_offset() {
+        // The first tick logs a line that the jitter test listens for.
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        let mut config = Config::default();
+        config.heartbeat.interval_minutes = 45;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let live = authority.live_handle();
+        let start = tokio::time::Instant::now();
+        let mut offset = Some(Duration::from_secs(7));
+        {
+            let mut wait = std::pin::pin!(wait_for_heartbeat_tick(&live, None, &mut offset));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(Duration::from_secs(30)).await;
+            config.heartbeat.interval_minutes = 1;
+            authority.publish_for_test(config);
+            wait.await;
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(67));
+        assert_eq!(offset, None);
+
+        drop(authority);
+        offset = Some(Duration::from_secs(5));
+        wait_for_heartbeat_tick(&live, None, &mut offset).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(132));
+        assert_eq!(offset, None);
+    }
+
+    /// Keeps the paused clock where it is while a tick talks to the local
+    /// server. Time then moves only through `advance`, until this is dropped.
+    fn hold_clock() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || held.recv()));
+        release
+    }
+
+    async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + DAEMON_DEADLOCK_GUARD;
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs one task to its end, then a tick with nothing to do, and turns
+    /// adaptive timing on during the wait that follows. The next tick must come
+    /// after the plain 10-minute interval: the quiet tick leaves no failure to
+    /// back off from (20 minutes) and no urgent task to hurry for (5 minutes).
+    /// `quiet_reply` is the phase-one answer of the quiet tick, or `None` for
+    /// one that finds no tasks.
+    async fn assert_quiet_tick_resets_adaptive_timing(
+        task: &str,
+        (status, reply): (axum::http::StatusCode, &'static str),
+        quiet_reply: Option<&'static str>,
+    ) {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        const TEN_MINUTES: Duration = Duration::from_millis(10 * 60 * 1000 + 1);
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut logs = zeroclaw_log::subscribe_or_install();
+
+        let answer = Arc::new(Mutex::new((status, reply)));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (served, seen) = (Arc::clone(&answer), Arc::clone(&requests));
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |body: String| {
+                seen.lock().unwrap().push(body);
+                let (status, text) = *served.lock().unwrap();
+                let reply = Json(serde_json::json!({
+                    "id": "msg_heartbeat", "type": "message", "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                    "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }));
+                std::future::ready((status, reply))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        add_heartbeat_agent(&mut config, addr, None);
+        config.heartbeat.agent = "ops".to_string();
+        config.heartbeat.two_phase = quiet_reply.is_some();
+        config.heartbeat.adaptive = false;
+        config.heartbeat.interval_minutes = 10;
+        config.heartbeat.min_interval_minutes = 5;
+        config.heartbeat.max_interval_minutes = 60;
+        let (_, workspace) = resolve_heartbeat_workspace_dir(&config).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let task_file = workspace.join("HEARTBEAT.md");
+        std::fs::write(&task_file, task).unwrap();
+
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let worker = run_heartbeat_worker(config.clone(), authority.execution_capability());
+        let worker = zeroclaw_spawn::spawn!(worker);
+        // Lets the worker start its first wait.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let held = hold_clock();
+        tokio::time::advance(TEN_MINUTES).await;
+        wait_until("the task ran", || {
+            !crate::heartbeat::store::list_runs(&config.data_dir, 1)
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        let expected = if status.is_success() { "ok" } else { "error" };
+        let runs = crate::heartbeat::store::list_runs(&config.data_dir, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, expected);
+
+        let quiet_tick = tokio::time::Instant::now() + TEN_MINUTES;
+        if let Some(quiet_reply) = quiet_reply {
+            std::fs::write(&task_file, "- [low] nothing pressing").unwrap();
+            *answer.lock().unwrap() = (axum::http::StatusCode::OK, quiet_reply);
+            tokio::time::advance(TEN_MINUTES).await;
+            wait_until("phase one skipped", || {
+                std::iter::from_fn(|| logs.try_recv().ok())
+                    .any(|event| event["message"] == "heartbeat phase 1: skip (nothing to do)")
+            })
+            .await;
+            drop(held);
+        } else {
+            std::fs::remove_file(&task_file).unwrap();
+            drop(held);
+            tokio::time::sleep_until(quiet_tick + Duration::from_secs(1)).await;
+        }
+
+        config.heartbeat.adaptive = true;
+        authority.publish_for_test(config);
+        requests.lock().unwrap().clear();
+        std::fs::write(&task_file, "- check again").unwrap();
+        let _held = hold_clock();
+        let ticked = || !requests.lock().unwrap().is_empty();
+
+        tokio::time::advance(quiet_tick + TEN_MINUTES / 2 - tokio::time::Instant::now()).await;
+        let grace = std::time::Instant::now() + Duration::from_millis(250);
+        while !ticked() && std::time::Instant::now() < grace {
+            tokio::task::yield_now().await;
+        }
+        assert!(!ticked(), "ticked 5 minutes after the quiet tick");
+
+        tokio::time::advance(quiet_tick + TEN_MINUTES - tokio::time::Instant::now()).await;
+        wait_until("a tick 10 minutes after the quiet one", ticked).await;
+        worker.abort();
+        server.abort();
+    }
+
+    const FAILED: (axum::http::StatusCode, &str) = (axum::http::StatusCode::BAD_REQUEST, "no");
+    const RAN: (axum::http::StatusCode, &str) = (axum::http::StatusCode::OK, "run: 1");
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_empty_tick_clears_an_old_failure() {
+        assert_quiet_tick_resets_adaptive_timing("- check", FAILED, None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_empty_tick_clears_an_old_priority() {
+        assert_quiet_tick_resets_adaptive_timing("- [high] check", RAN, None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_phase_one_skip_clears_an_old_failure() {
+        assert_quiet_tick_resets_adaptive_timing("- check", FAILED, Some("skip")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_phase_one_skip_clears_an_old_priority() {
+        assert_quiet_tick_resets_adaptive_timing("- [high] check", RAN, Some("skip")).await;
+    }
 
     /// The reload drain must report the connections that were still unwinding
     /// when its budget expired, not silently declare the generation retired.
@@ -3753,6 +4062,42 @@ mod tests {
         config
     }
 
+    /// An `ops` agent whose model provider is a local server at `addr`.
+    fn add_heartbeat_agent(
+        config: &mut Config,
+        addr: std::net::SocketAddr,
+        temperature: Option<f64>,
+    ) {
+        use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
+
+        let provider = config
+            .providers
+            .models
+            .ensure("anthropic", "heartbeat")
+            .expect("anthropic provider slot");
+        provider.api_key = Some("sk-ant-fixture".to_string());
+        provider.model = Some("claude-opus-5-5".to_string());
+        provider.uri = Some(format!("http://{addr}"));
+        provider.temperature = temperature;
+        config.memory.backend = "none".to_string();
+        config.memory.auto_save = false;
+        config.risk_profiles.insert(
+            "heartbeat-profile".to_string(),
+            RiskProfileConfig {
+                level: crate::security::AutonomyLevel::Full,
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.agents.insert(
+            "ops".to_string(),
+            AliasedAgentConfig {
+                model_provider: "anthropic.heartbeat".into(),
+                risk_profile: "heartbeat-profile".into(),
+                ..Default::default()
+            },
+        );
+    }
+
     fn add_agent_with_workspace(config: &mut Config, agent_alias: &str, workspace_dir: PathBuf) {
         let agent = zeroclaw_config::schema::AliasedAgentConfig {
             workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
@@ -3858,7 +4203,6 @@ mod tests {
         use crate::heartbeat::engine::{HeartbeatTask, TaskPriority, TaskStatus};
         use axum::{Json, Router, routing::post};
         use std::sync::{Arc, Mutex};
-        use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
 
         let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
         let sink = Arc::clone(&received);
@@ -3891,32 +4235,7 @@ mod tests {
         for configured in [None, Some(0.25)] {
             let tmp = TempDir::new().unwrap();
             let mut config = test_config(&tmp);
-            let provider = config
-                .providers
-                .models
-                .ensure("anthropic", "heartbeat")
-                .expect("anthropic provider slot");
-            provider.api_key = Some("sk-ant-fixture".to_string());
-            provider.model = Some("claude-opus-5-5".to_string());
-            provider.uri = Some(format!("http://{addr}"));
-            provider.temperature = configured;
-            config.memory.backend = "none".to_string();
-            config.memory.auto_save = false;
-            config.risk_profiles.insert(
-                "heartbeat-profile".to_string(),
-                RiskProfileConfig {
-                    level: crate::security::AutonomyLevel::Full,
-                    ..RiskProfileConfig::default()
-                },
-            );
-            config.agents.insert(
-                "ops".to_string(),
-                AliasedAgentConfig {
-                    model_provider: "anthropic.heartbeat".into(),
-                    risk_profile: "heartbeat-profile".into(),
-                    ..Default::default()
-                },
-            );
+            add_heartbeat_agent(&mut config, addr, configured);
             let authority = crate::LiveConfigAuthority::new(config.clone());
             heartbeat_decision_turn(
                 &config,
