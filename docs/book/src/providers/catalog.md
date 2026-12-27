@@ -909,6 +909,19 @@ model = "comment-deepseek-v4.1-flash"
 api_key = "..."
 ```
 
+**DropRouter**: slot `droprouter`. Prepaid API for models from several labs on
+one key. DropRouter passes each request to a third-party supplier.
+OpenAI-compatible endpoint `https://droprouter.com/v1` with bearer-token auth.
+`GET https://droprouter.com/v1/models` lists model IDs without a key, including
+image, video, and embedding models. Browse the
+[models](https://droprouter.com/models) for limits and prices.
+
+```toml
+[providers.models.droprouter.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a
