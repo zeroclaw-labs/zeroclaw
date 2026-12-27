@@ -1196,6 +1196,11 @@ impl SopEngine {
     /// revision), only its revision moved (an escalation re-stamp, say), so the
     /// decision goes ahead against the adopted record instead of being refused.
     fn refuse_stale_gate_copy(&mut self, run_id: &str) -> Result<()> {
+        if self.activation_rollback_pending(run_id) {
+            bail!(crate::i18n::get_required_cli_string(
+                "cli-sop-run-unavailable"
+            ));
+        }
         let gate = |run: &SopRun| (run.status, run.current_step, run.revision);
         let Some(before) = self.active_runs.get(run_id).map(gate) else {
             return Ok(());
@@ -4113,6 +4118,15 @@ impl SopEngine {
             .contains_key(run_id)
     }
 
+    // Reload restores the parked snapshot before inheriting the retry queue.
+    // Until cancellation settles, that snapshot cannot authorize a transition.
+    fn activation_rollback_pending(&self, run_id: &str) -> bool {
+        matches!(
+            self.pending_orphan_settlements.pending.lock().get(run_id),
+            Some(PendingSettlement::ActivationRollback(_))
+        )
+    }
+
     fn retry_pending_orphan_settlements(&mut self) -> usize {
         let pending: Vec<_> = self
             .pending_orphan_settlements
@@ -6258,6 +6272,7 @@ impl SopEngine {
             .values()
             .filter(|r| r.status == SopRunStatus::WaitingApproval)
             .filter(|r| !self.is_park_persist_pending(&r.run_id))
+            .filter(|r| !self.activation_rollback_pending(&r.run_id))
             .filter(|r| {
                 r.waiting_since
                     .as_deref()
@@ -6776,6 +6791,9 @@ impl SopEngine {
     /// (e.g. a deterministic `PausedCheckpoint`, which `approve_step` owns) is
     /// `NotApplicable`.
     pub(crate) fn gate_state(&self, run_id: &str) -> GateState {
+        if self.activation_rollback_pending(run_id) {
+            return GateState::NotApplicable;
+        }
         if let Some(run) = self.active_runs.get(run_id) {
             match run.status {
                 SopRunStatus::WaitingApproval => GateState::Waiting {
@@ -14223,6 +14241,66 @@ mod tests {
             store.load_run(&run_id).unwrap().unwrap().run.status,
             SopRunStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn rollback_activated_run_blocks_restored_approvals_until_cancellation_settles() {
+        use zeroclaw_config::schema::ApprovalTimeoutAction;
+
+        for action in [
+            ApprovalTimeoutAction::Escalate,
+            ApprovalTimeoutAction::AutoApprove,
+        ] {
+            let store = Arc::new(FailFirstFinishStore::new());
+            let sop = test_sop("s1", SopExecutionMode::Supervised, SopPriority::Normal);
+            let mut engine = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+            let parked = engine.start_run("s1", manual_event()).unwrap();
+            let run_id = extract_run_id(&parked);
+            engine.active_runs.get_mut(run_id).unwrap().waiting_since =
+                Some("2020-01-01T00:00:00Z".into());
+            engine.persist_active(run_id);
+            engine.rollback_activated_run(run_id).unwrap_err();
+
+            // Reload restores the expired gate before it inherits the failed write.
+            let queue = engine.orphaned_run_settlement_queue();
+            let mut fresh = engine_with_config_sops(
+                SopConfig {
+                    approval_timeout_secs: 1,
+                    approval_timeout_action: action,
+                    ..SopConfig::default()
+                },
+                vec![sop],
+            )
+            .with_store(store.clone());
+            fresh.restore_runs();
+            assert_eq!(fresh.overdue_waiting_run_ids(), [run_id]);
+            fresh.adopt_orphaned_run_settlement_queue(queue);
+
+            store
+                .fail_next_finish
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let tick = fresh.run_maintenance_tick();
+            assert_eq!(tick.timed_out, 0);
+            assert!(tick.timeout_actions.is_empty());
+            assert!(fresh.has_pending_orphan_settlement(run_id));
+            assert!(matches!(fresh.gate_state(run_id), GateState::NotApplicable));
+            assert!(
+                fresh
+                    .resolve_via_broker(
+                        run_id,
+                        ApprovalDecision::Approve,
+                        ApprovalPrincipal::cli(None),
+                    )
+                    .is_err()
+            );
+
+            assert_eq!(fresh.run_maintenance_tick().settled_orphaned_runs, 1);
+            assert_eq!(
+                store.load_run(run_id).unwrap().unwrap().run.status,
+                SopRunStatus::Cancelled
+            );
+            assert!(fresh.active_runs().is_empty());
+        }
     }
 
     #[test]
