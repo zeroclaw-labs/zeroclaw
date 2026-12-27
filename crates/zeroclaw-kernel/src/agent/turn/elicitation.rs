@@ -242,6 +242,9 @@ pub(crate) fn project_hint(
     else {
         return;
     };
+    // This function operates on a provider request projection. The retained
+    // session history must stay byte-for-byte user authored, while every
+    // retry projection may receive one ephemeral copy of the hint.
     user.content
         .push_str(&format!("\n\n{}", hint_message(tool_name)));
     if state_for(turn_id).is_some_and(|state| !state.injected) {

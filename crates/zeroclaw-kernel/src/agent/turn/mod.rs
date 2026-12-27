@@ -2403,9 +2403,6 @@ async fn run_tool_call_loop_scoped<'a>(
         && let Some(tool_name) = state.decision
     {
         hint_call_recorded = state.call_recorded;
-        if !state.injected {
-            elicitation::project_hint(turn_state.history, &tool_name, turn_id);
-        }
         hinted_tool = Some(tool_name);
     }
 
@@ -2879,6 +2876,9 @@ async fn run_tool_call_loop_scoped<'a>(
             .map(|&row| provider_history_source_rows[row])
             .collect();
         let mut provider_request_messages = prepared_messages.messages;
+        if let Some(tool_name) = hinted_tool.as_deref() {
+            elicitation::project_hint(&mut provider_request_messages, tool_name, turn_id);
+        }
         let newest_user_image_ids = prepared_messages.newest_user_image_ids;
         let pre_hook_messages = provider_request_messages.clone();
         let mut hook_selected_model = None;

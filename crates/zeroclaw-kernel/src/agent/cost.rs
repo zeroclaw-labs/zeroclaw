@@ -25,6 +25,9 @@ pub struct TurnUsage {
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub last_input_tokens: u64,
+    /// Token subset for which one or more provider pricing dimensions were
+    /// unavailable. The accumulated cost is incomplete while this is nonzero.
+    pub unpriced_tokens: u64,
 }
 
 impl TurnUsage {
@@ -32,7 +35,7 @@ impl TurnUsage {
         self.input_tokens == 0 && self.output_tokens == 0 && self.cost_usd == 0.0
     }
     pub fn complete_cost(&self) -> Option<f64> {
-        Some(self.cost_usd)
+        (self.unpriced_tokens == 0).then_some(self.cost_usd)
     }
 }
 
@@ -558,6 +561,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
             usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
             usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
             usage.cost_usd += cost_usage.cost_usd;
+            usage.unpriced_tokens = usage.unpriced_tokens.saturating_add(unpriced.tokens);
             if updates_context_window_fill {
                 // Replace (not accumulate) last_input_tokens with the absolute
                 // accepted provider-reported prompt size — this is the accurate
@@ -574,6 +578,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
         turn_usage.input_tokens = turn_usage.input_tokens.saturating_add(input_tokens);
         turn_usage.output_tokens = turn_usage.output_tokens.saturating_add(output_tokens);
         turn_usage.cost_usd += cost_usage.cost_usd;
+        turn_usage.unpriced_tokens = turn_usage.unpriced_tokens.saturating_add(unpriced.tokens);
         if updates_context_window_fill {
             // Replace (not accumulate) last_input_tokens with the absolute
             // accepted provider-reported prompt size.
