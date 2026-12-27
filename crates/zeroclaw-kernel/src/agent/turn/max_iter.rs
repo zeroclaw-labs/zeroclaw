@@ -244,10 +244,8 @@ pub(crate) async fn finish_after_max_iterations(
                 provider_name,
                 &selected_model,
             );
-            let suffix_only = messages.len() >= pre_hook_messages.len()
-                && messages.iter().zip(&pre_hook_messages).all(|(a, b)| {
-                    a.role == b.role && a.content == b.content && a.timestamp == b.timestamp
-                });
+            let suffix_only =
+                super::history_window::preserves_message_prefix(&messages, &pre_hook_messages);
             // Loop notes are transient request context. Add them after hooks so
             // they are carried across a retry/trim without entering durable history.
             if let Some((note, carried)) = loop_note {

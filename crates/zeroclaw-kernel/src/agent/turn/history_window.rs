@@ -35,6 +35,44 @@ pub(crate) fn preflight_history_maintenance(history: &mut Vec<ChatMessage>) {
     normalize_system_messages(history);
 }
 
+/// Return whether a hook kept the original message rows in place.
+///
+/// Hook implementations may rewrite visible content (for example, to cap a
+/// tool result) while retaining the same message identity. Those edits are
+/// safe for transient request annotations and suffix extraction. Insertions,
+/// removals, reordering, or changes to typed tool identity are structural and
+/// must still be treated as an unsafe mutation.
+pub(super) fn preserves_message_prefix(request: &[ChatMessage], original: &[ChatMessage]) -> bool {
+    request.len() >= original.len()
+        && request.iter().zip(original).all(|(current, before)| {
+            current.role == before.role
+                && current.timestamp == before.timestamp
+                && current.attachments == before.attachments
+                && current.reasoning_content == before.reasoning_content
+                && current.tool_calls.len() == before.tool_calls.len()
+                && current
+                    .tool_calls
+                    .iter()
+                    .zip(&before.tool_calls)
+                    .all(|(left, right)| {
+                        left.id == right.id
+                            && left.name == right.name
+                            && left.arguments == right.arguments
+                            && left.extra_content == right.extra_content
+                    })
+                && match (&current.tool_result, &before.tool_result) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => {
+                        left.tool_call_id == right.tool_call_id
+                            && left.tool_name == right.tool_name
+                            && left.success == right.success
+                            && left.session_prompt_tool_result == right.session_prompt_tool_result
+                    }
+                    _ => false,
+                }
+        })
+}
+
 /// Join the loop notes that wait for the next request.
 ///
 /// They lose their square brackets: a note can quote a tool's name, and a bracket

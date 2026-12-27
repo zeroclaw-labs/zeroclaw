@@ -2933,20 +2933,19 @@ async fn run_tool_call_loop_scoped<'a>(
         // mirror. Detect that case structurally — the hook-untouched
         // original messages must still be an exact, in-place prefix — and
         // only take the length-based suffix when that holds.
-        let hook_appended_suffix_only = provider_request_messages.len() >= pre_hook_messages.len()
-            && provider_request_messages
-                .iter()
-                .zip(pre_hook_messages.iter())
-                .all(|(a, b)| a.role == b.role && a.content == b.content);
-        // Added after the hook ran, so an edit the hook makes to a message can
-        // neither cut the note off nor look like a structural change, and before
-        // the suffix is taken, so a trim rebuilds the request with the note.
+        let hook_preserves_prefix = history_window::preserves_message_prefix(
+            &provider_request_messages,
+            &pre_hook_messages,
+        );
+        // Added after the hook ran. Content-only edits retain row identity, so
+        // they can still carry the note and be rebuilt with the suffix; only a
+        // structural mutation makes that correspondence unsafe.
         let carries_loop_note = history_window::append_loop_note(
             &mut provider_request_messages,
-            hook_appended_suffix_only.then_some(pre_hook_messages.len()),
+            hook_preserves_prefix.then_some(pre_hook_messages.len()),
             loop_note.as_deref(),
         );
-        let hook_suffix = if hook_appended_suffix_only {
+        let hook_suffix = if hook_preserves_prefix {
             provider_request_messages[pre_hook_messages.len()..].to_vec()
         } else {
             Vec::new()
@@ -2957,7 +2956,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // must not silently rebuild a request from `post_hook_snapshot` in
         // this case, since doing so cannot preserve the correspondence
         // between durable turns and the post-hook request.
-        let hook_structural_mutation = !hook_appended_suffix_only;
+        let hook_structural_mutation = !hook_preserves_prefix;
         let provider_request_model = hook_selected_model.as_deref().unwrap_or(active_model);
         let image_route =
             ProviderImageState::route(active_model_provider_name, provider_request_model);
