@@ -1158,44 +1158,51 @@ impl AcpSessionStore {
         ) -> Result<R>,
     ) -> Result<R> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = Self::deletion_candidate_on(&tx, session_uuid)?;
-        let secondary = secondary_uuid
-            .map(|uuid| Self::deletion_candidate_on(&tx, uuid))
-            .transpose()?
-            .flatten();
-        let mut tx = Some(tx);
-        let mut delete = || {
-            let transaction = tx
-                .take()
-                .context("ACP deletion reservation already consumed")?;
-            let Some(candidate) = current.as_ref() else {
-                return Ok(false);
-            };
-            if let Some(witness) = witness {
-                anyhow::ensure!(
-                    witness.backend_key == candidate.row_id.to_string(),
-                    "ACP session changed"
-                );
-                disposition::ensure_new(
-                    &transaction,
-                    SessionDispositionBackend::AcpSqlite,
-                    SessionDispositionEffect::Delete,
-                    witness,
-                )?;
-            }
-            let rows = transaction.execute(
+        let reserve = |conn: &mut Connection| -> Result<R> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = Self::deletion_candidate_on(&tx, session_uuid)?;
+            let secondary = secondary_uuid
+                .map(|uuid| Self::deletion_candidate_on(&tx, uuid))
+                .transpose()?
+                .flatten();
+            let mut tx = Some(tx);
+            let mut delete = || {
+                let transaction = tx
+                    .take()
+                    .context("ACP deletion reservation already consumed")?;
+                let Some(candidate) = current.as_ref() else {
+                    return Ok(false);
+                };
+                if let Some(witness) = witness {
+                    anyhow::ensure!(
+                        witness.backend_key == candidate.row_id.to_string(),
+                        "ACP session changed"
+                    );
+                    disposition::ensure_new(
+                        &transaction,
+                        SessionDispositionBackend::AcpSqlite,
+                        SessionDispositionEffect::Delete,
+                        witness,
+                    )?;
+                }
+                let rows = transaction.execute(
                 "DELETE FROM acp_sessions WHERE id = ?1 AND session_uuid = ?2 AND principal_id IS ?3",
                 params![candidate.row_id, session_uuid, candidate.principal_id],
             )?;
-            if let Some(witness) = witness {
-                anyhow::ensure!(rows == 1, "missing ACP deletion target");
-                disposition::record(&transaction, witness)?;
-            }
-            transaction.commit()?;
-            Ok(rows > 0)
+                if let Some(witness) = witness {
+                    anyhow::ensure!(rows == 1, "missing ACP deletion target");
+                    disposition::record(&transaction, witness)?;
+                }
+                transaction.commit()?;
+                Ok(rows > 0)
+            };
+            effect(current.as_ref(), secondary.as_ref(), &mut delete)
         };
-        effect(current.as_ref(), secondary.as_ref(), &mut delete)
+        if witness.is_some() {
+            disposition::with_full_sync(&mut conn, reserve)
+        } else {
+            reserve(&mut conn)
+        }
     }
 
     /// Rename a live session under the same exact-owner check as deletion.
@@ -4891,6 +4898,36 @@ mod tests {
             backend_key,
             identity,
         }
+    }
+
+    #[test]
+    fn admitted_witness_restores_acp_sync_after_rejection_and_commit() {
+        let (_workspace, store) = open_store();
+        store
+            .create_session("s", "agent", "/unused", Some("user:alice"))
+            .unwrap();
+        let witness = acp_witness(
+            &store,
+            "20000000-0000-4000-8000-000000000098",
+            SessionDispositionEffect::Delete,
+        );
+        let sync = || {
+            store
+                .conn
+                .lock()
+                .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(sync(), 1);
+        let delete = |w: &SessionDispositionWitness| {
+            store.with_deletion_reservation_and_witness("s", None, Some(w), |_, _, delete| delete())
+        };
+        let mut stale = witness.clone();
+        stale.backend_key = "different".into();
+        assert!(delete(&stale).is_err());
+        assert_eq!(sync(), 1);
+        assert!(delete(&witness).unwrap());
+        assert_eq!(sync(), 1);
     }
 
     #[test]

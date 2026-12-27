@@ -132,6 +132,16 @@ pub(crate) fn ensure_new(
     expected_effect: SessionDispositionEffect,
     witness: &SessionDispositionWitness,
 ) -> io::Result<()> {
+    // A receipt can release a binding in another database. Never allow
+    // that handoff from a transaction that can lose its WAL on power loss.
+    let synchronous: i64 = tx
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .map_err(io::Error::other)?;
+    if synchronous < 2 {
+        return Err(io::Error::other(
+            "session disposition requires FULL synchronization",
+        ));
+    }
     if witness.effect != expected_effect {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

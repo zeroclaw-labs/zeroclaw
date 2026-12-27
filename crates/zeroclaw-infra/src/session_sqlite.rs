@@ -350,7 +350,11 @@ impl SessionDeletionAdmission for SqliteDeletionAdmission {
         witness: &SessionDispositionWitness,
         authorize: &SessionDeletionAuthorization<'_>,
     ) -> std::io::Result<bool> {
-        self.try_locked(|conn| self.delete_locked(conn, authorize, Some(witness)))
+        self.try_locked(|conn| {
+            disposition::with_full_sync(conn, |conn| {
+                self.delete_locked(conn, authorize, Some(witness))
+            })
+        })
     }
 }
 
@@ -3859,6 +3863,14 @@ mod tests {
                 .admit_session_deletion(&[key, "gw_alpha"], &authorize)
                 .unwrap()
         };
+        let sync = || {
+            backend
+                .conn
+                .lock()
+                .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(sync(), 1);
         let stale = admit();
         assert!(backend.delete_session(key).unwrap());
         backend.append(key, &ChatMessage::user("after")).unwrap();
@@ -3867,6 +3879,7 @@ mod tests {
                 .try_delete_with_disposition(&receipt, &authorize)
                 .is_err()
         );
+        assert_eq!(sync(), 1);
         assert_eq!(backend.try_load(key).unwrap()[0].content, "after");
         assert_eq!(
             backend.observe_session_disposition(&receipt).unwrap(),
@@ -3881,6 +3894,7 @@ mod tests {
             backend.observe_session_disposition(&receipt).unwrap(),
             Committed
         );
+        assert_eq!(sync(), 1);
     }
 
     #[test]
