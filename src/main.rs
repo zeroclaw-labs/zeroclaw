@@ -2963,11 +2963,12 @@ async fn run_quickstart_cli(
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
+                            let edited = quickstart_editor::edit_text(&seed);
                             quickstart_editor::stage_personality(
                                 &mut personality_results,
                                 filename,
                                 seed,
-                                quickstart_editor::edit_text(&seed),
+                                edited,
                             );
                         }
                         PersonalityAction::StartFromScratch => {
