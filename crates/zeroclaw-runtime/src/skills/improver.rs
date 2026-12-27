@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -274,7 +274,9 @@ pub fn extract_skill_executions_from_history(history: &[ChatMessage]) -> Vec<(St
         let Some(dot_pos) = result.tool_name.find('.') else {
             continue;
         };
-        let slug = result.tool_name.get(..dot_pos)?.to_string();
+        let Some(slug) = result.tool_name.get(..dot_pos).map(str::to_owned) else {
+            continue;
+        };
         if slug.is_empty() {
             continue;
         }
