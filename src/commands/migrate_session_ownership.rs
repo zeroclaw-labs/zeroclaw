@@ -13,7 +13,7 @@ use zeroclaw_runtime::i18n::{get_required_cli_string, get_required_cli_string_wi
 
 fn selected_backend(config: &Config) -> Result<NativeBackend> {
     NativeBackend::parse(&config.channels.session_backend)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .map_err(|error| anyhow::Error::msg(error.to_string()))
         .context(get_required_cli_string(
             "cli-migrate-session-ownership-err-open-backend",
         ))
@@ -33,8 +33,8 @@ pub fn handle(
 
     if let Some(key) = claim {
         let alias = agent_alias.ok_or_else(|| {
-            anyhow::anyhow!(get_required_cli_string(
-                "cli-migrate-session-ownership-err-missing-alias"
+            anyhow::Error::msg(get_required_cli_string(
+                "cli-migrate-session-ownership-err-missing-alias",
             ))
         })?;
         validate_alias(config, &alias)?;

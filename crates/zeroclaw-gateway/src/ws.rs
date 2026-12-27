@@ -5451,7 +5451,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 let session_id = "approval-audit-failure";
                 let key = session_id.to_owned();
                 let mut fixture = ParkedTurnFixture::spawn_with_native(Some((backend, &key))).await;
-                let (mut client, _) = fixture.connect(&session_id).await;
+                let (mut client, _) = fixture.connect(session_id).await;
                 fixture
                     .start_parked_turn(&mut client, "keep provider pending until cancellation")
                     .await;
@@ -5572,7 +5572,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             let session_id = "native-terminal";
             let key = session_id.to_owned();
             let mut fixture = ParkedTurnFixture::spawn_with_native(Some((backend, &key))).await;
-            let (mut client, _) = fixture.connect(&session_id).await;
+            let (mut client, _) = fixture.connect(session_id).await;
             fixture
                 .start_parked_turn(&mut client, "fixture terminal delivery")
                 .await;
