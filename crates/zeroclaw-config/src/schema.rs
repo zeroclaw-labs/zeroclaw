@@ -15291,6 +15291,13 @@ fn validate_postgres_vector_config(
     storage: &StorageConfig,
     embedding_routes: &[EmbeddingRouteConfig],
 ) -> Result<()> {
+    let backend = memory.backend.trim();
+    let (backend_kind, backend_alias) = backend
+        .split_once('.')
+        .map_or((backend, "default"), |(kind, alias)| (kind, alias.trim()));
+    let active_postgres_alias = backend_kind
+        .eq_ignore_ascii_case("postgres")
+        .then_some(backend_alias);
     let effective_dimensions = effective_embedding_dimensions(memory, embedding_routes);
     let mut aliases: Vec<_> = storage.postgres.iter().collect();
     aliases.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -15306,7 +15313,9 @@ fn validate_postgres_vector_config(
                 "{path} must be greater than 0 when vector_enabled = true"
             );
         }
-        if pg.vector_dimensions != effective_dimensions {
+        if active_postgres_alias == Some(alias.as_str())
+            && pg.vector_dimensions != effective_dimensions
+        {
             let path = format!("storage.postgres.{alias}.vector_dimensions");
             validation_bail!(
                 InvalidFormat,
@@ -68554,6 +68563,69 @@ group_policy = "all"
             error
                 .to_string()
                 .contains("storage.postgres.default.vector_dimensions")
+        );
+    }
+
+    #[test]
+    async fn validate_postgres_dimensions_only_compare_active_alias() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.active".to_string();
+        config.memory.embedding_dimensions = 768;
+        for (alias, dimensions) in [("active", 768), ("old", 1536)] {
+            config.storage.postgres.insert(
+                alias.to_string(),
+                PostgresStorageConfig {
+                    vector_enabled: true,
+                    vector_dimensions: dimensions,
+                    ..PostgresStorageConfig::default()
+                },
+            );
+        }
+        config
+            .validate()
+            .expect("an unused PostgreSQL alias must not block the active alias");
+    }
+
+    #[test]
+    async fn validate_postgres_dimensions_do_not_block_sqlite_settings() {
+        let mut config = Config::default();
+        config.memory.backend = "sqlite.default".to_string();
+        config.memory.embedding_dimensions = 768;
+        config.storage.postgres.insert(
+            "old".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: true,
+                vector_dimensions: 1536,
+                ..PostgresStorageConfig::default()
+            },
+        );
+        config
+            .validate()
+            .expect("an unused PostgreSQL alias must not block SQLite embedding settings");
+    }
+
+    #[test]
+    async fn validate_postgres_rejects_zero_dimensions_on_inactive_alias() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.active".to_string();
+        config.memory.embedding_dimensions = 768;
+        for (alias, dimensions, enabled) in [("active", 768, true), ("old", 0, true)] {
+            config.storage.postgres.insert(
+                alias.to_string(),
+                PostgresStorageConfig {
+                    vector_enabled: enabled,
+                    vector_dimensions: dimensions,
+                    ..PostgresStorageConfig::default()
+                },
+            );
+        }
+        let error = config
+            .validate()
+            .expect_err("each alias's own vector_dimensions must still be > 0");
+        assert!(
+            error
+                .to_string()
+                .contains("storage.postgres.old.vector_dimensions")
         );
     }
 
