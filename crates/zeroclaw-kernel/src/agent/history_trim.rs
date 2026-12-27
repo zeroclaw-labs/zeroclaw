@@ -852,6 +852,7 @@ mod tests {
 
     /// A declared native tool-result carrier for one image: the envelope the
     /// runtime writes, with the attachment at the fixed position.
+    #[cfg(any())]
     fn image_tool_carrier(target: &str) -> String {
         let attachments = vec![zeroclaw_api::media::RenderedMarker {
             target: target.to_string(),

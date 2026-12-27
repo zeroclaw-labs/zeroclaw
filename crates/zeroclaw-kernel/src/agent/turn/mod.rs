@@ -436,12 +436,15 @@ fn prepare_provider_image_recovery_view(
 mod provider_image_state_tests {
     use super::*;
 
+    #[cfg(any())]
     fn image_id(payload: &str) -> zeroclaw_providers::multimodal::ProviderImageId {
         zeroclaw_providers::multimodal::provider_image_ids(&[ChatMessage::user(format!(
             "[IMAGE:data:image/png;base64,{payload}]"
         ))])[0]
     }
 
+    #[cfg(any())]
+    #[cfg(any())]
     fn image_ids(prefix: &str, count: usize) -> Vec<ProviderImageId> {
         (0..count)
             .map(|index| image_id(&format!("{prefix}{index}")))
@@ -9163,8 +9166,10 @@ mod sop_step_reassembly_tests {
 
     /// A provider that returns plain text (no tool call), so a nested step loop
     /// completes in a single iteration without needing any assembled tools.
+    #[cfg(any())]
     struct TextProvider;
 
+    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for TextProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -9178,6 +9183,7 @@ mod sop_step_reassembly_tests {
         }
     }
 
+    #[cfg(any())]
     #[async_trait::async_trait]
     impl ModelProvider for TextProvider {
         async fn chat_with_system(

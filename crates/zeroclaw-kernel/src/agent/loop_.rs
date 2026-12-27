@@ -4816,7 +4816,6 @@ async fn process_message_inner(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5879,10 +5878,12 @@ mod tests {
         assert!(!rendered.contains("All model providers/models failed"));
     }
 
+    #[cfg(any())]
     struct NonVisionModelProvider {
         calls: Arc<AtomicUsize>,
     }
 
+    #[cfg(any())]
     #[async_trait]
     impl ModelProvider for NonVisionModelProvider {
         async fn chat_with_system(
@@ -5896,6 +5897,7 @@ mod tests {
             Ok("ok".to_string())
         }
     }
+    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for NonVisionModelProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -5909,10 +5911,12 @@ mod tests {
         }
     }
 
+    #[cfg(any())]
     struct VisionModelProvider {
         calls: Arc<AtomicUsize>,
     }
 
+    #[cfg(any())]
     #[async_trait]
     impl ModelProvider for VisionModelProvider {
         fn capabilities(&self) -> ProviderCapabilities {
@@ -5961,6 +5965,7 @@ mod tests {
             })
         }
     }
+    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for VisionModelProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -6166,6 +6171,7 @@ mod tests {
         }
     }
 
+    #[cfg(any())]
     struct MutatingImageProvider {
         calls: Arc<AtomicUsize>,
         image_path: std::path::PathBuf,
@@ -6173,6 +6179,7 @@ mod tests {
         replacement_bytes: Vec<u8>,
     }
 
+    #[cfg(any())]
     #[async_trait]
     impl ModelProvider for MutatingImageProvider {
         fn capabilities(&self) -> ProviderCapabilities {
@@ -6226,6 +6233,7 @@ mod tests {
         }
     }
 
+    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for MutatingImageProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -7799,6 +7807,7 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(any())]
     struct ImageRecoveryContinuationProvider {
         image_counts: Mutex<Vec<usize>>,
         resubmission: Option<(
@@ -7807,6 +7816,7 @@ mod tests {
         )>,
     }
 
+    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for ImageRecoveryContinuationProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -7821,6 +7831,7 @@ mod tests {
         }
     }
 
+    #[cfg(any())]
     #[async_trait]
     impl ModelProvider for ImageRecoveryContinuationProvider {
         fn capabilities(&self) -> ProviderCapabilities {

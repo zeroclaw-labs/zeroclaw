@@ -10447,11 +10447,13 @@ mod tests {
         fn flush(&self) {}
     }
 
+    #[cfg(any())]
     struct MultimodalCaptureProvider {
         seen_user_messages: Arc<Mutex<Vec<String>>>,
         streamed: bool,
     }
 
+    #[cfg(any())]
     #[async_trait]
     impl ModelProvider for MultimodalCaptureProvider {
         async fn chat_with_system(
@@ -10521,6 +10523,7 @@ mod tests {
             true
         }
     }
+    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for MultimodalCaptureProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
