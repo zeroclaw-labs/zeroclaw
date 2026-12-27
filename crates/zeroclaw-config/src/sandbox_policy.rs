@@ -908,12 +908,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn tilde_expanded_in_deny_read() {
+    #[tokio::test]
+    async fn tilde_expanded_in_deny_read() {
+        // Keep HOME stable across both lookups while schema tests override it.
+        let _env_guard = crate::env_overrides::env_test_lock().await;
+        let user_dirs = directories::UserDirs::new().expect("test requires a home directory");
         let mut profile = RiskProfileConfig::default();
         profile.sandbox_policy.deny_read = Some(vec!["~/.ssh".to_string()]);
         let policy = SandboxPolicy::from_risk_profile(&profile, ws());
-        assert!(policy.deny_read.iter().all(|p| p.is_absolute()));
+        assert_eq!(policy.deny_read, [user_dirs.home_dir().join(".ssh")]);
     }
 
     #[test]
