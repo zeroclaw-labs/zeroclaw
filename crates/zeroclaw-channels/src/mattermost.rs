@@ -1924,8 +1924,9 @@ impl MattermostChannel {
         generation: u64,
         reply: crate::approval::PendingApprovalReply<'_>,
         identity_verified: bool,
-    ) -> Result<crate::approval::PendingApprovalResolution> {
-        use crate::approval::{ApprovalReplySink, PendingApprovalResolution};
+    ) -> Result<crate::util::PendingApprovalResolution> {
+        use crate::approval::ApprovalReplySink;
+        use crate::util::PendingApprovalResolution;
         let user_id = match &reply.actor {
             zeroclaw_api::session_events::EventActor::ChannelResponder { responder_id, .. } => {
                 responder_id.clone()

@@ -123,7 +123,7 @@ pub(crate) async fn deliver_approval_reply(
     entry: ApprovalReplySink,
     reply: PendingApprovalReply<'_>,
     authorize: impl Fn() -> bool + Send,
-) -> anyhow::Result<PendingApprovalResolution> {
+) -> anyhow::Result<crate::util::PendingApprovalResolution> {
     if entry.sender.is_closed() {
         if let Some(audit) = entry.audit {
             audit
@@ -134,7 +134,7 @@ pub(crate) async fn deliver_approval_reply(
                 .await
                 .map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
         }
-        return Ok(PendingApprovalResolution::ReceiverClosed);
+        return Ok(crate::util::PendingApprovalResolution::ReceiverClosed);
     }
     let reply_event_id = if let Some(audit) = &entry.audit {
         match audit
@@ -172,7 +172,7 @@ pub(crate) async fn deliver_approval_reply(
             let _ = entry.sender.send(Err(waiter_error));
             return Err(handler_error);
         }
-        return Ok(PendingApprovalResolution::Rejected);
+        return Ok(crate::util::PendingApprovalResolution::Rejected);
     }
     if entry
         .sender
@@ -182,7 +182,7 @@ pub(crate) async fn deliver_approval_reply(
         ))
         .is_ok()
     {
-        Ok(PendingApprovalResolution::Resolved)
+        Ok(crate::util::PendingApprovalResolution::Resolved)
     } else {
         if let Some(audit) = entry.audit {
             audit
@@ -193,7 +193,7 @@ pub(crate) async fn deliver_approval_reply(
                 .await
                 .map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
         }
-        Ok(PendingApprovalResolution::ReceiverClosed)
+        Ok(crate::util::PendingApprovalResolution::ReceiverClosed)
     }
 }
 
