@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use zeroclaw_api::model_provider::ChatMessage;
 
-use crate::session_backend::{RowRemoval, SessionBackend, TranscriptCursor, ViewWrite};
+use crate::session_backend::{
+    ConversationReconciliation, RowRemoval, SessionBackend, TranscriptCursor, ViewWrite,
+};
 use crate::session_sqlite::SqliteSessionBackend;
 use crate::session_store::SessionStore;
 
@@ -92,6 +94,18 @@ fn remove(store: &dyn SessionBackend, row: &TranscriptCursor, message: &ChatMess
         matches!(outcome, RowRemoval::Removed { .. }),
         "the setup could not remove {}: {outcome:?}",
         message.content
+    );
+}
+
+/// Rewrites the whole transcript as a second reader that has just viewed it.
+fn view_write(store: &dyn SessionBackend, messages: &[ChatMessage]) {
+    let view = store.read_conversation(KEY).unwrap();
+    let outcome = store
+        .write_conversation_view(KEY, &view.cursor, messages, false)
+        .unwrap();
+    assert!(
+        matches!(outcome, ViewWrite::Written { .. }),
+        "the setup could not rewrite: {outcome:?}"
     );
 }
 
@@ -243,6 +257,58 @@ fn changes() -> Vec<Change> {
                 other.delete_session(KEY).unwrap();
                 append(other, &first());
                 append(other, &second());
+            },
+        ),
+        change(
+            "a soft reset, then copies appended",
+            Broken,
+            Broken,
+            |other, _, _| {
+                other.reset_session(KEY).unwrap();
+                append(other, &first());
+                append(other, &second());
+            },
+        ),
+        change(
+            "another view write without the first row",
+            Broken,
+            Broken,
+            |other, _, _| view_write(other, &[second()]),
+        ),
+        change(
+            "another view write that only extends",
+            Holds,
+            Holds,
+            |other, _, _| view_write(other, &[first(), second(), later()]),
+        ),
+        change(
+            "a reconciliation that replaces",
+            Broken,
+            Broken,
+            |other, _, _| {
+                other
+                    .reconcile_conversation_state(KEY, &mut |_, _| {
+                        ConversationReconciliation::Replace {
+                            messages: vec![second()],
+                            breadcrumb_present: false,
+                        }
+                    })
+                    .unwrap();
+            },
+        ),
+        change(
+            "a reconciliation that appends",
+            Holds,
+            Holds,
+            |other, _, _| {
+                other
+                    .reconcile_conversation_state(KEY, &mut |_, _| {
+                        ConversationReconciliation::Amend {
+                            append: Some(later()),
+                            breadcrumb_present: None,
+                        }
+                    })
+                    .unwrap();
             },
         ),
         change(
