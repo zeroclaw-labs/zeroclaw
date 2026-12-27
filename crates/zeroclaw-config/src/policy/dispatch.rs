@@ -46,6 +46,8 @@ pub struct NativeToolPolicy {
     // Approval wiring the policy itself has no field for. A running session
     // reads it from the config it was built from.
     session_prompt_approval: crate::schema::SessionPromptApproval,
+    // The shell keeps the timeout it was built with, also an inherited one.
+    shell_timeout_secs: u64,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
     bounded: Option<(Arc<Config>, Vec<Hop>)>,
@@ -94,6 +96,7 @@ impl NativeToolPolicy {
             } else {
                 RegisteredWorkspace::Agent
             },
+            shell_timeout_secs: installed.effective_shell_timeout_secs(original),
             installed,
             session_prompt_approval: original.session_prompt_approval_for_agent(Some(agent)),
             bounded: None,
@@ -393,6 +396,15 @@ impl DispatchPolicy {
         }
         if installed.workspace_dir != published.workspace_dir {
             return Err(DispatchPolicyError::BindingChanged);
+        }
+        if let Some(registered) = registration {
+            // Zero inherits the global timeout. The registration knows both
+            // sides of that, so compare the timeouts in force and not the
+            // profile values, which would miss a shorter global one.
+            if registered.shell_timeout_secs > published.effective_shell_timeout_secs(config) {
+                return Err(DispatchPolicyError::BindingChanged);
+            }
+            published.shell_timeout_secs = installed.shell_timeout_secs;
         }
         // These controls are outside the two-field overlay. If a new
         // binding would need different tool ownership or approval wiring,
@@ -1181,6 +1193,61 @@ mod tests {
                 Some(Refusal::BindingChanged),
                 "timeout {before} -> {after}"
             );
+        }
+    }
+
+    /// The same limits as a registered tool set sees them. It knows the global
+    /// timeout it was built with; cost checks read the global limit live.
+    #[test]
+    fn registered_dispatch_compares_the_limits_in_force() {
+        let (_tmp, live, _) = fixture();
+        let base = live.handle().snapshot();
+        let with = |cost, timeout, global| {
+            let mut config = base.clone();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "limits".into();
+            let profile = config.runtime_profiles.entry("limits".into()).or_default();
+            profile.max_cost_per_day_cents = cost;
+            profile.shell_timeout_secs = timeout;
+            config.shell_tool.timeout_secs = global;
+            config
+        };
+        for (before, after, runs) in [
+            // An explicit cost cap can only tighten the global limit.
+            ((0, 30, 60), (100, 30, 60), false),
+            ((100, 30, 60), (0, 30, 60), true),
+            // Inherited and explicit timeouts, in both directions.
+            ((100, 0, 60), (100, 10, 60), false),
+            ((100, 0, 60), (100, 60, 60), true),
+            ((100, 30, 60), (100, 0, 60), true),
+            ((100, 30, 60), (100, 0, 10), false),
+            // The profile still says zero, and the global timeout moves.
+            ((100, 0, 60), (100, 0, 10), false),
+            ((100, 0, 60), (100, 0, 90), true),
+            // An explicit timeout doesn't follow the global one.
+            ((100, 30, 60), (100, 30, 10), true),
+        ] {
+            let original = Arc::new(with(before.0, before.1, before.2));
+            live.publish(live.next_revision().unwrap(), (*original).clone())
+                .unwrap();
+            let installed = Arc::new(SecurityPolicy::for_agent(&original, "worker").unwrap());
+            let source =
+                super::NativeToolPolicy::new(live.handle(), "worker", &original, installed.clone());
+            source.require_installed().unwrap();
+            live.publish(
+                live.next_revision().unwrap(),
+                with(after.0, after.1, after.2),
+            )
+            .unwrap();
+            match source.admit(&installed) {
+                Ok(admitted) => {
+                    assert!(runs, "{before:?} -> {after:?}");
+                    assert!(Arc::ptr_eq(&admitted, &installed));
+                }
+                Err(refusal) => {
+                    assert_eq!(refusal, Refusal::BindingChanged);
+                    assert!(!runs, "{before:?} -> {after:?}");
+                }
+            }
         }
     }
 
