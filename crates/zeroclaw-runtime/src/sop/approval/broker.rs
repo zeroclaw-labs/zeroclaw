@@ -595,15 +595,16 @@ impl ApprovalBroker {
             if !scope_matches {
                 continue;
             }
-            // Revalidate the recorded voter against the CURRENT required group.
-            if let Some(group) = required_group {
-                let Some(principal) = vote_principal(vote.source.as_deref(), vote.identity.clone())
-                else {
-                    continue;
-                };
-                if !self.resolver.is_member(cfg, &principal, group) {
-                    continue;
-                }
+            // A malformed channel vote must not count even without a group filter.
+            let Some(principal) =
+                vote_principal(vote.source.as_deref(), vote.identity, &vote.voter_key)
+            else {
+                continue;
+            };
+            if let Some(group) = required_group
+                && !self.resolver.is_member(cfg, &principal, group)
+            {
+                continue;
             }
             qualified.insert(vote.voter_key);
         }
@@ -611,11 +612,25 @@ impl ApprovalBroker {
     }
 }
 
-/// Reconstruct the minimal principal needed to REVALIDATE a recorded vote against the
-/// current required group. Membership (`groups_for`) keys only on the source label and
-/// identity, so the back-channel is irrelevant and dropped. Returns `None` for an
-/// unrecognized source label (a vote we cannot re-authorize does not count).
-fn vote_principal(source: Option<&str>, identity: Option<String>) -> Option<ApprovalPrincipal> {
+/// Rebuild a voter from the ledger for live membership checks. The channel key
+/// lives in the canonical actor. Split only once after the prefix because sender
+/// IDs can contain colons, and require the full sender to match the vote payload.
+fn vote_principal(
+    source: Option<&str>,
+    identity: Option<String>,
+    voter_key: &str,
+) -> Option<ApprovalPrincipal> {
+    if let Some(scoped) = voter_key.strip_prefix("channel:") {
+        let (channel, sender) = scoped.split_once(':')?;
+        if source != Some("channel")
+            || channel.trim().is_empty()
+            || sender.trim().is_empty()
+            || identity.as_deref() != Some(sender)
+        {
+            return None;
+        }
+        return Some(ApprovalPrincipal::channel(channel.to_owned(), identity));
+    }
     let source = match source? {
         "agent" => ApprovalSource::Agent,
         "cli" => ApprovalSource::Cli,
@@ -1287,6 +1302,117 @@ mod tests {
             second,
             BrokerOutcome::Resolved(ResolveOutcome::Resumed(_))
         ));
+    }
+
+    #[test]
+    fn channel_quorum_survives_sqlite_reopen_and_distinguishes_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.db");
+        let open = || {
+            let cfg = SopConfig {
+                approval: approval_cfg(
+                    &["channel:chat.ops:user:1", "channel:chat.release:user:1"],
+                    2,
+                ),
+                ..SopConfig::default()
+            };
+            let store = crate::sop::store::SqliteRunStore::open(&path).unwrap();
+            let mut engine = SopEngine::new(cfg).with_store(Arc::new(store));
+            engine.set_sops_for_test(vec![policy_sop("prod")]);
+            engine
+        };
+        let voter = |key: &str| ApprovalPrincipal::channel(key.into(), Some("user:1".into()));
+        let mut engine = open();
+        let action = engine.start_run("deploy", manual()).unwrap();
+        let id = run_id_from_action(&action);
+        for _ in 0..2 {
+            let vote = engine
+                .resolve_via_broker_deferred(id, ApprovalDecision::Approve, voter("chat.ops"))
+                .unwrap();
+            assert!(
+                matches!(vote, BrokerOutcome::PendingQuorum { have: 1, need: 2 }),
+                "{vote:?}"
+            );
+        }
+        drop(engine);
+
+        let mut restored = open();
+        restored.restore_runs();
+        let second = restored
+            .resolve_via_broker_deferred(id, ApprovalDecision::Approve, voter("chat.release"))
+            .unwrap();
+        assert!(matches!(
+            second,
+            BrokerOutcome::Resolved(ResolveOutcome::Resumed(_))
+        ));
+    }
+
+    #[test]
+    fn checkpoint_quorum_rechecks_channel_membership_after_revocation() {
+        let (mut engine, id) = checkpoint_engine_with_broker(approval_cfg(
+            &["channel:chat.ops:1", "channel:chat.ops:2"],
+            2,
+        ));
+        let voter =
+            |sender: &str| ApprovalPrincipal::channel("chat.ops".into(), Some(sender.into()));
+        let first = engine
+            .resolve_via_broker(&id, ApprovalDecision::Approve, voter("1"))
+            .unwrap();
+        assert!(
+            matches!(first, BrokerOutcome::PendingQuorum { have: 1, need: 2 }),
+            "{first:?}"
+        );
+
+        // Keeping the same sender on another alias must not preserve the old grant.
+        engine.set_approval_config_for_test(approval_cfg(
+            &["channel:chat.other:1", "channel:chat.ops:2"],
+            2,
+        ));
+        let second = engine
+            .resolve_via_broker(&id, ApprovalDecision::Approve, voter("2"))
+            .unwrap();
+        assert!(matches!(
+            second,
+            BrokerOutcome::PendingQuorum { have: 1, need: 2 }
+        ));
+        assert_eq!(
+            engine.get_run(&id).unwrap().status,
+            SopRunStatus::PausedCheckpoint
+        );
+    }
+
+    #[test]
+    fn malformed_channel_votes_do_not_count_even_without_a_required_group() {
+        let mut cfg = approval_cfg(&[], 2);
+        cfg.policies.get_mut("prod").unwrap().required_group = None;
+        let (mut engine, id) = engine_with_broker(cfg);
+        let revision = engine.get_run(&id).unwrap().revision;
+        for principal in [
+            ApprovalPrincipal::channel("".into(), Some("1".into())),
+            ApprovalPrincipal::channel("chat.ops".into(), None),
+            ApprovalPrincipal::channel("chat.ops".into(), Some(" ".into())),
+            // An unscoped sender containing ':' can look like a scoped actor.
+            ApprovalPrincipal {
+                source: ApprovalSource::Channel,
+                channel: None,
+                identity: Some("chat.ops:1".into()),
+            },
+        ] {
+            engine
+                .record_gate_vote(&id, 1, "prod", revision, &principal)
+                .unwrap();
+        }
+        let vote = engine
+            .resolve_via_broker(
+                &id,
+                ApprovalDecision::Approve,
+                ApprovalPrincipal::channel("chat.ops".into(), Some("2".into())),
+            )
+            .unwrap();
+        assert!(
+            matches!(vote, BrokerOutcome::PendingQuorum { have: 1, need: 2 }),
+            "{vote:?}"
+        );
     }
 
     #[test]

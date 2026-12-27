@@ -6889,9 +6889,8 @@ impl SopEngine {
             actor: Some(voter_key),
             reason: None,
             // `policy` scopes the vote to the policy in effect when it was cast, and
-            // `source`/`identity` capture enough to REVALIDATE the voter against the
-            // current required group at count time - so a mid-flight policy or group
-            // change cannot let a stale vote count toward the new quorum.
+            // the broker revalidates membership using source, identity and, for
+            // channel votes, the channel key in the canonical actor.
             payload,
         };
         self.store.append_event(&ev).map(|_| ())
@@ -6901,8 +6900,8 @@ impl SopEngine {
     /// from the append-only `gate_vote` ledger rows. Each row carries the canonical
     /// `voter_key` (source-qualified, `Http`/`Ws` collapsed - see
     /// [`super::approval::ApprovalPrincipal::voter_key`]) plus the `policy` in effect
-    /// when the vote was cast and the `source`/`identity` needed to REVALIDATE the
-    /// voter against the current required group. The broker owns the tally (scope to
+    /// when the vote was cast and the voter's source and identity. The voter key
+    /// also carries the channel scope. The broker owns the tally (scope to
     /// the current policy, revalidate membership, then dedup by `voter_key`) because
     /// the policy/group/resolver live there; the engine only surfaces the durable rows.
     ///
@@ -6993,7 +6992,7 @@ impl SopEngine {
 
 /// A recorded approval vote on a waiting gate (one `gate_vote` ledger row), as
 /// surfaced by [`SopEngine::gate_votes_for_step`]. The broker scopes the tally to
-/// the current `policy`, revalidates each voter (`source` + `identity`) against the
+/// the current `policy`, revalidates each voter against the
 /// current required group, then dedups by `voter_key`.
 pub(crate) struct GateVote {
     /// Canonical quorum-distinctness key (`Http`/`Ws` collapsed to `gateway`).
@@ -7002,8 +7001,7 @@ pub(crate) struct GateVote {
     /// `None` for a vote recorded before this field existed (never counts toward a
     /// named current policy).
     pub policy: Option<String>,
-    /// The voter's transport source label (`http`/`ws`/`cli`/`agent`), for membership
-    /// revalidation.
+    /// The voter's transport source label for membership revalidation.
     pub source: Option<String>,
     /// The voter's recorded identity (paired-token subject / agent alias / OS user),
     /// for membership revalidation. Recorded, not trusted.
