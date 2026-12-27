@@ -46,6 +46,8 @@ pub struct NativeToolPolicy {
     // Approval wiring the policy itself has no field for. A running session
     // reads it from the config it was built from.
     session_prompt_approval: SessionPromptApproval,
+    // The shell keeps the timeout it was built with, also an inherited one.
+    shell_timeout_secs: u64,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
     bounded: Option<(Arc<Config>, Vec<Hop>)>,
@@ -94,6 +96,7 @@ impl NativeToolPolicy {
             } else {
                 RegisteredWorkspace::Agent
             },
+            shell_timeout_secs: installed.effective_shell_timeout_secs(original),
             installed,
             session_prompt_approval: original.session_prompt_approval_for_agent(Some(agent)),
             bounded: None,
@@ -391,6 +394,15 @@ impl DispatchPolicy {
         }
         if installed.workspace_dir != published.workspace_dir {
             return Err(DispatchPolicyError::BindingChanged);
+        }
+        if let Some(registered) = registration {
+            // Zero inherits the global timeout. The registration knows both
+            // sides of that, so compare the timeouts in force and not the
+            // profile values, which would miss a shorter global one.
+            if registered.shell_timeout_secs > published.effective_shell_timeout_secs(config) {
+                return Err(DispatchPolicyError::BindingChanged);
+            }
+            published.shell_timeout_secs = installed.shell_timeout_secs;
         }
         // These controls are outside the two-field overlay. If a new
         // binding would need different tool ownership or approval wiring,
@@ -1208,6 +1220,151 @@ mod tests {
         live.publish(live.next_revision().unwrap(), config).unwrap();
         DispatchPolicy::pin(&live.handle(), "worker", &installed).unwrap();
         assert!(!data_dir.exists());
+    }
+
+    #[test]
+    fn dispatch_preserves_explicit_cost_caps_across_global_inheritance_changes() {
+        let (_tmp, live, _) = fixture();
+        let handle = live.handle();
+        let publish = |cap| {
+            let mut config = handle.snapshot();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "budget".into();
+            config
+                .runtime_profiles
+                .entry("budget".into())
+                .or_default()
+                .max_cost_per_day_cents = cap;
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+        };
+
+        publish(0);
+        let inherited = Arc::new(SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap());
+        publish(100);
+        assert!(matches!(
+            DispatchPolicy::pin(&handle, "worker", &inherited),
+            Err(Refusal::BindingChanged)
+        ));
+
+        let capped = Arc::new(SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap());
+        publish(0);
+        let scope = DispatchPolicy::pin(&handle, "worker", &capped).unwrap();
+        assert_eq!(scope.effective.max_cost_per_day_cents, 100);
+    }
+
+    #[test]
+    fn dispatch_refuses_ambiguous_shell_timeout_changes() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        for (before, after) in [(0, 10), (10, 0)] {
+            let mut config = handle.snapshot();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "shell".into();
+            config
+                .runtime_profiles
+                .entry("shell".into())
+                .or_default()
+                .shell_timeout_secs = after;
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+            let mut prior = installed.clone();
+            Arc::make_mut(&mut prior).shell_timeout_secs = before;
+            assert_eq!(
+                DispatchPolicy::pin(&handle, "worker", &prior).err(),
+                Some(Refusal::BindingChanged),
+                "timeout {before} -> {after}"
+            );
+        }
+    }
+
+    /// The same limits as a registered tool set sees them. It knows the global
+    /// timeout it was built with; cost checks read the global limit live.
+    #[test]
+    fn registered_dispatch_compares_the_limits_in_force() {
+        let (_tmp, live, _) = fixture();
+        let base = live.handle().snapshot();
+        let with = |cost, timeout, global| {
+            let mut config = base.clone();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "limits".into();
+            let profile = config.runtime_profiles.entry("limits".into()).or_default();
+            profile.max_cost_per_day_cents = cost;
+            profile.shell_timeout_secs = timeout;
+            config.shell_tool.timeout_secs = global;
+            config
+        };
+        for (before, after, runs) in [
+            // An explicit cost cap can only tighten the global limit.
+            ((0, 30, 60), (100, 30, 60), false),
+            ((100, 30, 60), (0, 30, 60), true),
+            // Inherited and explicit timeouts, in both directions.
+            ((100, 0, 60), (100, 10, 60), false),
+            ((100, 0, 60), (100, 60, 60), true),
+            ((100, 30, 60), (100, 0, 60), true),
+            ((100, 30, 60), (100, 0, 10), false),
+            // The profile still says zero, and the global timeout moves.
+            ((100, 0, 60), (100, 0, 10), false),
+            ((100, 0, 60), (100, 0, 90), true),
+            // An explicit timeout doesn't follow the global one.
+            ((100, 30, 60), (100, 30, 10), true),
+        ] {
+            let original = Arc::new(with(before.0, before.1, before.2));
+            live.publish(live.next_revision().unwrap(), (*original).clone())
+                .unwrap();
+            let installed = Arc::new(SecurityPolicy::for_agent(&original, "worker").unwrap());
+            let source =
+                super::NativeToolPolicy::new(live.handle(), "worker", &original, installed.clone());
+            source.require_installed().unwrap();
+            live.publish(
+                live.next_revision().unwrap(),
+                with(after.0, after.1, after.2),
+            )
+            .unwrap();
+            match source.admit(&installed) {
+                Ok(admitted) => {
+                    assert!(runs, "{before:?} -> {after:?}");
+                    assert!(Arc::ptr_eq(&admitted, &installed));
+                }
+                Err(refusal) => {
+                    assert_eq!(refusal, Refusal::BindingChanged);
+                    assert!(!runs, "{before:?} -> {after:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delegation_checks_inherited_limits_against_the_parent() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        for (parent_limits, child_limits, allowed) in [
+            ((100, 30), (0, 30), false),
+            ((0, 30), (100, 30), true),
+            ((100, 30), (100, 0), false),
+            ((100, 0), (100, 30), false),
+            ((0, 0), (0, 0), true),
+            ((100, 30), (50, 15), true),
+        ] {
+            let mut config = handle.snapshot();
+            config
+                .agents
+                .insert("child".into(), config.agents["worker"].clone());
+            // A child may only work inside a directory its parent can write.
+            config.agents.get_mut("child").unwrap().workspace.path =
+                Some(installed.workspace_dir.join("child"));
+            for (agent, (cost, timeout)) in [("worker", parent_limits), ("child", child_limits)] {
+                config.agents.get_mut(agent).unwrap().runtime_profile = agent.into();
+                let profile = config.runtime_profiles.entry(agent.into()).or_default();
+                profile.max_cost_per_day_cents = cost;
+                profile.shell_timeout_secs = timeout;
+            }
+            let parent = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+            let mut child = SecurityPolicy::for_agent(&config, "child").unwrap();
+            child.tracker = parent.tracker.clone();
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+            let scope = DispatchPolicy::pin(&handle, "worker", &parent).unwrap();
+            assert_eq!(
+                scope.delegate(&handle, "child", &Arc::new(child)).err(),
+                (!allowed).then_some(Refusal::ChildExceedsParent),
+                "parent {parent_limits:?}, child {child_limits:?}"
+            );
+        }
     }
 
     #[test]

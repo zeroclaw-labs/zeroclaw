@@ -8235,13 +8235,23 @@ impl SecurityPolicy {
                 parent: parent.max_actions_per_hour,
             });
         }
-        if self.max_cost_per_day_cents > parent.max_cost_per_day_cents {
+        // Zero inherits the global limit. An explicit cap can only tighten
+        // that limit, so a child must not drop or raise its parent's cap.
+        if parent.max_cost_per_day_cents > 0
+            && (self.max_cost_per_day_cents == 0
+                || self.max_cost_per_day_cents > parent.max_cost_per_day_cents)
+        {
             return Err(EscalationViolation::MaxCostExceeded {
                 child: self.max_cost_per_day_cents,
                 parent: parent.max_cost_per_day_cents,
             });
         }
-        if self.shell_timeout_secs > parent.shell_timeout_secs {
+        // An explicit timeout replaces the global timeout. Without that
+        // global value, neither switch between explicit and inherited
+        // timeouts can be proven to preserve the parent's ceiling.
+        if self.shell_timeout_secs > parent.shell_timeout_secs
+            || (self.shell_timeout_secs == 0 && parent.shell_timeout_secs > 0)
+        {
             return Err(EscalationViolation::ShellTimeoutExceeded {
                 child: self.shell_timeout_secs,
                 parent: parent.shell_timeout_secs,
@@ -8483,6 +8493,16 @@ impl SecurityPolicy {
         }
 
         policy
+    }
+
+    /// The shell timeout in force under `config`: this policy's own, or the
+    /// `[shell_tool]` one when it is zero.
+    pub fn effective_shell_timeout_secs(&self, config: &crate::schema::Config) -> u64 {
+        if self.shell_timeout_secs > 0 {
+            self.shell_timeout_secs
+        } else {
+            config.shell_tool.timeout_secs
+        }
     }
 
     pub fn prompt_summary(&self) -> String {

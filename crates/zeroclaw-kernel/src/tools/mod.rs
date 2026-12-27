@@ -2409,11 +2409,7 @@ fn all_tools_with_runtime_on_thread(
             Arc::new(
                 RateLimitedTool::new(
                     shell_tool
-                        .with_timeout_secs(if security.shell_timeout_secs > 0 {
-                            security.shell_timeout_secs
-                        } else {
-                            root_config.shell_tool.timeout_secs
-                        })
+                        .with_timeout_secs(security.effective_shell_timeout_secs(root_config))
                         .with_shared_tui_env(tui_env)
                         .with_persistent_writes(persistent_writes),
                     security.clone(),
@@ -5070,6 +5066,89 @@ mod tests {
             refusal.downcast_ref(),
             Some(&zeroclaw_config::policy::dispatch::DispatchPolicyError::MissingScope)
         );
+    }
+
+    /// A profile timeout of zero inherits `[shell_tool]`, and the shell keeps
+    /// the timeout it was built with. Only a shorter one has to stop it.
+    #[tokio::test]
+    async fn dispatch_binding_holds_an_inherited_shell_timeout_to_the_global_one() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.scheduler.enabled = false;
+        config.shell_tool.timeout_secs = 60;
+        config
+            .risk_profiles
+            .insert("bound".into(), Default::default());
+        config.runtime_profiles.insert(
+            "inherits".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                shell_timeout_secs: 0,
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "worker".into(),
+            AliasedAgentConfig {
+                risk_profile: "bound".into(),
+                runtime_profile: "inherits".into(),
+                ..Default::default()
+            },
+        );
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &config.risk_profiles["bound"],
+            "worker",
+            Arc::new(NativeRuntime::new()),
+            Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &security.workspace_dir,
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live.handle()),
+        )
+        .unwrap();
+        let shell = built
+            .tools
+            .iter()
+            .find(|tool| tool.name() == "shell")
+            .unwrap();
+        for (profile, global, runs) in [
+            (0, 60, true),
+            (0, 10, false),
+            (0, 90, true),
+            (10, 60, false),
+            (60, 10, true),
+        ] {
+            let mut changed = config.clone();
+            changed.shell_tool.timeout_secs = global;
+            changed
+                .runtime_profiles
+                .get_mut("inherits")
+                .unwrap()
+                .shell_timeout_secs = profile;
+            live.publish(live.next_revision().unwrap(), changed)
+                .unwrap();
+            // No command is submitted. An admitted call reaches argument validation.
+            let error = shell.execute(serde_json::json!({})).await.unwrap_err();
+            assert_eq!(
+                error.to_string() == "Missing 'command' parameter",
+                runs,
+                "profile {profile}, global {global}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
