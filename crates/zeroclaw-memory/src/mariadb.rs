@@ -2101,11 +2101,11 @@ mod tests {
                 .unwrap();
             assert!(out_of_range.is_empty());
 
-            let core = memory
-                .list(Some(&MemoryCategory::Core), None)
+            let daily = memory
+                .list(Some(&MemoryCategory::Daily), None)
                 .await
                 .unwrap();
-            assert!(core.iter().any(|entry| entry.key == "ci_key"));
+            assert!(daily.iter().any(|entry| entry.key == "ci_key"));
             let session_rows = memory.list(None, Some("ci_session_2")).await.unwrap();
             assert_eq!(session_rows.len(), 1);
 

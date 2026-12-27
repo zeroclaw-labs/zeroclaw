@@ -147,19 +147,19 @@ fn build_sql_memory(
 
 #[cfg(not(feature = "memory-mariadb"))]
 fn mariadb_without_feature_error() -> anyhow::Error {
-    anyhow::anyhow!(
+    anyhow::Error::msg(
         "memory backend 'mariadb' requested but this build was compiled without \
          `memory-mariadb`; rebuild with `--features memory-mariadb` to use \
-         [storage.mariadb.<alias>]"
+         [storage.mariadb.<alias>]",
     )
 }
 
 #[cfg(not(feature = "memory-mysql"))]
 fn mysql_without_feature_error() -> anyhow::Error {
-    anyhow::anyhow!(
+    anyhow::Error::msg(
         "memory backend 'mysql' requested but this build was compiled without \
          `memory-mysql`; rebuild with `--features memory-mysql` to use \
-         [storage.mysql.<alias>]"
+         [storage.mysql.<alias>]",
     )
 }
 
