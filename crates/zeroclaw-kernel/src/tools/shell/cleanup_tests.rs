@@ -78,7 +78,10 @@ impl ShellCommandCleanup for LeaseCleanup {
             child.try_wait()?.is_none(),
             "launcher exited before cleanup"
         );
-        tokio::fs::remove_file(&self.0).await?;
+        // Not `tokio::fs`: on Windows the readers of the launcher's output each
+        // hold a blocking thread until it exits, so a test that has only one
+        // would leave this waiting behind them.
+        std::fs::remove_file(&self.0)?;
         Ok(())
     }
 }
@@ -182,7 +185,7 @@ fn a_prepared_cleanup_is_handed_over_without_waiting() {
         .expect("the runtime must prepare the resource");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        // The cleanup itself may use the thread.
+        // The readers of the launcher's output may need the thread.
         drop(free);
         assert!(blocking.await.unwrap().is_err());
         let released = lease.with_extension("released");
