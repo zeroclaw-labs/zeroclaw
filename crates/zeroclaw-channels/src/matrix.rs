@@ -682,8 +682,10 @@ mod approval {
 
     /// Build the outbound `SendMessage` for an approval prompt: the rendered
     /// prompt text to the requesting recipient, with voice synthesis
-    /// suppressed. Kept as a small, pure helper so tests can assert its shape
-    /// (recipient, voice suppression) without standing up a live client.
+    /// suppressed and inline attachments off, so a file marker in the tool's
+    /// arguments is shown to the operator rather than uploaded. Kept as a
+    /// small, pure helper so tests can assert its shape (recipient, voice
+    /// suppression) without standing up a live client.
     pub(super) fn build_prompt_message(
         prompt: String,
         recipient: &str,
@@ -692,6 +694,7 @@ mod approval {
         SendMessage::new(prompt, recipient)
             .in_thread(thread_ts)
             .suppress_voice()
+            .with_inline_attachments(false)
     }
 
     /// Try to parse an approval reply. Returns `Some((token, response))` if the
@@ -814,6 +817,22 @@ mod context {
         thread_id: OwnedEventId,
     ) {
         threads_seen.write().await.insert(thread_id);
+    }
+
+    /// Strips a rich-reply fallback (the parent quoted as leading `> ` lines)
+    /// from a reply's plain-text `body`. Matrix v1.13 dropped the fallback,
+    /// but older clients and bridges still send it and the spec asks
+    /// receivers to remove it: drop leading lines that start with `> `, plus
+    /// the blank separator line that follows them.
+    pub(super) fn strip_reply_fallback(body: &str) -> &str {
+        let mut rest = body;
+        while let Some(quoted) = rest.strip_prefix("> ") {
+            rest = quoted.split_once('\n').map_or("", |(_, tail)| tail);
+        }
+        if rest.len() == body.len() {
+            return body;
+        }
+        rest.strip_prefix('\n').unwrap_or(rest)
     }
 
     pub(super) fn body_for(msg: &MessageType) -> String {
@@ -3243,7 +3262,13 @@ mod inbound {
             return Ok(());
         }
 
+        let reply_target = extract_in_reply_to(&raw);
         let body = ctx_mod::body_for(&ev.content.msgtype);
+        let body = if reply_target.is_some() {
+            ctx_mod::strip_reply_fallback(&body).to_owned()
+        } else {
+            body
+        };
         let sender = ev.sender.as_str();
         let room_id = room.room_id().as_str();
         let allowed_peers = (ctx.peer_resolver)();
@@ -3308,7 +3333,6 @@ mod inbound {
 
         // Fetch the reply parent at most once for the mention_only gate and
         // the parent-media path below (Room::event always hits the homeserver).
-        let reply_target = extract_in_reply_to(&raw);
         let mut cached_reply_parent = None;
 
         if ctx.config.mention_only && is_group_room(&room).await {
@@ -4793,11 +4817,24 @@ mod outbound {
         })
     }
 
+    /// The text to send for `message` and the markers to deliver from it.
+    /// With inline attachments off, the content is sent as written and no
+    /// marker is taken from it.
+    pub(super) fn outbound_text_and_markers(
+        message: &SendMessage,
+    ) -> (String, Vec<markers::Marker>) {
+        if message.inline_attachments {
+            markers::parse(&message.content)
+        } else {
+            (message.content.clone(), Vec::new())
+        }
+    }
+
     pub(super) async fn send(outbox: &Outbox<'_>, message: &SendMessage) -> Result<OwnedEventId> {
         let room =
             resolve_joined_room(outbox.client, outbox.alias_cache, &message.recipient).await?;
 
-        let (text, ms) = markers::parse(&message.content);
+        let (text, ms) = outbound_text_and_markers(message);
 
         // Build the thread anchor used by both attachment uploads and the
         // text reply, so attachments live in the same thread instead of
@@ -6231,6 +6268,11 @@ impl Channel for MatrixChannel {
         Ok(())
     }
 
+    /// Outbound attachments are uploaded to the room, in the reply's thread.
+    fn supports_outbound_attachments(&self) -> bool {
+        true
+    }
+
     fn supports_draft_updates(&self) -> bool {
         // The orchestrator's streaming pipeline is gated on this returning
         // true. Partial, SingleMessage, and MultiMessage all need streaming
@@ -7378,6 +7420,63 @@ mod tests {
                 Some(1),
                 "the TTS endpoint must be asked to synthesize exactly once"
             );
+        }
+
+        /// With inline attachments off, a marker naming a real workspace file
+        /// reaches the room as literal text and nothing is uploaded.
+        #[tokio::test]
+        async fn a_message_without_inline_attachments_sends_its_marker_as_text() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(&homeserver, room_id.as_str(), &["@alice:server"]).await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({
+                    "msgtype": "m.text",
+                    "body": "see [image:a.png]"
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/image"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let workspace = TempDir::new().expect("temp workspace");
+            std::fs::write(workspace.path().join("a.png"), b"\x89PNG\r\n\x1a\n")
+                .expect("write workspace image");
+            let channel = channel_for(&homeserver, Config::default(), Vec::new(), &state_dir)
+                .await
+                .with_workspace_dir(workspace.path().to_path_buf());
+
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send(
+                    &SendMessage::new("see [image:a.png]", room_id.as_str())
+                        .with_inline_attachments(false),
+                )
+                .await
+                .expect("text is delivered");
+
+            // Mock `.expect` assertions verify on drop: one text event with
+            // the marker in its body and no media upload.
         }
 
         /// The event wrapper was always encrypted by `send_raw`; the audio was
@@ -9328,6 +9427,31 @@ mod tests {
                 out.push(recv_forwarded(&mut rx).await);
             }
             out
+        }
+
+        #[tokio::test]
+        async fn reply_fallback_is_stripped_from_forwarded_content() {
+            let parent = text_event(
+                "$parent:localhost",
+                "first line\nsecond line",
+                serde_json::Value::Null,
+            );
+            let reply = text_event(
+                "$reply:localhost",
+                "> <@bob:localhost> first line\n> second line\n\nwhat about this?",
+                serde_json::json!({ "m.in_reply_to": { "event_id": "$parent:localhost" } }),
+            );
+            let forwarded = forward_events(
+                &parent,
+                &[reply],
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].content, "what about this?",
+                "the quoted reply fallback must not reach the agent"
+            );
         }
 
         #[tokio::test]
@@ -11560,6 +11684,27 @@ mod tests {
                 "the approval prompt must suppress voice synthesis"
             );
             assert!(!message.force_voice);
+            assert!(
+                !message.inline_attachments,
+                "the approval prompt must not upload files named in its text"
+            );
+        }
+
+        #[test]
+        fn approval_prompt_keeps_file_markers_from_arguments_as_text() {
+            let prompt = crate::util::build_approve_deny_approval_prompt(
+                &generate_token_default(),
+                "send_via",
+                "body: see [image:a.png]",
+                None,
+            );
+
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid", None);
+            let (text, markers) = super::super::outbound::outbound_text_and_markers(&message);
+
+            assert_eq!(text, prompt);
+            assert!(text.contains("[image:a.png]"));
+            assert!(markers.is_empty());
         }
 
         /// Sends one approval prompt through a mock homeserver, lets it time
@@ -14831,6 +14976,22 @@ mod tests {
         }
 
         #[test]
+        fn reply_fallback_strip_follows_spec() {
+            use super::super::context::strip_reply_fallback;
+            assert_eq!(
+                strip_reply_fallback("> <@a:s> quoted\n> more\n\nreply"),
+                "reply"
+            );
+            // Only the leading quote block is the fallback.
+            assert_eq!(
+                strip_reply_fallback("> <@a:s> quoted\n\nreply\n> not fallback"),
+                "reply\n> not fallback"
+            );
+            assert_eq!(strip_reply_fallback("no fallback"), "no fallback");
+            assert_eq!(strip_reply_fallback(">no space"), ">no space");
+        }
+
+        #[test]
         fn in_reply_to_extracted_from_threaded_reply() {
             // Modern threaded replies nest m.in_reply_to *inside* the
             // m.thread relation — extract_in_reply_to should handle both.
@@ -15464,6 +15625,47 @@ mod tests {
                 ..enabled_cfg()
             });
             assert!(resolver().is_some_and(|manager| manager.is_ok()));
+        }
+    }
+
+    mod outbound_inline_attachments {
+        //! Which markers `outbound::send` takes from a message's text, by its
+        //! `inline_attachments` flag.
+
+        use super::super::markers::MarkerKind;
+        use super::super::outbound::outbound_text_and_markers;
+        use zeroclaw_api::channel::SendMessage;
+        use zeroclaw_api::media::MediaAttachment;
+
+        const CONTENT: &str = "hi [image:a.png] [file:https://x/y.pdf]";
+
+        #[test]
+        fn default_message_takes_markers_from_text() {
+            let (text, markers) = outbound_text_and_markers(&SendMessage::new(CONTENT, "!r:s"));
+
+            assert_eq!(text, "hi");
+            assert_eq!(markers.len(), 2);
+            assert_eq!(markers[0].kind, MarkerKind::Image);
+            assert_eq!(markers[0].target, "a.png");
+            assert_eq!(markers[1].kind, MarkerKind::File);
+        }
+
+        #[test]
+        fn without_inline_attachments_text_is_sent_as_written() {
+            let message = SendMessage::new(CONTENT, "!r:s")
+                .with_attachments(vec![MediaAttachment {
+                    file_name: "explicit.txt".to_string(),
+                    data: b"bytes".to_vec(),
+                    mime_type: Some("text/plain".to_string()),
+                    marker: None,
+                }])
+                .with_inline_attachments(false);
+
+            let (text, markers) = outbound_text_and_markers(&message);
+
+            assert_eq!(text, CONTENT);
+            assert!(markers.is_empty());
+            assert_eq!(message.attachments.len(), 1);
         }
     }
 

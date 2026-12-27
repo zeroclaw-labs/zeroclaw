@@ -1292,6 +1292,9 @@ jobs:
     uses: ./.github/workflows/docker-publish.yml
     with:
       release_ref: ${{ needs.validate.outputs.tag }}
+    # Only the token Docker Publish needs to copy the images to Docker Hub.
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     permissions:
       contents: read
       packages: write
@@ -1382,6 +1385,22 @@ jobs:
         run: |
           cosign sign --yes \
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${DIGEST}"
+
+  # A pushed tag starts Docker Publish as a run of its own, and its copy can
+  # finish before the docker job above has published the default and Debian
+  # images. Copy the release again once they exist. A dispatched release needs
+  # no second copy: docker-matrix waits for the docker job and ends with one.
+  docker-hub:
+    name: Copy to Docker Hub
+    needs: [validate, docker]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.docker.result == 'success' }}
+    uses: ./.github/workflows/docker-hub-mirror.yml
+    with:
+      release_ref: ${{ needs.validate.outputs.tag }}
+    permissions:
+      contents: read
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   # ── Post-publish: package manager auto-sync ─────────────────────────
   # Packages and compiles every crate beside the binary builds, before any

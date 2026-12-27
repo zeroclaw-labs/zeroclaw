@@ -2,7 +2,7 @@
 //! feed the pattern-based loop detector, and run the time-gated
 //! identical-output abort.
 
-use crate::agent::history::{append_or_merge_system_message, truncate_tool_result_with_metadata};
+use crate::agent::history::truncate_tool_result_with_metadata;
 use crate::agent::loop_detector::LoopDetector;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use anyhow::Result;
@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use zeroclaw_api::media::RenderedMarker;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::PacingConfig;
-use zeroclaw_providers::ChatMessage;
 use zeroclaw_tool_call_parser::ParsedToolCall;
 
 /// One tool result of a round as it reaches history: the call id, the
@@ -41,18 +40,19 @@ pub(crate) struct CollectedResults {
     /// Concatenated non-ignored outputs feeding the identical-output hash.
     pub(crate) detection_relevant_output: String,
     pub(crate) loop_stopped: bool,
+    /// What the loop detector has to tell the model about this round.
+    pub(crate) loop_notes: Vec<String>,
 }
 
 /// Collect this round's tool results (upstream loop body, results-collection
-/// section): feed the loop detector (Warning/Block append system messages;
-/// Break bails), resolve each result's attachments (the tool's declarations
-/// alone), truncate, append receipts, and build the per-call and XML result
-/// forms.
+/// section): feed the loop detector, resolve each result's attachments (the
+/// tool's declarations alone), truncate, append receipts, and build the
+/// per-call and XML result forms. The detector's notes are returned for the
+/// next request (see `append_loop_note`); they are not part of any result.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
     ordered_results: &[Option<(String, Option<String>, ToolExecutionOutcome)>],
     executed_calls: &[Option<ParsedToolCall>],
-    history: &mut Vec<ChatMessage>,
     loop_detector: &mut LoopDetector,
     loop_ignore_tools: &HashSet<&str>,
     max_tool_result_chars: usize,
@@ -65,6 +65,7 @@ pub(crate) fn collect_tool_results(
     let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
     let mut loop_stopped = false;
+    let mut loop_notes = Vec::new();
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
     for (result_index, (tool_name, tool_call_id, outcome)) in ordered_results
@@ -95,7 +96,7 @@ pub(crate) fn collect_tool_results(
                             ),
                         "loop detector warning"
                     );
-                    append_or_merge_system_message(history, format!("[Loop Detection] {msg}"));
+                    loop_notes.push(format!("Loop detection: {msg}"));
                 }
                 crate::agent::loop_detector::LoopDetectionResult::Block(ref msg) => {
                     ::zeroclaw_log::record!(
@@ -117,10 +118,7 @@ pub(crate) fn collect_tool_results(
                     );
                     // Retain the actual outcome for the tools-free closeout.
                     // We still continue the loop so the LLM sees the block feedback.
-                    append_or_merge_system_message(
-                        history,
-                        format!("[Loop Detection — BLOCKED] {msg}"),
-                    );
+                    loop_notes.push(format!("Loop detection, blocked: {msg}"));
                 }
                 crate::agent::loop_detector::LoopDetectionResult::Break(msg) => {
                     ::zeroclaw_log::record!(
@@ -138,7 +136,7 @@ pub(crate) fn collect_tool_results(
                         "loop_detector_circuit_breaker"
                     );
                     loop_stopped = true;
-                    append_or_merge_system_message(history, format!("[Loop Detection] {msg}"));
+                    loop_notes.push(format!("Loop detection: {msg}"));
                 }
             }
         }
@@ -199,6 +197,7 @@ pub(crate) fn collect_tool_results(
         tool_results,
         detection_relevant_output,
         loop_stopped,
+        loop_notes,
     })
 }
 
@@ -296,10 +295,9 @@ mod tests {
         output: &str,
         success: bool,
         max_tool_result_chars: usize,
-    ) -> Result<(CollectedResults, Vec<ChatMessage>)> {
+    ) -> Result<CollectedResults> {
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
-        let mut history: Vec<ChatMessage> = Vec::new();
         let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
         let mut ordered: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>> = Vec::new();
         for i in 0..n {
@@ -314,10 +312,9 @@ mod tests {
                 outcome(output, success),
             )));
         }
-        let collected = collect_tool_results(
+        collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut history,
             &mut detector,
             &ignore,
             max_tool_result_chars,
@@ -325,11 +322,10 @@ mod tests {
             "test-model",
             0,
             "turn-test",
-        )?;
-        Ok((collected, history))
+        )
     }
 
-    fn run(n: usize, output: &str, success: bool) -> Result<(CollectedResults, Vec<ChatMessage>)> {
+    fn run(n: usize, output: &str, success: bool) -> Result<CollectedResults> {
         run_with_limit(n, output, success, 10_000)
     }
 
@@ -394,17 +390,24 @@ mod tests {
     fn successful_identical_results_block_but_do_not_abort_the_turn() {
         // Identical *successful* output across different args is ambiguous —
         // empty search results and idempotent reads look exactly like this — so
-        // the detector blocks and feeds the model a system message, but the turn
+        // the detector blocks and has a note for the model, but the turn
         // survives. A genuinely stuck agent still ends at max_tool_iterations.
-        let (_, history) = run(8, "byte-identical successful output", true)
-            .expect("no-progress must not abort the turn");
-        let blocked = history
-            .iter()
-            .filter(|m| m.content.contains("[Loop Detection — BLOCKED]"))
-            .count();
+        let output = "byte-identical successful output";
+        let collected = run(8, output, true).expect("no-progress must not abort the turn");
         assert!(
-            blocked > 0,
-            "expected a BLOCKED system message, got history: {history:?}"
+            collected
+                .loop_notes
+                .last()
+                .is_some_and(|note| note.starts_with("Loop detection, blocked:")),
+            "{:?}",
+            collected.loop_notes
+        );
+        assert!(
+            collected
+                .individual_results
+                .iter()
+                .all(|result| result.output == output),
+            "a note is not part of any tool result"
         );
     }
 
@@ -426,7 +429,6 @@ mod tests {
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         for iteration in 0..n {
-            let mut history: Vec<ChatMessage> = Vec::new();
             let tool_calls = [ParsedToolCall {
                 name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": format!("file_{iteration}.rs") }),
@@ -440,7 +442,6 @@ mod tests {
             let collected = collect_tool_results(
                 &ordered,
                 &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-                &mut history,
                 &mut detector,
                 &ignore,
                 10_000,
@@ -481,7 +482,6 @@ mod tests {
 
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
-        let mut history: Vec<ChatMessage> = Vec::new();
         let tool_calls = [ParsedToolCall {
             name: "shell".to_string(),
             arguments: serde_json::json!({ "command": "cat source.txt" }),
@@ -491,7 +491,6 @@ mod tests {
         let collected = collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut history,
             &mut detector,
             &ignore,
             10_000,
@@ -523,7 +522,6 @@ mod tests {
         // breaks, and the bail now carries its code.
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
-        let mut history: Vec<ChatMessage> = Vec::new();
         let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
         let mut ordered: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>> = Vec::new();
         for _ in 0..6 {
@@ -537,7 +535,6 @@ mod tests {
         let err = collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut history,
             &mut detector,
             &ignore,
             10_000,
@@ -586,7 +583,6 @@ mod tests {
         let collected = collect_tool_results(
             &outcomes,
             &calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut Vec::new(),
             &mut LoopDetector::new(Default::default()),
             &HashSet::new(),
             10000,
@@ -615,7 +611,6 @@ mod tests {
         let collected = collect_tool_results(
             &outcomes,
             &calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut Vec::new(),
             &mut LoopDetector::new(Default::default()),
             &HashSet::new(),
             10000,
@@ -646,7 +641,6 @@ mod tests {
         let collected = collect_tool_results(
             &ordered,
             &[Some(call.clone()), None, None, None],
-            &mut Vec::new(),
             &mut detector,
             &HashSet::new(),
             10000,

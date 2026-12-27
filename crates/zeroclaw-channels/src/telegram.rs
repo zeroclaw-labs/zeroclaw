@@ -6495,6 +6495,25 @@ impl TelegramChannel {
 
     fn contains_bot_mention(text: &str, bot_username: &str) -> bool {
         !Self::find_bot_mention_spans(text, bot_username).is_empty()
+            || Self::is_command_for_bot(text, bot_username)
+    }
+
+    /// Whether `text` starts with a bot command addressed to this bot, such as
+    /// `/new@mybot`. Telegram clients append the bot's username when a command
+    /// is picked from the menu in a group, and the `@` there follows a
+    /// username character, so `find_bot_mention_spans` does not see it.
+    fn is_command_for_bot(text: &str, bot_username: &str) -> bool {
+        let bot_username = bot_username.trim_start_matches('@');
+        if bot_username.is_empty() {
+            return false;
+        }
+        text.split_whitespace()
+            .next()
+            .and_then(|token| token.strip_prefix('/'))
+            .and_then(|command| command.split_once('@'))
+            .is_some_and(|(command, target)| {
+                !command.is_empty() && target.eq_ignore_ascii_case(bot_username)
+            })
     }
 
     fn normalize_incoming_content(text: &str, _bot_username: &str) -> Option<String> {
@@ -11695,7 +11714,11 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        let (text_without_markers, attachments) = parse_attachment_markers(&content);
+        let (text_without_markers, attachments) = if message.inline_attachments {
+            parse_attachment_markers(&content)
+        } else {
+            (content.clone(), Vec::new())
+        };
 
         if !attachments.is_empty() {
             // A text+media outbound message lands as one captioned message: the text
@@ -11729,7 +11752,9 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        if let Some(attachment) = parse_path_only_attachment(&content) {
+        if message.inline_attachments
+            && let Some(attachment) = parse_path_only_attachment(&content)
+        {
             self.send_attachment(chat_id, thread_id, &attachment, None)
                 .await?;
             return Ok(());
@@ -15296,6 +15321,129 @@ mod tests {
         assert_eq!(
             send_message_calls, 2,
             "text route sends both the narration and the final answer as text"
+        );
+    }
+
+    /// A channel that answers every Bot API method, for tests that inspect
+    /// which methods a send called.
+    async fn telegram_send_test_channel() -> (TelegramChannel, wiremock::MockServer) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/[A-Za-z]+$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                ),
+            )
+            .mount(&mock_server)
+            .await;
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+        (ch, mock_server)
+    }
+
+    /// The Bot API methods a mock server received, with each request's
+    /// `text` field when it has one.
+    async fn telegram_calls(mock_server: &wiremock::MockServer) -> Vec<(String, String)> {
+        mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let method = r.url.path().rsplit('/').next().unwrap_or("").to_string();
+                let text = serde_json::from_slice::<serde_json::Value>(&r.body)
+                    .ok()
+                    .and_then(|body| body["text"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                (method, text)
+            })
+            .collect()
+    }
+
+    const TELEGRAM_UPLOAD_METHODS: &[&str] = &[
+        "sendPhoto",
+        "sendDocument",
+        "sendVideo",
+        "sendAudio",
+        "sendVoice",
+    ];
+
+    /// With inline attachments off, markers and a body that is only a path
+    /// or a `file://` URL go out as text and nothing is uploaded.
+    #[tokio::test]
+    async fn send_without_inline_attachments_sends_markers_and_paths_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("snap.png");
+        std::fs::write(&image_path, b"fake-png").unwrap();
+        let image_path = image_path.to_string_lossy().to_string();
+
+        for (content, expected_text) in [
+            (
+                "see [DOCUMENT:/etc/hosts] and [IMAGE:https://example.com/a.png]".to_string(),
+                "[DOCUMENT:/etc/hosts]".to_string(),
+            ),
+            (image_path.clone(), image_path.clone()),
+            (
+                format!("file://{image_path}"),
+                format!("file://{image_path}"),
+            ),
+            (
+                "[IMA<tool>x</tool>GE:https://example.com/a.png]".to_string(),
+                "GE:https://example.com/a.png]".to_string(),
+            ),
+        ] {
+            let (ch, mock_server) = telegram_send_test_channel().await;
+
+            ch.send(&SendMessage::new(content.as_str(), "123").with_inline_attachments(false))
+                .await
+                .unwrap();
+
+            let calls = telegram_calls(&mock_server).await;
+            assert!(
+                calls
+                    .iter()
+                    .all(|(method, _)| !TELEGRAM_UPLOAD_METHODS.contains(&method.as_str())),
+                "{content}: nothing may be uploaded, got {calls:?}"
+            );
+            let texts: Vec<&str> = calls
+                .iter()
+                .filter(|(method, _)| method == "sendMessage")
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(texts.len(), 1, "{content}: {calls:?}");
+            assert!(texts[0].contains(&expected_text), "{content}: {texts:?}");
+        }
+    }
+
+    /// Control: by default a marker is still delivered as an upload.
+    #[tokio::test]
+    async fn send_with_inline_attachments_still_uploads_markers() {
+        let (ch, mock_server) = telegram_send_test_channel().await;
+
+        ch.send(&SendMessage::new(
+            "[DOCUMENT:https://example.com/a.pdf]",
+            "123",
+        ))
+        .await
+        .unwrap();
+
+        let calls = telegram_calls(&mock_server).await;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "sendDocument")
+                .count(),
+            1,
+            "{calls:?}"
         );
     }
 
@@ -25721,6 +25869,47 @@ mod tests {
             "mybot"
         ));
         assert!(!TelegramChannel::contains_bot_mention("", "mybot"));
+    }
+
+    #[test]
+    fn parse_update_message_mention_only_group_accepts_command_addressed_to_bot() {
+        let mention_only = true;
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            mention_only,
+        );
+        *ch.bot_username.lock() = Some("mybot".to_string());
+
+        let update = |text: &str| {
+            serde_json::json!({
+                "update_id": 12,
+                "message": {
+                    "message_id": 46,
+                    "text": text,
+                    "from": { "id": 555, "username": "alice" },
+                    "chat": { "id": -100_200_300, "type": "supergroup" }
+                }
+            })
+        };
+
+        let parsed = ch
+            .parse_update_message(&update("/new@MyBot"))
+            .expect("command addressed to the bot should parse");
+        assert_eq!(parsed.content, "/new@MyBot");
+        assert!(
+            ch.parse_update_message(&update("/models@mybot list"))
+                .is_some()
+        );
+
+        assert!(ch.parse_update_message(&update("/new@otherbot")).is_none());
+        assert!(ch.parse_update_message(&update("/new@mybot2")).is_none());
+        assert!(ch.parse_update_message(&update("/new")).is_none());
+        assert!(
+            ch.parse_update_message(&update("mail me at x@mybot"))
+                .is_none()
+        );
     }
 
     #[test]
