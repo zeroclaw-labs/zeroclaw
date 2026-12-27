@@ -1225,8 +1225,11 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let provider =
-            CACHE_DIR.sync_scope(cache_path, || CopilotModelProvider::builder("test").build());
+        let provider = COPILOT_TEST_CACHE_DIR
+            .scope(cache_path, async {
+                CopilotModelProvider::builder("test").build()
+            })
+            .await;
 
         let messages = CopilotModelProvider::convert_messages(&[ChatMessage::user("weather?")]);
         let response = provider

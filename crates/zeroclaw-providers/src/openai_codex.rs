@@ -3919,7 +3919,7 @@ mod tests {
                 ..ModelProviderRuntimeOptions::default()
             };
             let provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
-            let key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            let key = zeroclaw_api::TOOL_LOOP_SESSION_ID
                 .scope(Some("gw_one".to_string()), async {
                     provider.prompt_cache_key()
                 })
@@ -3940,7 +3940,7 @@ mod tests {
             mock_codex_provider(vec![ok_reply()]).await;
         let messages = vec![ChatMessage::user("hello")];
 
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(
                 Some("gw_one".to_string()),
                 provider.chat(
@@ -3981,7 +3981,7 @@ mod tests {
         );
         let messages = vec![ChatMessage::user("hello")];
 
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(
                 Some("gw_one".to_string()),
                 provider.chat(
@@ -4091,7 +4091,7 @@ mod tests {
         let one = "telegram_1001_user_a";
         let two = "telegram_1002_user_b";
         for session_key in [one, one, two] {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
                 .scope(Some(session_key.to_string()), chat())
                 .await
                 .expect("chat should succeed");
@@ -4157,7 +4157,7 @@ mod tests {
         // session key. A manual caller's actual scope must survive the run.
         scope_cron_turn(Some(first), chat()).await.unwrap();
         assert!(provider.prompt_cache_key().is_none());
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some(first.to_owned()), async {
                 scope_cron_turn(Some(first), chat()).await.unwrap();
                 scope_cron_turn(Some(first), async {
@@ -4207,7 +4207,7 @@ mod tests {
             .await;
         let messages = vec![ChatMessage::user("hello")];
 
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(
                 Some("gw_one".to_string()),
                 provider.chat(
@@ -4250,7 +4250,7 @@ mod tests {
             .await;
         let messages = vec![ChatMessage::user("hello")];
 
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("gw_one".to_string()), async {
                 let mut events = provider.stream_chat(
                     ProviderChatRequest {
