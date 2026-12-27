@@ -180,6 +180,8 @@ export interface AgentContextValue {
   takeUnsentMessage: () => void;
   error: string | null;
   typing: boolean;
+  /** A turn is still running remotely while this socket is detached. */
+  detachedTurn: boolean;
   streamingContent: string;
   streamingThinking: string;
   currentModel: string | null;
@@ -446,6 +448,7 @@ export function AgentProvider({
   const [unsentMessage, setUnsentMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [typing, setTyping] = useState(false);
+  const [detachedTurn, setDetachedTurn] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
   const [currentModel, setCurrentModel] = useState<string | null>(null);
@@ -769,8 +772,11 @@ export function AgentProvider({
             watching = true;
             detachedTurnWatchRef.current = watch;
             watchedTurnRef.current = { watch, sid, turnId: runningTurnId };
+            setDetachedTurn(true);
             typingRef.current = true;
             setTyping(true);
+          } else if (!runningBeforeLoad) {
+            setDetachedTurn(false);
           }
         } else if (!res.session_persistence) {
           setMessages((prev) => {
@@ -1340,7 +1346,9 @@ export function AgentProvider({
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
         const friendlyMessage = msg.code === 'TURN_RESULT_LOST'
           ? t('agent.turn_result_lost')
-          : friendlyAgentError(msg.message);
+            : msg.code === 'APPROVAL_ACTION_UNAVAILABLE'
+              ? t('agent.approval_action_unavailable')
+              : friendlyAgentError(msg.message);
         localMessageMutationVersionRef.current += 1;
         const failure: ChatMessage = {
           id: generateUUID(),
@@ -1437,6 +1445,7 @@ export function AgentProvider({
       // ACP resumes after the last delivered frame. Keep its partial output
       // until reattach completes or tells us the original turn is gone.
       if (typingRef.current && (!(ws instanceof AcpChatSocket) || perSocket)) {
+        setDetachedTurn(true);
         setTyping(false);
         setStreamingContent('');
         setStreamingThinking('');
@@ -2183,6 +2192,7 @@ export function AgentProvider({
     takeUnsentMessage,
     error,
     typing,
+    detachedTurn,
     streamingContent,
     streamingThinking,
     currentModel,

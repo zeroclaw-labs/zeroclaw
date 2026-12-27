@@ -530,12 +530,12 @@ test('picker labels prefer a title, then the id', async () => {
       agent_alias: 'ops', channel_id: null,
     },
     {
-      session_id: 'B', title: 'Postgres migration', message_count: 4,
+      session_id: 'B', creation_source: 'gateway', title: 'Postgres migration', message_count: 4,
       last_activity: '2026-08-04T00:00:00Z', created_at: '2026-08-04T00:00:00Z',
       agent_alias: 'ops', channel_id: null,
     },
     {
-      session_id: 'C', title: 'Database work',
+      session_id: 'C', creation_source: 'gateway', title: 'Database work',
       message_count: 6, last_activity: '2026-08-03T00:00:00Z',
       created_at: '2026-08-03T00:00:00Z', agent_alias: 'ops', channel_id: null,
     },
