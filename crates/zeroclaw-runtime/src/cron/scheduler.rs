@@ -14,7 +14,7 @@ use crate::live_config_authority::{
 use crate::security::SecurityPolicy;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream, stream::FuturesUnordered};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
@@ -555,10 +555,6 @@ pub async fn run_with_capability(
     cancel: CancellationToken,
     execution_capability: Option<AgentExecutionCapability>,
 ) -> Result<()> {
-    *SCHEDULER_STARTED_AT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-
     crate::health::mark_component_ok(SCHEDULER_COMPONENT);
 
     // ── Declarative job sync: reconcile config-defined jobs with the DB.
@@ -923,9 +919,10 @@ async fn poll_due_jobs(
             .map(|job| (job, None))
             .chain(pending.ready(config))
         {
-            if !claim_due_job(config, &job) {
+            let mut claimed = claim_due_jobs(config, vec![job]);
+            let Some(job) = claimed.pop() else {
                 continue;
-            }
+            };
             if let Some(run) = prepare_due_job(config, job, component, execution_selection.as_ref())
             {
                 if let Some(start) = delayed {
@@ -1532,7 +1529,7 @@ fn report_job_result(event_tx: &EventBroadcast, result: ScheduledJobResult) {
         );
     }
     if let Some(tx) = event_tx
-        && cron_announce_decision(&job_type, &output).should_deliver()
+        && announce_delivery_decision(&output).should_deliver()
     {
         let _ = tx.send(serde_json::json!({
             "type": "cron_result",
