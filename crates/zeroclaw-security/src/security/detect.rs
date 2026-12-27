@@ -74,6 +74,26 @@ pub fn sandbox_posture(
     let (active_backend, _) =
         configured_backend_selection(&sandbox.backend, runtime_kind, workspace_dir, extra_roots);
 
+    // A refusal is not an absence. `create_sandbox` answers an explicitly
+    // requested bubblewrap that refuses with a sandbox that blocks every
+    // command, so the posture has to name that backend and the reason instead
+    // of describing the unsandboxed fallback the daemon did not take. Asked
+    // only once selection has already reported the backend unusable, on the
+    // same failure path the factory takes.
+    #[cfg(all(
+        feature = "sandbox-bubblewrap",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if !matches!(active_backend, SelectedSandboxBackend::Bubblewrap)
+        && let Some(refusal) = bubblewrap_refusal(&sandbox.backend, workspace_dir, extra_roots)
+    {
+        return sandbox_posture_result(
+            requested_backend,
+            SelectedSandboxBackend::Bubblewrap.name(),
+            refusal.description,
+        );
+    }
+
     sandbox_posture_result(
         requested_backend,
         active_backend.name(),
@@ -647,8 +667,25 @@ fn bubblewrap_refusal(
     match bubblewrap_with_roots(workspace_dir, extra_roots) {
         Ok(_) => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => Some(FailedBubblewrapSandbox { error }),
+        Err(error) => Some(FailedBubblewrapSandbox {
+            description: bubblewrap_refused_description(&error),
+            error,
+        }),
     }
+}
+
+/// The refusal is read by an operator in `security status` and by the model in
+/// the error of every blocked command, so it comes from the catalogue rather
+/// than a literal, and carries the reason bubblewrap itself gave.
+#[cfg(all(
+    feature = "sandbox-bubblewrap",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn bubblewrap_refused_description(error: &std::io::Error) -> String {
+    zeroclaw_i18n::get_required_cli_string_with_args(
+        "cli-security-status-sandbox-description-bubblewrap-refused",
+        &[("reason", &error.to_string())],
+    )
 }
 
 /// Bubblewrap refused the configuration it was handed, and the refusal must
@@ -662,6 +699,7 @@ fn bubblewrap_refusal(
 ))]
 struct FailedBubblewrapSandbox {
     error: std::io::Error,
+    description: String,
 }
 
 #[cfg(all(
@@ -676,10 +714,7 @@ impl Sandbox for FailedBubblewrapSandbox {
     fn check_initialization(&self) -> std::io::Result<()> {
         Err(std::io::Error::new(
             self.error.kind(),
-            format!(
-                "Bubblewrap sandbox refused this configuration: {}",
-                self.error
-            ),
+            self.description.clone(),
         ))
     }
 
@@ -692,7 +727,7 @@ impl Sandbox for FailedBubblewrapSandbox {
     }
 
     fn description(&self) -> &str {
-        "Bubblewrap refused this configuration; commands are blocked"
+        &self.description
     }
 }
 
@@ -840,7 +875,10 @@ fn create_selected_sandbox(
                 let sandbox: Arc<dyn Sandbox> =
                     match bubblewrap_with_roots(workspace_dir, extra_roots) {
                         Ok(sandbox) => Arc::new(sandbox),
-                        Err(error) => Arc::new(FailedBubblewrapSandbox { error }),
+                        Err(error) => Arc::new(FailedBubblewrapSandbox {
+                            description: bubblewrap_refused_description(&error),
+                            error,
+                        }),
                     };
                 Some(sandbox)
             }
@@ -1074,6 +1112,7 @@ mod tests {
 
         let sandbox = create_sandbox(
             &config,
+            &default_policy(),
             RuntimeKind::Native,
             Some(fixture.path()),
             &extra_roots,
@@ -1091,6 +1130,47 @@ mod tests {
         );
     }
 
+    /// The posture answers the operator asking why commands are blocked. A
+    /// refused bubblewrap is what the daemon runs with, not the unsandboxed
+    /// fallback selection reported, so status names that backend and carries
+    /// the reason instead of describing application-layer-only security.
+    #[cfg(all(feature = "sandbox-bubblewrap", target_os = "linux"))]
+    #[test]
+    fn refused_bubblewrap_is_the_reported_posture() {
+        let fixture = tempfile::tempdir().unwrap();
+        let sandbox_cfg = SandboxConfig {
+            enabled: Some(true),
+            backend: SandboxBackend::Bubblewrap,
+            firejail_args: Vec::new(),
+            ..SandboxConfig::default()
+        };
+        let extra_roots = SandboxExtraRoots {
+            write_only: vec![fixture.path().join("drop")],
+            ..SandboxExtraRoots::default()
+        };
+
+        let posture = sandbox_posture(
+            &sandbox_cfg,
+            RuntimeKind::Native,
+            Some(fixture.path()),
+            &extra_roots,
+        );
+
+        assert_eq!(posture.requested_backend, "bubblewrap");
+        assert_eq!(posture.active_backend, "bubblewrap");
+        assert!(
+            posture
+                .active_description
+                .contains("allowed_roots_write_only"),
+            "the posture must carry the refusal's own reason: {}",
+            posture.active_description
+        );
+        assert!(
+            !posture.fallback,
+            "a refusal is not a fallback to another backend"
+        );
+    }
+
     /// A refusal must not turn into permission. Bubblewrap refuses a write-only
     /// tier precisely to withhold read access, so answering with no sandbox at
     /// all would grant more than the bind it refused.
@@ -1100,11 +1180,13 @@ mod tests {
     ))]
     #[test]
     fn refused_bubblewrap_blocks_commands_instead_of_dropping_the_sandbox() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "allowed_roots_write_only has no faithful translation",
+        );
         let sandbox = FailedBubblewrapSandbox {
-            error: std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "allowed_roots_write_only has no faithful translation",
-            ),
+            description: bubblewrap_refused_description(&error),
+            error,
         };
         assert!(!sandbox.is_available());
         assert_eq!(sandbox.name(), "bubblewrap");

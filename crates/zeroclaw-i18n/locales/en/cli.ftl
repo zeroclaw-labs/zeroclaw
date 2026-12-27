@@ -1068,6 +1068,7 @@ cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$activ
 cli-security-status-sandbox-description-docker-runtime = Docker runtime container isolation (runtime.kind = "docker"; no additional sandbox wrapper)
 cli-security-status-filesystem = Filesystem: application-layer enforcement active for {$covered}; backend consumes canonical policy: {$backend}; guardrails: {$guardrails} ({$exceptions} exception(s))
 cli-security-status-sandbox-description-firejail-args-rejected = Firejail selected, but firejail_args were rejected; commands are blocked ({$reason})
+cli-security-status-sandbox-description-bubblewrap-refused = Bubblewrap refused this configuration; commands are blocked ({$reason})
 cli-security-firejail-args-error-empty = firejail_args rejected: an entry is empty
 cli-security-firejail-args-error-whitespace = firejail_args rejected: {$arg} has leading or trailing whitespace
 cli-security-firejail-args-error-not-option = firejail_args rejected: {$arg} is not a Firejail option; write each option as one `--option` or `--option=value` entry
