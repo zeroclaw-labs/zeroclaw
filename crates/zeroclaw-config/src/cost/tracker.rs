@@ -708,7 +708,8 @@ impl CostTracker {
 
     /// Persist a task-scoped event with the actual configured provider route,
     /// even when ordinary cost tracking is disabled.
-    pub fn record_scoped_usage_with_owned_task_and_provider_attribution(
+    #[cfg(test)]
+    fn record_scoped_usage_with_owned_task_and_provider_attribution(
         &self,
         usage: TokenUsage,
         agent_alias: Option<&str>,

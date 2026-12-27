@@ -30644,7 +30644,8 @@ impl Config {
         // silently accepting unauthenticated clients, after it an
         // enforced-but-unusable listener. gateway.require_pairing keeps a
         // recoverable path (pair, then authenticate) even with no tokens
-        // yet.
+        // yet. The gateway manages paired_token_users and rejects public
+        // edits to it, so it is absent from the related edit paths below.
         if self.wss.enabled
             && self.oidc.is_empty()
             && self.gateway.paired_tokens.is_empty()
