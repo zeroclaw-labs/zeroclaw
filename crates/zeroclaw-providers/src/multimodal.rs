@@ -1809,23 +1809,16 @@ pub fn extract_ollama_image_payload(image_ref: &str) -> Option<String> {
     }
 }
 
-/// Count the images a message contributes to the outbound request: a carrier
-/// counts its declared image attachments (its body is never scanned); a user
-/// message counts its text markers; everything else counts zero.
+/// Count the images a message contributes to the outbound request. Media is
+/// carried by the structured attachment field; visible text is never parsed
+/// as a transport envelope.
 fn count_message_images(message: &ChatMessage) -> usize {
     message_image_marker_counts(message).0
 }
 
-/// A structured tool result is a first-class media carrier. The serialized
-/// carrier check remains only for old histories and migration fixtures.
+/// A structured tool result is a first-class media carrier.
 fn is_tool_result_message(message: &ChatMessage) -> bool {
-    if message.tool_result.is_some() {
-        return true;
-    }
-    if !message.attachments.is_empty() {
-        return message.role == "tool";
-    }
-    is_tool_result_carrier(&message.role, &message.content)
+    message.tool_result.is_some() || message.role == "tool"
 }
 
 /// Return the image references owned by a message without interpreting its
@@ -1840,20 +1833,7 @@ fn message_image_references(message: &ChatMessage) -> Vec<String> {
             .map(|attachment| attachment.target.clone())
             .collect();
     }
-    if let Some(parts) = classify(&message.role, &message.content) {
-        return if parts.declared {
-            image_refs(&parts)
-        } else {
-            Vec::new()
-        };
-    }
-    // Ordinary untyped user messages are the only compatibility path that
-    // still scans body markers. Tool-result bodies are deliberately excluded.
-    if message.role == "user" {
-        parse_image_markers(&message.content).1
-    } else {
-        Vec::new()
-    }
+    Vec::new()
 }
 
 fn message_image_count(message: &ChatMessage) -> usize {
@@ -1864,65 +1844,22 @@ fn message_image_count(message: &ChatMessage) -> usize {
             .filter(|attachment| attachment.kind == AttachmentKind::Image)
             .count();
     }
-    if is_tool_result_message(message) {
-        return message_image_references(message).len();
-    }
-    parse_image_markers_inner(&message.content, ParseMode::Scan).loadable_count
+    0
 }
 
 /// The `(images, rejected-markers)` pair a message contributes to the counts
 /// [`scan_image_marker_counts_with_current_turn_tool_results`] collects:
-/// the counting twin of [`count_message_images`]. A carrier counts its
-/// declared image attachments (a legacy carrier declares none, so it counts
-/// nothing) and never parses its body, so a marker in a carrier body is text
-/// under the attachment-identity contract and contributes to neither count.
-/// A user message reports the scanner's pair for its text, over-ceiling
-/// markers included (`ParseMode::Scan` owns no candidate bodies); every
-/// other message counts zero.
+/// The counting twin of [`count_message_images`]. Unknown text and legacy
+/// marker syntax contribute nothing; only typed attachments are counted.
 fn message_image_marker_counts(message: &ChatMessage) -> (usize, usize) {
-    if !message.attachments.is_empty() || message.tool_result.is_some() {
-        return (message_image_count(message), 0);
-    }
-    if let Some(parts) = classify(&message.role, &message.content) {
-        return (image_refs(&parts).len(), 0);
-    }
-    if message.role == "user" {
-        let parsed = parse_image_markers_inner(&message.content, ParseMode::Scan);
-        return (parsed.loadable_count, parsed.rejected_count);
-    }
-    (0, 0)
+    (message_image_count(message), 0)
 }
 
-/// Split user-role content for image lifting: a prompt-mode tool carrier
-/// contributes only its declared image attachment lines (the body is never
-/// scanned, and non-image attachment lines stay in the text); every other
-/// user message lifts text markers exactly as before.
-///
-/// Provider adapters that resolve user content into image parts call this
-/// instead of `parse_image_markers` so a carrier body containing literal
-/// marker syntax cannot smuggle an unintended image into the request.
+/// Return provider text and typed image references. The string-only helper is
+/// retained for provider APIs that have not yet adopted the message object,
+/// but it deliberately treats all visible marker syntax as ordinary text.
 pub fn parse_user_message_image_refs(content: &str) -> (String, Vec<String>) {
-    if let Some(parts) = classify("user", content) {
-        // A carrier is never body-scanned: a declared carrier contributes
-        // its image attachment lines (non-image lines stay in the text), and
-        // a legacy carrier contributes nothing at all — its body is text
-        // under the attachment-identity contract.
-        if !parts.declared {
-            return (content.to_string(), Vec::new());
-        }
-        let mut refs = Vec::new();
-        let mut retained = Vec::new();
-        for marker in &parts.attachments {
-            if marker.kind == AttachmentKind::Image {
-                refs.push(marker.target.clone());
-            } else {
-                retained.push(marker.clone());
-            }
-        }
-        let text = render_prompt_tool_carrier(&parts.text, &retained);
-        return (text, refs);
-    }
-    parse_image_markers(content)
+    (content.to_string(), Vec::new())
 }
 
 /// Typed counterpart used by provider adapters that still need to split a
@@ -1930,60 +1867,15 @@ pub fn parse_user_message_image_refs(content: &str) -> (String, Vec<String>) {
 /// message already carries explicit attachments; the string helper above is
 /// retained for legacy serialized histories only.
 pub fn parse_user_message(message: &ChatMessage) -> (String, Vec<String>) {
-    if !message.attachments.is_empty() || message.tool_result.is_some() {
-        return (
-            message.content.clone(),
-            message
-                .attachments
-                .iter()
-                .filter(|attachment| attachment.kind == AttachmentKind::Image)
-                .map(|attachment| attachment.target.clone())
-                .collect(),
-        );
-    }
-    parse_user_message_image_refs(&message.content)
-}
-
-/// Emit one warning per request when a legacy-shaped carrier body carries
-/// image marker syntax. Under the attachment-identity contract those markers
-/// are text and are never promoted, so third-party or pre-upgrade tools that
-/// still emit them become visible instead of silently losing their images.
-/// No marker text is logged.
-fn warn_on_legacy_carrier_markers(messages: &[ChatMessage]) {
-    let mut native_carriers = 0usize;
-    let mut prompt_carriers = 0usize;
-    let mut marker_count = 0usize;
-    for message in messages {
-        // `classify` folds raw tool text into the legacy native shape, so
-        // every carrier — declared, legacy envelope, or raw text — is
-        // counted through the same open.
-        let Some(parts) = classify(&message.role, &message.content) else {
-            continue;
-        };
-        if parts.declared || !parts.text.contains(IMAGE_MARKER_PREFIX) {
-            continue;
-        }
-        match parts.kind {
-            CarrierKind::Native => native_carriers += 1,
-            CarrierKind::Prompt => prompt_carriers += 1,
-        }
-        marker_count += parse_image_markers(&parts.text).1.len();
-    }
-    if marker_count == 0 {
-        return;
-    }
-    ::zeroclaw_log::record!(
-        WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-            .with_category(::zeroclaw_log::EventCategory::Provider)
-            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-            .with_attrs(::serde_json::json!({
-                "native_carriers": native_carriers,
-                "prompt_carriers": prompt_carriers,
-                "image_marker_count": marker_count,
-            })),
-        "legacy tool-result carrier body contains image marker syntax; treated as text, not attachments"
-    );
+    (
+        message.content.clone(),
+        message
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.kind == AttachmentKind::Image)
+            .map(|attachment| attachment.target.clone())
+            .collect(),
+    )
 }
 
 /// Indices of every tool-result carrier in the CURRENT user turn: the
@@ -2385,8 +2277,6 @@ async fn prepare_messages_inner(
     let (max_images, max_image_size_mb) = config.effective_limits();
     let max_bytes = max_image_size_mb.saturating_mul(1024 * 1024);
 
-    warn_on_legacy_carrier_markers(messages);
-
     let current_turn_tool_indices = current_turn_tool_result_indices(messages);
     let (total_images, total_rejected) = scan_image_marker_counts_with_current_turn_tool_results(
         messages,
@@ -2562,52 +2452,10 @@ async fn prepare_messages_inner(
             continue;
         }
 
-        let parsed = parse_image_markers_inner(&message.content, ParseMode::RewriteAndCollect);
-        let cleaned_text = parsed.cleaned;
-        let refs = parsed.refs;
-        if refs.is_empty() {
-            // A message with no loadable marker leaves preparation
-            // byte-for-byte as it arrived, matching the no-image fast path
-            // above: the rewritten text is whitespace-trimmed, and applying
-            // it here would strip leading indentation from user-supplied
-            // code whenever some other message in the history carries an
-            // image. Only a rejected marker changes the text, and that
-            // rewrite must still be dispatched in place of the raw marker.
-            let content = if parsed.rejected_count == 0 {
-                message.content.clone()
-            } else {
-                cleaned_text
-            };
-            normalized_messages.push(ChatMessage {
-                content,
-                ..message.clone()
-            });
-            continue;
-        }
-
-        let normalized = normalize_image_references(
-            &refs,
-            config,
-            max_bytes,
-            policy.nat64_prefixes,
-            &ImageNormalizeCtx {
-                message_index: index,
-                role: &message.role,
-            },
-            cache.as_deref_mut(),
-            &mut remaining_decode_budget,
-        )
-        .await;
-        let content = compose_multimodal_content(
-            &cleaned_text,
-            &normalized.data_uris,
-            normalized.skipped_count,
-            refs.len(),
-        );
-        normalized_messages.push(ChatMessage {
-            content,
-            ..message.clone()
-        });
+        // Ordinary message text is opaque. Attachments are normalized above
+        // from the typed field; marker-looking text is preserved verbatim.
+        normalized_messages.push(message.clone());
+        continue;
     }
 
     // Undo the newest-first traversal: callers require original order.
