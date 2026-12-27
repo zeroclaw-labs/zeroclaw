@@ -330,20 +330,6 @@ fn check_memory_schema(
             &format!("missing columns: {}", missing.join(", ")),
         ));
     }
-    let mut unexpected: Vec<&str> = existing
-        .iter()
-        .map(String::as_str)
-        .filter(|column| !MEMORY_SCHEMA_COLUMNS.contains(column))
-        .collect();
-    unexpected.sort_unstable();
-    if !unexpected.is_empty() {
-        return Err(incompatible_schema_error(
-            qualified_table,
-            label,
-            &format!("unexpected columns: {}", unexpected.join(", ")),
-        ));
-    }
-
     let has_primary = unique_indexes
         .iter()
         .any(|index| index.name == "primary" && index.full_columns && columns_are(index, &["id"]));
@@ -1825,6 +1811,21 @@ mod tests {
     }
 
     #[test]
+    fn extra_nullable_memory_columns_are_accepted() {
+        let mut columns = fresh_memory_columns();
+        columns.insert("operator_note".to_string());
+        assert!(
+            check_memory_schema(
+                &columns,
+                &fresh_unique_indexes(),
+                "`db`.`memories`",
+                "MariaDB"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn legacy_memory_schema_is_rejected() {
         let mut columns = fresh_memory_columns();
         columns.remove("agent_id");
@@ -2433,6 +2434,73 @@ mod tests {
         );
 
         let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn extra_nullable_memory_column_survives_reopen() {
+        let db_url = test_db_url();
+        let schema = format!("zc_mem_extra_col_{}", Uuid::new_v4().simple());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+            memory
+                .store("extra_col_key", "preserved", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let mut conn = memory.pool.get_conn().expect("connect");
+            conn.query_drop(format!(
+                "ALTER TABLE {} ADD COLUMN operator_note VARCHAR(255) NULL",
+                memory.qualified_table
+            ))
+            .expect("add optional operator column");
+            drop(conn);
+
+            let reopened = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("existing table with an extra nullable column must reopen");
+            let entry = reopened
+                .get("extra_col_key")
+                .await
+                .unwrap()
+                .expect("existing row should remain readable");
+            assert_eq!(entry.content, "preserved");
+            reopened
+                .store(
+                    "after_extra_col",
+                    "still writable",
+                    MemoryCategory::Core,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .get("after_extra_col")
+                    .await
+                    .unwrap()
+                    .expect("new row should be readable")
+                    .content,
+                "still writable"
+            );
+        });
+
+        drop(runtime);
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
     }
 
     #[test]

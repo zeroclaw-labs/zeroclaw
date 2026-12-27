@@ -948,7 +948,7 @@ fn build_memory_with_storage(
                         config.audit_enabled,
                     );
                 }
-                #[cfg(all(not(feature = "memory-mariadb"), feature = "memory-mysql"))]
+                #[cfg(not(feature = "memory-mariadb"))]
                 {
                     let _ = legacy_cfg;
                     anyhow::bail!(
@@ -957,11 +957,6 @@ fn build_memory_with_storage(
                          [storage.mysql.<alias>] for `memory-mysql`, or rebuild with \
                          `--features memory-mariadb`"
                     );
-                }
-                #[cfg(all(not(feature = "memory-mariadb"), not(feature = "memory-mysql")))]
-                {
-                    let _ = legacy_cfg;
-                    return Err(mysql_without_feature_error());
                 }
             }
             _ => anyhow::bail!(
@@ -2301,7 +2296,7 @@ User: how was the deploy?
         );
     }
 
-    #[cfg(all(feature = "memory-mysql", not(feature = "memory-mariadb")))]
+    #[cfg(not(feature = "memory-mariadb"))]
     #[test]
     fn mariadb_and_legacy_mysql_storage_require_memory_mariadb() {
         use zeroclaw_config::schema::MariadbStorageConfig;
