@@ -8749,6 +8749,11 @@ mod tests {
         const SECRET: &str = "gw-live-8d2c4f1a-DISTINCTIVE-6b9e3a70";
         const SENTINEL: &str = "api_config test: end of drift";
 
+        if crate::ran_capture_test_in_child(
+            "api_config::tests::compute_drift_keeps_an_unparseable_line_out_of_the_log",
+        ) {
+            return;
+        }
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
