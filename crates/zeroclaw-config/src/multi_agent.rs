@@ -92,6 +92,10 @@ pub enum MemoryBackendKind {
     /// PostgreSQL with optional pgvector
     /// (`crates/zeroclaw-memory/src/postgres.rs`, feature `memory-postgres`).
     Postgres,
+    /// MariaDB/MySQL (`crates/zeroclaw-memory/src/mariadb.rs`, feature
+    /// `memory-mariadb`). Keyword recall only; no embeddings or vector search.
+    #[serde(alias = "mysql")]
+    Mariadb,
     /// Qdrant vector store (`crates/zeroclaw-memory/src/qdrant.rs`).
     Qdrant,
     /// Markdown files in the agent's workspace
@@ -192,6 +196,12 @@ pub struct PeerGroupConfig {
     /// duplicate sender list.
     #[serde(default)]
     pub admin_for_agent_scope: bool,
+    /// When `true`, the `send_via` tool may attach workspace files to an
+    /// immediate send addressed to this group's recipient. Default `false`:
+    /// file attachments to this group are refused. Attachments also need a
+    /// channel that can deliver files, and are capped by `[tools.send_via]`.
+    #[serde(default)]
+    pub attachments_enabled: bool,
     /// Explicit outbound delivery addresses for external peers, keyed by an
     /// exact `external_peers` entry. `external_peers` stays admission data: a
     /// route never authorizes anyone, and a peer that `ignore` covers is not
@@ -630,6 +640,7 @@ external_peers = ["@user_1", "@user_2"]
             (MemoryBackendKind::None, "\"none\""),
             (MemoryBackendKind::Sqlite, "\"sqlite\""),
             (MemoryBackendKind::Postgres, "\"postgres\""),
+            (MemoryBackendKind::Mariadb, "\"mariadb\""),
             (MemoryBackendKind::Qdrant, "\"qdrant\""),
             (MemoryBackendKind::Markdown, "\"markdown\""),
         ];
@@ -660,6 +671,17 @@ external_peers = ["@user_1", "@user_2"]
     #[test]
     fn memory_backend_kind_default_is_sqlite() {
         assert_eq!(MemoryBackendKind::default(), MemoryBackendKind::Sqlite);
+    }
+
+    #[test]
+    fn memory_backend_kind_accepts_mysql_as_mariadb_alias() {
+        let parsed: MemoryBackendKind = serde_json::from_str("\"mysql\"").unwrap();
+        assert_eq!(parsed, MemoryBackendKind::Mariadb);
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            "\"mariadb\"",
+            "aliases normalize to the canonical backend name"
+        );
     }
 
     #[test]

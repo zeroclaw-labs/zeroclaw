@@ -29,7 +29,8 @@ The agent operates within a configured workspace directory. `file_read`, `file_w
 Beyond the workspace, `forbidden_paths` has platform-specific defaults:
 
 - Unix system roots: `/etc`, `/root`, `/home`, `/usr`, `/bin`, `/sbin`,
-  `/lib`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, and `/tmp`.
+  `/lib`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, `/tmp`,
+  `/mnt`, `/media`, and `/run/media`.
 - Unix user credential paths: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`,
   `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.docker`, `~/.kube`,
   `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.pypirc`, `~/.gem`,
@@ -38,7 +39,9 @@ Beyond the workspace, `forbidden_paths` has platform-specific defaults:
   `~/Library/Application Support`, `~/Library/Group Containers`,
   `~/Library/Containers`, `~/Library/Messages`, `~/Library/Safari`,
   `~/Library/Mail`, and `~/Library/LaunchAgents`.
-- Windows: the defaults resolve `SYSTEMROOT` / `ProgramFiles` / `ProgramData`
+- Windows: the defaults deny every drive-letter root (`A:\` through `Z:\`) and
+  UNC shares unless a more specific workspace or `allowed_roots` entry covers
+  them. They resolve `SYSTEMROOT` / `ProgramFiles` / `ProgramData`
   from the environment (with English `C:\…` fallbacks) and forbid both profile
   data roots as a whole: `%APPDATA%` and `%LOCALAPPDATA%`. Inside them the named
   secret trees are also listed on their own (`%APPDATA%\gnupg`,
@@ -54,11 +57,14 @@ Beyond the workspace, `forbidden_paths` has platform-specific defaults:
   point the workspace and tools at another directory, or narrow those entries in
   `security.forbidden_paths`, if an agent has to use either tree.
 
+On Windows, cron checks the text of path arguments without resolving their targets. With `workspace_only = false`, the default drive rules may miss rooted paths that omit the drive letter and paths in the Windows device namespace. Use fully qualified drive paths in scheduled commands.
+
 Absolute allow and forbidden entries use component-prefix specificity: the
 most specific matching entry wins, with forbidden winning an equal-depth tie.
 This lets a nested forbidden subtree block part of the workspace or an allowed
-root without making broad defaults such as `/home` override a narrower
-operator-configured allow. A narrower `allowed_roots` entry remains the
+root without making broad defaults such as `/home` or `/mnt` override a narrower
+operator-configured allow, such as a WSL repository under `/mnt/c/Users/…/src/…`.
+A narrower `allowed_roots` entry remains the
 operator opt-in for a permitted subtree, while an equal-or-more-specific
 forbidden entry still denies it.
 
