@@ -4267,7 +4267,10 @@ async fn run_tool_call_loop_scoped<'a>(
             refused: false,
         };
         let live_sop_queue = crate::ports::sop::new_live_action_queue();
-        let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
+        // Boxed before the scopes below wrap it, so that a delegated turn, which
+        // runs inside its parent's tool call, doesn't hold a copy per scope on
+        // the stack.
+        let tool_run = Box::pin(async {
             if allow_parallel_execution && executable_calls.len() > 1 {
                 let meta = ctx.meta();
                 let dispatch = ToolDispatchContext {
@@ -4317,6 +4320,8 @@ async fn run_tool_call_loop_scoped<'a>(
                 .await
             }
         });
+        let execution =
+            crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), tool_run);
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
