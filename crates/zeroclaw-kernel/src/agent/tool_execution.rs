@@ -14,6 +14,7 @@ use zeroclaw_api::attribution::ToolProvenance;
 use zeroclaw_api::local_file_diff::{
     LOCAL_FILE_DIFF_CAPTURE, LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiffCapture,
 };
+use zeroclaw_api::session_events::capture::{current_tool_preparation, prepared_tool_for_call};
 use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
 
 // Items that still live in `loop_` — import via the parent module.
@@ -497,6 +498,20 @@ async fn execute_one_tool_with_provenance(
         }
     };
     let tool = resolved.tool();
+    // A session coordinator may have admitted this call before dispatch. The
+    // handle is selected by the stable provider/tool id, then verified against
+    // the final hook/default-mutated action before the physical future starts.
+    // The fallback keeps the existing channel/RPC approval scopes working for
+    // their single-call path.
+    let prepared = tool_call_id
+        .and_then(prepared_tool_for_call)
+        .or_else(current_tool_preparation);
+    let effect_observation = if let Some(prepared) = prepared {
+        prepared.verify_action(call_name, &call_arguments).await?;
+        Some(prepared.start().await?)
+    } else {
+        None
+    };
 
     use ::zeroclaw_log::Instrument;
     let tool_span = ::zeroclaw_log::info_span!(
@@ -582,15 +597,20 @@ async fn execute_one_tool_with_provenance(
         )),
     )
     .instrument(tool_span.clone());
-    let tool_result = LOCAL_FILE_DIFF_CAPTURE
-        .scope(local_file_diff_capture.clone(), async {
+    let physical_execution =
+        LOCAL_FILE_DIFF_CAPTURE.scope(local_file_diff_capture.clone(), async {
             if let Some(model_switch_callback) = dispatch.model_switch_callback {
                 scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
             } else {
                 execute.await
             }
-        })
-        .await;
+        });
+    let tool_result = if let Some(effect_observation) = effect_observation {
+        crate::tool_execution::observe_tool_execution(effect_observation, physical_execution)
+            .await?
+    } else {
+        physical_execution.await
+    };
     if tool_result
         .as_ref()
         .is_err_and(|error| error.is::<ToolExecutionCancelled>())

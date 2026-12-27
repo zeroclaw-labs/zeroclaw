@@ -4234,6 +4234,7 @@ async fn run_tool_call_loop_scoped<'a>(
             mut executable_calls,
             mut hook_contexts,
             mut stream_calls,
+            mut prepared_tools,
         } = match prepare_tool_calls(
             &ctx,
             tools_registry,
@@ -4258,6 +4259,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     executable_calls: Vec::new(),
                     hook_contexts: Vec::new(),
                     stream_calls: Vec::new(),
+                    prepared_tools: Vec::new(),
                 }
             }
             Err(aborted) => return Err(aborted.error),
@@ -4280,11 +4282,14 @@ async fn run_tool_call_loop_scoped<'a>(
             let mut retained_calls = Vec::new();
             let mut retained_stream_calls = Vec::new();
             let mut retained_hook_contexts = Vec::new();
-            for (((call_idx, call), stream_call), hook_context) in executable_indices
-                .drain(..)
-                .zip(executable_calls.drain(..))
-                .zip(stream_calls.drain(..))
-                .zip(hook_contexts.drain(..))
+            let mut retained_prepared_tools = Vec::new();
+            for ((((call_idx, call), stream_call), hook_context), prepared_tool) in
+                executable_indices
+                    .drain(..)
+                    .zip(executable_calls.drain(..))
+                    .zip(stream_calls.drain(..))
+                    .zip(hook_contexts.drain(..))
+                    .zip(prepared_tools.drain(..))
             {
                 let recovery =
                     crate::agent::tool_execution::dispatch_tool_name(&call.name, dispatch)
@@ -4300,6 +4305,9 @@ async fn run_tool_call_loop_scoped<'a>(
                         &[],
                     )
                     .await;
+                    if let Some(prepared) = prepared_tool {
+                        let _ = prepared.invalidate("recovery_retry_skipped").await;
+                    }
                     let outcome = crate::agent::tool_execution::ToolExecutionOutcome {
                         output: crate::i18n::get_required_cli_string(
                             "turn-repeated-failure-retry-skipped",
@@ -4338,12 +4346,14 @@ async fn run_tool_call_loop_scoped<'a>(
                     retained_calls.push(call);
                     retained_stream_calls.push(stream_call);
                     retained_hook_contexts.push(hook_context);
+                    retained_prepared_tools.push(prepared_tool);
                 }
             }
             executable_indices = retained_indices;
             executable_calls = retained_calls;
             stream_calls = retained_stream_calls;
             hook_contexts = retained_hook_contexts;
+            prepared_tools = retained_prepared_tools;
         }
 
         // Hooks and preparation may rewrite tool names or arguments. Decide
@@ -4358,56 +4368,70 @@ async fn run_tool_call_loop_scoped<'a>(
             refused: false,
         };
         let live_sop_queue = crate::ports::sop::new_live_action_queue();
-        let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
-            if allow_parallel_execution && executable_calls.len() > 1 {
-                let meta = ctx.meta();
-                let dispatch = ToolDispatchContext {
-                    tools_registry,
-                    activated_tools,
-                    excluded_tools,
-                    model_switch_callback: model_switch_callback.as_ref(),
-                    approval: ctx.approval,
-                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
-                        live_sop_interactive,
-                    ),
-                };
-                execute_tools_parallel(
-                    &executable_calls,
-                    dispatch,
-                    &meta,
-                    observer,
-                    cancellation_token.as_ref(),
-                    receipt_generator,
-                    ctx.event_tx,
-                    max_tool_result_chars,
-                )
-                .await
-            } else {
-                let meta = ctx.meta();
-                let dispatch = ToolDispatchContext {
-                    tools_registry,
-                    activated_tools,
-                    excluded_tools,
-                    model_switch_callback: model_switch_callback.as_ref(),
-                    approval: ctx.approval,
-                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
-                        live_sop_interactive,
-                    ),
-                };
-                execute_tools_sequential(
-                    &executable_calls,
-                    dispatch,
-                    &meta,
-                    observer,
-                    cancellation_token.as_ref(),
-                    receipt_generator,
-                    ctx.event_tx,
-                    max_tool_result_chars,
-                    Some(&mut sequential_loop_guard),
-                )
-                .await
-            }
-        });
+        let prepared_batch = executable_calls
+            .iter()
+            .zip(prepared_tools.iter())
+            .filter_map(|(call, prepared)| {
+                prepared.as_ref().and_then(|prepared| {
+                    call.tool_call_id
+                        .as_ref()
+                        .map(|id| (id.clone(), prepared.clone()))
+                })
+            })
+            .collect();
+        let execution = zeroclaw_api::session_events::capture::scope_tool_batch(
+            prepared_batch,
+            crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
+                if allow_parallel_execution && executable_calls.len() > 1 {
+                    let meta = ctx.meta();
+                    let dispatch = ToolDispatchContext {
+                        tools_registry,
+                        activated_tools,
+                        excluded_tools,
+                        model_switch_callback: model_switch_callback.as_ref(),
+                        approval: ctx.approval,
+                        interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                            live_sop_interactive,
+                        ),
+                    };
+                    execute_tools_parallel(
+                        &executable_calls,
+                        dispatch,
+                        &meta,
+                        observer,
+                        cancellation_token.as_ref(),
+                        receipt_generator,
+                        ctx.event_tx,
+                        max_tool_result_chars,
+                    )
+                    .await
+                } else {
+                    let meta = ctx.meta();
+                    let dispatch = ToolDispatchContext {
+                        tools_registry,
+                        activated_tools,
+                        excluded_tools,
+                        model_switch_callback: model_switch_callback.as_ref(),
+                        approval: ctx.approval,
+                        interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                            live_sop_interactive,
+                        ),
+                    };
+                    execute_tools_sequential(
+                        &executable_calls,
+                        dispatch,
+                        &meta,
+                        observer,
+                        cancellation_token.as_ref(),
+                        receipt_generator,
+                        ctx.event_tx,
+                        max_tool_result_chars,
+                        Some(&mut sequential_loop_guard),
+                    )
+                    .await
+                }
+            }),
+        );
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
@@ -4451,14 +4475,15 @@ async fn run_tool_call_loop_scoped<'a>(
         let mut executed_completed_hook_contexts = Vec::new();
         let mut executed_completed_stream_calls = Vec::new();
         let mut executed_completed_outcomes = Vec::new();
-        for (slot, (((call_idx, call), stream_call), hook_context)) in
+        for (slot, ((((call_idx, call), stream_call), hook_context), _prepared_tool)) in
             executed_slots.into_iter().zip(
                 executable_indices
                     .iter()
                     .copied()
                     .zip(executable_calls.iter())
                     .zip(stream_calls)
-                    .zip(hook_contexts.iter()),
+                    .zip(hook_contexts.iter())
+                    .zip(prepared_tools),
             )
         {
             if let Some(outcome) = slot {
