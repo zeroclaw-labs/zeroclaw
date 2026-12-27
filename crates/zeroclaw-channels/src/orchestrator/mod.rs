@@ -6401,6 +6401,10 @@ async fn run_draft_updater(
 
 /// Retain the visible frame for MultiMessage finalization while applying the
 /// channel's outbound policy to both drafts and permanent narration flushes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draft boundary carries the complete channel delivery context"
+)]
 async fn run_draft_updater_with_leak_detection(
     channel: Arc<dyn Channel>,
     reply_target: String,
@@ -13947,6 +13951,7 @@ fn build_channel_by_id(
     ))]
     let authority = zeroclaw_runtime::LiveConfigAuthority::new(config_arc.snapshot());
     let config = config_arc.read();
+    let _ = &config;
     match channel_id {
         #[cfg(feature = "channel-telegram")]
         "telegram" => {
@@ -15610,6 +15615,7 @@ fn collect_configured_channels_with_authority(
     #[cfg(not(feature = "channel-amqp"))]
     let _ = (&sop_engine, &sop_audit, &sop_driver_sink);
     let mut channels = Vec::new();
+    let _ = &mut channels;
 
     // Shadow `config` with a read guard so the existing body keeps
     // working via `Deref<Target = Config>`. Resolver closures that
@@ -18268,10 +18274,6 @@ pub async fn start_channels_with_history(
                 );
             }
 
-            #[expect(
-                unused_mut,
-                reason = "feature-gated channel implementations may mutate this collection"
-            )]
             let mut configured_channels: Vec<ConfiguredChannel> =
                 collect_configured_channels_with_authority(
                     &config_arc,
@@ -18282,6 +18284,7 @@ pub async fn start_channels_with_history(
                     sop_audit.clone(),
                     sop_driver_sink.clone(),
                 );
+            let _ = &mut configured_channels;
 
             #[cfg(feature = "channel-nostr")]
             {
@@ -19107,10 +19110,6 @@ pub async fn deliver_announcement(
         }
         other => anyhow::bail!("unsupported delivery channel: {other}"),
     }
-    #[expect(
-        unreachable_code,
-        reason = "feature-gated delivery arms leave a common result path"
-    )]
     Ok(())
 }
 
