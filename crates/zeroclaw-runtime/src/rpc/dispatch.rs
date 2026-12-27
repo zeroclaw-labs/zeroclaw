@@ -4405,10 +4405,9 @@ impl RpcDispatcher {
         };
         let changed = match target {
             DurableRemoval::ChatDelete { key, .. } => {
-                let chat = selection
-                    .chat
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("missing Chat deletion admission"))?;
+                let Some(chat) = selection.chat.as_ref() else {
+                    anyhow::bail!("missing Chat deletion admission");
+                };
                 anyhow::ensure!(
                     chat.selected_key() == Some(key.as_str()),
                     "Chat deletion target changed"
@@ -13823,7 +13822,6 @@ impl RpcDispatcher {
                     .map(|(generation, _)| *generation),
             ),
             expected_mode,
-            expected_generation,
             expected_queue_generation,
             gateway
                 .zip(gateway_capture.as_ref())
@@ -13851,7 +13849,6 @@ impl RpcDispatcher {
         wire_session_id: String,
         secondary_queue: (Option<String>, Option<u64>),
         expected_mode: Option<ChatMode>,
-        expected_generation: Option<u64>,
         expected_queue_generation: u64,
         gateway: Option<(
             &zeroclaw_infra::gateway_session::GatewaySessionCoordination,
@@ -13860,6 +13857,10 @@ impl RpcDispatcher {
             ChatMode,
         )>,
     ) -> RpcResult {
+        // Admission matched this record to the live generation before the wait.
+        let expected_generation = authorized
+            .as_ref()
+            .and_then(|record| record.live_generation);
         let DurableDeletionSelection {
             chat: durable_admission,
             cross_domain: cross_admission,
@@ -25698,7 +25699,7 @@ mod tests {
         let backend = RecordingReplaceBackend {
             rewritten: std::sync::Mutex::new(Vec::new()),
         };
-        let durable = vec![ChatMessage::assistant(format!(
+        let durable = [ChatMessage::assistant(format!(
             "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"
         ))];
 
