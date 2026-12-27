@@ -2106,6 +2106,47 @@ mod tests {
         assert_eq!(record.conversation_id.as_deref(), Some("conversation"));
         assert_eq!(record.task_id.as_deref(), Some("job"));
         assert_eq!(line.trim_end(), serde_json::to_string(&record).unwrap());
+        assert!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("cached_input_tokens_reported")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ledger_cache_marker_preserves_recovery_and_positive_counts() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        for cached in [0, 4] {
+            let usage = TokenUsage::new("fixture", 10, 2, cached, 1.0, 1.0, 1.0);
+            tracker
+                .record_provider_usage_attributed(usage, None, None, None, false)
+                .unwrap();
+        }
+        drop(tracker);
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let flags: Vec<_> = original.lines().map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["cached_input_tokens_reported"].as_bool()
+        }).collect();
+        assert_eq!(flags, [Some(false), Some(true)]);
+        let storage = CostStorage::new(&path).unwrap();
+        let mut counts = Vec::new();
+        assert_eq!(
+            storage
+                .for_each_record(|r| counts.push(r.usage.cached_input_tokens))
+                .unwrap(),
+            0
+        );
+        assert_eq!(counts, [0, 4]);
+        let mut recovered = Vec::new();
+        CostStorage::recover_concatenated_records(&original.replace('\n', ""), |r| {
+            recovered.push(r.usage.cached_input_tokens)
+        })
+        .unwrap();
+        assert_eq!(recovered, counts);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]

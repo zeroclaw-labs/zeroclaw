@@ -1964,10 +1964,10 @@ mod tests {
                 row["cached_input_tokens_reported"].as_bool(),
                 Some(expected.is_some())
             );
-            assert_eq!(
-                u["cached_input_tokens"].as_u64().unwrap_or_default(),
-                expected.unwrap_or_default()
-            );
+            match expected {
+                Some(n) if n > 0 => assert_eq!(u["cached_input_tokens"].as_u64(), Some(n)),
+                _ => assert!(u.get("cached_input_tokens").is_none()),
+            }
             assert_eq!(u["total_tokens"], 530);
             let _: zeroclaw_config::cost::CostRecord = serde_json::from_value(row.clone()).unwrap();
         }
