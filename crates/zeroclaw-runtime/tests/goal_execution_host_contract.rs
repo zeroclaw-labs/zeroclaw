@@ -1014,7 +1014,7 @@ async fn assert_original_execution_error_for_ingress(
             // The canonical capture layer adds source navigation metadata;
             // the failure producer adds no raw error, prompt or payload.
             assert_eq!(
-                attributes["_file"],
+                attributes["_file"].as_str().unwrap().replace('\\', "/"),
                 "crates/zeroclaw-goal/src/control/goal_execution.rs"
             );
             assert!(attributes["_line"].as_u64().is_some_and(|line| line > 0));
