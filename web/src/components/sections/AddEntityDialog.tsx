@@ -22,19 +22,10 @@ import {
   selectSectionItem,
   type SectionInfo,
 } from "../../lib/api";
+import { suggestConfigAlias } from "../../lib/configAlias";
 import SectionPicker from "./SectionPicker";
 import { Button } from "@/components/ui";
 import { t } from "@/lib/i18n";
-
-function suggestAlias(aliases: string[]): string {
-  const used = new Set(aliases);
-  if (!used.has("default")) return "default";
-  for (let i = 2; i < 100; i += 1) {
-    const candidate = `default_${i}`;
-    if (!used.has(candidate)) return candidate;
-  }
-  return "default_100";
-}
 
 function validateAlias(alias: string): string | null {
   if (/^(?!_)(?!.*__)(?!.*_$)[a-z0-9_]{1,63}$/.test(alias)) return null;
@@ -93,8 +84,9 @@ export default function AddEntityDialog({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const suggestedAlias = suggestConfigAlias(existing);
   const submit = async () => {
-    const trimmed = alias.trim() || suggestAlias(existing);
+    const trimmed = alias.trim() || suggestedAlias;
     const validationError = validateAlias(trimmed);
     if (validationError) {
       setError(validationError);
@@ -191,7 +183,7 @@ export default function AddEntityDialog({
                 ref={inputRef}
                 type="text"
                 className="input-electric flex-1 px-3 py-2 text-sm"
-                placeholder={suggestAlias(existing)}
+                placeholder={suggestedAlias}
                 value={alias}
                 onChange={(e) => {
                   setAlias(e.target.value);
