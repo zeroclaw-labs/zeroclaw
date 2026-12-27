@@ -3074,24 +3074,6 @@ fn note_text_only_followups(input: &[ChatMessage], prepared: &mut [ChatMessage])
     }
 }
 
-fn compose_multimodal_content(
-    text: &str,
-    data_uris: &[String],
-    skipped_count: usize,
-    total_refs: usize,
-) -> String {
-    if skipped_count == 0 {
-        return compose_multimodal_message(text, data_uris);
-    }
-
-    let text_with_note = append_skipped_image_note(text, skipped_count, total_refs);
-    if data_uris.is_empty() {
-        text_with_note.trim().to_string()
-    } else {
-        compose_multimodal_message(&text_with_note, data_uris)
-    }
-}
-
 fn append_skipped_image_note(text: &str, skipped_count: usize, total_refs: usize) -> String {
     if skipped_count == 0 {
         return text.to_string();
