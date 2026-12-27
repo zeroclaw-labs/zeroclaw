@@ -2433,6 +2433,167 @@ mod consolidate_turn_tests {
         );
     }
 
+    mod typed_merge {
+        use super::*;
+        use MemoryKind::Semantic;
+        use SemanticSubtype::{Fact, Preference};
+        use zeroclaw_config::schema::MemoryTypesConfig;
+
+        const PREF: Option<SemanticSubtype> = Some(Preference);
+        const FACT: Option<SemanticSubtype> = Some(Fact);
+
+        // Both variants exceed the default Jaccard threshold.
+        const OLD: &str = "Use Python for all internal project deployment scripts on Linux servers";
+        const OTHER: &str =
+            "Use Python for all internal project deployment scripts on Windows servers";
+        const LONGER: &str =
+            "Use Python for all internal project deployment scripts on Linux servers with Django";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Update {
+            Core(&'static str),
+            Atomic,
+        }
+        use Update::{Atomic, Core};
+
+        async fn check(
+            original: Option<SemanticSubtype>,
+            update: Update,
+            text: &str,
+            expected_content: &str,
+            expected_kind: Option<SemanticSubtype>,
+            types_enabled: bool,
+        ) {
+            let tmp = TempDir::new().unwrap();
+            let memory = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+            memory
+                .store_with_options(
+                    "seed",
+                    OLD,
+                    MemoryCategory::Core,
+                    Some("session"),
+                    StoreOptions {
+                        kind: original.map(Semantic),
+                        namespace: Some("operations".into()),
+                        importance: Some(0.75),
+                        pinned: true,
+                        tenant_id: Some("tenant-a".into()),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let reply = match update {
+                Core(kind) => {
+                    serde_json::json!({"history_entry":"h", "memory_update":text, "kind":kind})
+                }
+                Atomic => {
+                    serde_json::json!({"history_entry":"h", "memory_update":null, "facts":[text]})
+                }
+            };
+            let provider = ScriptedProvider::replying(&reply.to_string());
+            let cfg = MemoryConfig {
+                types: MemoryTypesConfig {
+                    enabled: types_enabled,
+                },
+                consolidation_extract_facts: matches!(update, Atomic),
+                dedup_on_write: true,
+                dedup_action: MemoryDedupAction::Merge,
+                ..MemoryConfig::default()
+            };
+            let (report, result) = run_reporting(&provider, &memory, &cfg).await;
+            result.unwrap();
+            assert_eq!(report.merged_keys, ["seed"]);
+            assert!(report.core_keys.is_empty());
+            assert_eq!(report.duplicates_skipped, 0);
+            drop(memory);
+
+            let reopened = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+            assert_eq!(count(&reopened, MemoryCategory::Core).await, 1);
+            let row = reopened.get("seed").await.unwrap().unwrap();
+            assert_eq!(row.content, expected_content, "{update:?}");
+            assert_eq!(row.kind, expected_kind.map(Semantic), "{update:?}: {text}");
+            assert_eq!(row.session_id.as_deref(), Some("session"));
+            assert_eq!(row.namespace, "operations");
+            assert_eq!(row.importance, Some(0.75));
+            assert!(row.pinned);
+            assert_eq!(row.tenant_id.as_deref(), Some("tenant-a"));
+        }
+
+        #[tokio::test]
+        async fn core_append_downgrades_preference() {
+            let appended = format!("{OLD}\n{OTHER}");
+            for kind in ["fact", "decision", "entity"] {
+                check(PREF, Core(kind), OTHER, &appended, FACT, true).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn core_replacement_downgrades_preference() {
+            check(PREF, Core("fact"), LONGER, LONGER, FACT, true).await;
+        }
+
+        #[tokio::test]
+        async fn atomic_append_downgrades_preference() {
+            let appended = format!("{OLD}\n{OTHER}");
+            check(PREF, Atomic, OTHER, &appended, FACT, true).await;
+        }
+
+        #[tokio::test]
+        async fn atomic_replacement_downgrades_preference() {
+            check(PREF, Atomic, LONGER, LONGER, FACT, true).await;
+        }
+
+        #[tokio::test]
+        async fn unchanged_content_keeps_preference() {
+            for update in [Core("fact"), Atomic] {
+                for text in [OLD, OLD.strip_suffix(" servers").unwrap()] {
+                    check(PREF, update, text, OLD, PREF, true).await;
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn untyped_text_does_not_inherit_a_preference() {
+            let preference = Core("preference");
+            let appended = format!("{OLD}\n{OTHER}");
+            check(None, preference, OTHER, &appended, FACT, true).await;
+            check(None, preference, OLD, OLD, None, true).await;
+            check(
+                None,
+                preference,
+                OLD.strip_suffix(" servers").unwrap(),
+                OLD,
+                None,
+                true,
+            )
+            .await;
+            check(None, preference, LONGER, LONGER, PREF, true).await;
+        }
+
+        #[tokio::test]
+        async fn disabled_types_clear_only_extended_preferences() {
+            let appended = format!("{OLD}\n{OTHER}");
+            for update in [Core("fact"), Atomic] {
+                check(PREF, update, OTHER, &appended, None, false).await;
+                check(PREF, update, LONGER, LONGER, None, false).await;
+                check(PREF, update, OLD, OLD, PREF, false).await;
+                check(FACT, update, LONGER, LONGER, FACT, false).await;
+                check(None, update, LONGER, LONGER, None, false).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn compatible_merges_and_untyped_fallback() {
+            let preference = Core("preference");
+            check(PREF, preference, LONGER, LONGER, PREF, true).await;
+            check(FACT, preference, LONGER, LONGER, FACT, true).await;
+            for update in [Core("fact"), Atomic] {
+                check(None, update, LONGER, LONGER, FACT, true).await;
+            }
+        }
+    }
+
     /// Keyword-only recall scores come from BM25, which needs corpus
     /// contrast: in a corpus where every document contains the query terms
     /// the IDF collapses to ~0 and conflict scores become meaningless.
