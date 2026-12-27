@@ -390,26 +390,47 @@ pub(crate) async fn release_unstarted_goal_operation_if_scoped() -> anyhow::Resu
     Ok(())
 }
 
+fn invalid_goal_cache_split(usage: &zeroclaw_providers::traits::TokenUsage) -> bool {
+    usage
+        .cached_input_tokens
+        .unwrap_or(0)
+        .checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
+        .is_none_or(|cached| usage.input_tokens.is_none_or(|input| cached > input))
+}
+
 fn goal_operation_settlement(
     attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
 ) -> GoalOperationSettlement {
     use crate::control_plane::GoalAccountingState;
+    use zeroclaw_providers::dispatch::{AttemptUsageOutcome, InvalidUsageReason};
+
     let mut accounting_state = GoalAccountingState::Complete;
     let mut events = Vec::new();
     let mut issues = Vec::new();
 
     for attempt in attempts {
+        // A Goal must account for the reported split exactly, not price a
+        // clamped estimate. Preserve the original counts as a lower bound.
+        let outcome = match attempt.outcome() {
+            AttemptUsageOutcome::Complete(usage) if invalid_goal_cache_split(usage) => {
+                &AttemptUsageOutcome::Invalid {
+                    observed: usage.clone(),
+                    reason: InvalidUsageReason::CachedInputExceedsInput,
+                }
+            }
+            outcome => outcome,
+        };
         let (usage, state) = goal_usage_event_for_attempt(
             attempt.provider_ref(),
             attempt.model(),
             AttemptPricing::for_attempt(Some(attempt)),
-            attempt.outcome(),
+            outcome,
         );
         accounting_state = combine_accounting_state(accounting_state, state);
         if let Some(issue) = goal_accounting_issue_for_attempt(
             attempt.provider_ref(),
             attempt.model(),
-            attempt.outcome(),
+            outcome,
             state,
             usage.is_some(),
         ) {
@@ -919,34 +940,39 @@ pub(crate) struct BillableProviderAttempt<'a> {
     pub usage: &'a zeroclaw_providers::traits::TokenUsage,
 }
 
-/// Pure, ordered projection for current BestEffort settlement and the future
-/// task-attributed persistence caller. An interrupted lower bound needs both
-/// reported counts and a representable total to enter this view.
+/// Ordinary pricing clamps cache writes; Goal summaries and events must not
+/// price an invalid split. Interrupted attempts need a representable total.
 pub(crate) fn billable_provider_attempts(
     attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
 ) -> impl Iterator<Item = BillableProviderAttempt<'_>> {
     use zeroclaw_providers::dispatch::AttemptUsageOutcome;
 
-    attempts.iter().enumerate().filter_map(|(index, attempt)| {
-        let usage = match attempt.outcome() {
-            AttemptUsageOutcome::Complete(usage) => Some(usage),
-            AttemptUsageOutcome::OutcomeUnknown {
-                observed: Some(usage),
-            } => usage
-                .input_tokens
-                .zip(usage.output_tokens)
-                .and_then(|(input, output)| input.checked_add(output))
-                .map(|_| usage),
-            AttemptUsageOutcome::Missing
-            | AttemptUsageOutcome::Invalid { .. }
-            | AttemptUsageOutcome::OutcomeUnknown { observed: None } => None,
-        };
-        usage.map(|usage| BillableProviderAttempt {
-            index,
-            attempt,
-            usage,
+    let goal = goal_operation_accounting_is_scoped();
+    attempts
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, attempt)| {
+            let usage = match attempt.outcome() {
+                AttemptUsageOutcome::Complete(usage) => Some(usage),
+                AttemptUsageOutcome::OutcomeUnknown {
+                    observed: Some(usage),
+                } => usage
+                    .input_tokens
+                    .zip(usage.output_tokens)
+                    .and_then(|(input, output)| input.checked_add(output))
+                    .map(|_| usage),
+                AttemptUsageOutcome::Missing
+                | AttemptUsageOutcome::Invalid { .. }
+                | AttemptUsageOutcome::OutcomeUnknown { observed: None } => None,
+            };
+            usage
+                .filter(|usage| !goal || !invalid_goal_cache_split(usage))
+                .map(|usage| BillableProviderAttempt {
+                    index,
+                    attempt,
+                    usage,
+                })
         })
-    })
 }
 
 fn project_goal_attempts(
@@ -3128,6 +3154,140 @@ mod tests {
             None,
         )
         .await;
+    }
+
+    async fn dispatch_cache_usage(scope: &AccountedChatScope, usage: TokenUsage) {
+        let leaf = PricedLeaf {
+            alias: "direct",
+            usage,
+        };
+        let messages = [ChatMessage::user("hello")];
+        scope
+            .scope(with_exact_dispatch_route(
+                "provider.first".to_owned(),
+                "model-a".to_owned(),
+                ProviderDispatch::from_ref(&leaf).chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "model-a",
+                    None,
+                ),
+            ))
+            .await
+            .unwrap();
+    }
+
+    fn cache_write_split(reads: u64, writes: u64) -> TokenUsage {
+        TokenUsage {
+            cached_input_tokens: Some(reads),
+            cache_creation_input_tokens: Some(writes),
+            ..reported_usage(100, 20)
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_cache_write_split_settles_each_attempt_once() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = CostTracker::new(
+            zeroclaw_config::schema::CostConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            workspace.path(),
+        )
+        .unwrap();
+        let context = ToolLoopCostTrackingContext::new(
+            Arc::new(tracker),
+            Arc::new(HashMap::from([(
+                "provider.first".to_owned(),
+                pricing_with_cache_write("model-a", 2.0, 1.0, 3.0, 5.0),
+            )])),
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(context.clone()), async {
+                let scope = AccountedChatScope::new();
+                dispatch_cache_usage(&scope, cache_write_split(20, 120)).await;
+                dispatch_cache_usage(&scope, reported_usage(10, 5)).await;
+                let report = scope.take();
+                settle_ordinary_provider_attempts(report.attempts(), Some(1));
+                let totals = context.snapshot_turn_usage();
+                assert_eq!((totals.input_tokens, totals.output_tokens), (110, 25));
+                assert_eq!(totals.last_input_tokens, 10);
+
+                let invalid = AccountedChatScope::new();
+                dispatch_cache_usage(&invalid, cache_write_split(120, 0)).await;
+                settle_ordinary_provider_attempts(invalid.take().attempts(), None);
+
+                let accepted = AccountedChatScope::new();
+                let usage = cache_write_split(20, 120);
+                dispatch_cache_usage(&accepted, usage.clone()).await;
+                record_accepted_attempt_cost_usage(
+                    "provider.first",
+                    "model-a",
+                    &usage,
+                    accepted.take().attempts().first(),
+                )
+                .unwrap();
+
+                let dropped = AccountedChatScope::new();
+                let guard = SettleIfDropped::new(&dropped);
+                dispatch_cache_usage(&dropped, usage).await;
+                drop(guard);
+                drop(SettleIfDropped::new(&AccountedChatScope::new()));
+                let totals = context.snapshot_turn_usage();
+                assert_eq!((totals.input_tokens, totals.output_tokens), (310, 65));
+            })
+            .await;
+        let records = std::fs::read_to_string(workspace.path().join("state/costs.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<zeroclaw_config::cost::types::CostRecord>(line).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 4);
+        for index in [0, 2, 3] {
+            assert_eq!(records[index].usage.cache_creation_input_tokens, 80);
+            assert!((records[index].usage.cost_usd - 0.000360).abs() < 1e-12);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_cache_write_split_rejects_overflow_and_excess_but_prices_exact_input() {
+        use crate::control_plane::GoalAccountingState;
+        use zeroclaw_goal::accounting::GoalUsagePricing;
+
+        for writes in [80, 120, u64::MAX] {
+            let scope = AccountedChatScope::new();
+            dispatch_cache_usage(&scope, cache_write_split(20, writes)).await;
+            let report = scope.take();
+            let settlement = goal_operation_settlement(report.attempts());
+            assert_eq!(settlement.events.len(), 1);
+            let valid = writes == 80;
+            if valid {
+                assert_eq!(settlement.accounting_state, GoalAccountingState::Complete);
+                assert_eq!(settlement.events[0].pricing, GoalUsagePricing::RateSheet);
+                assert!(settlement.issues.is_empty());
+            } else {
+                assert_eq!(settlement.accounting_state, GoalAccountingState::Invalid);
+                assert_eq!(settlement.events[0].pricing, GoalUsagePricing::Untrusted);
+                assert_eq!(settlement.issues[0].reason, "CachedInputExceedsInput");
+            }
+            let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                Arc::new(CapturedGoalSettlement(Arc::default()));
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant), async {
+                    assert_eq!(
+                        billable_provider_attempts(report.attempts()).count(),
+                        usize::from(valid)
+                    );
+                })
+                .await;
+        }
     }
 
     #[tokio::test]

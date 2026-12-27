@@ -1761,11 +1761,11 @@ fn classify_reported_usage(usage: TokenUsage) -> AttemptUsageOutcome {
             reason: InvalidUsageReason::MissingOutput,
         };
     };
+    // Ordinary pricing clamps writes to the remaining input. Keep the raw
+    // split so Goal settlement can reject it without losing the observation.
     if usage
         .cached_input_tokens
-        .unwrap_or(0)
-        .checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
-        .is_none_or(|cached| cached > input)
+        .is_some_and(|cached| cached > input)
     {
         return AttemptUsageOutcome::Invalid {
             observed: usage,
@@ -3175,6 +3175,57 @@ mod tests {
         assert_eq!(terminal.reasoning_tokens, Some(0));
         assert_eq!(terminal.provider_total_tokens, Some(12));
         assert_eq!(terminal.provider_cost_usd, Some(0.0));
+    }
+
+    #[test]
+    fn cache_write_split_preserves_ordinary_usage_but_not_excess_reads() {
+        let usage = TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            cached_input_tokens: Some(20),
+            cache_creation_input_tokens: Some(120),
+            ..Default::default()
+        };
+        assert!(matches!(
+            classify_usage(Some(usage.clone())),
+            AttemptUsageOutcome::Complete(_)
+        ));
+        assert!(matches!(
+            classify_usage(Some(TokenUsage {
+                cached_input_tokens: Some(120),
+                ..usage
+            })),
+            AttemptUsageOutcome::Invalid {
+                reason: InvalidUsageReason::CachedInputExceedsInput,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cache_write_split_keeps_only_observed_interrupted_usage() {
+        for observed in [false, true] {
+            let collector = CallAccountingCollector::default();
+            let lease = collector
+                .scope(async { AttemptLease::begin("provider".into(), "model".into()).unwrap() })
+                .await;
+            if observed {
+                lease.observe_stream_usage(TokenUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    cached_input_tokens: Some(20),
+                    cache_creation_input_tokens: Some(120),
+                    ..Default::default()
+                });
+            }
+            let (report, _) = collector.close();
+            assert_eq!(report.len(), 1);
+            let AttemptUsageOutcome::OutcomeUnknown { observed: usage } = report[0].outcome()
+            else {
+                panic!("an interrupted stream must not be promoted to complete");
+            };
+            assert_eq!(usage.is_some(), observed);
+        }
     }
 
     #[test]
