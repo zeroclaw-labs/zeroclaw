@@ -269,6 +269,11 @@ pub fn run(check: bool) -> anyhow::Result<()> {
                 path.display()
             )
         })?;
+        if current != rendered {
+            eprintln!("OPENRPC_RENDERED_BEGIN");
+            eprintln!("{rendered}");
+            eprintln!("OPENRPC_RENDERED_END");
+        }
         ensure!(
             current == rendered,
             "{} is out of date with zeroclaw-rpc-proto; run `cargo generate openrpc`",
