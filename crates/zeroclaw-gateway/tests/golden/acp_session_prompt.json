@@ -224,6 +224,7 @@
               ]
             }
           },
+          "transcriptPersisted": true,
           "content": "ACP reply from the fixture.",
           "sessionId": "<uuid:1>",
           "stopReason": "end_turn"
