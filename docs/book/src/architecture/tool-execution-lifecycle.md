@@ -208,6 +208,10 @@ After execution:
 - results are bounded by `max_tool_result_chars` before they are appended to
   model-visible history;
 - loop-detection uses result content except for configured ignored tools;
+- a loop-detection note goes at the end of the newest tool result or user
+  message of a provider request only. History keeps the original, and the
+  system prompt does not change, so the note does not make a provider discard
+  its cache of the conversation before that message;
 - the next provider request sees the assistant tool-call turn plus the ordered
   tool results.
 

@@ -25,7 +25,7 @@ pub(crate) enum CompletionLimit {
 }
 
 impl CompletionLimit {
-    fn explanation(self) -> String {
+    pub(super) fn explanation(self) -> String {
         match self {
             Self::LocalIterations(limit) => {
                 format!("Agent exceeded maximum tool iterations ({limit})")
@@ -108,6 +108,10 @@ pub(crate) async fn finish_after_max_iterations(
     vision_source: Option<super::VisionProviderSource<'_>>,
     // Match the ordinary request's view without changing durable history.
     tool_context: super::ToolContextRetention<'_>,
+    // A loop note no request has carried yet. It goes out with the summary
+    // prompt and, like every loop note, is not saved. The flag says whether the
+    // request carried it, since a hook may leave nothing it can join.
+    loop_note: Option<(&str, &mut bool)>,
 ) -> Result<String> {
     let exhaustion = limit.explanation();
     ::zeroclaw_log::record!(
@@ -223,7 +227,7 @@ pub(crate) async fn finish_after_max_iterations(
                 config.is_none_or(|c| c.channels.session_prompts_enabled),
             );
             let prepared_message_count = messages.len();
-            messages.push(summary_prompt_mirror.clone());
+            messages.push(summary_prompt.clone());
             let pre_hook_messages = messages.clone();
             let mut selected_model = model.to_string();
             if let Some(hooks) = modifying_hooks
@@ -244,8 +248,25 @@ pub(crate) async fn finish_after_max_iterations(
                 && messages.iter().zip(&pre_hook_messages).all(|(a, b)| {
                     a.role == b.role && a.content == b.content && a.timestamp == b.timestamp
                 });
-            let hook_suffix = if suffix_only {
+            let mut hook_suffix = if suffix_only {
                 messages[pre_hook_messages.len()..].to_vec()
+            } else {
+                Vec::new()
+            };
+            // Loop notes are transient request context. Add them after hooks so
+            // they are carried across a retry/trim without entering durable history.
+            if let Some((note, carried)) = loop_note {
+                *carried = super::history_window::append_loop_note(
+                    &mut messages,
+                    suffix_only.then_some(pre_hook_messages.len()),
+                    Some(note),
+                );
+                if suffix_only {
+                    hook_suffix = messages[pre_hook_messages.len()..].to_vec();
+                }
+            }
+            let transient_suffix = if suffix_only {
+                messages[prepared_message_count..].to_vec()
             } else {
                 Vec::new()
             };
@@ -260,13 +281,13 @@ pub(crate) async fn finish_after_max_iterations(
                         "turn-context-hook-mutation-unsafe-error",
                     ));
                 }
-                let transient_suffix = messages.split_off(prepared_message_count);
+                messages.truncate(prepared_message_count);
                 messages = super::suppress_quarantined_provider_images(
                     &messages,
                     &quarantined_image_ids,
                     false,
                 );
-                messages.extend(transient_suffix);
+                messages.extend(transient_suffix.iter().cloned());
             }
             let tokens_before =
                 token_counter.count(crate::agent::history::estimate_history_tokens(&messages));
@@ -305,8 +326,7 @@ pub(crate) async fn finish_after_max_iterations(
                         &quarantined_image_ids,
                         false,
                     );
-                    messages.push(summary_prompt_mirror.clone());
-                    messages.extend(hook_suffix.iter().cloned());
+                    messages.extend(transient_suffix.iter().cloned());
                     continue;
                 }
                 trim.dropped_messages = dropped_messages;
@@ -809,6 +829,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
     }
@@ -1269,6 +1290,7 @@ mod graceful_summary_metering_tests {
                 &crate::observability::NoopObserver,
                 None,
                 super::super::ToolContextRetention::keep_all(),
+                None,
             )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1427,6 +1449,7 @@ mod graceful_summary_metering_tests {
                 &crate::observability::NoopObserver,
                 None,
                 super::super::ToolContextRetention::keep_all(),
+                None,
             )
             .await
             .expect("graceful summary succeeds");
@@ -1503,6 +1526,7 @@ mod graceful_summary_metering_tests {
                 &crate::observability::NoopObserver,
                 None,
                 super::super::ToolContextRetention::keep_all(),
+                None,
             )
             .await
             .expect_err("summary prompt must be included in the floor decision");
@@ -1606,6 +1630,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
         .expect("graceful summary should succeed");
@@ -1622,6 +1647,123 @@ mod graceful_summary_metering_tests {
         );
     }
 
+    // The summary request leaves out older turns' tool rows exactly as an
+    // ordinary request does, instead of resending output the collapse hid.
+    #[tokio::test]
+    async fn graceful_summary_sends_the_collapsed_view_of_older_turns() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            ..Default::default()
+        };
+        let mut history = Vec::new();
+        for n in 1..=4 {
+            history.push(ChatMessage::user(format!("request {n}")));
+            history.push(ChatMessage::assistant(format!(
+                r#"{{"tool_calls":[{{"id":"call_{n}","name":"shell","arguments":"{{}}"}}]}}"#
+            )));
+            history.push(ChatMessage::tool(format!(
+                r#"{{"tool_call_id":"call_{n}","content":"output of turn {n} {}"}}"#,
+                "x".repeat(2_000)
+            )));
+            history.push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        let working_history = history.clone();
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let mut memory_preamble = None;
+        let mut crumb_present = false;
+        let summary = finish_after_max_iterations(
+            &mut memory_preamble,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-collapsed-summary",
+            &knobs,
+            Some(&event_tx),
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut crumb_present,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention {
+                keep_prior_turns: 1,
+                known_tools: &known,
+            },
+            None,
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), summary)
+            .await
+            .expect("graceful summary should succeed");
+
+        // The provider reported no input tokens, so the accepted summary
+        // carries an estimate. It is of the collapsed request that was sent,
+        // not of the full working history.
+        let mut estimates = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::Usage {
+                estimated_input_tokens: Some(estimate),
+                accepted: true,
+                ..
+            } = event
+            {
+                estimates.push(estimate);
+            }
+        }
+        let full = crate::agent::history::estimate_history_tokens(&working_history) as u64;
+        assert_eq!(estimates.len(), 1, "one accepted summary estimate");
+        assert!(
+            estimates[0] < full,
+            "estimate {} counts hidden tool output (full history {full})",
+            estimates[0]
+        );
+
+        let captured = seen.lock().unwrap().join("\n");
+        for n in [1, 2] {
+            assert!(
+                !captured.contains(&format!("output of turn {n}")),
+                "turn {n}'s collapsed tool output reached the summary request: {captured}"
+            );
+            assert!(captured.contains(&format!("answer {n}")), "{captured}");
+        }
+        for n in [3, 4] {
+            assert!(
+                captured.contains(&format!("output of turn {n}")),
+                "turn {n} is inside the retention window: {captured}"
+            );
+        }
+        assert_eq!(
+            history[..working_history.len()]
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            working_history
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            "the working history keeps every row"
+        );
+    }
     // The summary request is prepared like an in-loop request, so an image a
     // tool DECLARED whose file is not an interpretable image is dropped by
     // the normalizer with a model-facing note: the raw path never reaches
@@ -1704,6 +1846,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
         .expect("graceful summary should succeed");
@@ -1817,6 +1960,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
         .expect("graceful summary should succeed");
@@ -1835,6 +1979,98 @@ mod graceful_summary_metering_tests {
             captured.matches(&inline_uri).count(),
             2,
             "both declared images must arrive inlined as the same payload: {captured}"
+        );
+    }
+
+    // Legacy control: a tool result whose body embeds image marker syntax
+    // with no declaration is never promoted, even when the referenced file
+    // is a valid image. Nothing is loaded, no note is appended, and the body
+    // is delivered as the legacy path delivers it: the one-shot seam's
+    // compatibility sweep replaces the path reference with a placeholder.
+    #[tokio::test]
+    async fn graceful_summary_does_not_promote_legacy_tool_body_markers() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let png_path = temp.path().join("shot.png");
+        std::fs::write(&png_path, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+            .expect("write png signature");
+        let marker = format!("[{}:{}]", "IMAGE", png_path.display());
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            vision: true,
+            ..Default::default()
+        };
+        let tool_content = serde_json::json!({
+            "content": format!("saw {marker} in output"),
+            "tool_call_id": "toolu_legacy",
+        })
+        .to_string();
+        let mut history = vec![
+            ChatMessage::user("call the tool and describe the screenshot"),
+            ChatMessage::assistant(r#"{"tool_calls":[{"id":"toolu_legacy"}]}"#),
+            ChatMessage::tool(tool_content.clone()),
+        ];
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let out = finish_after_max_iterations(
+            &mut None,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-req-img-legacy",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut false,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
+            None,
+        )
+        .await
+        .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let captured = seen.lock().unwrap().join("\n");
+        assert!(
+            !captured.contains("data:image"),
+            "a legacy body marker must not be promoted to an image: {captured}"
+        );
+        assert!(
+            !captured.contains("could not be loaded"),
+            "nothing is loaded for a legacy body, so no note is appended: {captured}"
+        );
+        // A legacy carrier is delivered as its bytes: the body reaches the
+        // provider verbatim, quoted marker syntax and raw path included, as
+        // text. Nothing infers, sweeps, or strips it. Compare the whole
+        // carrier: its JSON escaping doubles a Windows path's backslashes, so
+        // the unescaped body never appears in it there.
+        assert!(
+            captured.contains(&tool_content),
+            "the legacy body is delivered verbatim: {captured}"
+        );
+        assert!(
+            !captured.contains(zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER),
+            "no seam rewrites a legacy carrier's body: {captured}"
         );
     }
 
@@ -1915,6 +2151,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
         .expect("graceful summary should succeed");
@@ -1924,6 +2161,63 @@ mod graceful_summary_metering_tests {
         assert!(
             captured.contains(&native_content.content),
             "the declared count-zero native body must arrive byte for byte: {captured}"
+        );
+        assert!(
+            !captured.contains(zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER),
+            "no placeholder may be substituted at the seam: {captured}"
+        );
+
+        // Prompt shape: a count-zero prompt carrier in a user-role message.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            vision: true,
+            ..Default::default()
+        };
+        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
+        let mut history = vec![
+            ChatMessage::user("call the tool and read the file"),
+            ChatMessage::user(carrier.clone()),
+        ];
+        let out = finish_after_max_iterations(
+            &mut None,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-req-img-quote-prompt",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut false,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
+            None,
+        )
+        .await
+        .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let captured = seen.lock().unwrap().join("\n");
+        assert!(
+            captured.contains(&carrier),
+            "the declared count-zero prompt carrier must arrive byte for byte: {captured}"
         );
         assert!(
             !captured.contains(zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER),
@@ -2005,6 +2299,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
         .expect("graceful summary should succeed");
@@ -2103,6 +2398,7 @@ mod graceful_summary_metering_tests {
             &crate::observability::NoopObserver,
             None,
             super::super::ToolContextRetention::keep_all(),
+            None,
         )
         .await
         .expect("graceful summary should succeed");
