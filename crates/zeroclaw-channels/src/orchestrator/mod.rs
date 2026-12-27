@@ -907,6 +907,41 @@ struct PendingTurn {
     /// separate from the execution permit: waiting hooks and queued lanes do
     /// not consume execution capacity, but they still retain bounded memory.
     pending_work: tokio::sync::OwnedSemaphorePermit,
+    /// Queue-ingress receipt retained through hooks, lane admission and turn
+    /// completion so channel adapters can bind and close the original event.
+    ingress_receipt: Option<IngressReceipt>,
+}
+
+/// The immutable queue-ingress identity used by channel delivery contracts.
+/// Hooks may rewrite the working message, but receipts always refer to the
+/// original adapter event.
+struct IngressReceipt {
+    channel: Arc<dyn Channel>,
+    message: zeroclaw_api::channel::ChannelMessage,
+}
+
+impl IngressReceipt {
+    fn new(channel: Arc<dyn Channel>, message: &zeroclaw_api::channel::ChannelMessage) -> Self {
+        Self {
+            channel,
+            message: message.clone(),
+        }
+    }
+
+    async fn control_returned(&self, control: &str) {
+        if let Err(error) = self
+            .channel
+            .inbound_control_returned(&self.message, control)
+            .await
+        {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "Channel control return recording failed"
+            );
+        }
+    }
 }
 
 /// A turn waiting for debounce resolution and post-hook routing.
@@ -12375,11 +12410,26 @@ async fn run_conversation_turn(
         dispatch_ownership,
         registration,
         pending_work,
+        ingress_receipt,
         ..
     } = turn;
     let execution_permit = permit;
 
     let Some(registration) = registration else {
+        if let Some(receipt) = &ingress_receipt {
+            let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
+            if receipt
+                .channel
+                .inbound_runtime_bound(&receipt.message, ctx.agent_alias.as_str(), &history_key)
+                .await
+                .is_err()
+            {
+                dispatch_ownership.release();
+                drop(execution_permit);
+                drop(pending_work);
+                return;
+            }
+        }
         process_channel_message_with_delivery_id(
             ctx,
             msg,
@@ -12389,6 +12439,11 @@ async fn run_conversation_turn(
             Some(Arc::clone(&turn_lease)),
         )
         .await;
+        if let Some(receipt) = ingress_receipt {
+            if !generation_cancel.is_cancelled() {
+                let _ = receipt.channel.inbound_returned(&receipt.message).await;
+            }
+        }
         dispatch_ownership.release();
         drop(execution_permit);
         drop(pending_work);
@@ -12405,6 +12460,22 @@ async fn run_conversation_turn(
         return;
     }
 
+    if let Some(receipt) = &ingress_receipt {
+        let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
+        if receipt
+            .channel
+            .inbound_runtime_bound(&receipt.message, ctx.agent_alias.as_str(), &history_key)
+            .await
+            .is_err()
+        {
+            drop(registration);
+            dispatch_ownership.release();
+            drop(execution_permit);
+            drop(pending_work);
+            return;
+        }
+    }
+
     process_channel_message_with_delivery_id(
         ctx,
         msg,
@@ -12414,6 +12485,11 @@ async fn run_conversation_turn(
         Some(Arc::clone(&turn_lease)),
     )
     .await;
+    if let Some(receipt) = ingress_receipt {
+        if !generation_cancel.is_cancelled() {
+            let _ = receipt.channel.inbound_returned(&receipt.message).await;
+        }
+    }
     drop(registration);
     dispatch_ownership.release();
     drop(execution_permit);
@@ -13137,6 +13213,33 @@ async fn run_message_dispatch_loop_until_cancelled(
             .as_ref()
             .cloned()
             .or_else(|| router.by_agent.values().next().cloned());
+        // Admit the immutable adapter event before retaining it in a hook,
+        // debounce bucket or lane. This is the channel's replay boundary and
+        // must also run for messages whose route is intentionally unowned.
+        let ingress_receipt = gate_ctx
+            .as_ref()
+            .and_then(|ctx| find_channel_for_message(&ctx.channels_by_name, &msg).cloned());
+        let ingress_receipt = if let Some(channel) = ingress_receipt {
+            match channel.admit_inbound(&msg).await {
+                Ok(true) => Some(IngressReceipt::new(channel, &msg)),
+                Ok(false) => continue,
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "stage": "inbound_admission",
+                                "error": error.to_string()
+                            })),
+                        "Durable channel admission failed"
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         if !msg.passive_context
             && let Some(gate_ctx) = gate_ctx
         {
@@ -13173,6 +13276,9 @@ async fn run_message_dispatch_loop_until_cancelled(
             )
             .await
             {
+                if let Some(receipt) = &ingress_receipt {
+                    receipt.control_returned("gate").await;
+                }
                 continue;
             }
         }
@@ -13186,6 +13292,9 @@ async fn run_message_dispatch_loop_until_cancelled(
         // channel registry above. The remaining path only dispatches events and
         // ordinary messages to an agent-owned runtime.
         if !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
+            if let Some(receipt) = &ingress_receipt {
+                receipt.control_returned("event").await;
+            }
             continue;
         }
         // Fast path: /stop cancels every live turn of this sender scope — the
@@ -13473,6 +13582,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                             dispatch_ownership,
                             registration,
                             pending_work,
+                            ingress_receipt,
                         }),
                         order: ingress_order.register(&source_key),
                     };
@@ -13546,6 +13656,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                     dispatch_ownership,
                     registration,
                     pending_work,
+                    ingress_receipt,
                 }),
                 order: ingress_order.register(&source_key),
             }),
@@ -44016,6 +44127,7 @@ api_key = "other-key"
             delivery_message_id,
             registration: Some(registration),
             pending_work,
+            ingress_receipt: None,
         });
 
         match lanes.enqueue("conversation", turn) {
@@ -44082,6 +44194,7 @@ api_key = "other-key"
             delivery_message_id,
             registration: None,
             pending_work: Arc::clone(&budget).try_acquire_owned().unwrap(),
+            ingress_receipt: None,
         });
         assert!(matches!(
             lanes.enqueue("conversation", turn),
@@ -48615,6 +48728,7 @@ api_key = "other-key"
             delivery_message_id,
             registration: Some(registration),
             pending_work,
+            ingress_receipt: None,
         });
         let lanes = ConversationLaneRegistry::new(
             Arc::new(tokio::sync::Semaphore::new(1)),
