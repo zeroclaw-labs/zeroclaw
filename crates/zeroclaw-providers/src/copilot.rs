@@ -505,7 +505,7 @@ impl CopilotModelProvider {
             return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
         }
         let response: ApiChatResponse = serde_json::from_value(value)?;
-        let response = response.into_response("GitHub Copilot")?;
+        let response = response.into_response_merging_choices("GitHub Copilot")?;
         // The legacy default chat_with_tools entrypoint projects through a
         // String method. Retain its complete wire response before projection,
         // using the dispatch's existing recorder rather than a second owner.
@@ -1176,6 +1176,71 @@ pub(crate) mod tests {
         let json = r#"{"choices": [{"message": {"content": "Hello"}}]}"#;
         let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
         assert!(resp.usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_chat_request_reads_tool_calls_from_every_choice() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Copilot splits one turn across choices for some models: the text
+        // arrives in one choice and the tool calls in others.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [
+                    {"message": {"content": "Let me check the weather."}},
+                    {"message": {"tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]}},
+                    {"message": {"tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "time", "arguments": "{\"zone\":\"CET\"}"}
+                    }]}}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_path = temp.path().join("copilot");
+        let cache = admit_cache_dir(&cache_path).unwrap();
+        let key = ApiKeyInfo {
+            token: "test-copilot-token".into(),
+            expires_at: i64::MAX,
+            endpoints: Some(ApiEndpoints {
+                api: Some(server.uri()),
+            }),
+        };
+        write_file_secure(
+            &cache,
+            "api-key.json",
+            &serde_json::to_string(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider =
+            CACHE_DIR.sync_scope(cache_path, || CopilotModelProvider::builder("test").build());
+
+        let messages = CopilotModelProvider::convert_messages(&[ChatMessage::user("weather?")]);
+        let response = provider
+            .send_chat_request(messages, None, "test-model", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.text.as_deref(), Some("Let me check the weather."));
+        let ids: Vec<&str> = response.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["call_1", "call_2"]);
+        assert_eq!(response.tool_calls[0].name, "weather");
+        assert_eq!(response.tool_calls[0].arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(response.tool_calls[1].name, "time");
+        assert_eq!(response.tool_calls[1].arguments, "{\"zone\":\"CET\"}");
     }
 
     #[test]

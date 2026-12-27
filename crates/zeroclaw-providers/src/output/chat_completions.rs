@@ -39,9 +39,13 @@ pub(crate) struct Response {
 
 impl Response {
     pub(crate) fn into_response(self, provider_name: &str) -> anyhow::Result<ProviderChatResponse> {
-        use zeroclaw_api::model_provider::ProviderOutputBlock;
-        let message = self
-            .choices
+        let Response {
+            choices,
+            usage,
+            model,
+            extensions,
+        } = self;
+        let message = choices
             .into_iter()
             .next()
             .ok_or_else(|| {
@@ -55,7 +59,65 @@ impl Response {
                 anyhow::Error::msg(format!("No response from {provider_name}"))
             })?
             .into_message();
-        let mut response = message.into_response();
+        Self {
+            choices: Vec::new(),
+            usage,
+            model,
+            extensions,
+        }
+        .finish_response(message.into_response())
+    }
+
+    /// Project a response whose provider split one assistant turn across
+    /// multiple choices. Keep the first non-empty text and append tool calls
+    /// and protocol evidence from every choice.
+    pub(crate) fn into_response_merging_choices(
+        self,
+        provider_name: &str,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let Response {
+            choices,
+            usage,
+            model,
+            extensions,
+        } = self;
+        let mut choices = choices.into_iter();
+        let first = choices.next().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"model_provider":provider_name})),
+                "chat_completions: empty choices in response"
+            );
+            anyhow::Error::msg(format!("No response from {provider_name}"))
+        })?;
+        let mut response = first.into_message().into_response();
+        for choice in choices {
+            let extra = choice.into_message().into_response();
+            if response.text.as_deref().is_none_or(str::is_empty) {
+                response.text = extra.text;
+            }
+            if response.reasoning_content.is_none() {
+                response.reasoning_content = extra.reasoning_content;
+            }
+            response.tool_calls.extend(extra.tool_calls);
+            response.output_blocks.extend(extra.output_blocks);
+        }
+        Self {
+            choices: Vec::new(),
+            usage,
+            model,
+            extensions,
+        }
+        .finish_response(response)
+    }
+
+    fn finish_response(
+        self,
+        mut response: ProviderChatResponse,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        use zeroclaw_api::model_provider::ProviderOutputBlock;
         if let Some(model) = self.model {
             response.output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
                 metadata: serde_json::json!({"kind":"served_attribution", "protocol":"chat_completions", "model":model, "source":"provider_response"}),
@@ -77,12 +139,24 @@ impl Response {
                 } else {
                     (None, None)
                 };
+            let reasoning_tokens = usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|details| details.reasoning_tokens);
+            if let Some(completion) = usage.completion_tokens_details
+                && !completion.extensions.is_empty()
+            {
+                details.insert(
+                    "completion_tokens_details".into(),
+                    completion.extensions.into(),
+                );
+            }
             response.usage = Some(TokenUsage {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: usage.completion_tokens,
                 cached_input_tokens,
                 cache_creation_input_tokens,
-                reasoning_tokens: None,
+                reasoning_tokens,
                 provider_total_tokens: None,
                 provider_cost_usd: None,
             });
@@ -106,7 +180,10 @@ pub(crate) struct UsageInfo {
     /// provider returns cached-token accounting. Absent for providers that
     /// do not support prompt caching.
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_lenient")]
     pub(crate) prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default, deserialize_with = "deserialize_lenient")]
+    pub(crate) completion_tokens_details: Option<CompletionTokensDetails>,
     #[serde(flatten)]
     pub(crate) extensions: serde_json::Map<String, serde_json::Value>,
 }
@@ -119,6 +196,23 @@ pub(crate) struct PromptTokensDetails {
     pub(crate) cache_write_tokens: Option<u64>,
     #[serde(flatten)]
     pub(crate) extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CompletionTokensDetails {
+    #[serde(default)]
+    pub(crate) reasoning_tokens: Option<u64>,
+    #[serde(flatten)]
+    pub(crate) extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+fn deserialize_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 #[derive(Debug, Deserialize)]

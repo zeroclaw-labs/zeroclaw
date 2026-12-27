@@ -361,6 +361,8 @@ struct GeminiUsageMetadata {
     cached_content_token_count: Option<u64>,
     #[serde(default, rename = "thoughtsTokenCount")]
     thoughts_token_count: Option<u64>,
+    #[serde(default, rename = "totalTokenCount")]
+    total_token_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2085,6 +2087,7 @@ impl GeminiModelProvider {
         if input_tokens.is_none()
             && output_tokens.is_none()
             && usage.cached_content_token_count.is_none()
+            && usage.total_token_count.is_none()
         {
             return None;
         }
@@ -2093,6 +2096,10 @@ impl GeminiModelProvider {
             output_tokens,
             cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
+            // Already counted in `output_tokens` above, like OpenAI's
+            // `completion_tokens_details.reasoning_tokens`.
+            reasoning_tokens: usage.thoughts_token_count,
+            provider_total_tokens: usage.total_token_count,
             ..Default::default()
         })
     }
@@ -4558,6 +4565,7 @@ pub(crate) mod tests {
             candidates_token_count: Some(40),
             cached_content_token_count: None,
             thoughts_token_count: None,
+            total_token_count: None,
         };
 
         let token_usage =
@@ -4576,6 +4584,7 @@ pub(crate) mod tests {
             candidates_token_count: None,
             cached_content_token_count: None,
             thoughts_token_count: None,
+            total_token_count: None,
         };
 
         assert!(GeminiModelProvider::token_usage_from_metadata(usage).is_none());
@@ -4947,11 +4956,37 @@ pub(crate) mod tests {
             candidates_token_count: Some(80),
             cached_content_token_count: Some(300),
             thoughts_token_count: Some(45),
+            total_token_count: Some(625),
         };
         let mapped = GeminiModelProvider::token_usage_from_metadata(usage).unwrap();
         assert_eq!(mapped.input_tokens, Some(500));
         assert_eq!(mapped.output_tokens, Some(125));
         assert_eq!(mapped.cached_input_tokens, Some(300));
+        assert_eq!(mapped.reasoning_tokens, Some(45));
+        assert_eq!(mapped.provider_total_tokens, Some(625));
+    }
+
+    #[test]
+    fn response_usage_keeps_thought_and_total_token_counts() {
+        let json = r#"{
+            "candidates": [{"content": {"parts": [{"text": "Hello"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 500,
+                "cachedContentTokenCount": 300,
+                "candidatesTokenCount": 80,
+                "thoughtsTokenCount": 45,
+                "toolUsePromptTokenCount": 12,
+                "totalTokenCount": 637
+            }
+        }"#;
+        let resp: GenerateContentResponse = serde_json::from_str(json).unwrap();
+        let usage = GeminiModelProvider::token_usage_from_metadata(resp.usage_metadata.unwrap())
+            .expect("usage counts should map");
+
+        assert_eq!(usage.output_tokens, Some(125));
+        assert_eq!(usage.cached_input_tokens, Some(300));
+        assert_eq!(usage.reasoning_tokens, Some(45));
+        assert_eq!(usage.provider_total_tokens, Some(637));
     }
 
     #[test]
