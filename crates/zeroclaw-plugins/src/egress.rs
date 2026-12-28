@@ -104,8 +104,9 @@ pub(crate) async fn connect_pinned_addresses(
     addresses: &[SocketAddr],
     deadline: tokio::time::Instant,
 ) -> Result<(tokio::net::TcpStream, SocketAddr), PinnedConnectError> {
+    let candidates = dial_address_candidates(addresses);
     connect_staggered(
-        addresses,
+        &candidates,
         deadline,
         CONNECTION_ATTEMPT_DELAY,
         tokio::net::TcpStream::connect,
@@ -129,9 +130,7 @@ where
     if addresses.is_empty() {
         return Err(PinnedConnectError::NoAddresses);
     }
-    let mut candidates = interleave_address_families(addresses);
-    candidates.truncate(MAX_DIAL_ADDRESSES);
-    let mut candidates = candidates.into_iter().peekable();
+    let mut candidates = addresses.iter().copied().peekable();
     // Polled in place rather than spawned: dropping this, on return or when
     // the caller gives up, drops every pending attempt and its socket at once.
     let mut attempts: Vec<(SocketAddr, std::pin::Pin<Box<F>>)> = Vec::new();
@@ -206,6 +205,20 @@ fn interleave_address_families(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     }
     ordered.extend(other);
     ordered
+}
+
+/// The addresses one pinned dial may reach, ordered by [`interleave_address_families`]
+/// and cut to [`MAX_DIAL_ADDRESSES`].
+///
+/// A transport that retries connection rounds inside one dial calls this
+/// once at the start, then passes a shrinking subset of the result to
+/// [`connect_pinned_addresses`]. Re-applying it per round would let a later
+/// round pull in an address beyond the cap.
+#[cfg(feature = "plugins-wasmtime")]
+pub(crate) fn dial_address_candidates(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut candidates = interleave_address_families(addresses);
+    candidates.truncate(MAX_DIAL_ADDRESSES);
+    candidates
 }
 
 /// Protocol family and confidentiality mode requested by a plugin adapter.
@@ -2577,8 +2590,9 @@ mod staggered_dial_tests {
     ) {
         let start = Instant::now();
         let started = Arc::new(Mutex::new(Vec::new()));
+        let candidates = dial_address_candidates(addresses);
         let outcome = connect_staggered(
-            addresses,
+            &candidates,
             start + budget,
             CONNECTION_ATTEMPT_DELAY,
             scripted(start, answer, Arc::clone(&started)),

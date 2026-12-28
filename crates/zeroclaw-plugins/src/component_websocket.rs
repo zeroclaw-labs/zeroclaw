@@ -32,7 +32,7 @@ use wasmtime::component::Resource;
 use crate::component::{PluginState, bindings};
 use crate::egress::{
     AuthorizedEgress, DEFAULT_CONNECT_TIMEOUT, EGRESS_CONNECT_DEADLINE, EgressError, EgressRequest,
-    EgressTransport, PinnedConnectError, connect_pinned_addresses,
+    EgressTransport, PinnedConnectError, connect_pinned_addresses, dial_address_candidates,
 };
 
 const MAX_URL_BYTES: usize = 4 * 1024;
@@ -407,16 +407,18 @@ async fn dial_authorized(
     } else {
         None
     };
-    // Each round races the addresses not yet connected to
-    // (`connect_pinned_addresses`), so one that never answers cannot hold up
-    // the rest, and an address that connected but then failed TLS or the
-    // handshake is not dialed again. An address that refused in an earlier
-    // round is dialed again: the race does not report which addresses
-    // refused, and a refusal costs a round trip, not the budget. `deadline` is
-    // wall clock, so the time TLS and the handshake spend on an address that
-    // then fails comes out of the connect budget of the rounds after it.
+    // Interleave and cap the pinned addresses once for the whole dial, then
+    // race the addresses not yet connected to each round, so one that never
+    // answers cannot hold up the rest and an address that connected but then
+    // failed TLS or the handshake is not dialed again. Re-applying the cap per
+    // round would let a retry pull in an address beyond the limit. An address
+    // that refused in an earlier round is dialed again: the race does not
+    // report which addresses refused, and a refusal costs a round trip, not
+    // the budget. `deadline` is wall clock, so the time TLS and the handshake
+    // spend on an address that then fails comes out of the connect budget of
+    // the rounds after it.
     let deadline = tokio::time::Instant::now() + DEFAULT_CONNECT_TIMEOUT;
-    let mut remaining = authorized.destination().addresses().to_vec();
+    let mut remaining = dial_address_candidates(authorized.destination().addresses());
     let mut last_error = None;
     while !remaining.is_empty() {
         let (tcp, address) = match connect_pinned_addresses(&remaining, deadline).await {
@@ -1363,6 +1365,93 @@ mod tests {
         .map(|dialed| dialed.map(|_| ()));
 
         assert_eq!(dialed, Ok(Err(WebSocketError::TlsFailed)));
+    }
+
+    /// One dial reaches at most eight pinned addresses even when each address
+    /// connects and then fails TLS, forcing another round. Nine loopback
+    /// listeners on one port each accept and close immediately; only the
+    /// first eight may see a connection.
+    #[tokio::test]
+    async fn handshake_retries_stay_within_eight_pinned_addresses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const COUNT: usize = 9;
+        let mut bound = None;
+        for _ in 0..32 {
+            let Ok(probe) = std::net::TcpListener::bind("127.0.0.1:0") else {
+                continue;
+            };
+            let Ok(port) = probe.local_addr().map(|address| address.port()) else {
+                continue;
+            };
+            drop(probe);
+            let mut listeners = Vec::with_capacity(COUNT);
+            for last in 1..=COUNT as u8 {
+                match std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, last), port))
+                {
+                    Ok(listener) => listeners.push(listener),
+                    Err(_) => break,
+                }
+            }
+            if listeners.len() == COUNT {
+                bound = Some((port, listeners));
+                break;
+            }
+        }
+        let Some((port, listeners)) = bound else {
+            eprintln!("skipped: host does not provide 127.0.0.1-{COUNT} loopback aliases");
+            return;
+        };
+
+        let counts: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..COUNT).map(|_| AtomicUsize::new(0)).collect());
+        let mut tasks = Vec::with_capacity(COUNT);
+        for (index, listener) in listeners.into_iter().enumerate() {
+            listener.set_nonblocking(true).unwrap();
+            let listener = TcpListener::from_std(listener).unwrap();
+            let counts = Arc::clone(&counts);
+            tasks.push(zeroclaw_spawn::spawn!(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    counts[index].fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            }));
+        }
+
+        let addresses: Vec<_> = (1..=COUNT as u8)
+            .map(|last| {
+                std::net::SocketAddr::from((std::net::Ipv4Addr::new(127, 0, 0, last), port))
+            })
+            .collect();
+        let ca = PrivateCa::new();
+        let prepared = prepare_connection(ca.options(port, "/")).unwrap();
+        let egress = ca.service(1);
+        let authorization = egress
+            .authorize_addresses(websocket_request(scope("dial-cap"), &prepared), addresses)
+            .unwrap();
+        let tls_config = ca.client_config(&authorization);
+
+        let dialed = tokio::time::timeout(
+            Duration::from_secs(5),
+            dial_authorized(&prepared, &authorization, Some(tls_config)),
+        )
+        .await
+        .map(|dialed| dialed.map(|_| ()));
+        assert_eq!(dialed, Ok(Err(WebSocketError::TlsFailed)));
+        // Let the accept loops account for connections that completed just
+        // before the dial gave up.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reached: Vec<usize> = (0..COUNT)
+            .filter(|index| counts[*index].load(Ordering::SeqCst) > 0)
+            .collect();
+        for task in tasks {
+            task.abort();
+        }
+        assert_eq!(
+            reached,
+            (0..8).collect::<Vec<_>>(),
+            "a retrying dial must reach only the eight capped pinned addresses"
+        );
     }
 
     #[tokio::test]
