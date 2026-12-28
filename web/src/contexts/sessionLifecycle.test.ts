@@ -317,6 +317,36 @@ function messagesResponse(
   };
 }
 
+const fallbackOutcomes = ['no session persistence', 'failed history load'] as const;
+type FallbackOutcome = (typeof fallbackOutcomes)[number];
+
+function resolveFallbackHistory(
+  hydration: Deferred<SessionMessagesResponse>,
+  sessionId: string,
+  outcome: FallbackOutcome,
+): void {
+  if (outcome === 'no session persistence') {
+    hydration.resolve(messagesResponse(sessionId, false));
+  } else {
+    hydration.reject(new Error('history load failed'));
+  }
+}
+
+function queueFallbackMessages(
+  runtime: FakeSessionRuntime,
+  sessionId: string,
+  outcome: FallbackOutcome,
+): void {
+  runtime.queueMessages(sessionId, () =>
+    outcome === 'no session persistence'
+      ? Promise.resolve(messagesResponse(sessionId, false))
+      : Promise.reject(new Error('history load failed')));
+}
+
+function expectedFallbackPersistence(outcome: FallbackOutcome): boolean | null {
+  return outcome === 'no session persistence' ? false : null;
+}
+
 const assistantRows = (...contents: string[]): SessionMessagesResponse['messages'] =>
   contents.map((content) => ({ role: 'assistant', content, created_at: null }));
 
@@ -1158,7 +1188,7 @@ test('a tool result and late push during hydration keep the updated card before 
   await unmount(mounted.renderer);
 });
 
-for (const outcome of ['no session persistence', 'failed history load'] as const) {
+for (const outcome of fallbackOutcomes) {
   test(`cached history survives an early push on fallback (${outcome})`, async () => {
     const runtime = new FakeSessionRuntime();
     const bHydration = new Deferred<SessionMessagesResponse>();
@@ -1176,19 +1206,12 @@ for (const outcome of ['no session persistence', 'failed history load'] as const
       });
     });
     await act(async () => {
-      if (outcome === 'no session persistence') {
-        bHydration.resolve(messagesResponse('B', false));
-      } else {
-        bHydration.reject(new Error('history load failed'));
-      }
+      resolveFallbackHistory(bHydration, 'B', outcome);
     });
     await settle();
 
     assert.equal(mounted.context().hydrated, true);
-    assert.equal(
-      mounted.context().sessionPersistence,
-      outcome === 'no session persistence' ? false : null,
-    );
+    assert.equal(mounted.context().sessionPersistence, expectedFallbackPersistence(outcome));
     assert.deepEqual(messageShapes(mounted.context().messages), [
       {
         role: 'user',
@@ -1224,6 +1247,39 @@ for (const outcome of ['no session persistence', 'failed history load'] as const
         toolCall: null,
       },
     ]);
+    await unmount(mounted.renderer);
+  });
+}
+
+for (const outcome of fallbackOutcomes) {
+  test(`a reconnect keeps more than 100 live messages on fallback (${outcome})`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const contents = Array.from({ length: 120 }, (_, index) => `message ${index + 1}`);
+    runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true, contents)));
+    const mounted = await mountChat(runtime);
+    await openSocket(runtime, 0);
+    await settle();
+    assert.equal(mounted.context().messages.length, 120);
+    const liveMessages = mounted.context().messages;
+    const liveShapes = messageShapes(liveMessages);
+    assert.deepEqual(loadChatHistory('A').map((message) => message.content), contents.slice(-100));
+
+    await act(async () => {
+      runtime.sockets[0]!.emitMessage({ type: 'thinking', content: 'working' });
+    });
+    queueFallbackMessages(runtime, 'A', outcome);
+    await act(async () => { runtime.sockets[0]!.emitClose(1006); });
+    await openSocket(runtime, 0);
+    await settle();
+
+    assert.equal(mounted.context().hydrated, true);
+    assert.equal(mounted.context().sessionPersistence, expectedFallbackPersistence(outcome));
+    const messages = mounted.context().messages;
+    assert.equal(messages.length, liveMessages.length);
+    assert.deepEqual(messageShapes(messages), liveShapes);
+    messages.forEach((message, index) => {
+      assertSameMessageIdentity(message, liveMessages[index]!);
+    });
     await unmount(mounted.renderer);
   });
 }
@@ -1345,7 +1401,7 @@ test('a delete during hydration fences off fetched history even with an API push
   await unmount(mounted.renderer);
 });
 
-for (const outcome of ['no session persistence', 'failed history load'] as const) {
+for (const outcome of fallbackOutcomes) {
   test(`a delete during hydration fences off the cached fallback (${outcome})`, async () => {
     const runtime = new FakeSessionRuntime();
     const hydration = new Deferred<SessionMessagesResponse>();
@@ -1358,19 +1414,12 @@ for (const outcome of ['no session persistence', 'failed history load'] as const
     await openSocket(runtime, 0);
     await act(async () => { mounted.context().deleteMessage('local-old'); });
     await act(async () => {
-      if (outcome === 'no session persistence') {
-        hydration.resolve(messagesResponse('A', false));
-      } else {
-        hydration.reject(new Error('history load failed'));
-      }
+      resolveFallbackHistory(hydration, 'A', outcome);
     });
     await settle();
 
     assert.equal(mounted.context().hydrated, true);
-    assert.equal(
-      mounted.context().sessionPersistence,
-      outcome === 'no session persistence' ? false : null,
-    );
+    assert.equal(mounted.context().sessionPersistence, expectedFallbackPersistence(outcome));
     assert.deepEqual(messageShapes(mounted.context().messages), []);
     await unmount(mounted.renderer);
   });

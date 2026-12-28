@@ -714,8 +714,11 @@ export function AgentProvider({
       if (persisted.length === 0) return previous;
       const cached: ChatMessage[] = persistedToUiMessages(persisted);
       if (previous.length === 0) return cached;
-      const { late, updated } = splitBaselineChanges(previous);
-      return mergeIntoHydration(cached, late, updated);
+      // A reconnect keeps the live transcript, which can exceed the bounded
+      // cache. Only an early push on a reset transcript needs cached rows
+      // restored around it.
+      if (previous.some((message) => hydrationBaselineById.has(message.id))) return previous;
+      return appendLateHydrationMessages(cached, hydrationBaselineMessages, previous);
     };
 
     // Session management is a capability, not an optimistic default. Every
