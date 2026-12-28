@@ -6864,6 +6864,7 @@ fn ran_capture_test_in_child(name: &str) -> bool {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--format=pretty", "--color=never"])
         .env(CHILD, name)
+        .env_remove("RUST_TEST_NOCAPTURE")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -6871,7 +6872,8 @@ fn ran_capture_test_in_child(name: &str) -> bool {
     let passed = format!("test {name} ... ok");
     assert!(
         output.status.success() && stdout.lines().any(|line| line == passed),
-        "{name}: {stdout}{}",
+        "{name} ({}): {stdout}{}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     true
@@ -9969,8 +9971,7 @@ path = "{trigger_path}"
         loop {
             let event = match receiver.try_recv() {
                 Ok(event) => event,
-                // Other tests log into the same capture; a lagged receiver
-                // has only dropped older events, so keep reading.
+                // A lagged receiver can still read the remaining events.
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             };
