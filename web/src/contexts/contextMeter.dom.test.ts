@@ -4,7 +4,7 @@ import test from 'node:test';
 import React, { act, createElement } from 'react';
 import { Window } from 'happy-dom';
 import type { AgentContextValue, AgentSessionRuntime, SessionSocket } from './AgentContext.tsx';
-import type { WsMessage } from '../types/api.ts';
+import type { ConversationCostStats, WsMessage } from '../types/api.ts';
 
 // Mount the actual chat page in a DOM: this exercises the socket receiver,
 // context provider, and final meter element rather than a helper snapshot.
@@ -34,8 +34,8 @@ const costReply = {
   conversation: {
     cost_usd: 0.0042, input_tokens: 2_000, output_tokens: 300, cached_input_tokens: 500,
     cache_creation_input_tokens: 0, total_tokens: 2_300, unpriced_tokens: 0,
-    request_count: 2, by_model: {},
-  },
+    request_count: 2, by_model: {}, cache_reported_input_tokens: 2_000,
+  } as ConversationCostStats,
   period_models: {
     daily: [{ model: 'gemini-helium', cost_usd: 1.42 }],
     monthly: [{ model: 'gemini-helium', cost_usd: 6.5 }, { model: 'astra-1', cost_usd: 6 }],
@@ -327,7 +327,7 @@ test('Codex usage displays the server-selected route before the first message', 
     await settle();
     assert.deepEqual(costRequests, ['/api/cost?conversation=meter-session']);
     assert.match(chat.text(), /This conversation · all routes/);
-    assert.match(chat.text(), /Input tokens2,000Output tokens300Cached input tokens500Cache hit25%/);
+    assert.match(chat.text(), /Input tokens2,000Output tokens300Cached input tokens500Cache hit \(reported input\)25%/);
     assert.doesNotMatch(chat.text(), /Today, all activity/);
     assert.match(chat.text(), /Chat route: openai\.fixture/);
     assert.match(chat.text(), /37% used/);
@@ -519,7 +519,7 @@ test('Codex usage waits for a running turn without reporting a route error or au
     costRequests.length = 0;
     await chat.click('Usage');
     await settle();
-    assert.match(chat.text(), /Cached input tokens500Cache hit25%/);
+    assert.match(chat.text(), /Cached input tokens500Cache hit \(reported input\)25%/);
     await chat.click('Refresh');
     await settle();
     assert.equal(costRequests.length, 2, 'local stats remain refreshable during a turn');
@@ -662,7 +662,7 @@ test('metered route fetches this conversation once on open and shows the estimat
     assert.match(chat.text(), /Today, all activity\$1\.42 of \$10\.00gemini-helium: \$1\.42Resets/);
     assert.match(chat.text(), /This month, all activity\$12\.50 of \$100\.00gemini-helium: \$6\.50 · astra-1: \$6\.00Resets/);
     assert.equal(document.querySelectorAll('[role="progressbar"][aria-label$="all activity"]').length, 2);
-    assert.match(chat.text(), /Input tokens2,000Output tokens300Cached input tokens500Cache hit25%Est\. spend\$0\.0042/);
+    assert.match(chat.text(), /Input tokens2,000Output tokens300Cached input tokens500Cache hit \(reported input\)25%Cache reporting coverage100%Est\. spend\$0\.0042/);
     assert.match(chat.text(), /Estimated local spend — not provider billing balance\./);
     await chat.click('Refresh');
     await settle();
@@ -759,7 +759,7 @@ test('fallback route cost is for one provider and model on the last turn, not th
     assert.equal(costRequests.length, 1);
     const { setToken } = await import('../lib/auth.ts');
     await act(async () => { setToken('synthetic-other-operator'); });
-    assert.doesNotMatch(chat.text(), /Last turn, fallback route only|Cache hit25%|12% used/);
+    assert.doesNotMatch(chat.text(), /Last turn, fallback route only|Cache hit \(reported input\)25%|12% used/);
     assert.equal(chat.context()?.liveConversationUsage.turnCount, 0);
     await chat.receive(fallback);
     assert.doesNotMatch(chat.text(), /Last turn, fallback route only/);
@@ -1025,7 +1025,7 @@ test('unavailable quota leaves local numbers intact, and switching onto Codex re
     await settle();
     assert.equal(checks, 1);
     assert.match(chat.text(), /sign-in has expired/);
-    assert.match(chat.text(), /Cached input tokens500Cache hit25%/);
+    assert.match(chat.text(), /Cached input tokens500Cache hit \(reported input\)25%/);
     assert.doesNotMatch(chat.text(), /0% used/);
   } finally {
     await chat.unmount();
@@ -1050,8 +1050,36 @@ test('no recorded usage is not zero; a later completed turn can supply a page-on
         input_tokens: 20, output_tokens: 4, cached_input_tokens: 8 },
     ] }));
     assert.match(chat.text(), /Only usage observed on this page/);
-    assert.match(chat.text(), /Cached input tokens8Cache hit40%/);
+    assert.match(chat.text(), /Cached input tokens8Cache hit \(reported input\)UnknownCache reporting coverageUnknown/);
     assert.doesNotMatch(chat.text(), /Est\. spend/);
+  } finally {
+    costReply.conversation = saved;
+    await chat.unmount();
+  }
+});
+
+test('usage separates cache coverage and partial reasoning without adding to output', async () => {
+  const chat = await mountMeter();
+  const saved = costReply.conversation;
+  try {
+    costReply.conversation = { ...saved, cache_reported_input_tokens: 1_000,
+      reasoning_tokens: 45, reasoning_request_count: 1 };
+    await chat.receive({ type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false });
+    await chat.click('Usage');
+    await settle();
+    assert.match(chat.text(), /Output tokens300Cached input tokens500/);
+    assert.match(chat.text(), /Cache hit \(reported input\)50%Cache reporting coverage50%/);
+    assert.match(chat.text(), /Reasoning tokens \(1\/2 requests\)45/);
+    costReply.conversation = { ...saved, cached_input_tokens: 0, cache_reported_input_tokens: 0 };
+    await chat.click('Refresh');
+    await settle();
+    assert.match(chat.text(), /Cached input tokensUnknownCache hit \(reported input\)UnknownCache reporting coverage0%/);
+    assert.doesNotMatch(chat.text(), /Reasoning tokens/);
+    costReply.conversation = { ...saved, cached_input_tokens: 0, reasoning_tokens: 0, reasoning_request_count: 2 };
+    await chat.click('Refresh');
+    await settle();
+    assert.match(chat.text(), /Cached input tokens0Cache hit \(reported input\)0%Cache reporting coverage100%Reasoning tokens0/);
   } finally {
     costReply.conversation = saved;
     await chat.unmount();

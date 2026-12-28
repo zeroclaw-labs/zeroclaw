@@ -7,7 +7,7 @@ import { AUTH_EVENTS, subscribeOidcSession } from '@/lib/auth';
 import { CodexUsageChecker, formatPercent, type CodexUsageFetcher } from '@/lib/codexUsage.logic';
 import { t } from '@/lib/i18n';
 import {
-  computeCacheHitPercent,
+  cacheMetrics,
   formatModelSpendSummary,
   formatUsd,
   reconcileConversationUsage,
@@ -128,7 +128,15 @@ function LocalUsage({ state, liveUsage, showBudget }: {
   const usage = (data || state.kind === 'error') && (recorded || liveUsage.turnCount > 0)
     ? reconcileConversationUsage(data?.conversation, liveUsage)
     : null;
-  const cacheHit = usage ? computeCacheHitPercent(usage.inputTokens, usage.cachedInputTokens) : null;
+  const ledger = recorded ? data?.conversation : null;
+  const cache = usage && cacheMetrics(
+    usage.inputTokens, usage.cachedInputTokens, ledger?.cache_reported_input_tokens,
+  );
+  const reasoning = ledger?.reasoning_tokens;
+  const reporting = ledger?.reasoning_request_count;
+  const knownReasoning = ledger && reasoning !== undefined && Number.isSafeInteger(reasoning)
+    && reasoning >= 0 && reporting !== undefined && Number.isSafeInteger(reporting)
+    && reporting > 0 && reporting <= ledger.request_count;
 
   return (
     <div className="flex flex-col gap-2 border-t border-pc-border pt-2">
@@ -148,11 +156,28 @@ function LocalUsage({ state, liveUsage, showBudget }: {
             <dl className="flex flex-col gap-0.5">
               <Stat label={t('agent.route_usage_input')} value={usage.inputTokens.toLocaleString()} />
               <Stat label={t('agent.route_usage_output')} value={usage.outputTokens.toLocaleString()} />
-              <Stat label={t('agent.route_usage_cached')} value={usage.cachedInputTokens.toLocaleString()} />
+              <Stat
+                label={t('agent.route_usage_cached')}
+                value={cache?.hit == null && usage.cachedInputTokens === 0
+                  ? t('agent.route_usage_unknown') : usage.cachedInputTokens.toLocaleString()}
+              />
               <Stat
                 label={t('agent.route_usage_cache_hit')}
-                value={cacheHit === null ? t('agent.route_usage_unknown') : `${formatPercent(cacheHit)}%`}
+                value={cache?.hit == null ? t('agent.route_usage_unknown') : `${formatPercent(cache.hit)}%`}
               />
+              <Stat
+                label={t('agent.route_usage_coverage')}
+                value={cache?.coverage == null ? t('agent.route_usage_unknown') : `${formatPercent(cache.coverage)}%`}
+              />
+              {knownReasoning && (
+                <Stat
+                  label={reporting === ledger.request_count ? t('agent.route_usage_reasoning')
+                    : t('agent.route_usage_partial_reasoning')
+                      .replace('{count}', reporting.toLocaleString())
+                      .replace('{total}', ledger.request_count.toLocaleString())}
+                  value={reasoning.toLocaleString()}
+                />
+              )}
               {(usage.costUsd > 0 || (recorded && usage.unpricedTokens === 0)) && (
                 <Stat label={t('agent.route_usage_spend')} value={formatUsd(usage.costUsd)} />
               )}
