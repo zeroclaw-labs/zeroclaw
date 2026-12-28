@@ -922,6 +922,25 @@ model = "deepseek-v4.1-flash"
 api_key = "..."
 ```
 
+**Anubis Router**: slot `anubisrouter`. OpenAI-compatible gateway for Claude, GPT,
+Gemini, Grok, DeepSeek and other models, including uncensored open-weight
+variants. The endpoint is `https://api.anubisrouter.com/v1` with bearer-token auth.
+Model IDs carry the publisher prefix, for example `deepseek/deepseek-v4.1-flash`
+or `anthropic/claude-sonnet-5.5`. `GET /v1/models` requires a key, so the model
+picker stays empty until you paste a credential. The slot covers chat; Anubis
+Router has no embeddings endpoint. Key from
+[anubisrouter.com](https://anubisrouter.com/console/keys).
+
+```toml
+[providers.models.anubisrouter.default]
+model = "deepseek/deepseek-v4.1-flash"
+api_key = "..."
+```
+
+To bridge an existing `ANUBIS_ROUTER_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__anubisrouter__default__api_key="$ANUBIS_ROUTER_API_KEY"`.
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a
