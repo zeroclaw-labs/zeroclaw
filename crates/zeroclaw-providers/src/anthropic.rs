@@ -2892,6 +2892,21 @@ impl AnthropicModelProvider {
             .usage
             .as_ref()
             .and_then(|usage| usage.iterations.as_ref());
+        // The normalized observation is still useful as a lower bound,
+        // but cache counts cannot fill in missing uncached input and an
+        // overflowing sum is not an exact measurement.
+        let incomplete_input = response.usage.as_ref().is_some_and(|usage| {
+            usage
+                .input_tokens
+                .and_then(|input| {
+                    input
+                        .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                        .and_then(|sum| {
+                            sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                        })
+                })
+                .is_none()
+        });
         let Some(iterations) = iterations else {
             let handoff = response
                 .content
@@ -2899,21 +2914,6 @@ impl AnthropicModelProvider {
                 .unwrap_or_default()
                 .iter()
                 .any(|block| block.kind == "fallback");
-            // The normalized observation is still useful as a lower bound,
-            // but cache counts cannot fill in missing uncached input and an
-            // overflowing sum is not an exact measurement.
-            let incomplete_input = response.usage.as_ref().is_some_and(|usage| {
-                usage
-                    .input_tokens
-                    .and_then(|input| {
-                        input
-                            .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                            .and_then(|sum| {
-                                sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
-                            })
-                    })
-                    .is_none()
-            });
             let chargeability = if handoff && response.stop_reason.as_deref() == Some("refusal") {
                 let blocks = response.content.as_deref().unwrap_or_default();
                 let after_handoff = blocks.iter().rposition(|block| block.kind == "fallback");
@@ -3012,6 +3012,7 @@ impl AnthropicModelProvider {
         let settled = fallback_positions.len() <= entries.len()
             && terminal.well_formed
             && top_has_both_counters
+            && !incomplete_input
             && (single_unidentified_message
                 || terminal
                     .model
@@ -12307,6 +12308,104 @@ data: {\"type\":\"message_stop\"}\n\n";
                     Some(50),
                     Some(5),
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_iteration_cannot_certify_an_overflowing_native_input() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState};
+        use serde_json::json;
+
+        // Equal normalized counts do not prove that the raw sum fit.
+        for (read, created) in [(1, 0), (0, 1), (1, 1)] {
+            let exact = u64::MAX - read - created;
+            for (native, reported, complete) in [
+                (exact, Some(exact), true),
+                (exact, Some(exact + 1), false),
+                (0, Some(0), true),
+                (0, None, false),
+            ] {
+                let total = native + read + created;
+                for (fallback, refusal) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let mut terminal = json!({
+                        "type":"message", "input_tokens":native, "output_tokens":0,
+                        "cache_read_input_tokens":read, "cache_creation_input_tokens":created
+                    });
+                    let iterations = if fallback {
+                        terminal["type"] = json!("fallback_message");
+                        terminal["model"] = json!("model-b");
+                        json!([{"type":"message","model":"model-a","input_tokens":7,"output_tokens":0},terminal])
+                    } else {
+                        json!([terminal])
+                    };
+                    let mut body = accounted_body(iterations);
+                    let usage = &mut body["usage"];
+                    if let Some(input) = reported {
+                        usage["input_tokens"] = json!(input);
+                    } else {
+                        usage.as_object_mut().unwrap().remove("input_tokens");
+                    }
+                    usage["output_tokens"] = json!(0);
+                    usage["cache_read_input_tokens"] = json!(read);
+                    usage["cache_creation_input_tokens"] = json!(created);
+                    if refusal {
+                        body["stop_reason"] = json!("refusal");
+                        body["content"] = json!([]);
+                    }
+                    let outcome = accounted_messages_response(body, true).await;
+                    if refusal {
+                        assert!(
+                            outcome
+                                .result
+                                .is_err_and(|e| e.is::<AnthropicRefusalError>())
+                        );
+                    } else {
+                        outcome.result.unwrap();
+                    }
+                    let report = &outcome.accounting;
+                    let prior = usize::from(fallback);
+                    assert_eq!(report.attempts().len(), prior + 1);
+                    assert_eq!(
+                        report.rejected_attempts().len(),
+                        prior + usize::from(refusal)
+                    );
+                    assert_eq!(report.accepted_route().is_none(), refusal);
+                    if fallback {
+                        assert_accounted_attempt(
+                            &report.attempts()[0],
+                            "model-a",
+                            true,
+                            "complete",
+                            Some(7),
+                            Some(0),
+                        );
+                    }
+                    let terminal = &report.attempts()[prior];
+                    let (expected, state) = if !complete {
+                        ("unknown", CallAccountingState::OutcomeUnknown)
+                    } else {
+                        ("complete", CallAccountingState::Complete)
+                    };
+                    assert_eq!(report.accounting_state(), state);
+                    assert_accounted_attempt(
+                        terminal,
+                        "model-b",
+                        true,
+                        expected,
+                        Some(total),
+                        Some(0),
+                    );
+                    if let AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    } = terminal.outcome()
+                    {
+                        assert_eq!(usage.cached_input_tokens, Some(read));
+                        assert_eq!(usage.cache_creation_input_tokens, Some(created));
+                    }
+                }
             }
         }
     }
