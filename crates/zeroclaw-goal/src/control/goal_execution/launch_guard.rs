@@ -77,13 +77,7 @@ impl GoalLaunchGuard {
     /// competing winner, settles this unlaunched epoch.
     pub(in crate::control) async fn reconcile(&mut self) -> Result<()> {
         if let Some(scope) = self.scope() {
-            settle_scope(
-                self.engine.registry.as_ref(),
-                scope,
-                self.failure,
-                self.pause_reason,
-            )
-            .await?;
+            settle_scope(self.engine.as_ref(), scope, self.failure, self.pause_reason).await?;
         }
         self.scope.take();
         Ok(())
@@ -105,34 +99,19 @@ impl GoalLaunchGuard {
     }
 }
 
-async fn exact_running(
-    registry: &dyn GoalTaskRegistry,
-    scope: &GoalExecutionScope,
-) -> Result<bool> {
-    Ok(registry
-        .current_goal_for_session(scope.session_id())
-        .await?
-        .is_some_and(|task| {
-            task.id == scope.task_id()
-                && task.execution_epoch == scope.execution_epoch()
-                && task.status == TaskStatus::Running
-        }))
-}
-
 async fn settle_scope(
-    registry: &dyn GoalTaskRegistry,
+    engine: &GoalExecutionEngine,
     scope: &GoalExecutionScope,
     failure: bool,
     pause_reason: GoalPauseReason,
 ) -> Result<()> {
-    if !exact_running(registry, scope).await? {
-        return Ok(());
-    }
-    // Pause requires advancing the epoch. Only this exact unlaunched
-    // Running scope can fall back to the overflow-safe terminal transition.
+    // The write matches only this exact epoch, so it cannot replace a
+    // competing winner. A failed read must not prevent it.
+    // Pause must advance the epoch; at the ceiling, finish instead.
     let saturated = !failure && scope.execution_epoch() == i64::MAX;
     let transition = if failure || saturated {
-        registry
+        engine
+            .registry
             .finish_session_goal(
                 scope.task_id(),
                 scope.session_id(),
@@ -142,7 +121,8 @@ async fn settle_scope(
             )
             .await
     } else {
-        registry
+        engine
+            .registry
             .pause_session_goal(
                 scope.task_id(),
                 scope.session_id(),
@@ -156,17 +136,25 @@ async fn settle_scope(
             .await
     };
     let transition = if saturated {
-        transition.context("Goal cleanup pause cannot advance a saturated execution epoch")?
+        transition.context("Goal cleanup pause cannot advance a saturated execution epoch")
     } else {
-        transition?
+        transition
     };
-    if transition != GoalTransitionResult::Applied {
-        ensure!(
-            !exact_running(registry, scope).await?,
-            "Goal unlaunched epoch cleanup lost its execution fence"
-        );
+    if matches!(transition, Ok(GoalTransitionResult::Applied)) {
+        return Ok(());
     }
-    Ok(())
+    // Only a successful read can prove that another transition won.
+    match (transition, engine.exact_running_task_or_fenced(scope).await) {
+        (_, Ok(None)) => Ok(()),
+        (Ok(_), Ok(Some(_))) => {
+            anyhow::bail!("Goal unlaunched epoch cleanup lost its execution fence")
+        }
+        (Ok(_), Err(read_error)) => Err(read_error).context("failed to recheck Goal lifecycle"),
+        (Err(write_error), Ok(Some(_))) => Err(write_error),
+        (Err(write_error), Err(read_error)) => {
+            Err(write_error.context(format!("failed to recheck Goal lifecycle: {read_error:#}")))
+        }
+    }
 }
 
 impl Drop for GoalLaunchGuard {
@@ -182,8 +170,7 @@ impl Drop for GoalLaunchGuard {
         zeroclaw_spawn::spawn!(async move {
             // Keep restart admission until this unlaunched epoch is settled.
             // A competing fence is authoritative; never overwrite its winner.
-            let result =
-                settle_scope(engine.registry.as_ref(), &scope, failure, pause_reason).await;
+            let result = settle_scope(engine.as_ref(), &scope, failure, pause_reason).await;
             if result.is_err() {
                 zeroclaw_log::record!(
                     ERROR,

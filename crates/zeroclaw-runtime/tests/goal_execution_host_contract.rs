@@ -2632,18 +2632,29 @@ impl ScriptedLease {
         );
         Ok(())
     }
+}
 
-    fn corrupt_task_record(&self, scope: &GoalExecutionScope) -> anyhow::Result<()> {
-        let conn = rusqlite::Connection::open(&self.control_db)?;
-        assert_eq!(
-            conn.execute(
-                "UPDATE tasks SET depth = 'corrupt' WHERE id = ?1",
-                rusqlite::params![scope.task_id()],
-            )?,
-            1
-        );
-        Ok(())
-    }
+fn raw_task_state(db: &std::path::Path, id: &str) -> (String, Option<String>, i64) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT status, error, execution_epoch FROM tasks WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+}
+
+fn corrupt_task_record(db: &std::path::Path, task_id: &str) -> anyhow::Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    assert_eq!(
+        conn.execute(
+            "UPDATE tasks SET depth = 'corrupt' WHERE id = ?1",
+            rusqlite::params![task_id],
+        )?,
+        1
+    );
+    Ok(())
 }
 
 #[async_trait]
@@ -3290,7 +3301,9 @@ impl GoalSessionExecutionLease for ScriptedLease {
                 anyhow::bail!("fixture verifier interrupted");
             }
             Some(ScriptedFault::CorruptGoalAfterVerifier) => self.corrupt_goal_record(scope)?,
-            Some(ScriptedFault::CorruptTaskAfterContinue) => self.corrupt_task_record(scope)?,
+            Some(ScriptedFault::CorruptTaskAfterContinue) => {
+                corrupt_task_record(&self.control_db, scope.task_id())?
+            }
             _ => {}
         }
         Ok(GoalVerifierResult {
@@ -3321,7 +3334,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
             self.pause(scope).await;
         }
         if matches!(fault, Some(ScriptedFault::CorruptTaskAfterAppend)) {
-            self.corrupt_task_record(scope)?;
+            corrupt_task_record(&self.control_db, scope.task_id())?;
         }
         Ok(())
     }
@@ -3627,14 +3640,8 @@ impl EngineFixture {
     }
 
     fn raw_status_and_reason(&self) -> (String, Option<String>) {
-        rusqlite::Connection::open(&self.driver.control_db)
-            .unwrap()
-            .query_row(
-                "SELECT status, error FROM tasks WHERE id = ?1",
-                rusqlite::params![self.scope.task_id()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
+        let (status, reason, _) = raw_task_state(&self.driver.control_db, self.scope.task_id());
+        (status, reason)
     }
 
     fn reject_status_write(&self, status: &str) {
@@ -3950,25 +3957,9 @@ mod supervisor_error_contract {
 
             // The drainer has captured the settled Cancelled task but not
             // its extension. Same-owner Start removes both predecessor rows.
-            let settings = host_settings(&hook.config);
-            let submission = GoalExecutionHost::new()
-                .submit(
-                    &settings,
-                    matrix_ingress(),
-                    hook.driver.clone(),
-                    GoalCommand::Start {
-                        budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
-                        objective: "replace the settled cancelled goal".into(),
-                    },
-                )
-                .await?;
-            let response = GoalController::new(self.store.clone())
-                .submit(&settings, &submission)
-                .await?;
-            let GoalResponse::Started(replacement) = response else {
-                panic!("same-owner Start must replace the settled predecessor: {response:?}");
-            };
-            *hook.replacement.lock().unwrap() = Some(replacement.task_id);
+            let id =
+                replace_cancelled(&hook.config, hook.driver.clone(), self.store.clone()).await?;
+            *hook.replacement.lock().unwrap() = Some(id);
             Ok(())
         }
     }
@@ -4938,8 +4929,7 @@ mod supervisor_error_contract {
         assert!(fixture.goal().await.pending_call_id.is_none());
     }
 
-    #[tokio::test]
-    async fn restart_fences_running_saturated_epoch_before_settling_parent() {
+    async fn saturated_launch() -> Fixture {
         let mut fixture =
             Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| store).await;
         let mut initial = fixture.started.take().unwrap();
@@ -4959,6 +4949,12 @@ mod supervisor_error_contract {
         assert_eq!(running.execution_epoch, i64::MAX);
         fixture.scope =
             GoalExecutionScope::new(running.id, fixture.scope.session_id(), i64::MAX).unwrap();
+        fixture
+    }
+
+    #[tokio::test]
+    async fn restart_fences_running_saturated_epoch_before_settling_parent() {
+        let mut fixture = saturated_launch().await;
         fixture.start().await;
         let restart = fixture.supervisor.pause_for_restart();
         let observe = async {
@@ -5927,18 +5923,311 @@ mod supervisor_error_contract {
         );
     }
 
-    async fn hold_worker_objective() -> (Fixture, Arc<WorkerFailure>) {
-        let fault = Arc::new(WorkerFailure::default());
-        let mut fixture =
-            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
-                Arc::new(ProjectionRaceRegistry {
-                    store,
-                    resume: Arc::new(ResumeAtProjection::default()),
-                    admission_cleanup: None,
-                    worker_failure: Some(fault.clone()),
-                })
+    impl Fixture {
+        async fn await_cleanup(&self) {
+            timeout(Duration::from_secs(3), async {
+                while !self.supervisor.try_retire().await {
+                    tokio::task::yield_now().await;
+                }
             })
-            .await;
+            .await
+            .expect("launch cleanup must release custody");
+        }
+
+        async fn reject_launch(&mut self, revoke: bool) -> String {
+            self.driver.deny_bind.store(revoke, Ordering::SeqCst);
+            let error = self
+                .supervisor
+                .launch_after_response(&self.source, &mut self.started.take().unwrap())
+                .await
+                .unwrap_err();
+            let message = format!("{error:#}");
+            if revoke {
+                assert!(message.contains("fixture session revoked"), "{message}");
+            }
+            message
+        }
+
+        fn raw_launch_state(&self, id: &str) -> (String, Option<String>, i64) {
+            raw_task_state(&self.driver.inner.control_db, id)
+        }
+
+        async fn pause_epoch(&self) {
+            assert_eq!(
+                self.store
+                    .pause_session_goal(
+                        self.scope.task_id(),
+                        self.scope.session_id(),
+                        self.scope.execution_epoch(),
+                        GoalPauseState {
+                            reason: GoalPauseReason::OperatorPaused,
+                            description: None,
+                            blockers: vec![]
+                        }
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+        }
+
+        async fn cancel_epoch(&self) {
+            assert_eq!(
+                self.store
+                    .finish_session_goal(
+                        self.scope.task_id(),
+                        self.scope.session_id(),
+                        self.scope.execution_epoch(),
+                        TaskStatus::Cancelled,
+                        Some("cancelled by operator".into())
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_cleanup_fails_unreadable_epoch_before_returning() {
+        for revoke in [false, true] {
+            let mut fixture = launch_fixture().await.0;
+            corrupt_task_record(&fixture.driver.inner.control_db, fixture.scope.task_id()).unwrap();
+            let error = fixture.reject_launch(revoke).await;
+            if !revoke {
+                assert!(error.contains("depth"), "{error}");
+            }
+            assert!(!error.contains("settle Goal admission failure"), "{error}");
+            assert_eq!(
+                fixture.raw_launch_state(fixture.scope.task_id()),
+                (
+                    "failed".into(),
+                    Some("executor_start_failed".into()),
+                    fixture.scope.execution_epoch() + 1
+                )
+            );
+            fixture.await_cleanup().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_cleanup_pauses_unreadable_dropped_epoch() {
+        let mut fixture = launch_fixture().await.0;
+        corrupt_task_record(&fixture.driver.inner.control_db, fixture.scope.task_id()).unwrap();
+        drop(fixture.started.take().unwrap());
+        fixture.await_cleanup().await;
+        assert_eq!(
+            fixture.raw_launch_state(fixture.scope.task_id()),
+            ("paused".into(), None, fixture.scope.execution_epoch() + 1)
+        );
+        assert_eq!(
+            fixture.goal().await.pause_reason,
+            Some(GoalPauseReason::ExternalDependency)
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_cleanup_handles_unreadable_saturated_epoch() {
+        for cancelled in [true, false] {
+            let mut fixture = saturated_launch().await;
+            if cancelled {
+                fixture.cancel_epoch().await;
+            }
+            let before = fixture.raw_launch_state(fixture.scope.task_id());
+            corrupt_task_record(&fixture.driver.inner.control_db, fixture.scope.task_id()).unwrap();
+            drop(fixture.started.take().unwrap());
+            fixture.await_cleanup().await;
+            assert_eq!(
+                fixture.raw_launch_state(fixture.scope.task_id()),
+                if cancelled {
+                    before
+                } else {
+                    (
+                        "failed".into(),
+                        Some("executor_start_failed".into()),
+                        i64::MAX,
+                    )
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_cleanup_retries_rejected_write_and_reports_both_causes() {
+        let (mut fixture, fault) = launch_fixture().await;
+        corrupt_task_record(&fixture.driver.inner.control_db, fixture.scope.task_id()).unwrap();
+        fault.fail_write.store(true, Ordering::SeqCst);
+        let message = fixture.reject_launch(true).await;
+        assert_eq!(
+            fixture.raw_launch_state(fixture.scope.task_id()).0,
+            "running"
+        );
+        fixture.await_cleanup().await;
+        assert!(
+            message.contains("fixture failure write rejected"),
+            "{message}"
+        );
+        assert!(
+            message.contains("failed to recheck Goal lifecycle"),
+            "{message}"
+        );
+        assert_eq!(fault.writes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fixture.raw_launch_state(fixture.scope.task_id()),
+            (
+                "failed".into(),
+                Some("executor_start_failed".into()),
+                fixture.scope.execution_epoch() + 1
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_cleanup_accepts_verified_pause_after_rejected_write() {
+        let (mut fixture, fault) = launch_fixture().await;
+        fixture.pause_epoch().await;
+        let before = fixture.raw_launch_state(fixture.scope.task_id());
+        fault.fail_write.store(true, Ordering::SeqCst);
+        let message = fixture.reject_launch(true).await;
+        fixture.await_cleanup().await;
+        assert!(
+            !message.contains("settle Goal admission failure"),
+            "{message}"
+        );
+        assert_eq!(fault.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.raw_launch_state(fixture.scope.task_id()), before);
+        assert_eq!(
+            fixture.goal().await.pause_reason,
+            Some(GoalPauseReason::OperatorPaused)
+        );
+    }
+
+    async fn replace_cancelled(
+        config: &Config,
+        driver: Arc<dyn GoalSessionDriver>,
+        store: Arc<SqliteTaskStore>,
+    ) -> anyhow::Result<String> {
+        let settings = host_settings(config);
+        let submission = GoalExecutionHost::new()
+            .submit(
+                &settings,
+                matrix_ingress(),
+                driver,
+                GoalCommand::Start {
+                    budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                    objective: "replace the settled cancelled goal".into(),
+                },
+            )
+            .await?;
+        let response = GoalController::new(store)
+            .submit(&settings, &submission)
+            .await?;
+        let GoalResponse::Started(replacement) = response else {
+            panic!("same-owner Start must replace the settled predecessor: {response:?}");
+        };
+        Ok(replacement.task_id)
+    }
+
+    #[tokio::test]
+    async fn launch_cleanup_preserves_unreadable_winners() {
+        enum Winner {
+            Pause,
+            Cancel,
+            Resume,
+            Replacement,
+        }
+        for explicit in [false, true] {
+            for winner in [
+                Winner::Pause,
+                Winner::Cancel,
+                Winner::Resume,
+                Winner::Replacement,
+            ] {
+                let mut fixture = launch_fixture().await.0;
+                let scope = &fixture.scope;
+                match winner {
+                    Winner::Pause => fixture.pause_epoch().await,
+                    Winner::Cancel => fixture.cancel_epoch().await,
+                    Winner::Resume => {
+                        fixture.pause_epoch().await;
+                        assert_eq!(
+                            fixture
+                                .store
+                                .resume_session_goal(
+                                    scope.task_id(),
+                                    scope.session_id(),
+                                    scope.execution_epoch() + 1,
+                                    42,
+                                    "test-boot"
+                                )
+                                .await
+                                .unwrap(),
+                            GoalTransitionResult::Applied
+                        );
+                    }
+                    Winner::Replacement => {
+                        fixture.cancel_epoch().await;
+                        // Use an independent binding while the original command lease is held.
+                        timeout(
+                            Duration::from_secs(3),
+                            replace_cancelled(
+                                &fixture.config,
+                                fixture.driver.inner.clone(),
+                                fixture.store.clone(),
+                            ),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    }
+                }
+                let task = fixture.task().await;
+                let before = fixture.raw_launch_state(&task.id);
+                let pause = fixture
+                    .store
+                    .get_goal_task(&task.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pause_reason;
+                corrupt_task_record(&fixture.driver.inner.control_db, &task.id).unwrap();
+                if explicit {
+                    fixture.reject_launch(true).await;
+                } else {
+                    drop(fixture.started.take().unwrap());
+                }
+                fixture.await_cleanup().await;
+                assert_eq!(fixture.raw_launch_state(&task.id), before);
+                assert_eq!(
+                    fixture
+                        .store
+                        .get_goal_task(&task.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .pause_reason,
+                    pause
+                );
+            }
+        }
+    }
+
+    async fn launch_fixture() -> (Fixture, Arc<WorkerFailure>) {
+        let fault = Arc::new(WorkerFailure::default());
+        let fixture = Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
+            Arc::new(ProjectionRaceRegistry {
+                store,
+                resume: Arc::new(ResumeAtProjection::default()),
+                admission_cleanup: None,
+                worker_failure: Some(fault.clone()),
+            })
+        })
+        .await;
+        (fixture, fault)
+    }
+
+    async fn hold_worker_objective() -> (Fixture, Arc<WorkerFailure>) {
+        let (mut fixture, fault) = launch_fixture().await;
         fault.fail_objective.store(true, Ordering::SeqCst);
         fixture
             .supervisor
