@@ -34,12 +34,15 @@ pub struct ProviderUsageEntry {
 /// `last_input_tokens` / `last_context_token_budget` / `last_model_context_window`)
 /// advances only on `accepted: true` events, so a later billed rejected attempt
 /// cannot re-point the terminal identity or the context-meter ceiling.
+/// For follow-up calls use [`Self::last_accepted_request_route`] because
+/// `last_model` can be an accounting label.
 #[derive(Debug, Default)]
 pub struct UsageFold {
     pub total_input_tokens: Option<u64>,
     pub total_output_tokens: Option<u64>,
     pub last_provider_ref: Option<String>,
     pub last_model: Option<String>,
+    last_accepted_route_model: Option<String>,
     pub last_input_tokens: Option<u64>,
     pub last_context_token_budget: Option<u64>,
     pub last_model_context_window: Option<u64>,
@@ -59,6 +62,7 @@ impl UsageFold {
             model_context_window,
             provider_ref,
             model: served_model,
+            accepted_route_model,
             accepted,
             // Deliberately ignored: this fold is the provider-measured billing
             // ledger. Display estimates travel on the context-meter surface.
@@ -79,6 +83,8 @@ impl UsageFold {
         if *accepted {
             self.last_provider_ref = Some(provider_ref.clone());
             self.last_model = Some(served_model.clone());
+            self.last_accepted_route_model
+                .clone_from(accepted_route_model);
             self.last_context_token_budget = *context_token_budget;
             self.last_model_context_window = *model_context_window;
             // Clear the previous route's input snapshot when an accepted call
@@ -107,6 +113,17 @@ impl UsageFold {
         if let Some(cu) = *cost_usd {
             entry.cost_usd += cu;
         }
+    }
+
+    /// Request address from the last accepted reply, if any. Prefer the
+    /// attributed model unless dispatch supplied a route for an unknown one.
+    pub fn last_accepted_request_route(&self) -> Option<(&str, &str)> {
+        Some((
+            self.last_provider_ref.as_deref()?,
+            self.last_accepted_route_model
+                .as_deref()
+                .or(self.last_model.as_deref())?,
+        ))
     }
 
     /// Convenience wrapper consuming an owned [`TurnEvent`].
@@ -338,8 +355,41 @@ mod tests {
             provider_ref: provider_ref.to_string(),
             model: model.to_string(),
             accepted,
+            accepted_route_model: None,
             estimated_input_tokens: Some(9_999),
         }
+    }
+
+    #[test]
+    fn follow_up_route_tracks_only_the_last_accepted_reply() {
+        let mut fold = UsageFold::default();
+        let rejected = || usage_event("a", "model-a", Some(10), None, None, None, false);
+        fold.apply(rejected());
+        assert_eq!(fold.last_accepted_request_route(), None);
+
+        let label = "(unattributed)";
+        let mut unknown = usage_event("b", label, Some(20), None, None, None, true);
+        let TurnEvent::Usage {
+            accepted_route_model,
+            ..
+        } = &mut unknown
+        else {
+            unreachable!()
+        };
+        *accepted_route_model = Some("model-b".into());
+        fold.apply(unknown);
+        fold.apply(rejected());
+        assert_eq!(fold.last_accepted_request_route(), Some(("b", "model-b")));
+        assert_eq!(fold.last_model.as_deref(), Some(label));
+        assert_eq!(fold.total_input_tokens, Some(40));
+
+        fold.apply(usage_event("a", "identified", None, None, None, None, true));
+        assert_eq!(
+            fold.last_accepted_request_route(),
+            Some(("a", "identified"))
+        );
+        fold.apply(usage_event("b", label, None, None, None, None, true));
+        assert_eq!(fold.last_accepted_request_route(), Some(("b", label)));
     }
 
     fn trim_event(dropped_messages: usize, tokens_after: Option<u64>) -> TurnEvent {

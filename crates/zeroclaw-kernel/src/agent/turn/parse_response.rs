@@ -493,6 +493,10 @@ pub(crate) async fn record_accepted_chat_response(
                     .map(|tokens| tokens as u64),
                 provider_ref: effective_provider.to_string(),
                 model: effective_model.to_string(),
+                accepted_route_model: super::execution::accepted_route_model(
+                    accepted_route,
+                    accepted_attempt,
+                ),
                 accepted: true,
                 estimated_input_tokens,
             })
