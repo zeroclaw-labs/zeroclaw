@@ -155,8 +155,6 @@ struct GroupInfo {
 #[derive(Debug, Deserialize)]
 struct SignalMention {
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
     number: Option<String>,
     #[serde(default)]
     uuid: Option<String>,
@@ -167,21 +165,26 @@ struct SignalMention {
 }
 
 impl SignalMention {
-    fn label(&self) -> Option<&str> {
-        [&self.number, &self.uuid, &self.name]
+    /// Identifies the mentioned member so repeat mentions share a label. Never
+    /// put in the message text.
+    fn member_key(&self) -> Option<&str> {
+        [&self.uuid, &self.number]
             .into_iter()
             .find_map(|v| v.as_deref().filter(|v| !v.is_empty()))
     }
 }
 
 /// Replace the U+FFFC placeholders Signal puts in a message body for
-/// `@`-mentions with `@<number>`, or `@<uuid>` when the number is not
-/// shared. Mentions that don't start on a character boundary, overlap an
-/// earlier one, or carry no identifier are left as they are.
+/// `@`-mentions with `@member1`, `@member2`, ... numbered by first appearance
+/// in this message. The mentioned member's number, UUID and name stay out of
+/// the text: signal-cli resolves them from the receiving account's records,
+/// so they can be details the sender never saw. Mentions that carry no
+/// identifier, don't start and end on a character boundary, or overlap an
+/// earlier one are left as they are.
 fn resolve_mention_placeholders(text: &str, mentions: &[SignalMention]) -> String {
     let mut pending: Vec<&SignalMention> = mentions
         .iter()
-        .filter(|m| m.length > 0 && m.label().is_some())
+        .filter(|m| m.length > 0 && m.member_key().is_some())
         .collect();
     if pending.is_empty() {
         return text.to_string();
@@ -189,6 +192,16 @@ fn resolve_mention_placeholders(text: &str, mentions: &[SignalMention]) -> Strin
     pending.sort_by_key(|m| m.start);
     let mut pending = pending.into_iter().peekable();
 
+    // UTF-16 offsets where a character starts, plus the end of the text.
+    let mut boundaries = Vec::with_capacity(text.len() + 1);
+    let mut end_of_text = 0usize;
+    for c in text.chars() {
+        boundaries.push(end_of_text);
+        end_of_text += c.len_utf16();
+    }
+    boundaries.push(end_of_text);
+
+    let mut members: Vec<&str> = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     let mut skip_until = 0usize;
@@ -196,9 +209,19 @@ fn resolve_mention_placeholders(text: &str, mentions: &[SignalMention]) -> Strin
         if pos >= skip_until {
             while pending.next_if(|m| m.start < pos).is_some() {}
             if let Some(m) = pending.next_if(|m| m.start == pos) {
-                out.push('@');
-                out.push_str(m.label().unwrap_or_default());
-                skip_until = pos.saturating_add(m.length);
+                let end = pos.saturating_add(m.length);
+                if boundaries.binary_search(&end).is_ok() {
+                    let key = m.member_key().unwrap_or_default();
+                    let index = match members.iter().position(|k| *k == key) {
+                        Some(i) => i,
+                        None => {
+                            members.push(key);
+                            members.len() - 1
+                        }
+                    };
+                    out.push_str(&format!("@member{}", index + 1));
+                    skip_until = end;
+                }
             }
         }
         if pos >= skip_until {
@@ -2749,31 +2772,63 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(
             msgs[0].content,
-            "@+1234567890 can you ask @+2222222222 about \u{1F600} @a1b2c3d4-0000-4000-8000-000000000003?"
+            "@member1 can you ask @member2 about \u{1F600} @member3?"
+        );
+        // The mentioned members' numbers and account IDs come from the
+        // receiving account's records and must not reach the agent.
+        for detail in ["+1234567890", "+2222222222", "a1b2c3d4"] {
+            assert!(!msgs[0].content.contains(detail), "leaked {detail}");
+        }
+    }
+
+    fn mention(
+        uuid: Option<&str>,
+        number: Option<&str>,
+        start: usize,
+        length: usize,
+    ) -> SignalMention {
+        SignalMention {
+            uuid: uuid.map(Into::into),
+            number: number.map(Into::into),
+            start,
+            length,
+        }
+    }
+
+    #[test]
+    fn mention_placeholders_reuse_label_for_same_member() {
+        let mentions = vec![
+            mention(Some("uuid-a"), Some("+2222222222"), 0, 1),
+            mention(None, Some("+3333333333"), 4, 1),
+            mention(Some("uuid-a"), None, 8, 1),
+        ];
+        assert_eq!(
+            resolve_mention_placeholders("\u{FFFC} & \u{FFFC} & \u{FFFC}", &mentions),
+            "@member1 & @member2 & @member1"
         );
     }
 
     #[test]
     fn mention_placeholders_ignore_out_of_range_entries() {
         let mentions = vec![
-            SignalMention {
-                number: Some("+2222222222".into()),
-                uuid: None,
-                name: None,
-                start: 3,
-                length: 1,
-            },
-            SignalMention {
-                number: Some("+3333333333".into()),
-                uuid: None,
-                name: None,
-                start: 40,
-                length: 1,
-            },
+            mention(None, Some("+2222222222"), 3, 1),
+            mention(None, Some("+3333333333"), 40, 1),
         ];
         assert_eq!(
             resolve_mention_placeholders("hi \u{FFFC}!", &mentions),
-            "hi @+2222222222!"
+            "hi @member1!"
+        );
+        // A range running past the end of the text leaves the words alone.
+        let oversized = vec![mention(Some("uuid-a"), None, 3, 50)];
+        assert_eq!(
+            resolve_mention_placeholders("hi \u{FFFC} there", &oversized),
+            "hi \u{FFFC} there"
+        );
+        // A mention with no identifier stays as it is.
+        let anonymous = vec![mention(None, None, 3, 1)];
+        assert_eq!(
+            resolve_mention_placeholders("hi \u{FFFC}!", &anonymous),
+            "hi \u{FFFC}!"
         );
         assert_eq!(
             resolve_mention_placeholders("no mentions", &[]),
