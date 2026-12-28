@@ -1307,6 +1307,21 @@ fn validate_copy_destination(
             )));
         }
         let file_type = entry.file_type()?;
+        if matches!(target, WriteTarget::Live)
+            && file_type.is_file()
+            && sqlite::is_database(src, src_path, &name, target)?
+        {
+            for sidecar in sqlite::sidecar_names(&name) {
+                let sidecar = dst_path.join(sidecar);
+                if !target.allows(security, &sidecar) {
+                    return Err(boundary_violation(tool_text_arg(
+                        "tool-backup-error-write-blocked",
+                        "path",
+                        &sidecar.display().to_string(),
+                    )));
+                }
+            }
+        }
         let destination_metadata = match dst {
             Some(dir) => match dir.symlink_metadata(&name) {
                 Ok(metadata) => Some(metadata),
@@ -2907,6 +2922,125 @@ mod tests {
         add_note(&live, "after restore");
         drop(live);
         assert_eq!(notes(&rusqlite::Connection::open(&path).unwrap()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn create_accepts_overlapping_directories() {
+        let tmp = TempDir::new().unwrap();
+        let projects = tmp.path().join("memory/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let live = rusqlite::Connection::open(projects.join("notes.db")).unwrap();
+        live.execute_batch("CREATE TABLE notes (body TEXT)")
+            .unwrap();
+        add_note(&live, "kept");
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let folders = vec!["memory".into(), "memory/projects".into()];
+        let tool = BackupTool::new_with_security(folders, 10, security);
+
+        let name = create(&tool).await;
+
+        let archived = tmp.path().join("backups").join(name);
+        let copy = rusqlite::Connection::open(archived.join("memory/projects/notes.db")).unwrap();
+        assert_eq!(notes(&copy), ["kept"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_handles_read_only_databases() {
+        use std::os::unix::fs::PermissionsExt;
+        for (archived, live_mode, after) in [
+            (0o600, Some(0o400), 0o600),
+            (0o400, Some(0o600), 0o400),
+            (0o400, None, 0o400),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join(DB);
+            let set_mode = |mode| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let live = open_live_db(tmp.path());
+            add_note(&live, "kept");
+            drop(live);
+            set_mode(archived);
+            let tool = make_tool(&tmp);
+            let name = create(&tool).await;
+            match live_mode {
+                Some(mode) => set_mode(mode),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+
+            let restored = restore(&tool, &name).await;
+
+            assert!(restored.success, "{:?}", restored.error);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, after);
+            set_mode(0o600);
+            assert_eq!(notes(&open_live_db(tmp.path())), ["kept"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_restore_leaves_a_read_only_database_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(DB);
+        let live = open_live_db(tmp.path());
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        live.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let refused = restore(&tool, &name).await;
+
+        assert!(refused.error.unwrap().contains("locked"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+    }
+
+    #[tokio::test]
+    async fn restore_changes_the_page_size_only_without_other_connections() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "kept");
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        live.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=1024; VACUUM;")
+            .unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        add_note(&live, "after backup");
+
+        let refused = restore(&tool, &name).await;
+        assert!(refused.error.unwrap().contains("locked"));
+        assert_eq!(notes(&live).len(), 2);
+        drop(live);
+
+        let restored = restore(&tool, &name).await;
+        assert!(restored.success, "{:?}", restored.error);
+        assert_eq!(notes(&open_live_db(tmp.path())), ["kept"]);
+    }
+
+    #[tokio::test]
+    async fn restore_respects_a_write_rule_for_a_sidecar() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let live = open_live_db(&root);
+        let name = create(&make_tool(&tmp)).await;
+        add_note(&live, "after backup");
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: root.clone(),
+            deny_write: vec![root.join(format!("{DB}-wal"))],
+            ..SecurityPolicy::default()
+        });
+        let tool = BackupTool::new_with_security(vec!["memory".into()], 10, security);
+
+        let refused = restore(&tool, &name).await;
+
+        assert!(!refused.success);
+        assert_eq!(notes(&live).len(), 1);
     }
 
     #[tokio::test]

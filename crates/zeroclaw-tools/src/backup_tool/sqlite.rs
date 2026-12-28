@@ -92,6 +92,8 @@ pub(super) fn snapshot(
     checkpoint: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let destination = archive_path.join(name);
+    // Overlapping include directories reach the same database twice.
+    remove_if_present(archive, Path::new(name))?;
     create_private_file(archive, name)?;
     let from = open(source, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -104,7 +106,7 @@ pub(super) fn snapshot(
     if !is_intact(&to) {
         return Err(damaged());
     }
-    to.pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()))?;
+    leave_wal_mode(&to)?;
     to.close().map_err(|(_, error)| error)?;
     archive.set_permissions(name, permissions)?;
     Ok(())
@@ -173,34 +175,32 @@ fn metadata_if_present(dir: &Dir, name: &Path) -> std::io::Result<Option<Metadat
     }
 }
 
-/// Remove the access to a live database and its sidecars that the archived mode
-/// does not give. This goes by path, because closing a descriptor on these
-/// files would drop the locks on them. SQLite needs the owner's access.
+/// Change the mode of a live file, if it exists. This goes by path, because
+/// closing a descriptor on the file would drop the locks on it.
 #[cfg(unix)]
-fn tighten_mode(
+fn change_mode(
     live: &Dir,
     live_path: &Path,
-    name: &OsStr,
-    archived: &Permissions,
+    file: &Path,
+    change: impl Fn(u32) -> u32,
 ) -> std::io::Result<()> {
     use cap_std::fs::PermissionsExt as _;
     use std::os::unix::fs::PermissionsExt as _;
-    for file in std::iter::once(PathBuf::from(name)).chain(sidecar_names(name)) {
-        let Some(metadata) = metadata_if_present(live, &file)?.filter(Metadata::is_file) else {
-            continue;
-        };
-        let mode = metadata.permissions().mode() & 0o777;
-        let tightened = mode & (archived.mode() | 0o600);
-        if tightened == mode {
-            continue;
-        }
-        let permissions = std::fs::Permissions::from_mode(tightened);
-        match std::fs::set_permissions(live_path.join(&file), permissions) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+    let Some(metadata) = metadata_if_present(live, file)?.filter(Metadata::is_file) else {
+        return Ok(());
+    };
+    let mode = metadata.permissions().mode() & 0o777;
+    let changed = change(mode);
+    if changed == mode {
+        return Ok(());
     }
-    Ok(())
+    match std::fs::set_permissions(
+        live_path.join(file),
+        std::fs::Permissions::from_mode(changed),
+    ) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Replace the content of the live database with the archived one, in one
@@ -217,31 +217,73 @@ pub(super) fn restore(
 ) -> anyhow::Result<()> {
     let destination = live_path.join(name);
     let from = ArchivedDatabase::open(archive, archive_path, name)?;
-    if !live.try_exists(name)? {
+    let existed = live.try_exists(name)?;
+    if !existed {
         for sidecar in sidecar_names(name) {
             remove_if_present(live, &sidecar)?;
         }
         create_private_file(live, name)?;
-        live.set_permissions(name, permissions.clone())?;
     }
-    let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    // Again, because the file can have changed since `check_destination`.
+    // Again, because the files can have changed since `check_destination`.
     refuse_hard_links(live, live_path, name)?;
     #[cfg(unix)]
-    tighten_mode(live, live_path, name, &permissions)?;
-    match copy_pages(&from.connection, &mut to, &destination, checkpoint) {
-        Err(error) if is_unusable(&error) => {
-            reset(&to).map_err(|error| match error.sqlite_error_code() {
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
-                    refusal(BUSY, &destination)
-                }
-                _ => error.into(),
-            })?;
-            // The database is empty now, so a cancellation must wait.
-            copy_pages(&from.connection, &mut to, &destination, &|| Ok(()))
-        }
-        result => result,
+    let archived_mode = cap_std::fs::PermissionsExt::mode(&permissions) & 0o777;
+    #[cfg(unix)]
+    let previous_mode =
+        cap_std::fs::PermissionsExt::mode(&live.symlink_metadata(name)?.permissions());
+    // Nobody may read the restored content whom the archived mode keeps out.
+    // SQLite needs the owner's access.
+    #[cfg(unix)]
+    for file in std::iter::once(PathBuf::from(name)).chain(sidecar_names(name)) {
+        change_mode(live, live_path, &file, |mode| {
+            (mode & archived_mode) | 0o600
+        })?;
     }
+    let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    refuse_hard_links(live, live_path, name)?;
+    let replaced = replace_content(&from.connection, &mut to, &destination, checkpoint);
+    #[cfg(unix)]
+    change_mode(live, live_path, Path::new(name), |mode| {
+        match (&replaced, existed) {
+            (Ok(()), true) => mode & archived_mode,
+            (Ok(()), false) => archived_mode,
+            (Err(_), _) => mode & previous_mode,
+        }
+    })?;
+    replaced?;
+    #[cfg(not(unix))]
+    if !existed {
+        drop(to);
+        live.set_permissions(name, permissions)?;
+    }
+    Ok(())
+}
+
+fn replace_content(
+    from: &Connection,
+    to: &mut Connection,
+    live_path: &Path,
+    mut checkpoint: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for _ in 0..2 {
+        let prepared = match copy_pages(from, to, live_path, checkpoint) {
+            Err(error) if is_unusable(&error) => reset(to),
+            // SQLite cannot change the page size of a database in WAL mode.
+            Err(error) if error_code(&error) == Some(ErrorCode::ReadOnly) => leave_wal_mode(to),
+            result => return result,
+        };
+        prepared.map_err(|error| match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => refusal(BUSY, live_path),
+            _ => error.into(),
+        })?;
+        // The database can be empty now, so a cancellation must wait.
+        checkpoint = &|| Ok(());
+    }
+    copy_pages(from, to, live_path, checkpoint)
+}
+
+fn leave_wal_mode(database: &Connection) -> rusqlite::Result<()> {
+    database.pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()))
 }
 
 /// Empty a database that is too damaged to write to. The file stays the same,
@@ -257,11 +299,15 @@ fn reset(database: &Connection) -> rusqlite::Result<()> {
 
 fn is_unusable(error: &anyhow::Error) -> bool {
     matches!(
-        error
-            .downcast_ref::<rusqlite::Error>()
-            .and_then(rusqlite::Error::sqlite_error_code),
+        error_code(error),
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
     )
+}
+
+fn error_code(error: &anyhow::Error) -> Option<ErrorCode> {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
 }
 
 fn remove_if_present(dir: &Dir, name: &Path) -> std::io::Result<()> {
@@ -321,7 +367,8 @@ impl ArchivedDatabase {
     }
 }
 
-fn sidecar_names(name: &OsStr) -> [PathBuf; 3] {
+/// The files that SQLite can write next to the database `name`.
+pub(super) fn sidecar_names(name: &OsStr) -> [PathBuf; 3] {
     SIDECAR_SUFFIXES.map(|suffix| {
         let mut sidecar = name.to_os_string();
         sidecar.push(suffix);
