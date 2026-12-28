@@ -92,13 +92,12 @@ impl std::fmt::Display for VisibleErrorContext {
 }
 
 fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
-    let detail = if error.downcast_ref::<VisibleErrorContext>().is_some()
-        || error.downcast_ref::<GoalAccountingFailure>().is_some()
-    {
-        error.to_string()
-    } else {
-        format!("{error:#}")
-    };
+    let detail =
+        if error.downcast_ref::<VisibleErrorContext>().is_some() || is_accounting_failure(&error) {
+            error.to_string()
+        } else {
+            format!("{error:#}")
+        };
     error.context(VisibleErrorContext(format!("{context}: {detail}")))
 }
 
@@ -880,6 +879,25 @@ mod tests {
             TurnStop::close_out(TurnStopCode::MaxIterations, "limit"),
         );
         assert_eq!(spend_refusal_clean_tool_phase(&capped), None);
+    }
+
+    #[test]
+    fn tagged_accounting_failure_shows_its_detail_once() {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
+
+        const DETAIL: &str = "fixture release outcome uncertain";
+        let failure = GoalAccountingFailure::unsettled(
+            crate::accounting::GoalUnsettledOperation::NeverDispatched,
+            DETAIL,
+        )
+        .with_source(anyhow::Error::msg(DETAIL));
+        let tagged = tag(
+            with_visible_context(anyhow::Error::new(failure), "iteration limit"),
+            TurnStop::close_out(TurnStopCode::MaxIterations, "iteration limit"),
+        );
+        let error = with_visible_context(tagged, "failed to record Goal failure");
+        assert_eq!(error.to_string().matches(DETAIL).count(), 1);
+        assert!(is_accounting_failure(&error));
     }
 
     #[test]

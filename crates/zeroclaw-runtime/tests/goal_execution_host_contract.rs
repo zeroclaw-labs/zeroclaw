@@ -3437,6 +3437,131 @@ fn real_goal_accounting(
     (tracker, factory)
 }
 
+const SUMMARY_OPERATION: usize = 3;
+const SUMMARY_RELEASE_DETAIL: &str = "fixture release outcome uncertain after commit";
+
+#[derive(Clone, Copy, Debug)]
+enum SummaryAccountingFault {
+    ReleaseReportsFailure,
+    LedgerUnreadable,
+}
+
+struct SummaryAccountingProbe {
+    fault: SummaryAccountingFault,
+    store: Arc<SqliteTaskStore>,
+    ledger_file: PathBuf,
+    admissions: AtomicUsize,
+    dispatches: AtomicUsize,
+    releases: AtomicUsize,
+}
+
+struct SummaryFaultFactory {
+    inner: Arc<zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory>,
+    probe: Arc<SummaryAccountingProbe>,
+}
+
+/// Uses real accounting and injects one fault at the final-summary operation.
+struct SummaryFaultAccounting {
+    inner: Arc<dyn GoalOperationAccounting>,
+    scope: GoalExecutionScope,
+    probe: Arc<SummaryAccountingProbe>,
+}
+
+impl GoalOperationAccountingFactory for SummaryFaultFactory {
+    fn for_scope(&self, scope: GoalExecutionScope) -> Arc<dyn GoalOperationAccounting> {
+        Arc::new(SummaryFaultAccounting {
+            inner: self.inner.for_scope(scope.clone()),
+            scope,
+            probe: Arc::clone(&self.probe),
+        })
+    }
+}
+
+#[async_trait]
+impl GoalOperationAccounting for SummaryFaultAccounting {
+    async fn admit(&self, request: GoalOperationRequest) -> anyhow::Result<()> {
+        let admission = self.probe.admissions.fetch_add(1, Ordering::SeqCst) + 1;
+        if admission == SUMMARY_OPERATION
+            && matches!(self.probe.fault, SummaryAccountingFault::LedgerUnreadable)
+        {
+            use std::io::Write as _;
+
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.probe.ledger_file)?
+                .write_all(b"{\"partial\":")?;
+        }
+        self.inner.admit(request).await
+    }
+
+    fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+        self.inner.admission_guard()
+    }
+
+    fn mark_dispatch_entered(&self) {
+        self.inner.mark_dispatch_entered();
+    }
+
+    fn set_abandonment_settlement(
+        &self,
+        source: zeroclaw_goal::accounting::GoalAbandonmentSettlement,
+    ) {
+        self.inner.set_abandonment_settlement(source);
+    }
+
+    async fn quiesce(&self) {
+        self.inner.quiesce().await;
+    }
+
+    fn unsettled_failure(&self) -> Option<GoalAccountingFailure> {
+        self.inner.unsettled_failure()
+    }
+
+    async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+        let dispatch = self.probe.dispatches.fetch_add(1, Ordering::SeqCst) + 1;
+        if dispatch == SUMMARY_OPERATION
+            && matches!(
+                self.probe.fault,
+                SummaryAccountingFault::ReleaseReportsFailure
+            )
+        {
+            assert_eq!(
+                self.probe
+                    .store
+                    .update_session_goal_limits(
+                        self.scope.task_id(),
+                        self.scope.session_id(),
+                        self.scope.execution_epoch(),
+                        Some(20),
+                        None,
+                    )
+                    .await?,
+                GoalTransitionResult::Applied
+            );
+        }
+        self.inner.begin_dispatch().await
+    }
+
+    async fn settle(&self, settlement: GoalOperationSettlement) -> anyhow::Result<()> {
+        self.inner.settle(settlement).await
+    }
+
+    async fn release_unstarted(&self) -> anyhow::Result<()> {
+        self.probe.releases.fetch_add(1, Ordering::SeqCst);
+        self.inner.release_unstarted().await?;
+        match self.probe.fault {
+            SummaryAccountingFault::ReleaseReportsFailure => {
+                anyhow::bail!(SUMMARY_RELEASE_DETAIL)
+            }
+            SummaryAccountingFault::LedgerUnreadable => Ok(()),
+        }
+    }
+
+    async fn pricing_complete(&self) -> anyhow::Result<bool> {
+        self.inner.pricing_complete().await
+    }
+}
+
 #[tokio::test]
 async fn engine_records_conversation_for_parent_fallback_and_verifier() {
     for conflicting in [false, true] {
@@ -4689,6 +4814,96 @@ async fn engine_real_tool_turn_checkpoints_before_goal_budget_pause() {
         ScriptedFault::RealOwnBudgetToolTurn,
     )
     .await;
+}
+
+#[tokio::test]
+async fn engine_summary_accounting_failure_is_terminal_without_checkpoint() {
+    for summary in [
+        ScriptedFault::RealOwnBudgetSummary,
+        ScriptedFault::RealOwnBudgetTreeSummary,
+    ] {
+        for fault in [
+            SummaryAccountingFault::ReleaseReportsFailure,
+            SummaryAccountingFault::LedgerUnreadable,
+        ] {
+            let mut fixture = EngineFixture::new(&[], &[], Some(summary)).await;
+            fixture
+                .driver
+                .sessions
+                .append(
+                    fixture.scope.session_id(),
+                    &ChatMessage::user("perform fixture work"),
+                )
+                .unwrap();
+            let (tracker, inner) = real_goal_accounting(&fixture);
+            let probe = Arc::new(SummaryAccountingProbe {
+                fault,
+                store: Arc::clone(&fixture.store),
+                ledger_file: fixture.driver.ledger_file.clone(),
+                admissions: AtomicUsize::new(0),
+                dispatches: AtomicUsize::new(0),
+                releases: AtomicUsize::new(0),
+            });
+            let result = fixture
+                .runtime
+                .execution_engine(Arc::new(SummaryFaultFactory {
+                    inner,
+                    probe: Arc::clone(&probe),
+                }))
+                .run(
+                    &host_settings(&fixture.config),
+                    fixture.request.take().unwrap(),
+                )
+                .await;
+
+            assert_eq!(fixture.task().await.status, TaskStatus::Failed, "{fault:?}");
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("accounting_missing_or_invalid"),
+                "{fault:?}"
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.is::<GoalAccountingFailure>())
+            );
+            assert_eq!(probe.admissions.load(Ordering::SeqCst), SUMMARY_OPERATION);
+            let totals =
+                tracker.get_strict_usage_totals_for_task_with_pricing(fixture.scope.task_id());
+            let (detail, releases) = match fault {
+                SummaryAccountingFault::ReleaseReportsFailure => {
+                    assert_eq!(totals.unwrap().0, 24);
+                    (SUMMARY_RELEASE_DETAIL.to_owned(), 1)
+                }
+                SummaryAccountingFault::LedgerUnreadable => {
+                    (format!("{:#}", totals.unwrap_err()), 0)
+                }
+            };
+            assert_eq!(error.to_string().matches(&detail).count(), 1, "{error}");
+            assert_eq!(probe.releases.load(Ordering::SeqCst), releases);
+            assert_eq!(
+                fixture
+                    .driver
+                    .script
+                    .lock()
+                    .unwrap()
+                    .provider_requests
+                    .len(),
+                2
+            );
+            assert!(
+                !fixture
+                    .steps()
+                    .iter()
+                    .any(|step| matches!(step, ScriptedStep::Checkpoint(_)))
+            );
+            assert_eq!(
+                fixture.history(),
+                [("user".to_owned(), "perform fixture work".to_owned())]
+            );
+        }
+    }
 }
 
 #[tokio::test]

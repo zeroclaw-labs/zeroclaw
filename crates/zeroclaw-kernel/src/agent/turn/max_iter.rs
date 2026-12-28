@@ -1381,24 +1381,20 @@ mod graceful_summary_metering_tests {
         );
     }
 
-    #[tokio::test]
-    async fn graceful_summary_goal_budget_refusal_preserves_budget_stop() {
+    async fn settle_twelve_tokens(
+        accountant: &dyn zeroclaw_goal::accounting::GoalOperationAccounting,
+    ) {
         use zeroclaw_goal::accounting::{
-            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
-            GoalUsageEvent, GoalUsagePricing,
+            GoalOperationRequest, GoalOperationSettlement, GoalUsageEvent, GoalUsagePricing,
         };
-        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
 
-        let (store, factory, _tracker, scope, _directory) =
-            crate::goal_accounting::tests::fixture().await;
-        let accountant = factory.for_scope(scope.clone());
         accountant
             .admit(GoalOperationRequest::new("fallback", "model"))
             .await
             .unwrap();
         accountant
             .settle(GoalOperationSettlement {
-                accounting_state: GoalAccountingState::Complete,
+                accounting_state: zeroclaw_goal::GoalAccountingState::Complete,
                 events: vec![GoalUsageEvent {
                     provider_ref: "fallback".into(),
                     model: "model".into(),
@@ -1414,6 +1410,95 @@ mod graceful_summary_metering_tests {
             })
             .await
             .unwrap();
+    }
+
+    async fn assert_failed_summary(
+        accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        limit: CompletionLimit,
+        detail: &str,
+    ) {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingUsageProvider {
+            calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
+        };
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting),
+                run_summary_with_limit(&provider, String::new(), None, None, limit, None),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+            limit.code(),
+            "{limit:?}"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>()),
+            "{limit:?}"
+        );
+        assert_eq!(error.to_string().matches(detail).count(), 1, "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    const SUMMARY_LIMITS: [CompletionLimit; 3] = [
+        CompletionLimit::LocalIterations(2),
+        CompletionLimit::ExecutionTree,
+        CompletionLimit::LoopDetected,
+    ];
+
+    #[tokio::test]
+    async fn graceful_summary_release_failure_keeps_accounting_type_and_limit() {
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode, fixture};
+        use zeroclaw_goal::accounting::{GoalOperationAccounting, GoalOperationAccountingFactory};
+
+        const DETAIL: &str = "fixture release outcome uncertain after commit";
+        for limit in SUMMARY_LIMITS {
+            let (store, factory, _tracker, scope, _directory) = fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            settle_twelve_tokens(accountant.as_ref()).await;
+            let probe = Arc::new(DispatchProbe::new(
+                accountant,
+                store,
+                scope,
+                DispatchProbeMode::LowerBudgetReleaseFailed,
+            ));
+            let accounting: Arc<dyn GoalOperationAccounting> = probe.clone();
+            assert_failed_summary(accounting, limit, DETAIL).await;
+            assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_summary_unreadable_ledger_keeps_accounting_type_and_limit() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        for limit in SUMMARY_LIMITS {
+            let (_store, factory, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            std::fs::create_dir_all(directory.path().join("state/costs.jsonl")).unwrap();
+            let detail = format!(
+                "{:#}",
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap_err()
+            );
+            assert_failed_summary(factory.for_scope(scope), limit, &detail).await;
+        }
+    }
+    #[tokio::test]
+    async fn graceful_summary_goal_budget_refusal_preserves_budget_stop() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        use zeroclaw_goal::{GoalTaskRegistry, GoalTransitionResult};
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        settle_twelve_tokens(accountant.as_ref()).await;
         assert_eq!(
             store
                 .update_session_goal_limits(
@@ -1432,11 +1517,7 @@ mod graceful_summary_metering_tests {
             calls: Arc::clone(&calls),
             delay: Duration::ZERO,
         };
-        for limit in [
-            CompletionLimit::LocalIterations(2),
-            CompletionLimit::ExecutionTree,
-            CompletionLimit::LoopDetected,
-        ] {
+        for limit in SUMMARY_LIMITS {
             let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
                 .scope(
                     Some(accountant.clone()),

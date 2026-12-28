@@ -475,10 +475,10 @@ impl GoalOperationAccountant {
         .context("join strict Goal usage lookup")
         .and_then(|result| result)
         .map_err(|error| {
-            error.context(GoalAccountingFailure::incomplete(
-                GoalAccountingState::Complete,
-                false,
-            ))
+            anyhow::Error::new(
+                GoalAccountingFailure::incomplete(GoalAccountingState::Complete, false)
+                    .with_source(error),
+            )
         })
     }
 
@@ -1700,6 +1700,11 @@ pub(crate) mod tests {
                 .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
                 .is_some(),
             "an unreadable ledger must be classified as an accounting failure"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>())
         );
         assert!(
             error
