@@ -643,8 +643,15 @@ impl Sandbox for RejectedFirejailArgsSandbox {
 }
 
 #[cfg(target_os = "linux")]
-fn create_firejail_sandbox(firejail_args: &[String]) -> Option<Arc<dyn Sandbox>> {
-    match super::firejail::FirejailSandbox::with_args(firejail_args) {
+fn create_firejail_sandbox(
+    firejail_args: &[String],
+    extra_roots: &SandboxExtraRoots,
+) -> Option<Arc<dyn Sandbox>> {
+    match super::firejail::FirejailSandbox::with_args_and_roots(
+        firejail_args,
+        &extra_roots.read_write,
+        &extra_roots.read_only,
+    ) {
         Ok(sandbox) => Some(Arc::new(sandbox)),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
             Some(Arc::new(RejectedFirejailArgsSandbox {
@@ -690,11 +697,11 @@ fn create_selected_sandbox(
         SelectedSandboxBackend::Firejail => {
             #[cfg(target_os = "linux")]
             {
-                create_firejail_sandbox(firejail_args)
+                create_firejail_sandbox(firejail_args, extra_roots)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = firejail_args;
+                let _ = (firejail_args, extra_roots);
                 None
             }
         }
