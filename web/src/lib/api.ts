@@ -209,6 +209,7 @@ async function apiFetchOnce<T>(
   path: string,
   options: RequestInit,
   retried: boolean,
+  onCsrfRetry?: () => void,
 ): Promise<T> {
   const mode = getAuthMode();
   const token = getToken();
@@ -282,6 +283,7 @@ async function apiFetchOnce<T>(
       throw new OperatorRequiredError(reason);
     }
     if (reason === "csrf" && !retried && (await recoverFromCsrfRefusal())) {
+      onCsrfRetry?.();
       return apiFetchOnce<T>(path, options, true);
     }
   }
@@ -654,12 +656,17 @@ export function getProp(path: string): Promise<PropResponse> {
 }
 
 async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?: ValidationWarning[] }>(
-  operation: () => Promise<T>,
+  path: string,
+  options: RequestInit,
   warningTarget?: ConfigWarningTarget,
 ): Promise<T> {
-  const authority = captureConfigWarningAuthority();
+  let authority = captureConfigWarningAuthority();
   try {
-    const result = await operation();
+    const result = await apiFetchOnce<T>(path, options, false, () => {
+      // The refused write applied nothing. Use the retry's session and submission order.
+      authority.dispose();
+      authority = captureConfigWarningAuthority();
+    });
     if (!authority.isCurrent()) return { ...result, warnings: [] };
     if (result.saved !== false && authority.claimReport()) {
       const warnings = result.warnings ?? [];
@@ -678,21 +685,19 @@ export async function putProp(
   value: unknown,
   comment?: string,
 ): Promise<PropResponse> {
-  const result = await withConfigWarningAuthority(() => apiFetch<PropResponse>("/api/config/prop", {
+  return withConfigWarningAuthority<PropResponse>("/api/config/prop", {
     method: "PUT",
     body: JSON.stringify({ path, value, comment }),
-  }));
-  return result;
+  });
 }
 
 export async function deleteProp(path: string): Promise<PropResponse> {
-  const result = await withConfigWarningAuthority(() => apiFetch<PropResponse>(
+  return withConfigWarningAuthority<PropResponse>(
     `/api/config/prop?path=${encodeURIComponent(path)}`,
     {
       method: "DELETE",
     },
-  ));
-  return result;
+  );
 }
 
 export function listProps(prefix?: string): Promise<ListResponse> {
@@ -712,13 +717,13 @@ export async function patchConfig(
     warningTarget?: ConfigWarningTarget;
   },
 ): Promise<PatchResponse> {
-  const result = await withConfigWarningAuthority(() => apiFetch<PatchResponse>("/api/config", {
+  const result = await withConfigWarningAuthority<PatchResponse>("/api/config", {
     method: "PATCH",
     body: JSON.stringify(ops),
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
-  }), opts?.warningTarget);
+  }, opts?.warningTarget);
   // A post-save property list must not join a GET that started before commit.
   if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
@@ -732,10 +737,9 @@ export async function initSection(
   section?: string,
 ): Promise<{ initialized: string[]; warnings?: ValidationWarning[] }> {
   const q = section ? `?section=${encodeURIComponent(section)}` : "";
-  const result = await withConfigWarningAuthority(() => apiFetch<{ initialized: string[]; warnings?: ValidationWarning[] }>(`/api/config/init${q}`, {
+  return withConfigWarningAuthority<{ initialized: string[]; warnings?: ValidationWarning[] }>(`/api/config/init${q}`, {
     method: "POST",
-  }));
-  return result;
+  });
 }
 
 export function getDrift(): Promise<{ drifted: DriftEntry[] }> {
