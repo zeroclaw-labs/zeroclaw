@@ -5876,8 +5876,11 @@ mod tests {
         let state = test_state(temp_config(&install));
         let revision_before = state.config.revision();
 
+        // Heap-pinned: `Config` grows with every provider slot, and with this
+        // handler's future held inline an unoptimized build overflows the
+        // default test stack.
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
