@@ -47,7 +47,7 @@ export function followUps(initial: string) {
         items.push({ id: ++nextId, text: action.text.trim() });
         break;
       case 'pause':
-        if (!items.length) return false;
+        if (!items.length && !view.owned) return false;
         update({ ...view, paused: true, ready: false });
         return true;
       case 'resume':
@@ -68,7 +68,7 @@ export function followUps(initial: string) {
         }
       }
     }
-    update(items.length ? { ...view, items } : { ...empty, owned: view.owned });
+    update(items.length ? { ...view, items } : { ...empty, owned: view.owned, paused: view.owned && view.paused });
     return true;
   };
   return {
@@ -92,7 +92,7 @@ export function followUps(initial: string) {
     started() { update({ ...view, owned: true, ready: false }); },
     done() {
       if (!view.owned) return;
-      update({ ...view, owned: false, ready: view.items.length > 0 && !view.paused });
+      update(view.items.length ? { ...view, owned: false, ready: !view.paused } : empty);
     },
     /** Consume the permit synchronously, before invoking any transport code.
      * A successfully submitted item is never sent again, even on a lost reply. */

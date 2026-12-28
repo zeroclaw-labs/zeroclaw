@@ -351,6 +351,7 @@ export function AgentChatInner({
   const modelDropdownRef = useRef<HTMLDivElement>(null);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const modelMenuId = useId();
+  const queueHelpId = useId();
   // The menu renders only when there are models to pick from.
   const modelMenuOpen = showModelDropdown && availableModels.length > 0;
 
@@ -688,7 +689,7 @@ export function AgentChatInner({
     if (typing) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
       e.preventDefault();
-      handleSend();
+      if (!e.repeat) handleSend();
     }
   };
 
@@ -739,7 +740,7 @@ export function AgentChatInner({
   const handleDragEnter = (e: React.DragEvent) => {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
-    if (!operator || typing) return;
+    if (!operator) return;
     dragDepthRef.current += 1;
     setDragActive(true);
   };
@@ -758,7 +759,7 @@ export function AgentChatInner({
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
-    if (!operator || typing) return;
+    if (!operator) return;
     void uploadImages(e.dataTransfer.files);
   };
 
@@ -1239,7 +1240,9 @@ export function AgentChatInner({
               </Button>
             </>
           )}
+          {typing && canDraft && <span id={queueHelpId} className="sr-only">{t('agent.queue_help')}</span>}
           <textarea
+            aria-describedby={typing && canDraft ? queueHelpId : undefined}
             ref={inputRef}
             rows={1}
             value={input}
@@ -1266,6 +1269,9 @@ export function AgentChatInner({
               size="md"
               key="stop"
               onPointerDown={() => changeQueue({ type: 'pause' })}
+              onKeyDown={event => {
+                if (event.key === ' ' || event.key === 'Enter') changeQueue({ type: 'pause' });
+              }}
               onClick={handleAbort}
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.stop')}

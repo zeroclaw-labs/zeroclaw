@@ -1409,7 +1409,12 @@ export function AgentProvider({
           setError(`${t('agent.message_error')}: ${msg.message}`);
         }
         // The refusal is shown above; the turn itself is still running.
-        if (!errorEndsTurn(msg.code)) break;
+        if (!errorEndsTurn(msg.code)) {
+          // Keep streaming and any pending approval. A refusal isn't a
+          // delivery receipt: don't let a subsequent done drain the queue.
+          if (queue.snapshot().owned || queue.snapshot().items.length) queue.change(activeSessionIdRef.current, { type: 'pause' });
+          break;
+        }
         queue.interrupt();
         setTyping(false);
         foldTurnStream({ type: 'error' });
@@ -1608,9 +1613,16 @@ export function AgentProvider({
 
     ws.onMessage = (msg: WsMessage) => {
       if (version !== wsVersionRef.current) return;
+      // A live frame may beat the effect that would dispatch after Resume
+      // or done. Revoke the ready snapshot synchronously, before rendering.
+      const streaming = msg.type === 'chunk' || msg.type === 'thinking';
+      const activity = streaming || msg.type === 'chunk_reset'
+        || ((msg.type === 'tool_call' || msg.type === 'tool_result') && !!msg.name);
+      if (activity && queue.snapshot().ready) queue.interrupt();
+      if (streaming) typingRef.current = true;
       if (msg.type === 'approval_request' && msg.request_id) {
         approvalSocketVersionRef.current = version;
-        if (queue.snapshot().items.length) queue.change(activeSessionIdRef.current, { type: 'pause' });
+        if (queue.snapshot().owned || queue.snapshot().items.length) queue.change(activeSessionIdRef.current, { type: 'pause' });
       }
       handleWsMessage(msg);
     };
@@ -1739,7 +1751,7 @@ export function AgentProvider({
   }, [modelInfoVersion, agentAlias]);
 
   const sendMessage = useCallback((content: string) => {
-    if (activeSessionIdRef.current !== sessionId || typingRef.current || queue.snapshot().owned || queue.snapshot().ready) return false;
+    if (activeSessionIdRef.current !== sessionId || (typingRef.current && !(wsRef.current instanceof AcpChatSocket)) || queue.snapshot().owned || queue.snapshot().ready) return false;
     if (perSocket && (pendingSendRef.current !== null || closingScopedSocketRef.current !== null)) return false;
     if (perSocket && !wsRef.current?.connected) {
       // No conversation is open: this message starts one on a new socket.
@@ -1762,7 +1774,11 @@ export function AgentProvider({
       return true;
     }
     if (!wsRef.current?.connected) return false;
-    const owned = !perSocket && wsRef.current.acceptsFollowUps?.(sessionId);
+    const owned = perSocket ? undefined : wsRef.current.acceptsFollowUps?.(sessionId);
+    if (owned === false) {
+      setError(t('agent.send_error'));
+      return false;
+    }
     const id = generateUUID();
     try {
       wsRef.current.sendMessage(content);
@@ -1771,6 +1787,7 @@ export function AgentProvider({
       return false;
     }
     if (owned) queue.started();
+    typingRef.current = true;
     setTyping(true);
     foldTurnStream({ type: 'turn_start' });
     localMessageMutationVersionRef.current += 1;
@@ -1786,7 +1803,7 @@ export function AgentProvider({
   [perSocket, hydrated, connected, pendingApproval, modelLoading, sessionId]);
   const changeQueue = (action: QueueChange) => {
     if (sessionId !== activeSessionIdRef.current) return false;
-    if ((action.type === 'add' || action.type === 'resume') && (!queueAllowed() || (typing && !queue.snapshot().owned))) return false;
+    if ((action.type === 'add' || action.type === 'resume') && (!queueAllowed() || ((typing || typingRef.current) && !queue.snapshot().owned))) return false;
     return queue.change(sessionId, action);
   };
   useEffect(() => {

@@ -34,8 +34,19 @@ export default function FollowUpList({ queue, change, canResume }: {
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<FollowUp>();
+  const list = useRef<HTMLOListElement>(null);
+  const returnTo = useRef<number | null>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    if (editing) editor.current?.focus();
+    else if (returnTo.current !== null) {
+      list.current?.querySelector<HTMLButtonElement>(`[data-queue-edit="${returnTo.current}"]`)?.focus();
+      returnTo.current = null;
+    }
+  }, [open, editing?.id, queue.items]);
   const label = t(queue.paused ? 'agent.queue_paused' : 'agent.queue_count').replace('{n}', String(queue.items.length));
-  const close = () => { setOpen(false); setEditing(undefined); };
+  const close = () => { returnTo.current = null; setOpen(false); setEditing(undefined); };
   return (
     <div className="flex shrink-0 items-center me-auto gap-1 text-sm">
       <button type="button" className="min-h-11 px-2 text-pc-accent" aria-haspopup="dialog" onClick={() => {
@@ -48,10 +59,10 @@ export default function FollowUpList({ queue, change, canResume }: {
       </button>
       {open && <QueueDialog title={label} onClose={close}>
         <p className="p-2 text-sm">{t('agent.queue_notice')}</p>
-        <ol>{queue.items.map((item, index) => (
+        <ol ref={list}>{queue.items.map((item, index) => (
           <li className="border-t border-pc-border p-2" key={item.id}>
             {editing?.id === item.id ? <>
-              <textarea aria-label={t('agent.edit')} rows={3} className="w-full p-2 bg-pc-input text-base"
+              <textarea ref={editor} aria-label={`${t('agent.edit')} ${index + 1}`} rows={3} className="w-full p-2 bg-pc-input text-base"
                 value={editing.text} onChange={e => setEditing({...item, text: e.target.value})} />
               {!plainFollowUp(editing.text) && (
                 <p role="status" className="text-sm text-pc-text-muted">{t('agent.queue_plain')}</p>
@@ -65,10 +76,13 @@ export default function FollowUpList({ queue, change, canResume }: {
             </> : <>
               <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{index+1}. {item.text}</p>
               <div className="flex flex-wrap gap-2">
-                <button type="button" disabled={!!editing} aria-label={t('agent.edit')} onClick={() => setEditing(item)}><Pencil /></button>
-                <button type="button" disabled={!!editing || index === 0} aria-label={t('agent.queue_up')} onClick={() => change({type:'up',id:item.id})}><ArrowUp /></button>
-                <button type="button" disabled={!!editing || index === queue.items.length-1} aria-label={t('agent.queue_down')} onClick={() => change({type:'down',id:item.id})}><ArrowDown /></button>
-                <button type="button" disabled={!!editing} aria-label={t('common.delete')} onClick={() => change({type:'remove',id:item.id})}><Trash2 /></button>
+                <button type="button" disabled={!!editing} aria-label={`${t('agent.edit')} ${index + 1}`} data-queue-edit={item.id} onClick={() => { returnTo.current = item.id; setEditing(item); }}><Pencil /></button>
+                <button type="button" disabled={!!editing || index === 0} aria-label={`${t('agent.queue_up')} ${index + 1}`} onClick={() => change({type:'up',id:item.id})}><ArrowUp /></button>
+                <button type="button" disabled={!!editing || index === queue.items.length-1} aria-label={`${t('agent.queue_down')} ${index + 1}`} onClick={() => change({type:'down',id:item.id})}><ArrowDown /></button>
+                <button type="button" disabled={!!editing} aria-label={`${t('common.delete')} ${index + 1}`} onClick={() => {
+                  returnTo.current = (queue.items[index + 1] ?? queue.items[index - 1])?.id ?? null;
+                  change({ type: 'remove', id: item.id });
+                }}><Trash2 /></button>
               </div>
             </>}
           </li>

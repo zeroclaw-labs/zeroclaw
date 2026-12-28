@@ -3672,7 +3672,7 @@ test('only explicit Queue and successful attached completion send one item and p
     await act(async () => { textarea(renderer).props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} }); });
     assert.deepEqual(socket.sent, ['start']);
     assert.equal(context().messages.some(m => m.content === 'next'), false);
-    await act(async () => { socket.emitMessage({type:'error',code:'STEERING_CLOSED',message:'refused'}); });
+    await act(async () => { socket.emitMessage({type:'chunk',content:'progress'}); });
     assert.equal(context().typing, true);
     await done();
     assert.deepEqual(socket.sent, ['start','next']);
@@ -3714,6 +3714,58 @@ for (const event of ['aborted','stop','stop pointer down','error','empty','faile
     } finally { await unmount(renderer); }
   });
 }
+
+for (const event of ['pointer', ' ', 'Enter', 'STEERING_CLOSED', 'STEERING_QUEUE_FULL', 'INVALID_JSON'] as const) {
+  test(`a ${event} stop or refusal pauses queued work before a racing completion`, async () => {
+    const { renderer, socket, add, context } = await queueFixture();
+    try {
+      await add('wait for explicit resume');
+      await typeInComposer(renderer, 'unsent draft');
+      const stop = renderer.root.findAllByType('button').find(b => b.props['aria-label'] === 'Stop')!;
+      await act(async () => {
+        if (event === 'pointer') stop.props.onPointerDown();
+        else if (event === ' ' || event === 'Enter') stop.props.onKeyDown({ key: event });
+        else socket.emitMessage({ type: 'error', code: event, message: 'refused' });
+        socket.emitMessage({ type: 'done', full_response: 'completed' });
+      });
+      assert.deepEqual(socket.sent, ['start']);
+      assert.equal(context().followUpQueue.paused, true);
+      assert.equal(context().followUpQueue.items[0]?.text, 'wait for explicit resume');
+      assert.equal(textarea(renderer).props.value, 'unsent draft');
+    } finally { await unmount(renderer); }
+  });
+}
+
+for (const type of ['chunk', 'thinking', 'tool_call', 'tool_result'] as const) {
+  test(`${type} invalidates a pending send permit before effects run`, async () => {
+    const { renderer, socket, add, context } = await queueFixture();
+    try {
+      await add('pending');
+      await act(async () => {
+        socket.emitMessage({ type: 'done', full_response: 'previous' });
+        socket.emitMessage({ type, name: 'fixture', content: 'busy' });
+        socket.emitMessage({ type: 'done', full_response: 'unrelated' });
+      });
+      assert.equal(context().followUpQueue.paused, true);
+      assert.deepEqual(socket.sent, ['start']);
+      assert.equal(context().followUpQueue.items[0]?.text, 'pending');
+    } finally { await unmount(renderer); }
+  });
+}
+
+test('a refusal before enqueue keeps new work paused through completion', async () => {
+  const { renderer, socket, add, context, done } = await queueFixture();
+  try {
+    await act(async () => { socket.emitMessage({ type: 'error', code: 'STEERING_CLOSED', message: 'refused' }); });
+    assert.equal(context().typing, true);
+    await add('hold');
+    await done();
+    assert.deepEqual(socket.sent, ['start']);
+    assert.equal(context().followUpQueue.paused, true);
+    await act(async () => { assert.equal(context().changeQueue({ type: 'resume' }), true); });
+    assert.deepEqual(socket.sent, ['start', 'hold']);
+  } finally { await unmount(renderer); }
+});
 
 test('same-alias navigation parks the old queue and ignores old socket completions', async () => {
   const { mounted, renderer, runtime, add, done, context } = await queueFixture();
