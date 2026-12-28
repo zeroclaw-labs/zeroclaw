@@ -135,6 +135,31 @@ impl ManagedChild {
         }
     }
 
+    /// Wait until the owned root has exited, leaving it unreaped so its PID —
+    /// and on Unix the id of the process group it leads — stays reserved for a
+    /// later sweep. The caller collects the status with [`Self::wait`].
+    ///
+    /// `waitid(P_PID, …, WEXITED | WNOWAIT)` observes the exit without
+    /// collecting it. Reaping instead would release the PID, and a process
+    /// group is addressed by its leader's PID: a later `kill(-pgid, …)` could
+    /// then signal an unrelated process that was handed the same number.
+    ///
+    /// Windows keeps an exited process's object, and its PID, for as long as a
+    /// handle is open, so the child's own handle already anchors it; there is
+    /// nothing to observe separately and the owner's `wait` is the only
+    /// collection.
+    #[cfg(unix)]
+    pub(super) async fn wait_for_exit_unreaped(&mut self) -> io::Result<()> {
+        let Some(pid) = self.id() else {
+            return Err(io::Error::other("child has no pid"));
+        };
+        tokio::task::spawn_blocking(move || waitid_exited_unreaped(pid, false))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(())
+    }
+
+    #[cfg(windows)]
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         #[cfg(not(windows))]
         {
@@ -147,8 +172,109 @@ impl ManagedChild {
         }
     }
 
-    /// Monitor failure leaves the root unreaped so the caller can kill its owned group/job
-    /// before reaping, then report the original memory failure regardless of cleanup status.
+    /// Wait for the owned root to exit without collecting its status, so its
+    /// PID — and on Unix the id of the process group it leads — stays reserved
+    /// for the caller's sweep. Collect it afterwards with [`Self::collect`].
+    ///
+    /// A resident-memory limit turns a live sample into
+    /// `MemoryWaitError::Exceeded`; the root is then still unreaped, so the
+    /// caller can kill its owned group or job first and report the original
+    /// failure regardless of cleanup status. Monitor failures likewise leave
+    /// the root unreaped.
+    ///
+    /// Unix only: on Windows an exited process keeps its object, and its PID,
+    /// for as long as its handle is open, so there is no zombie to preserve and
+    /// the owner's `wait` anchors it.
+    #[cfg(unix)]
+    pub(super) async fn wait_with_memory_unreaped(
+        &mut self,
+        memory_mb: u64,
+    ) -> Result<(), MemoryWaitError> {
+        if memory_mb == 0 {
+            return self
+                .wait_for_exit_unreaped()
+                .await
+                .map_err(MemoryWaitError::Io);
+        }
+        let Some(root) = self.id().map(Pid::from_u32) else {
+            return self
+                .wait_for_exit_unreaped()
+                .await
+                .map_err(MemoryWaitError::Io);
+        };
+        let limit_bytes = memory_mb.saturating_mul(BYTES_PER_MB);
+        let cancellation = SampleCancellation(Arc::new(AtomicBool::new(false)));
+        let mut root_start_time = None;
+        loop {
+            let cancelled = Arc::clone(&cancellation.0);
+            // Do not poll or reap the root while sampling. Its unreaped PID
+            // cannot be recycled, including when it exits during this blocking
+            // observation.
+            let sample = tokio::task::spawn_blocking(move || {
+                sample_memory(root, root_start_time, &cancelled)
+            })
+            .await;
+            // A missing or zombie root is normal completion: its exit has been
+            // observed, and the caller collects it after the sweep.
+            if self.try_exit_unreaped().map_err(MemoryWaitError::Io)? {
+                return Ok(());
+            }
+            let (rss_bytes, start_time) = sample
+                .map_err(|error| MemoryWaitError::Unavailable {
+                    diagnostic: format!("memory sampler failed: {error}"),
+                })?
+                .map_err(|diagnostic| MemoryWaitError::Unavailable {
+                    diagnostic: diagnostic.into(),
+                })?;
+            root_start_time = Some(start_time);
+            if rss_bytes > limit_bytes {
+                return Err(MemoryWaitError::Exceeded {
+                    limit_mb: memory_mb,
+                    rss_bytes,
+                });
+            }
+            tokio::time::sleep(SAMPLE_INTERVAL).await;
+        }
+    }
+
+    /// True when the root has exited, observed without reaping it.
+    ///
+    /// `waitid(P_PID, …, WEXITED | WNOWAIT | WNOHANG)` is non-blocking: it
+    /// reports the exit and keeps the zombie, so the PID stays reserved.
+    #[cfg(unix)]
+    fn try_exit_unreaped(&mut self) -> io::Result<bool> {
+        let Some(pid) = self.id() else {
+            return Ok(true);
+        };
+        waitid_exited_unreaped(pid, true)
+    }
+
+    /// Observe the root's exit without reaping it, then collect its status.
+    ///
+    /// The two steps are kept apart on Unix so a caller can sweep the root's
+    /// process group between them (see
+    /// [`Self::wait_with_memory_unreaped`] and [`Self::collect`]). This
+    /// combined form is for the tests, which have no group to sweep.
+    #[cfg(all(unix, test))]
+    pub(super) async fn wait_with_memory(
+        &mut self,
+        memory_mb: u64,
+    ) -> Result<ExitStatus, MemoryWaitError> {
+        self.wait_with_memory_unreaped(memory_mb).await?;
+        self.collect().await.map_err(MemoryWaitError::Io)
+    }
+
+    /// Collect the root's exit status. The root must already have exited, as
+    /// observed by [`Self::wait_with_memory_unreaped`]; this is the reap that
+    /// ends the window in which its PID stays reserved.
+    #[cfg(unix)]
+    pub(super) async fn collect(&mut self) -> io::Result<ExitStatus> {
+        self.wait().await
+    }
+
+    /// On Windows there is no separate observation step: a supervisor loop
+    /// reaps the root itself, and the root's handle already anchors its PID.
+    #[cfg(windows)]
     pub(super) async fn wait_with_memory(
         &mut self,
         memory_mb: u64,
@@ -159,7 +285,6 @@ impl ManagedChild {
         let Some(root) = self.id().map(Pid::from_u32) else {
             return self.wait().await.map_err(MemoryWaitError::Io);
         };
-        #[cfg(windows)]
         if matches!(self.child, WindowsChild::Ordinary(_)) {
             return Err(MemoryWaitError::Unavailable {
                 diagnostic: "memory supervision requires an owned Job Object".into(),
@@ -173,13 +298,10 @@ impl ManagedChild {
                 return self.wait().await.map_err(MemoryWaitError::Io);
             }
             let cancelled = Arc::clone(&cancellation.0);
-            // Do not poll/reap the root while sampling. On Unix its unreaped PID cannot
-            // be recycled, including when it exits during this blocking observation.
             let sample = tokio::task::spawn_blocking(move || {
                 sample_memory(root, root_start_time, &cancelled)
             })
             .await;
-            // A missing/zombie root is normal completion when the owned wait confirms it.
             if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
                 return self.wait().await.map_err(MemoryWaitError::Io);
             }
@@ -198,6 +320,57 @@ impl ManagedChild {
                 });
             }
             tokio::time::sleep(SAMPLE_INTERVAL).await;
+        }
+    }
+}
+
+/// Wait until `pid`, an owned child of this process, has exited — leaving it
+/// unreaped so its PID, and the process group id it anchors, stay reserved.
+///
+/// Used by callers that own a `tokio::process::Child` directly rather than
+/// through [`ManagedChild`]; both go through the same
+/// `waitid(P_PID, …, WEXITED | WNOWAIT)` observation.
+#[cfg(unix)]
+pub(super) async fn wait_for_child_exit_unreaped(pid: u32) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || waitid_exited_unreaped(pid, false))
+        .await
+        .map_err(io::Error::other)??;
+    Ok(())
+}
+
+/// Observe that `pid`, a child of this process, has exited without reaping it.
+///
+/// `waitid` with `WEXITED | WNOWAIT` leaves the child waitable: the zombie and
+/// its PID stay allocated until the owner collects the status. Blocks the
+/// calling thread, so the async caller runs it on the blocking pool.
+///
+/// Returns `true` once the exit has been observed; `false` only for the
+/// non-blocking form when the child has not exited yet.
+#[cfg(unix)]
+pub(super) fn waitid_exited_unreaped(pid: u32, nohang: bool) -> io::Result<bool> {
+    let mut flags = libc::WEXITED | libc::WNOWAIT;
+    if nohang {
+        flags |= libc::WNOHANG;
+    }
+    loop {
+        // SAFETY: an all-zero `siginfo_t` is a valid out-parameter; only
+        // `waitid` writes it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live, writable `siginfo_t`, and `pid` names a
+        // child of this process that nothing else reaps while this call runs.
+        let rc = unsafe { libc::waitid(libc::P_PID, libc::id_t::from(pid), &mut info, flags) };
+        if rc == 0 {
+            if !nohang {
+                return Ok(true);
+            }
+            // With WNOHANG and nothing to report, `si_pid` is left zero.
+            // SAFETY: `info` was just written by `waitid` and is readable.
+            let reported = unsafe { info.si_pid() };
+            return Ok(reported == pid as libc::pid_t);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }

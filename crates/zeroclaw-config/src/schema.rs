@@ -10885,8 +10885,8 @@ pub struct ShellToolConfig {
     /// and the process is reparented to init and outlives the turn, the
     /// job, and any daemon restart. When this is enabled the tool instead
     /// sends `SIGTERM` to that group, waits `reap_grace_secs`, and then
-    /// sends `SIGKILL` to whatever has not exited, logging how many
-    /// processes it swept.
+    /// sends `SIGKILL` to whatever has not exited, logging that the
+    /// group was swept.
     ///
     /// Only that one process group is ever signalled, so the sweep cannot
     /// reach the daemon or an unrelated process. It does not reach a
