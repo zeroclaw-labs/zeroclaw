@@ -174,10 +174,23 @@ impl Tool for LlmTaskTool {
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or(&self.default_model);
-        let temperature = args
-            .get("temperature")
-            .and_then(|v| v.as_f64())
-            .or(self.default_temperature);
+        // A value like "0.2" must not silently fall back to the configured
+        // default temperature; reject it before any provider is built.
+        let temperature = match args.get("temperature") {
+            None | Some(serde_json::Value::Null) => self.default_temperature,
+            Some(raw) => match raw.as_f64() {
+                Some(value) => Some(value),
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-llm-task-temperature-argument",
+                        )),
+                    });
+                }
+            },
+        };
 
         // Build the effective prompt, adding JSON schema instructions when needed
         let effective_prompt = if let Some(schema_obj) = schema {
@@ -524,6 +537,42 @@ mod tests {
 
         let result = tool
             .execute(json!({"prompt": "Hello world"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.as_deref().unwrap().contains("model_provider"));
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_temperature_that_is_not_a_number() {
+        // The invalid provider makes a master-style fall-through fail with a
+        // provider error instead of contacting any network endpoint.
+        let tool = LlmTaskTool::new(
+            Arc::new(SecurityPolicy::default()),
+            Arc::new(zeroclaw_config::schema::Config::default()),
+            "nonexistent_provider_xyz".to_string(),
+            "default".to_string(),
+            "test-model".to_string(),
+            Some(0.7),
+            None,
+            zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+        );
+
+        for temperature in [json!("0.2"), json!(true), json!([0.2])] {
+            let result = tool
+                .execute(json!({"prompt": "Hello world", "temperature": temperature}))
+                .await
+                .unwrap();
+            assert!(!result.success, "temperature {temperature} was accepted");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("'temperature' must be a number")
+            );
+        }
+
+        // `null` still means "use the configured default".
+        let result = tool
+            .execute(json!({"prompt": "Hello world", "temperature": null}))
             .await
             .unwrap();
         assert!(!result.success);

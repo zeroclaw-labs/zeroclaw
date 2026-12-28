@@ -67,7 +67,7 @@ product integrations.
 | `cron_add`, `cron_list`, `cron_remove`, `cron_update`, `cron_run`, `cron_runs`, `schedule` | Scheduling affects autonomous execution, ownership, and run history; keep it policy-visible in core. |
 | `spawn_subagent`, `delegate`, `send_message_to_peer` | Delegation is part of the agent execution model and must share risk profiles, tools, memory, and parent/child constraints. |
 | `ask_user`, `escalate_to_human`, `reaction`, `poll`, `channel_room` | These are channel-bridging operator interaction primitives with late-bound channel handles and receipts. |
-| `sessions_current`, `sessions_list`, `sessions_history`, `sessions_send` | Session visibility and history access share the daemon/gateway session backend and agent ownership boundaries. `sessions_send` is a deprecated legacy Chat-history append: it does not notify or run a session. Use `send_message_to_peer` for agent-to-agent messaging. |
+| `sessions_current`, `sessions_list`, `sessions_history`, `sessions_send`, `session_prompt_list`, `session_prompt_set`, `session_prompt_delete` | Session visibility, history access, and persistent prompt management share the daemon/gateway session backend and agent ownership boundaries. `sessions_send` is a deprecated legacy Chat-history append: it does not notify or run a session. Use `send_message_to_peer` for agent-to-agent messaging. |
 | `model_routing_config`, `model_switch`, `proxy_config` | These expose the current model/proxy routing control plane and should not drift from config-source behavior. |
 | `TodoWrite` | Maintains the agent's structured task list inside the runtime tool surface; keep its stable tool name and lifecycle behavior in core. |
 | `read_skill` and skill-defined tools with `kind = "shell"`, `kind = "http"`, or `kind = "builtin"` | Skills are an intended extension surface, but the runtime bridge that turns installed skills into tools is core. |
@@ -112,7 +112,7 @@ replacement surface exists. Until then, keep them compatible and policy-visible.
 | `image_gen`, `cloud_ops`, `cloud_patterns`, `project_intel`, `report_template` | Skill package, plugin, or MCP server. | These are optional workflows or vendor/data-service wrappers rather than core execution primitives. |
 | `weather` | Skill package or HTTP-backed skill; later plugin or MCP server if parity needs custom formatting or policy. | The current built-in is a no-key `wttr.in` wrapper. A minimal lookup fits the HTTP skill shape, but full externalization still needs parity for formatted output, the `tool.weather` proxy policy, and the built-in tool name / auto-approve behavior. |
 | `pushover` | Common notification path through `system.notify`, plus a narrowly scoped service plugin. | Its core shape is device notification, which overlaps the standard node capability; Pushover-specific authentication, delivery, failure modes, and adapter compatibility still need proof before it moves outside the core runtime. |
-| `git_operations` | CLI-backed integration or narrowly scoped plugin. | It has local and remote repository side effects, so any external replacement must preserve policy checks, receipts, and explicit operator visibility. Worktree operations validate every requested target and linked-worktree metadata path against the applicable read/write grant; listing returns only entries whose worktree path resolves and whose metadata can be validated through the applicable read grant. Metadata symlinks are rejected rather than followed, including when their target would be otherwise allowed. Read-only commands must not execute repository-configured content filters, signature verifiers, or nested submodule diff commands, must not resolve mailmaps, and must not inspect submodule worktree state; they retain changed superproject gitlink commit IDs. They prohibit Git transport and disable implicit promisor-object fetches, so unavailable partial-clone objects fail rather than starting repository-selected transport. Write-classified commands preserve Git hooks and filters and apply the configured per-agent sandbox boundary. With `[runtime] kind = "docker"`, write-classified commands are rejected before any write-classified Git command is launched because Git does not enter the runtime container; read-classified commands are unchanged, and the shell tool remains the in-container command path. In native runtime mode, a no-op sandbox therefore does not confine Git. Only Landlock extends that sandbox to configured sibling roots; other sandbox backends can reject writes outside the agent workspace, mount the workspace read-only, omit the workspace, or hide global Git configuration. |
+| `git_operations` | CLI-backed integration or narrowly scoped plugin. | It has local and remote repository side effects, so any external replacement must preserve policy checks, receipts, and explicit operator visibility. Worktree operations validate every requested target and linked-worktree metadata path against the applicable read/write grant; listing returns only entries whose worktree path resolves and whose metadata can be validated through the applicable read grant. Metadata symlinks are rejected rather than followed, including when their target would be otherwise allowed. Before running, `diff` and `add` check every working-tree file they would read, and `checkout`, `stash` push/pop, and `worktree` add/remove check every file they would write or delete, against the canonical `sandbox_policy`; the whole operation is refused if any file is denied or the set cannot be listed exactly. Read-only commands must not execute repository-configured content filters, signature verifiers, or nested submodule diff commands, must not resolve mailmaps, and must not inspect submodule worktree state; they retain changed superproject gitlink commit IDs. They prohibit Git transport and disable implicit promisor-object fetches, so unavailable partial-clone objects fail rather than starting repository-selected transport. Write-classified commands preserve Git hooks and filters and apply the configured per-agent sandbox boundary. With `[runtime] kind = "docker"`, write-classified commands are rejected before any write-classified Git command is launched because Git does not enter the runtime container; read-classified commands are unchanged, and the shell tool remains the in-container command path. In native runtime mode, a no-op sandbox therefore does not confine Git. Only Landlock extends that sandbox to configured sibling roots; other sandbox backends can reject writes outside the agent workspace, mount the workspace read-only, omit the workspace, or hide global Git configuration. |
 
 `git_operations` is [tier 1](#tier-1-core) because FND-001 D5 lists it as core.
 The row above records a possible later home, which would first need D5 amended.
@@ -120,6 +120,15 @@ The row above records a possible later home, which would first need D5 amended.
 `claude_code`, `codex_cli`, and `opencode_cli` are
 [tier 2](#tier-2-host-coupled) because they run through the runtime's shared
 sandbox; externalization remains a later candidate.
+
+One-shot coding CLIs need shell access, a writable workspace and a sandbox
+that preserves the working directory and requested environment. For example,
+use a native Linux runtime with a working Landlock backend. If the selected
+sandbox is Docker or Bubblewrap, the registry omits these three tools and
+logs the backend and reason, including when selected by `auto`. This check
+uses the resolved sandbox, not the runtime name. A Docker **runtime** with
+a writable workspace mount and no additional sandbox can still run them.
+The separate `claude_code_runner` is unaffected.
 
 ## No Action Yet
 
@@ -210,6 +219,7 @@ keeps constructing them.
 | Control plane | `model_switch`, `model_routing_config`, `proxy_config` | The turn-scoped model-switch state that the runtime tool loop installs. The last two mutate config: both rewrite the config file, and `proxy_config` also sets the process-wide runtime proxy that the HTTP request and web fetch tools read. They can be built from the tier-test inputs, so keeping them runtime-owned is a judgment call recorded here. |
 | Channel bridging | `ask_user`, `escalate_to_human`, `reaction`, `poll`, `channel_room`, `send_via`, `git_forge` | Late-bound channel maps that assembly returns to its caller, which fills them afterwards; `reaction` and `git_forge` share one map, `ask_user` and `send_via` share another. |
 | Sessions | `sessions_current`, `sessions_list`, `sessions_history`, `sessions_send` | The ACP session read view, which only the ACP agent path passes; the session backend itself is opened from config. |
+| Session prompts | `session_prompt_list`, `session_prompt_set`, `session_prompt_delete` | Opt-in SQLite Chat-session attachments. The runtime binds their access to the admitted session owner and applies name-keyed exact mutation approval, hook exclusion and sensitive-result handling; unsupported turn types cannot acquire that capability. |
 | SOP | `sop_list`, `sop_execute`, `sop_advance`, `sop_approve`, `sop_status`, `sop_workshop` | The SOP engine and audit logger. |
 | Skills | `read_skill` | The skills loader, and the channel prompt path selects the skills prompt mode by whether `read_skill` is available. |
 | Task list | `TodoWrite` | The runtime emits plan events only for this name, and that is the sole feed of the ZeroCode task tracker. |
@@ -256,7 +266,7 @@ without opting in, so any later gating must first migrate them.
 ### Deviation from the FND-001 baseline
 
 FND-001 D5 names eleven kernel tools and says "Everything else is registered by
-installed plugins." This classification deviates from that: 51 tools stay
+installed plugins." This classification deviates from that: 54 tools stay
 runtime-constructed beyond the eleven. Most need a runtime handle that
 `ToolRequest` does not carry, or have runtime behavior keyed on their names.
 The rest pass the tier test and are kept by judgment: `cron_list` and

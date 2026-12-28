@@ -47,6 +47,22 @@ mini-orchestrator.
 
 ## Inbound shape
 
+Channels with durable ingress can implement `Channel::admit_inbound`,
+`inbound_runtime_bound`, and `inbound_returned`. The dispatch queue admits the
+original message before hooks or agent effects, then binds that receipt to the
+runtime-selected agent/history before turn processing. Hook rewrites must not
+replace the original receipt identity. Admission failure or an existing receipt
+stops dispatch; history-binding failure stops the turn. The return callback
+records only that shared processing returned, not successful tools, persisted
+history, socket delivery, or a human receipt. Interrupted admitted work remains
+unknown and must not be blindly replayed. Channels without durable ingress keep
+the default no-op callbacks. `requires_individual_ingress` opts durable messages
+out of debounce coalescing, preserving a history link for each executed input.
+`inbound_control_returned` records dispatcher control processing separately when
+there is no agent turn, without inventing an agent/history reference. Known
+pre-turn drops/refusals and per-turn queued cancellation record terminal control
+outcomes too; aborting a generation or crashing does not assert completion.
+
 Long-running channels and webhook-backed channels have different transport
 entry points, but they should converge on the same message shape:
 
@@ -115,6 +131,17 @@ channels:
 If a PR changes one of those responsibilities for only one channel, reviewers
 should ask whether it belongs in the shared lifecycle or in typed channel
 capability metadata.
+
+The first message of a conversation, including the first one after `/new`,
+renders the system prompt again from the current workspace files (`SOUL.md`,
+`USER.md`, `MEMORY.md` and the others) and skills. Later turns reuse that text,
+so a workspace file edit during a conversation does not invalidate the
+provider's prompt cache. The edit takes effect after the next `/new` or restart.
+The rendered prompts live in a bounded in-memory cache. When a conversation's
+entry was evicted, its next message renders the prompt once from the current
+files and keeps the result, so eviction is also a refresh boundary.
+Skills can refresh earlier: a conversation routed to a different model than the
+startup one reloads them on each turn.
 
 Speculative speech preparation waits when hook handlers are installed. An
 enabled but empty hook runner does not defer preparation. Permanent narration

@@ -1046,13 +1046,14 @@ mod tests {
             let mut ca_parameters =
                 rcgen::CertificateParams::new(vec!["WebSocket Test CA".to_string()]).unwrap();
             ca_parameters.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let ca_certificate = ca_parameters.self_signed(&ca_key).unwrap();
+            let ca_certificate =
+                rcgen::CertifiedIssuer::self_signed(ca_parameters, &ca_key).unwrap();
 
             let server_key = rcgen::KeyPair::generate().unwrap();
             let server_parameters =
                 rcgen::CertificateParams::new(vec!["socket.test".to_string()]).unwrap();
             let server_certificate = server_parameters
-                .signed_by(&server_key, &ca_certificate, &ca_key)
+                .signed_by(&server_key, &ca_certificate)
                 .unwrap();
             let server_private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
                 rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()),

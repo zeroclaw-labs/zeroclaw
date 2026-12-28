@@ -553,9 +553,11 @@ fn picker_items_for(
         | Section::EmbeddingRoutes => {
             PickerDispatch::Items(one_tier_alias_map_picker(cfg, section.as_str()))
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
-            PickerDispatch::DirectForm
-        }
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => PickerDispatch::DirectForm,
     }
 }
 
@@ -648,8 +650,9 @@ fn storage_rank(key: &str) -> usize {
     match key {
         "sqlite" => 0,
         "postgres" => 1,
-        "qdrant" => 2,
-        "markdown" => 3,
+        "mariadb" => 2,
+        "qdrant" => 3,
+        "markdown" => 4,
         _ => 99,
     }
 }
@@ -662,6 +665,10 @@ fn storage_description(key: &str) -> Option<&'static str> {
         "postgres" => {
             Some("Shared or multi-instance deployments that need durable server-backed storage.")
         }
+        "mariadb" => Some(
+            "MariaDB/MySQL deployments: durable server-backed storage with keyword recall \
+             (no vector search).",
+        ),
         "qdrant" => {
             Some("Vector database backend for semantic search when you already run Qdrant.")
         }
@@ -1144,7 +1151,11 @@ async fn select_section(
             };
             (prefix, selection_changed || defaults_changed)
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => {
             return error_response(
                 ConfigApiError::new(
                     ConfigApiCode::PathNotFound,
@@ -1637,6 +1648,10 @@ mod tests {
             linq: std::collections::HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -1664,7 +1679,7 @@ mod tests {
             #[cfg(feature = "webauthn")]
             webauthn: None,
             cancel_tokens: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
+                crate::GatewayCancellationRegistry::default(),
             )),
             pending_reload: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -1888,6 +1903,10 @@ mod tests {
         // Mirrors zeroclaw_memory::selectable_memory_backends() exactly.
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
         assert!(keys.contains(&"sqlite"));
+        assert!(
+            !keys.contains(&"mariadb"),
+            "MariaDB is config-driven and must stay out of the fresh memory picker: {keys:?}"
+        );
         assert!(keys.contains(&"none"));
         // Fresh onboarding should not imply the user selected the default.
         let active = items.iter().find(|i| i.badge.as_deref() == Some("active"));
@@ -2568,7 +2587,7 @@ mod tests {
         let cfg = empty_cfg();
         let items = storage_picker(&cfg);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-        for expected in ["sqlite", "postgres", "qdrant", "markdown"] {
+        for expected in ["sqlite", "postgres", "mariadb", "qdrant", "markdown"] {
             assert!(
                 keys.contains(&expected),
                 "storage picker must list `{expected}`, got: {keys:?}",

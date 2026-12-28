@@ -380,6 +380,10 @@ impl Memory for PostgresMemory {
         "postgres"
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        true
+    }
+
     async fn store(
         &self,
         key: &str,
@@ -1102,6 +1106,15 @@ mod tests {
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
 
+            assert!(memory.upserts_by_owner_and_key());
+            let memory = crate::ScannedMemory::new(
+                memory,
+                &zeroclaw_config::schema::MemoryPolicyConfig {
+                    max_entries_per_category: 1,
+                    max_entries_per_namespace: 1,
+                    ..Default::default()
+                },
+            );
             memory
                 .store(
                     "ci_key",

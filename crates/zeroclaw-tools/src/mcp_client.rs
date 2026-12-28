@@ -14,13 +14,16 @@ use serde_json::json;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 
+use crate::mcp_oauth::manager::InteractiveAuthorizationRequired;
+use crate::mcp_oauth::{McpOAuthManager, TransportOAuth};
 use crate::mcp_prompt::{McpGetPromptResult, McpPromptsListResult};
 use crate::mcp_protocol::{JsonRpcRequest, MCP_PROTOCOL_VERSION, McpToolDef, McpToolsListResult};
 use crate::mcp_resource::{McpResourceContents, McpResourcesListResult};
 use crate::mcp_transport::{
     McpRecoveryGate, McpRequestLifecycle, McpTransportError, SharedMcpTransportConn,
-    create_shared_transport,
+    create_shared_transport_with_oauth,
 };
+use zeroclaw_api::tool::ToolExecutionContext;
 use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 
 /// Timeout for receiving a response from an MCP server during init/list.
@@ -28,10 +31,10 @@ use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 const RECV_TIMEOUT_SECS: u64 = 30;
 
 /// Default timeout for tool calls (seconds) when not configured per-server.
-const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 180;
+pub(crate) const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 180;
 
 /// Maximum allowed tool call timeout (seconds) — hard safety ceiling.
-const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
+pub(crate) const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// Maximum automatic reconnect attempts when a request is known not to have
 /// been written or not to have been executed (a Streamable HTTP stale-session
@@ -46,6 +49,13 @@ async fn handshake(
     server_name: &str,
     epoch: u64,
 ) -> Result<McpServerCapabilities> {
+    // The interactive OAuth sign-in (when configured) is a human-paced
+    // loopback wait, not a network receive: run it before the request
+    // timeouts below exist, so the browser flow keeps its full callback
+    // budget instead of being canceled at `RECV_TIMEOUT_SECS`. No-op for
+    // non-OAuth transports.
+    transport.prepare_auth().await?;
+
     let init_req = JsonRpcRequest::new(
         1,
         "initialize",
@@ -376,14 +386,44 @@ impl Drop for OutcomeUnknownGuard {
 impl McpServer {
     /// Connect to the server, perform the initialize handshake, and fetch the tool list.
     pub async fn connect(config: McpServerConfig) -> Result<Self> {
-        let transport: Arc<dyn SharedMcpTransportConn> =
-            Arc::from(create_shared_transport(&config).with_context(|| {
+        Self::connect_with_oauth(config, None).await
+    }
+
+    /// Connect with an optional OAuth handle (`crate::mcp_oauth`). A server
+    /// configured with `oauth = true` on a remote transport requires the
+    /// handle: connecting without one is an actionable error, never a
+    /// silent unauthenticated attempt.
+    pub async fn connect_with_oauth(
+        config: McpServerConfig,
+        oauth: Option<TransportOAuth>,
+    ) -> Result<Self> {
+        if config.oauth && config.transport != McpTransport::Stdio && oauth.is_none() {
+            bail!(
+                "MCP server `{}` is configured with `oauth = true` but no OAuth manager is available; MCP OAuth fails closed when secrets are unencrypted, so check `secrets.encrypt`",
+                config.name
+            );
+        }
+        // Only the initial connection has assembly-declared authority. Scope
+        // the handshake explicitly; subsequent requests use their own caller.
+        let context = ToolExecutionContext::current()
+            .unwrap_or_default()
+            .with_interactive_authorization(
+                oauth
+                    .as_ref()
+                    .is_some_and(TransportOAuth::assembly_interactive),
+            );
+        // Create transport based on config
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::from(
+            create_shared_transport_with_oauth(&config, oauth).with_context(|| {
                 format!(
                     "failed to create transport for MCP server `{}`",
                     config.name
                 )
-            })?);
-        Self::connect_with_transport(config, transport).await
+            })?,
+        );
+        context
+            .run(Box::pin(Self::connect_with_transport(config, transport)))
+            .await
     }
 
     pub(crate) async fn connect_with_transport(
@@ -596,7 +636,11 @@ impl McpServer {
     ) -> tokio::task::JoinHandle<Result<()>> {
         let server = self.clone();
         zeroclaw_spawn::spawn!(async move {
-            let result = server.reestablish(observed_epoch).await;
+            // Recovery is detached from the triggering call's cancellation
+            // and has no human owner even when the registry is interactive.
+            let result = ToolExecutionContext::default()
+                .run(server.reestablish(observed_epoch))
+                .await;
             if let Err(error) = &result {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -787,6 +831,11 @@ impl McpServer {
                         }
                         continue;
                     }
+                    // Surface the actionable local sign-in refusal without
+                    // exposing arbitrary transport error chains to tools.
+                    if error.is::<InteractiveAuthorizationRequired>() {
+                        return Err(error);
+                    }
                     return Err(error).with_context(|| {
                         format!("MCP server `{server_name}` error during {operation}")
                     });
@@ -965,12 +1014,30 @@ pub struct McpRegistry {
 impl McpRegistry {
     /// Connect to all configured servers. Non-fatal: failures are logged and skipped.
     pub async fn connect_all(configs: &[McpServerConfig]) -> Result<Self> {
+        Self::connect_all_with_oauth(configs, None, false).await
+    }
+
+    /// `connect_all` with the process-wide OAuth manager. `interactive`
+    /// decides the whole-process sign-in posture: an interactive assembly
+    /// may run the browser flow for a server that has no stored grant yet;
+    /// the background runtime never does (design §5) and simply skips such
+    /// servers with the actionable `authorize from an interactive session`
+    /// error logged by the non-fatal path below.
+    pub async fn connect_all_with_oauth(
+        configs: &[McpServerConfig],
+        oauth_manager: Option<&std::sync::Arc<McpOAuthManager>>,
+        interactive: bool,
+    ) -> Result<Self> {
         let mut servers = Vec::new();
         let mut tool_index = HashMap::new();
         let mut server_index = HashMap::new();
 
         for config in configs {
-            match McpServer::connect(config.clone()).await {
+            let oauth = oauth_manager.and_then(|manager| {
+                (config.oauth && config.transport != McpTransport::Stdio)
+                    .then(|| TransportOAuth::new(Arc::clone(manager), config.clone(), interactive))
+            });
+            match McpServer::connect_with_oauth(config.clone(), oauth).await {
                 Ok(server) => {
                     let server_idx = servers.len();
                     server_index.insert(config.name.clone(), server_idx);
@@ -1324,6 +1391,23 @@ impl McpRegistry {
         let mut names: Vec<String> = self.tool_index.keys().cloned().collect();
         names.sort_unstable();
         names
+    }
+
+    /// Whether the registry knows `prefixed_name` and, if so, whether it is
+    /// routed to `server_name`.
+    ///
+    /// Ownership comes from the same index that dispatches the call. This
+    /// matters when configured server names overlap: `team__ordinary__read`
+    /// can be a `read` tool on `team__ordinary`, rather than an
+    /// `ordinary__read` tool on `team`. `None` means the registry does not
+    /// know the callable at all.
+    pub fn tool_is_from_server(&self, prefixed_name: &str, server_name: &str) -> Option<bool> {
+        let (owner_idx, _) = self.tool_index.get(prefixed_name)?;
+        Some(
+            self.server_index
+                .get(server_name)
+                .is_some_and(|server_idx| server_idx == owner_idx),
+        )
     }
 
     /// Tool definition for a given prefixed name (cloned).
@@ -1788,6 +1872,9 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tls_ca_cert_path: None,
             max_response_bytes: None,
             ..Default::default()
@@ -1811,6 +1898,9 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tls_ca_cert_path: None,
             max_response_bytes: None,
             ..Default::default()
@@ -1883,6 +1973,42 @@ mod tests {
         expected.sort();
         assert_eq!(forward, expected);
         assert_eq!(reverse, expected);
+    }
+
+    #[test]
+    fn tool_server_ownership_uses_registry_index_for_prefix_collisions() {
+        let registry = McpRegistry {
+            servers: Vec::new(),
+            tool_index: HashMap::from([
+                ("team__read".to_string(), (0usize, "read".to_string())),
+                (
+                    "team__ordinary__read".to_string(),
+                    (1usize, "read".to_string()),
+                ),
+            ]),
+            server_index: HashMap::from([
+                ("team".to_string(), 0usize),
+                ("team__ordinary".to_string(), 1usize),
+            ]),
+        };
+
+        assert_eq!(
+            registry.tool_is_from_server("team__read", "team"),
+            Some(true)
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__ordinary__read", "team"),
+            Some(false),
+            "the shorter server name is only a text prefix, not the owner"
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__ordinary__read", "team__ordinary"),
+            Some(true)
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__missing__read", "team"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -2043,6 +2169,10 @@ mod tests {
                     Err(McpTransportError::TransportClosed.into())
                 }
                 "initialize" => {
+                    let context = ToolExecutionContext::current()
+                        .expect("detached recovery has an explicit unattended context");
+                    assert!(!context.allows_interactive_authorization());
+                    assert!(context.cancellation_token().is_none());
                     self.handshake_entered.notify_one();
                     self.release_handshake.notified().await;
                     Ok(crate::mcp_protocol::JsonRpcResponse {
@@ -2103,17 +2233,19 @@ mod tests {
         let server = server_with_transport("cancel-recovery", transport, 5);
 
         let call_server = server.clone();
-        let call =
-            zeroclaw_spawn::spawn!(
-                async move { call_server.call_tool("side_effect", json!({})).await }
-            );
-        handshake_entered.notified().await;
-        call.abort();
-        assert!(
-            call.await
-                .expect_err("call must be cancelled")
-                .is_cancelled()
-        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let context = ToolExecutionContext::new(Some(token.clone()));
+        let call = zeroclaw_spawn::spawn!(async move {
+            context
+                .run(call_server.call_tool("side_effect", json!({})))
+                .await
+        });
+        timeout(Duration::from_secs(2), handshake_entered.notified())
+            .await
+            .expect("detached recovery must start its handshake");
+        token.cancel();
+        let error = call.await.unwrap().expect_err("call must be cancelled");
+        assert!(error.is::<zeroclaw_api::tool::ToolExecutionCancelled>());
 
         release_handshake.notify_one();
         timeout(Duration::from_secs(2), handshake_completed.notified())
@@ -2851,6 +2983,9 @@ done
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tls_ca_cert_path: None,
             max_response_bytes: None,
             ..Default::default()

@@ -363,7 +363,7 @@ proptest! {
     }
 
     #[test]
-    fn only_explicit_entries_exempt_a_high_risk_line_from_the_block(
+    fn high_risk_lines_are_blocked_even_when_explicitly_listed(
         high in prop::sample::select(vec!["rm", "curl", "wget", "chmod", "ssh"]),
         other in prop::sample::select(vec!["rm", "curl", "wget", "chmod", "ssh"]),
         listing in 0u8..3,
@@ -391,15 +391,10 @@ proptest! {
         } else {
             last
         };
-        let every_command_listed = listing == 0 && !mixed;
         let result = policy.validate_command_execution(&line, true);
 
         prop_assert_eq!(policy.command_risk_level(&line), CommandRiskLevel::High, "{:?}", line);
-        if every_command_listed {
-            prop_assert_eq!(result, Ok(CommandRiskLevel::High), "{:?}", line);
-        } else {
-            prop_assert!(result.is_err(), "{:?} under {:?}", line, policy.allowed_commands);
-        }
+        prop_assert!(result.is_err(), "{:?} under {:?}", line, policy.allowed_commands);
     }
 }
 

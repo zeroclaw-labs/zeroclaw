@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
-use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
+use zeroclaw_providers::dispatch::{
+    AccountedAttempt, AccountedCallReport, AccountedChatScope, with_exact_dispatch_route,
+};
 use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
 use super::{ContextLimitsResolver, LoopKnobs, ModelSwitchCallback};
@@ -15,6 +17,67 @@ use crate::observability::Observer;
 use crate::security::SecurityPolicy;
 use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
+
+/// Normal exits hand all attempts to the settlement owner. If an outer
+/// timeout drops this call, settle finished attempts and observed usage
+/// with the cost context captured before polling the provider.
+pub(crate) struct ProviderCallHandoff<'a> {
+    scope: &'a AccountedChatScope,
+    cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
+    session_key: Option<String>,
+}
+
+impl<'a> ProviderCallHandoff<'a> {
+    pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
+        let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .map(|mut context| {
+                if let Some(usage) = TOOL_LOOP_TURN_USAGE.try_with(Clone::clone).ok().flatten() {
+                    context.turn_usage = usage;
+                }
+                context
+            });
+        Self {
+            scope,
+            cost_context,
+            session_key: zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn take(mut self) -> AccountedCallReport {
+        self.cost_context = None;
+        self.scope.take()
+    }
+}
+
+impl Drop for ProviderCallHandoff<'_> {
+    fn drop(&mut self) {
+        use crate::agent::cost::{
+            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
+        };
+        let Some(context) = self.cost_context.take() else {
+            return;
+        };
+        let report = self.scope.take();
+        let attempts = report.attempts();
+        if attempts.is_empty() {
+            return;
+        }
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
+                    settle_provider_attempts(attempts, None);
+                });
+            });
+        });
+    }
+}
 
 /// The resolved model binding: which provider, model, and temperature a turn
 /// uses. The base layer any LLM call needs; [`ResolvedAgentExecution`] composes
@@ -107,7 +170,7 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
-        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let scope = AccountedChatScope::new();
         let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
         let result = scope
             // The route identity records the model that actually serves this
@@ -207,6 +270,9 @@ pub struct ResolvedAgentExecution<'a> {
     pub observer: &'a dyn Observer,
     /// Suppress stderr output (subagents/reviews run silent).
     pub silent: bool,
+    /// Entry-declared interactivity for live-SOP step re-assembly (see
+    /// [`ResolvedIo::live_sop_interactive`]).
+    pub live_sop_interactive: bool,
     /// Approval policy + back-channel; `None` for paths that never prompt.
     pub approval: Option<&'a ApprovalManager>,
     /// The agent's filesystem policy, applied by the no-vision image-marker
@@ -266,6 +332,14 @@ pub struct ResolvedIo<'a> {
     pub tools_registry: &'a ScopedToolRegistry,
     pub observer: &'a dyn Observer,
     pub silent: bool,
+    /// Entry-declared interactivity carried so a live-SOP step's nested
+    /// driver re-assembles MCP registries with the enclosing turn's posture
+    /// (see `ScopedAssembly::interactive`). Set from the entry's declared
+    /// interactive flag by the foreground `run` paths; every unattended
+    /// surface (daemon, channel, streamed Agent turns, tests) sets false.
+    /// Carried explicitly rather than derived from `silent`, which is about
+    /// output, not about who owns the terminal.
+    pub live_sop_interactive: bool,
     pub approval: Option<&'a ApprovalManager>,
     /// Filesystem policy for the no-vision image-marker gate; `None` on
     /// configless (test) paths. See [`ResolvedAgentExecution::security`].
@@ -309,6 +383,7 @@ impl<'a> ResolvedAgentExecution<'a> {
             tools_registry: io.tools_registry,
             observer: io.observer,
             silent: io.silent,
+            live_sop_interactive: io.live_sop_interactive,
             approval: io.approval,
             security: io.security,
             multimodal_config: io.multimodal_config,
@@ -381,6 +456,7 @@ mod run_model_query_tests {
                     output_tokens: Some(20),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -429,6 +505,7 @@ mod run_model_query_tests {
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -480,6 +557,7 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..TokenUsage::default()
                 }),
                 reasoning_content: None,
             })
@@ -885,6 +963,7 @@ mod run_model_query_tests {
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
                     cache_creation_input_tokens: Some(1_000),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
@@ -952,6 +1031,7 @@ mod run_model_query_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 },
@@ -1003,6 +1083,7 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
