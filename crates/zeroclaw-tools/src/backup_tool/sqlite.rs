@@ -1,0 +1,356 @@
+//! Copies SQLite databases through SQLite's online backup.
+//!
+//! A database in WAL mode spreads its committed state over several files, and
+//! other connections of this process keep it open, so copying or replacing the
+//! files one by one can lose or corrupt data. Live databases are only ever
+//! opened through SQLite: closing any other descriptor on such a file would
+//! drop the POSIX locks that this process holds on it.
+
+use super::{WriteTarget, boundary_violation, tool_text_arg};
+use crate::helpers::filesystem_boundary::{FilesystemBoundaryError, open_file_nofollow};
+use cap_fs_ext::MetadataExt;
+use cap_std::fs::{Dir, Permissions};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// Offset of the file format read version, which is 2 for a WAL database.
+const READ_VERSION_OFFSET: usize = 19;
+const JOURNAL_MAGIC: [u8; 4] = [0xd9, 0xd5, 0x05, 0xf9];
+const WAL_MAGIC: [[u8; 4]; 2] = [[0x37, 0x7f, 0x06, 0x82], [0x37, 0x7f, 0x06, 0x83]];
+/// The smallest page size, and so the smallest database.
+const MIN_DATABASE_LEN: u64 = 512;
+const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+const BUSY: &str = "tool-backup-error-database-busy";
+const DAMAGED: &str = "tool-backup-error-database-damaged";
+const LOCK_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
+const LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Whether the file `name` in the source tree of a copy is a SQLite database.
+pub(super) fn is_database(
+    src: &Dir,
+    src_path: &Path,
+    name: &OsStr,
+    target: WriteTarget,
+) -> anyhow::Result<bool> {
+    // Opening a shared-memory file would drop the locks on it, see above.
+    if sidecar_owner(name).is_some() {
+        return Ok(false);
+    }
+    match src.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_file() && metadata.len() >= MIN_DATABASE_LEN => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    match target {
+        WriteTarget::Archive => is_live_database(src, src_path, name),
+        WriteTarget::Live => Ok(archived_header(src, name)?.is_some()),
+    }
+}
+
+/// Whether `name` is a WAL, shared-memory or journal file of a database that
+/// lies next to it. Such a file only has meaning together with its database.
+pub(super) fn is_sidecar(
+    src: &Dir,
+    src_path: &Path,
+    name: &OsStr,
+    target: WriteTarget,
+) -> anyhow::Result<bool> {
+    match sidecar_owner(name) {
+        Some(database) => is_database(src, src_path, OsStr::new(database), target),
+        None => Ok(false),
+    }
+}
+
+fn sidecar_owner(name: &OsStr) -> Option<&str> {
+    let name = name.to_str()?;
+    SIDECAR_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+}
+
+/// Write a consistent snapshot of the live database `source` into the archive.
+/// The snapshot is a single file without a WAL.
+pub(super) fn snapshot(
+    source: &Path,
+    archive: &Dir,
+    archive_path: &Path,
+    name: &OsStr,
+    permissions: Permissions,
+    checkpoint: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let destination = archive_path.join(name);
+    create_private_file(archive, name)?;
+    let from = open(source, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // A restore refuses a damaged database, so an archive must not hold one.
+    let damaged = || refusal("tool-backup-error-database-source-damaged", source);
+    match copy_pages(&from, &mut to, source, checkpoint) {
+        Err(error) if is_unusable(&error) => return Err(damaged()),
+        result => result?,
+    }
+    if !is_intact(&to) {
+        return Err(damaged());
+    }
+    to.pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()))?;
+    to.close().map_err(|(_, error)| error)?;
+    archive.set_permissions(name, permissions)?;
+    Ok(())
+}
+
+fn refusal(key: &str, path: &Path) -> anyhow::Error {
+    boundary_violation(tool_text_arg(key, "path", &path.display().to_string()))
+}
+
+/// Fail unless the archived database is intact.
+pub(super) fn check_archived(
+    archive: &Dir,
+    archive_path: &Path,
+    name: &OsStr,
+) -> anyhow::Result<()> {
+    let database = ArchivedDatabase::open(archive, archive_path, name)?;
+    if is_intact(&database.connection) {
+        Ok(())
+    } else {
+        Err(refusal(DAMAGED, &archive_path.join(name)))
+    }
+}
+
+fn is_intact(database: &Connection) -> bool {
+    database
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+        .is_ok_and(|result| result == "ok")
+}
+
+/// Fail if the archived file cannot safely go over the live file `name`.
+pub(super) fn check_destination(
+    archive: &Dir,
+    archive_path: &Path,
+    name: &OsStr,
+    live: &Dir,
+    live_path: &Path,
+) -> anyhow::Result<()> {
+    if is_database(archive, archive_path, name, WriteTarget::Live)? {
+        // The restore writes into the existing file, so it would reach through
+        // a hard link, possibly out of the data directory.
+        if live.symlink_metadata(name)?.nlink() > 1 {
+            return Err(refusal(
+                "tool-backup-error-database-linked",
+                &live_path.join(name),
+            ));
+        }
+    } else if is_database(live, live_path, name, WriteTarget::Archive)? {
+        return Err(refusal(DAMAGED, &archive_path.join(name)));
+    }
+    Ok(())
+}
+
+/// Replace the content of the live database with the archived one, in one
+/// transaction that open connections observe. An existing live file is never
+/// replaced, whatever its state, because a connection can still hold it.
+pub(super) fn restore(
+    archive: &Dir,
+    archive_path: &Path,
+    name: &OsStr,
+    live: &Dir,
+    live_path: &Path,
+    permissions: Permissions,
+    checkpoint: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let destination = live_path.join(name);
+    let from = ArchivedDatabase::open(archive, archive_path, name)?;
+    if !live.try_exists(name)? {
+        for sidecar in sidecar_names(name) {
+            remove_if_present(live, &sidecar)?;
+        }
+        create_private_file(live, name)?;
+        live.set_permissions(name, permissions)?;
+    }
+    let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    match copy_pages(&from.connection, &mut to, &destination, checkpoint) {
+        Err(error) if is_unusable(&error) => {
+            reset(&to).map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                    refusal(BUSY, &destination)
+                }
+                _ => error.into(),
+            })?;
+            copy_pages(&from.connection, &mut to, &destination, checkpoint)
+        }
+        result => result,
+    }
+}
+
+/// Empty a database that is too damaged to write to. The file stays the same,
+/// so open connections stay valid.
+fn reset(database: &Connection) -> rusqlite::Result<()> {
+    // Reading the schema first keeps WAL mode; its result does not matter.
+    let _ = database.query_row("PRAGMA schema_version", [], |_| Ok(()));
+    database.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)?;
+    let vacuumed = database.execute_batch("VACUUM");
+    database.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, false)?;
+    vacuumed
+}
+
+fn is_unusable(error: &anyhow::Error) -> bool {
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn remove_if_present(dir: &Dir, name: &Path) -> std::io::Result<()> {
+    match dir.remove_file(name) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// A read-only connection to an archived database.
+struct ArchivedDatabase {
+    // Declared first, so that it closes before its staging directory goes away.
+    connection: Connection,
+    _staging: Option<tempfile::TempDir>,
+}
+
+impl ArchivedDatabase {
+    /// SQLite writes next to a WAL database even to read it. An archive that
+    /// holds one, which is any archive made by copying files, is staged so
+    /// that the archive still matches its manifest afterwards.
+    fn open(archive: &Dir, archive_path: &Path, name: &OsStr) -> anyhow::Result<Self> {
+        let [wal, _, journal] = sidecar_names(name);
+        let is_wal =
+            archived_header(archive, name)?.is_some_and(|header| header[READ_VERSION_OFFSET] == 2);
+        if !is_wal && !archive.try_exists(&wal)? && !archive.try_exists(&journal)? {
+            return Ok(Self {
+                connection: open(&archive_path.join(name), OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+                _staging: None,
+            });
+        }
+        let mut staging = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staging.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let staging = staging.tempdir()?;
+        // SQLite refuses a path that contains a symlink.
+        let root = staging.path().canonicalize()?;
+        for file in [PathBuf::from(name), wal, journal] {
+            let mut input = match open_file_nofollow(archive, &file) {
+                Ok(input) => input,
+                Err(FilesystemBoundaryError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut output = std::fs::File::create_new(root.join(&file))?;
+            std::io::copy(&mut input, &mut output)?;
+        }
+        Ok(Self {
+            connection: open(&root.join(name), OpenFlags::SQLITE_OPEN_READ_WRITE)?,
+            _staging: Some(staging),
+        })
+    }
+}
+
+fn sidecar_names(name: &OsStr) -> [PathBuf; 3] {
+    SIDECAR_SUFFIXES.map(|suffix| {
+        let mut sidecar = name.to_os_string();
+        sidecar.push(suffix);
+        PathBuf::from(sidecar)
+    })
+}
+
+fn open(path: &Path, access: OpenFlags) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.busy_timeout(LOCK_POLL)?;
+    Ok(connection)
+}
+
+/// Only SQLite's own "not a database" answer counts as no. A database that is
+/// locked or damaged is still one.
+fn is_live_database(dir: &Dir, dir_path: &Path, name: &OsStr) -> anyhow::Result<bool> {
+    // SQLite takes any neighbour with a journal or WAL name for its own, and
+    // can delete it, before it looks at the file itself.
+    let [wal, _, journal] = sidecar_names(name);
+    if !may_be_sidecar(dir, &journal, &[JOURNAL_MAGIC])? || !may_be_sidecar(dir, &wal, &WAL_MAGIC)?
+    {
+        return Ok(false);
+    }
+    let probe = open(&dir_path.join(name), OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(|connection| connection.query_row("PRAGMA schema_version", [], |_| Ok(())));
+    Ok(!matches!(probe, Err(error) if error.sqlite_error_code() == Some(ErrorCode::NotADatabase)))
+}
+
+/// Whether SQLite could have written the file `name`, if it exists. SQLite
+/// empties a finished journal or overwrites its start with zeros.
+fn may_be_sidecar(dir: &Dir, name: &Path, magic: &[[u8; 4]]) -> anyhow::Result<bool> {
+    if !dir.try_exists(name)? {
+        return Ok(true);
+    }
+    let mut start = Vec::new();
+    open_file_nofollow(dir, name)?
+        .take(4)
+        .read_to_end(&mut start)?;
+    Ok(start.iter().all(|byte| *byte == 0) || magic.iter().any(|magic| start == magic))
+}
+
+/// The start of an archived database's header, or `None` for another file.
+/// Nothing holds an archive open, so it can be read directly.
+fn archived_header(archive: &Dir, name: &OsStr) -> anyhow::Result<Option<[u8; 20]>> {
+    let mut header = [0u8; 20];
+    match open_file_nofollow(archive, Path::new(name))?.read_exact(&mut header) {
+        Ok(()) => Ok(header.starts_with(HEADER_MAGIC).then_some(header)),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn create_private_file(dir: &Dir, name: &OsStr) -> std::io::Result<()> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    dir.open_with(name, &options).map(drop)
+}
+
+/// Copy every page in one step, which reads one consistent state of `from` and
+/// commits it to `to` at once.
+fn copy_pages(
+    from: &Connection,
+    to: &mut Connection,
+    live_path: &Path,
+    checkpoint: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    let backup = Backup::new(from, to)?;
+    loop {
+        checkpoint()?;
+        match backup.step(-1)? {
+            StepResult::Done => return Ok(()),
+            StepResult::Busy | StepResult::Locked if Instant::now() >= deadline => {
+                return Err(refusal(BUSY, live_path));
+            }
+            _ => std::thread::sleep(LOCK_POLL),
+        }
+    }
+}

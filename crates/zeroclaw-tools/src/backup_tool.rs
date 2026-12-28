@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
 
+mod sqlite;
+
 /// Shared-data backup tool: create, list, verify, and restore timestamped backups
 /// with SHA-256 manifest integrity checking.
 #[derive(Clone)]
@@ -145,30 +147,20 @@ impl BackupTool {
         backups.create_dir(&name)?;
         let backup = open_dir_nofollow(&backups, Path::new(&name))?;
 
-        for (relative, src) in sources {
-            cancellation.checkpoint()?;
-            let destination_path = backup_path.join(&relative);
-            self.authorize_write_prefixes(&backup_path, &relative, WriteTarget::Archive)?;
-            cancellation.checkpoint()?;
-            let dst = create_dir_path_nofollow(&backup, &relative)?;
-            copy_dir_recursive(
-                &src,
-                &workspace_path.join(&relative),
-                &dst,
-                &destination_path,
-                &self.security,
-                WriteTarget::Archive,
-                cancellation,
-            )?;
+        let filled = self.fill_backup(
+            sources,
+            &workspace_path,
+            &backup,
+            &backup_path,
+            cancellation,
+        );
+        // Rotation counts every backup directory, so a partial one could push
+        // out a complete backup. Windows has no rotation, see enforce_max_keep.
+        #[cfg(not(windows))]
+        if filled.is_err() {
+            let _ = backups.remove_dir_all(&name);
         }
-
-        cancellation.checkpoint()?;
-        let checksums = compute_checksums(&backup, &backup_path, &self.security)?;
-        let file_count = checksums.len();
-        let manifest = serde_json::to_string_pretty(&checksums)?;
-        self.authorize_write(&backup_path.join("manifest.json"), WriteTarget::Archive)?;
-        cancellation.checkpoint()?;
-        write_file_atomic(&backup, Path::new("manifest.json"), manifest.as_bytes())?;
+        let file_count = filled?;
 
         // Enforce max_keep: remove oldest backups beyond the limit.
         self.enforce_max_keep(&backups, &backups_path, cancellation)?;
@@ -183,6 +175,42 @@ impl BackupTool {
             .into(),
             error: None,
         })
+    }
+
+    /// Copy the sources and write the manifest. Returns the number of files.
+    fn fill_backup(
+        &self,
+        sources: Vec<(PathBuf, Dir)>,
+        workspace_path: &Path,
+        backup: &Dir,
+        backup_path: &Path,
+        cancellation: &BlockingOperationCancellation,
+    ) -> anyhow::Result<usize> {
+        for (relative, src) in sources {
+            cancellation.checkpoint()?;
+            let destination_path = backup_path.join(&relative);
+            self.authorize_write_prefixes(backup_path, &relative, WriteTarget::Archive)?;
+            cancellation.checkpoint()?;
+            let dst = create_dir_path_nofollow(backup, &relative)?;
+            copy_dir_recursive(
+                &src,
+                &workspace_path.join(&relative),
+                &dst,
+                &destination_path,
+                &self.security,
+                WriteTarget::Archive,
+                cancellation,
+            )?;
+        }
+
+        cancellation.checkpoint()?;
+        let checksums = compute_checksums(backup, backup_path, &self.security)?;
+        let file_count = checksums.len();
+        let manifest = serde_json::to_string_pretty(&checksums)?;
+        self.authorize_write(&backup_path.join("manifest.json"), WriteTarget::Archive)?;
+        cancellation.checkpoint()?;
+        write_file_atomic(backup, Path::new("manifest.json"), manifest.as_bytes())?;
+        Ok(file_count)
     }
 
     fn enforce_max_keep(
@@ -516,6 +544,7 @@ impl BackupTool {
                 &self.security,
                 WriteTarget::Live,
             )?;
+            validate_archived_databases(&src, &backup_path.join(sub), cancellation)?;
         }
 
         for sub in &restore_items {
@@ -1102,6 +1131,9 @@ fn copy_dir_recursive(
             )));
         }
         let file_type = entry.file_type()?;
+        if file_type.is_file() && sqlite::is_sidecar(src, src_path, &name, target)? {
+            continue;
+        }
         if file_type.is_symlink() {
             return Err(boundary_violation(tool_text_arg(
                 "tool-backup-error-symlink",
@@ -1146,6 +1178,31 @@ fn copy_dir_recursive(
         } else if file_type.is_file() {
             reject_symlink(dst, Path::new(&name))?;
             ensure_readable(security, &source_child_path)?;
+            if sqlite::is_database(src, src_path, &name, target)? {
+                let permissions = src.symlink_metadata(&name)?.permissions();
+                let checkpoint = || cancellation.checkpoint();
+                match target {
+                    WriteTarget::Archive => sqlite::snapshot(
+                        &source_child_path,
+                        dst,
+                        dst_path,
+                        &name,
+                        permissions,
+                        &checkpoint,
+                    )?,
+                    WriteTarget::Live => sqlite::restore(
+                        src,
+                        src_path,
+                        &name,
+                        dst,
+                        dst_path,
+                        permissions,
+                        &checkpoint,
+                    )?,
+                }
+                cancellation.after_file_copy(&destination_child_path);
+                continue;
+            }
             let mut input = open_file_nofollow(src, Path::new(&name))?;
             ensure_readable(security, &source_child_path)?;
             let permissions = input.metadata()?.permissions();
@@ -1158,6 +1215,29 @@ fn copy_dir_recursive(
                 "path",
                 &name.to_string_lossy(),
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a restore before its first write if an archived database is damaged.
+fn validate_archived_databases(
+    dir: &Dir,
+    absolute_path: &Path,
+    cancellation: &BlockingOperationCancellation,
+) -> anyhow::Result<()> {
+    for entry in dir.entries()? {
+        cancellation.checkpoint()?;
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() {
+            validate_archived_databases(
+                &open_dir_nofollow(dir, Path::new(&name))?,
+                &absolute_path.join(&name),
+                cancellation,
+            )?;
+        } else if sqlite::is_database(dir, absolute_path, &name, WriteTarget::Live)? {
+            sqlite::check_archived(dir, absolute_path, &name)?;
         }
     }
     Ok(())
@@ -1288,6 +1368,10 @@ fn validate_copy_destination(
                 path,
             }
             .into());
+        } else if let (WriteTarget::Live, true, Some(dir), Some(_)) =
+            (target, file_type.is_file(), dst, &destination_metadata)
+        {
+            sqlite::check_destination(src, src_path, &name, dir, dst_path)?;
         }
     }
     Ok(())
@@ -2443,6 +2527,406 @@ mod tests {
         assert_eq!(items.len(), 2);
         // Newest first by name (ISO8601 names sort lexicographically).
         assert!(items[0]["name"].as_str().unwrap() >= items[1]["name"].as_str().unwrap());
+    }
+
+    const DB: &str = "memory/notes.db";
+
+    fn open_live_db(workspace: &Path) -> rusqlite::Connection {
+        std::fs::create_dir_all(workspace.join("memory")).unwrap();
+        let db = rusqlite::Connection::open(workspace.join(DB)).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS notes (body TEXT);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn add_note(db: &rusqlite::Connection, body: &str) {
+        db.execute("INSERT INTO notes VALUES (?1)", [body]).unwrap();
+    }
+
+    fn notes(db: &rusqlite::Connection) -> Vec<String> {
+        db.prepare("SELECT body FROM notes ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    async fn run(tool: &BackupTool, args: serde_json::Value) -> ToolResult {
+        tool.execute(args).await.unwrap()
+    }
+
+    async fn create(tool: &BackupTool) -> String {
+        let created = run(tool, json!({"command": "create"})).await;
+        assert!(created.success, "{:?}", created.error);
+        let created: serde_json::Value = serde_json::from_str(&created.output).unwrap();
+        created["backup"].as_str().unwrap().to_owned()
+    }
+
+    async fn restore(tool: &BackupTool, name: &str) -> ToolResult {
+        run(
+            tool,
+            json!({"command": "restore", "backup_name": name, "confirm": true}),
+        )
+        .await
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn create_snapshots_a_database_with_its_wal_into_one_file() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "only in the WAL");
+        let tool = make_tool(&tmp);
+
+        let name = create(&tool).await;
+
+        let archived = tmp.path().join("backups").join(&name);
+        assert_eq!(file_names(&archived.join("memory")), ["notes.db"]);
+        let copy = rusqlite::Connection::open(archived.join(DB)).unwrap();
+        assert_eq!(notes(&copy), ["only in the WAL"]);
+        drop(copy);
+        let verified = run(&tool, json!({"command": "verify", "backup_name": name})).await;
+        assert!(verified.success, "{:?}", verified.error);
+    }
+
+    #[tokio::test]
+    async fn restore_reaches_open_connections_and_keeps_later_writes() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "before backup");
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        add_note(&live, "after backup");
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(restored.success, "{:?}", restored.error);
+        assert_eq!(notes(&live), ["before backup"]);
+        add_note(&live, "after restore");
+        drop(live);
+        assert_eq!(
+            notes(&open_live_db(tmp.path())),
+            ["before backup", "after restore"]
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_does_not_mix_with_a_newer_wal() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "before backup");
+        drop(live);
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        let live = open_live_db(tmp.path());
+        // Enough pages for checkpoints, so that the WAL alone is not complete.
+        for _ in 0..3000 {
+            add_note(&live, &"x".repeat(2000));
+        }
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(restored.success, "{:?}", restored.error);
+        // The files as a crash at this moment would leave them.
+        let crashed = TempDir::new().unwrap();
+        std::fs::create_dir(crashed.path().join("memory")).unwrap();
+        for file in [DB.to_owned(), format!("{DB}-wal")] {
+            std::fs::copy(tmp.path().join(&file), crashed.path().join(&file)).unwrap();
+        }
+        let reopened = open_live_db(crashed.path());
+        let check: String = reopened
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(notes(&reopened), ["before backup"]);
+    }
+
+    #[tokio::test]
+    async fn restore_reads_an_archive_made_of_copied_database_files() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "in the copied WAL");
+        let archived = tmp.path().join("backups/backup-old/memory");
+        std::fs::create_dir_all(&archived).unwrap();
+        let files = ["notes.db", "notes.db-shm", "notes.db-wal"];
+        for file in files {
+            std::fs::copy(tmp.path().join("memory").join(file), archived.join(file)).unwrap();
+        }
+        let content = || files.map(|file| std::fs::read(archived.join(file)).unwrap());
+        let before = content();
+        add_note(&live, "later");
+
+        let restored = restore(&make_tool(&tmp), "backup-old").await;
+
+        assert!(restored.success, "{:?}", restored.error);
+        assert_eq!(notes(&live), ["in the copied WAL"]);
+        assert!(before == content(), "the archive must stay unchanged");
+        assert_eq!(file_names(&archived), files);
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_damaged_database_before_any_write() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::write(tmp.path().join("config/a.toml"), "old").unwrap();
+        let live = open_live_db(tmp.path());
+        for _ in 0..50 {
+            add_note(&live, &"x".repeat(2000));
+        }
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        let archived = tmp.path().join("backups").join(&name).join(DB);
+        let mut bytes = std::fs::read(&archived).unwrap();
+        bytes[4096..12288].fill(0xAA);
+        std::fs::write(&archived, bytes).unwrap();
+        std::fs::write(tmp.path().join("config/a.toml"), "current").unwrap();
+        add_note(&live, "current");
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(!restored.success);
+        assert!(restored.error.unwrap().contains("damaged database"));
+        assert_eq!(notes(&live).len(), 51);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("config/a.toml")).unwrap(),
+            "current"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_replaces_a_live_file_that_is_not_a_database() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "before backup");
+        drop(live);
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        std::fs::write(tmp.path().join(DB), "not a database ".repeat(50)).unwrap();
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(restored.success, "{:?}", restored.error);
+        assert_eq!(notes(&open_live_db(tmp.path())), ["before backup"]);
+    }
+
+    #[tokio::test]
+    async fn restore_leaves_a_locked_database_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "before backup");
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        live.execute_batch("BEGIN IMMEDIATE; INSERT INTO notes VALUES ('uncommitted');")
+            .unwrap();
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(!restored.success);
+        assert!(restored.error.unwrap().contains("locked"));
+        live.execute_batch("COMMIT").unwrap();
+        assert_eq!(notes(&live), ["before backup", "uncommitted"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn database_copies_keep_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "private");
+        drop(live);
+        let database = tmp.path().join(DB);
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        std::fs::remove_file(&database).unwrap();
+
+        assert!(restore(&tool, &name).await.success);
+
+        for path in [tmp.path().join("backups").join(&name).join(DB), database] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_repairs_a_damaged_live_database() {
+        let truncate_to = |len: u64| {
+            move |file: &mut std::fs::File| {
+                file.set_len(len).unwrap();
+            }
+        };
+        let overwrite_header = |file: &mut std::fs::File| {
+            std::io::Write::write_all(file, &[0xAA; 100]).unwrap();
+        };
+        let damages: [&dyn Fn(&mut std::fs::File); 4] = [
+            &truncate_to(5000),
+            &truncate_to(100),
+            &truncate_to(0),
+            &overwrite_header,
+        ];
+        // SQLite cannot get past an open connection to repair these.
+        let needs_closed_file = 2..;
+        for (case, damage) in damages.iter().enumerate() {
+            for held_open in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let live = open_live_db(tmp.path());
+                for _ in 0..50 {
+                    add_note(&live, &"x".repeat(2000));
+                }
+                let tool = make_tool(&tmp);
+                let name = create(&tool).await;
+                live.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                    .unwrap();
+                let mut live = held_open.then_some(live);
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .open(tmp.path().join(DB))
+                    .unwrap();
+                damage(&mut file);
+                drop(file);
+
+                let mut restored = restore(&tool, &name).await;
+                if held_open && needs_closed_file.contains(&case) {
+                    assert!(restored.error.unwrap().contains("locked"));
+                    live = None;
+                    restored = restore(&tool, &name).await;
+                }
+
+                assert!(restored.success, "case {case}: {:?}", restored.error);
+                let live = live.unwrap_or_else(|| open_live_db(tmp.path()));
+                assert_eq!(notes(&live).len(), 50, "case {case}, open {held_open}");
+                add_note(&live, "after restore");
+                drop(live);
+                let reopened = open_live_db(tmp.path());
+                assert_eq!(notes(&reopened).len(), 51, "case {case}, open {held_open}");
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn create_refuses_a_damaged_database() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        for _ in 0..50 {
+            add_note(&live, &"x".repeat(2000));
+        }
+        drop(live);
+        let mut bytes = std::fs::read(tmp.path().join(DB)).unwrap();
+        bytes[4096..12288].fill(0xAA);
+        std::fs::write(tmp.path().join(DB), bytes).unwrap();
+
+        let created = run(&make_tool(&tmp), json!({"command": "create"})).await;
+
+        assert!(!created.success);
+        assert!(created.error.unwrap().contains("no backup was made"));
+        assert!(file_names(&tmp.path().join("backups")).is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn failed_create_leaves_no_partial_backup() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("memory")).unwrap();
+        let live = rusqlite::Connection::open(tmp.path().join(DB)).unwrap();
+        live.execute_batch("CREATE TABLE notes (body TEXT); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let tool = make_tool(&tmp);
+
+        let created = run(&tool, json!({"command": "create"})).await;
+
+        assert!(!created.success);
+        assert!(created.error.unwrap().contains("locked"));
+        assert!(file_names(&tmp.path().join("backups")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_refuses_a_hard_linked_database_before_any_write() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "before backup");
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        add_note(&live, "after backup");
+        std::fs::hard_link(tmp.path().join(DB), outside.path().join("linked.db")).unwrap();
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(!restored.success);
+        assert!(restored.error.unwrap().contains("hard link"));
+        assert_eq!(notes(&live), ["before backup", "after backup"]);
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_database_with_a_damaged_header() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "before backup");
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        let archived = tmp.path().join("backups").join(&name).join(DB);
+        let mut bytes = std::fs::read(&archived).unwrap();
+        bytes[..16].fill(0);
+        std::fs::write(&archived, bytes).unwrap();
+        add_note(&live, "after backup");
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(!restored.success);
+        assert!(restored.error.unwrap().contains("damaged database"));
+        assert_eq!(notes(&live), ["before backup", "after backup"]);
+    }
+
+    #[tokio::test]
+    async fn files_that_only_resemble_a_database_are_copied_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        let memory = tmp.path().join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        let text = "plain text ".repeat(100);
+        let files = [
+            ("bullet", text.as_str()),
+            ("bullet-journal", text.as_str()),
+            ("report", text.as_str()),
+            ("report-wal", text.as_str()),
+            ("empty", ""),
+            ("flag", "1"),
+        ];
+        for (name, content) in files {
+            std::fs::write(memory.join(name), content).unwrap();
+        }
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        let archived = tmp.path().join("backups").join(&name).join("memory");
+        for (name, content) in files {
+            for dir in [&memory, &archived] {
+                assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), content);
+            }
+            std::fs::write(memory.join(name), "changed").unwrap();
+        }
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(restored.success, "{:?}", restored.error);
+        for (name, content) in files {
+            assert_eq!(std::fs::read_to_string(memory.join(name)).unwrap(), content);
+        }
     }
 
     #[cfg(unix)]
