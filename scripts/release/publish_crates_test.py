@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the publisher process with local Cargo/registry doubles; never upload."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -87,7 +88,7 @@ class PublishCratesTest(unittest.TestCase):
                       web_digest=None, source_root=None):
         # Match the real workspace's private and independent members. Bash 3.2
         # cannot expand empty arrays under nounset in the existing summary.
-        metadata = raw if raw is not None else json.dumps({"packages": [
+        metadata = raw if raw is not None else json.dumps({"workspace_root": str(self.root), "packages": [
             *packages, package("fixture-private", publish=[]),
             package("fixture-independent", version="0.1.0")
         ]})
@@ -267,6 +268,18 @@ class PublishCratesTest(unittest.TestCase):
                 )
                 packages = json.loads(metadata.stdout)["packages"]
                 self.assertEqual(packages[0]["dependencies"][0]["req"], "*")
+                if inherited:
+                    ordered = subprocess.run(
+                        ["python3", str(RELEASE / "publish_order.py"), VERSION],
+                        input=metadata.stdout, cwd=self.root / "a", text=True,
+                        capture_output=True, timeout=15,
+                    )
+                    if explicit:
+                        self.assertEqual(ordered.returncode, 1, ordered.stdout)
+                        self.assertIn("dependency cycle: a -> b -> a", ordered.stderr)
+                    else:
+                        self.assertEqual(ordered.returncode, 0, ordered.stderr)
+                        self.assertEqual(ordered.stdout.splitlines(), ["a", "b"])
                 for log in ("publishes.jsonl", "queries.jsonl"):
                     (self.root / log).unlink(missing_ok=True)
                 result = self.run_publisher(packages)
@@ -350,6 +363,16 @@ class PublishCratesTest(unittest.TestCase):
             text=True, capture_output=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("contains no files", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "backslashes are path separators on Windows")
+    def test_web_digest_hashes_file_bytes_without_checksum_filename_escaping(self):
+        dist = self.root / "web/dist"
+        (dist / "asset\\name.js").write_bytes(b"dashboard asset")
+        manifest = b"".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n".encode()
+            for path in sorted(dist.iterdir(), key=lambda path: path.name.encode())
+        )
+        self.assertEqual(self.web_digest(), hashlib.sha256(manifest).hexdigest())
 
 
     def tagged_tree_with_broken_publisher(self):

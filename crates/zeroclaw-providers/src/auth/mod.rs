@@ -1,4 +1,5 @@
 pub mod anthropic_token;
+pub mod dpop;
 pub mod email_oauth2;
 pub mod gemini_oauth;
 pub mod oauth_common;
@@ -9,10 +10,11 @@ pub mod xai_oauth;
 use crate::auth::oauth_common::{RefreshAttemptError, RefreshRetryPolicy, refresh_with_retries};
 use crate::auth::openai_oauth::refresh_access_token;
 use crate::auth::profiles::{
-    AuthProfile, AuthProfileKind, AuthProfilesData, AuthProfilesStore, TokenSet, profile_id,
+    AccessSecretPolicy, AuthProfile, AuthProfileKind, AuthProfilesData, AuthProfilesStore,
+    OAuthAccessSnapshot, TokenSet, profile_id,
 };
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,6 +32,46 @@ const OAUTH_REFRESH_MAX_ATTEMPTS: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(3).expect("OAuth refresh attempt count must be nonzero");
 const OAUTH_REFRESH_RETRY_BASE_DELAY_MS: u64 = 350;
 static REFRESH_BACKOFFS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+/// Resolved, refreshed Gemini managed OAuth credentials returned by
+/// [`AuthService::get_valid_gemini_credentials`].
+///
+/// Single source of truth for both the access token and any RFC 9449 DPoP
+/// private key / granted scope stored on the profile.
+#[derive(Clone)]
+pub struct GeminiManagedCredentials {
+    pub access_token: String,
+    pub token_type: Option<String>,
+    pub scope: Option<String>,
+    pub dpop_private_key_pkcs8: Option<String>,
+}
+
+impl std::fmt::Debug for GeminiManagedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiManagedCredentials")
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("has_dpop_key", &self.dpop_private_key_pkcs8.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GeminiManagedCredentials {
+    fn from_token_set(tokens: &TokenSet) -> Self {
+        Self {
+            access_token: tokens.access_token.clone(),
+            token_type: tokens.token_type.clone(),
+            scope: tokens.scope.clone(),
+            dpop_private_key_pkcs8: tokens.dpop_private_key_pkcs8.clone(),
+        }
+    }
+
+    /// True when the stored OAuth grant carries Google's `peruserquota` scope.
+    #[must_use]
+    pub fn is_per_user_quota(&self) -> bool {
+        gemini_oauth::is_per_user_quota_scope(self.scope.as_deref())
+    }
+}
 
 #[derive(Clone)]
 pub struct AuthService {
@@ -50,8 +92,35 @@ impl AuthService {
         }
     }
 
+    /// The install's secret store. Callers that derive keyed values from the
+    /// install key (the Codex prompt cache key) use this one instead of
+    /// opening a second store for the same directory.
+    pub(crate) fn install_secrets(&self) -> &zeroclaw_config::secrets::SecretStore {
+        self.store.secret_store()
+    }
+
     pub async fn load_profiles(&self) -> Result<AuthProfilesData> {
         self.store.load().await
+    }
+
+    /// Read-only lookup of one persisted OAuth profile for `model_provider`,
+    /// using the canonical selection rules ([`select_profile_id`]).
+    ///
+    /// Only the selected profile's access token is decrypted: no lock file,
+    /// no secret-migration write, no refresh, and no other credential is
+    /// decoded. An explicit override that does not exist, or that names a
+    /// profile of a different provider (e.g. a full `other:name` id), yields
+    /// `None`, never another profile.
+    pub(crate) async fn get_oauth_profile_access_only(
+        &self,
+        model_provider: &str,
+        profile_override: Option<&str>,
+        policy: AccessSecretPolicy,
+    ) -> Result<Option<OAuthAccessSnapshot>> {
+        let model_provider = normalize_model_provider(model_provider)?;
+        self.store
+            .read_oauth_access_only(&model_provider, profile_override, policy)
+            .await
     }
 
     /// Read-only listing of persisted profile IDs (no decrypt, no migration).
@@ -291,6 +360,21 @@ impl AuthService {
         client_id: &str,
         client_secret: &str,
     ) -> Result<Option<String>> {
+        Ok(self
+            .get_valid_gemini_credentials(profile_override, client_id, client_secret)
+            .await?
+            .map(|creds| creds.access_token))
+    }
+
+    /// Return valid Gemini OAuth credentials (including any RFC 9449 DPoP key
+    /// and granted scope), refreshing the access token with DPoP binding when
+    /// close to expiry.
+    pub async fn get_valid_gemini_credentials(
+        &self,
+        profile_override: Option<&str>,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<Option<GeminiManagedCredentials>> {
         let data = self.store.load().await?;
         let Some(profile_id) = select_profile_id(&data, GEMINI_PROVIDER, profile_override) else {
             return Ok(None);
@@ -305,11 +389,11 @@ impl AuthService {
         };
 
         if !token_set.is_expiring_within(Duration::from_secs(OPENAI_REFRESH_SKEW_SECS)) {
-            return Ok(Some(token_set.access_token.clone()));
+            return Ok(Some(GeminiManagedCredentials::from_token_set(token_set)));
         }
 
         let Some(refresh_token) = token_set.refresh_token.clone() else {
-            return Ok(Some(token_set.access_token.clone()));
+            return Ok(Some(GeminiManagedCredentials::from_token_set(token_set)));
         };
 
         let refresh_lock = refresh_lock_for_profile(&profile_id);
@@ -326,10 +410,43 @@ impl AuthService {
         };
 
         if !latest_tokens.is_expiring_within(Duration::from_secs(OPENAI_REFRESH_SKEW_SECS)) {
-            return Ok(Some(latest_tokens.access_token.clone()));
+            return Ok(Some(GeminiManagedCredentials::from_token_set(
+                latest_tokens,
+            )));
         }
 
         let refresh_token = latest_tokens.refresh_token.clone().unwrap_or(refresh_token);
+        let dpop_key = latest_tokens
+            .dpop_private_key_pkcs8
+            .as_deref()
+            .map(dpop::DpopKeyPair::from_pkcs8_b64)
+            .transpose()?;
+
+        // Prefer the issuing client credentials persisted with the token set
+        // (for example, imported `~/.gemini/oauth_creds.json`) so refresh
+        // always targets the client that issued the refresh token. If only a
+        // client_id was imported (for example from an ID token `aud` claim),
+        // reuse the alias `client_secret` only when the alias is configured
+        // for the same `client_id`.
+        let stored_client_id = latest_tokens
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let stored_client_secret = latest_tokens
+            .oauth_client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let caller_client_id = client_id.trim();
+        let effective_client_id = stored_client_id.unwrap_or(caller_client_id);
+        let effective_client_secret = stored_client_secret.unwrap_or_else(|| {
+            if stored_client_id.is_none_or(|id| id == caller_client_id) {
+                client_secret.trim()
+            } else {
+                ""
+            }
+        });
 
         if let Some(remaining) = refresh_backoff_remaining(&profile_id) {
             anyhow::bail!(
@@ -339,9 +456,10 @@ impl AuthService {
 
         let mut refreshed = match refresh_gemini_access_token_with_retries(
             &self.client,
-            client_id,
-            client_secret,
+            effective_client_id,
+            effective_client_secret,
             &refresh_token,
+            dpop_key.as_ref(),
         )
         .await
         {
@@ -362,6 +480,24 @@ impl AuthService {
                 .refresh_token
                 .clone_from(&latest_tokens.refresh_token);
         }
+        if refreshed.scope.is_none() {
+            refreshed.scope.clone_from(&latest_tokens.scope);
+        }
+        if refreshed.dpop_private_key_pkcs8.is_none() {
+            refreshed
+                .dpop_private_key_pkcs8
+                .clone_from(&latest_tokens.dpop_private_key_pkcs8);
+        }
+        if refreshed.oauth_client_id.is_none() {
+            refreshed
+                .oauth_client_id
+                .clone_from(&latest_tokens.oauth_client_id);
+        }
+        if refreshed.oauth_client_secret.is_none() {
+            refreshed
+                .oauth_client_secret
+                .clone_from(&latest_tokens.oauth_client_secret);
+        }
 
         let account_id = refreshed
             .id_token
@@ -379,7 +515,10 @@ impl AuthService {
             })
             .await?;
 
-        Ok(updated.token_set.map(|t| t.access_token))
+        Ok(updated
+            .token_set
+            .as_ref()
+            .map(GeminiManagedCredentials::from_token_set))
     }
 
     /// Return a valid xAI OAuth access token, refreshing it when the cached
@@ -678,28 +817,41 @@ pub fn select_profile_id(
     model_provider: &str,
     profile_override: Option<&str>,
 ) -> Option<String> {
+    select_profile_id_from(
+        &data.active_profiles,
+        &data.profiles,
+        |profile| &profile.model_provider,
+        model_provider,
+        profile_override,
+    )
+}
+
+fn select_profile_id_from<P>(
+    active_profiles: &BTreeMap<String, String>,
+    profiles: &BTreeMap<String, P>,
+    provider_of: impl Fn(&P) -> &str,
+    model_provider: &str,
+    profile_override: Option<&str>,
+) -> Option<String> {
     if let Some(override_profile) = profile_override {
         let requested = resolve_requested_profile_id(model_provider, override_profile);
-        if data.profiles.contains_key(&requested) {
-            return Some(requested);
-        }
-        return None;
+        return profiles.contains_key(&requested).then_some(requested);
     }
 
-    if let Some(active) = data.active_profiles.get(model_provider)
-        && data.profiles.contains_key(active)
+    if let Some(active) = active_profiles.get(model_provider)
+        && profiles.contains_key(active)
     {
         return Some(active.clone());
     }
 
     let default = default_profile_id(model_provider);
-    if data.profiles.contains_key(&default) {
+    if profiles.contains_key(&default) {
         return Some(default);
     }
 
-    data.profiles
+    profiles
         .iter()
-        .find_map(|(id, profile)| (profile.model_provider == model_provider).then(|| id.clone()))
+        .find_map(|(id, profile)| (provider_of(profile) == model_provider).then(|| id.clone()))
 }
 
 async fn refresh_openai_access_token_with_retries(
@@ -720,10 +872,27 @@ async fn refresh_gemini_access_token_with_retries(
     client_id: &str,
     client_secret: &str,
     refresh_token: &str,
+    dpop_key: Option<&dpop::DpopKeyPair>,
 ) -> Result<TokenSet> {
+    let secret = (!client_secret.trim().is_empty()).then_some(client_secret);
+    #[cfg(test)]
+    let token_url_override = tests::TEST_GEMINI_TOKEN_URL.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let token_url = token_url_override
+        .as_deref()
+        .unwrap_or(gemini_oauth::GOOGLE_OAUTH_TOKEN_URL);
+    #[cfg(not(test))]
+    let token_url = gemini_oauth::GOOGLE_OAUTH_TOKEN_URL;
     refresh_oauth_access_token_with_retries(
         || {
-            gemini_oauth::refresh_access_token(client, client_id, client_secret, refresh_token)
+            gemini_oauth::refresh_access_token_with_options(
+                client,
+                token_url,
+                client_id,
+                secret,
+                refresh_token,
+                dpop_key,
+            )
         },
         |failure| {
             ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"attempt": failure.attempt, "max_attempts": failure.max_attempts, "retry": failure.should_retry, "error": format!("{}", failure.error)})), "Gemini token refresh failed");
@@ -932,7 +1101,7 @@ fn clear_refresh_backoff(profile_id: &str) {
 }
 
 /// Generic pending OAuth login state, shared across model providers.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingOAuthLogin {
     /// Canonical model-provider name as stored on disk. Kept as `String`
     /// for serialization compatibility with already-saved files written
@@ -942,6 +1111,21 @@ pub struct PendingOAuthLogin {
     pub code_verifier: String,
     pub state: String,
     pub created_at: String,
+    /// Optional base64url ES256 PKCS#8 DER key for RFC 9449 DPoP flows
+    /// (persisted encrypted on disk for `auth paste-redirect` completion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_private_key_pkcs8: Option<String>,
+}
+
+impl std::fmt::Debug for PendingOAuthLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingOAuthLogin")
+            .field("model_provider", &self.model_provider)
+            .field("profile", &self.profile)
+            .field("created_at", &self.created_at)
+            .field("has_dpop_key", &self.dpop_private_key_pkcs8.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -953,6 +1137,8 @@ struct PendingOAuthLoginFile {
     code_verifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     encrypted_code_verifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encrypted_dpop_private_key_pkcs8: Option<String>,
     state: String,
     created_at: String,
 }
@@ -988,11 +1174,17 @@ pub fn save_pending_oauth_login(config: &Config, pending: &PendingOAuthLogin) ->
     }
     let secret_store = pending_oauth_secret_store(config);
     let encrypted_code_verifier = secret_store.encrypt(&pending.code_verifier)?;
+    let encrypted_dpop_private_key_pkcs8 = pending
+        .dpop_private_key_pkcs8
+        .as_deref()
+        .map(|key| secret_store.encrypt(key))
+        .transpose()?;
     let persisted = PendingOAuthLoginFile {
         model_provider: Some(pending.model_provider.clone()),
         profile: pending.profile.clone(),
         code_verifier: None,
         encrypted_code_verifier: Some(encrypted_code_verifier),
+        encrypted_dpop_private_key_pkcs8,
         state: pending.state.clone(),
         created_at: pending.created_at.clone(),
     };
@@ -1030,6 +1222,11 @@ pub fn load_pending_oauth_login(
     } else {
         anyhow::bail!("Pending {} login is missing code verifier", model_provider);
     };
+    let dpop_private_key_pkcs8 = persisted
+        .encrypted_dpop_private_key_pkcs8
+        .as_deref()
+        .map(|encrypted| secret_store.decrypt(encrypted))
+        .transpose()?;
     Ok(Some(PendingOAuthLogin {
         model_provider: persisted
             .model_provider
@@ -1038,6 +1235,7 @@ pub fn load_pending_oauth_login(
         code_verifier,
         state: persisted.state,
         created_at: persisted.created_at,
+        dpop_private_key_pkcs8,
     }))
 }
 
@@ -1054,12 +1252,14 @@ pub fn clear_pending_oauth_login(config: &Config, model_provider: &str) {
 /// dependencies each flow needs (config for OAuth client creds, auth
 /// service for token storage, http client for OAuth round-trips).
 type CliFormatter = dyn Fn(&str, &[(&str, &str)], &str) -> String + Send + Sync;
+pub(crate) type CliTextFormatter<'a> = &'a CliFormatter;
 
 pub struct AuthFlowContext<'a> {
     pub config: &'a Config,
     pub auth_service: &'a AuthService,
     pub client: &'a reqwest::Client,
     pub format_cli: &'a CliFormatter,
+    pub assume_yes: bool,
 }
 
 impl AuthFlowContext<'_> {
@@ -1163,10 +1363,7 @@ impl AuthProviderFlow for OpenaiCodexFlow {
                 import_path,
             )
             .await?;
-            println!(
-                "Imported auth profile from {}",
-                import_path.display().to_string()
-            );
+            println!("Imported auth profile from {}", import_path.display());
             println!("Active profile for openai-codex: {profile}");
             return Ok(());
         }
@@ -1188,7 +1385,13 @@ impl AuthProviderFlow for OpenaiCodexFlow {
                             .await?;
                     let account_id = crate::auth::openai_oauth::extract_account_id_from_jwt(
                         &token_set.access_token,
-                    );
+                    )
+                    .or_else(|| {
+                        token_set
+                            .id_token
+                            .as_deref()
+                            .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
+                    });
                     ctx.auth_service
                         .store_openai_tokens(profile, token_set, account_id, true)
                         .await?;
@@ -1211,6 +1414,7 @@ impl AuthProviderFlow for OpenaiCodexFlow {
             code_verifier: pkce.code_verifier.clone(),
             state: pkce.state.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            dpop_private_key_pkcs8: None,
         };
         save_pending_oauth_login(ctx.config, &pending)?;
 
@@ -1240,7 +1444,13 @@ impl AuthProviderFlow for OpenaiCodexFlow {
         let token_set =
             crate::auth::openai_oauth::exchange_code_for_tokens(ctx.client, &code, &pkce).await?;
         let account_id =
-            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token);
+            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token)
+                .or_else(|| {
+                    token_set
+                        .id_token
+                        .as_deref()
+                        .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
+                });
         ctx.auth_service
             .store_openai_tokens(profile, token_set, account_id, true)
             .await?;
@@ -1297,7 +1507,13 @@ impl AuthProviderFlow for OpenaiCodexFlow {
         let token_set =
             crate::auth::openai_oauth::exchange_code_for_tokens(ctx.client, &code, &pkce).await?;
         let account_id =
-            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token);
+            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token)
+                .or_else(|| {
+                    token_set
+                        .id_token
+                        .as_deref()
+                        .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
+                });
         ctx.auth_service
             .store_openai_tokens(profile, token_set, account_id, true)
             .await?;
@@ -1315,7 +1531,8 @@ impl AuthProviderFlow for OpenaiCodexFlow {
         match ctx
             .auth_service
             .get_valid_openai_access_token(profile_override)
-            .await?
+            .await
+            .map_err(|error| codex_refresh_cli_error(error, ctx.format_cli))?
         {
             Some(_) => Ok(RefreshStatus::Refreshed {
                 profile: profile_override.unwrap_or("default").to_string(),
@@ -1325,17 +1542,124 @@ impl AuthProviderFlow for OpenaiCodexFlow {
     }
 }
 
+fn codex_refresh_cli_error(error: anyhow::Error, format_cli: &CliFormatter) -> anyhow::Error {
+    if error
+        .downcast_ref::<openai_oauth::TokenRequestError>()
+        .is_some_and(openai_oauth::TokenRequestError::refresh_token_reused)
+    {
+        let command =
+            "zeroclaw auth login --model-provider openai-codex --import ~/.codex/auth.json";
+        return anyhow::Error::msg(format_cli(
+            "cli-auth-codex-refresh-reused",
+            &[("command", command)],
+            "This OpenAI Codex refresh token was already used. If you imported your Codex CLI login, run `{$command}` again. For a named profile, add `--profile <name>`. Otherwise, sign in again.",
+        ));
+    }
+    error
+}
+
 // ── Gemini impl ────────────────────────────────────────────────────────
+
+/// English fallback for `cli-auth-gemini-personal-account-warning`, printed
+/// before every Gemini OAuth login. Consumer Code Assist is retired and a
+/// personal Google login from a third-party tool risks account suspension.
+const GEMINI_PERSONAL_ACCOUNT_WARNING: &str = concat!(
+    "================================================================================\n",
+    "WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN\n",
+    "================================================================================\n",
+    "Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra\n",
+    "accounts on June 18, 2026, and suspends accounts that use a consumer Google\n",
+    "login from third-party tools such as ZeroClaw. Do not sign in with a personal\n",
+    "Google account here.\n",
+    "\n",
+    "Continue only with your own Google Cloud OAuth client and an account licensed\n",
+    "for Gemini Code Assist Standard or Enterprise.\n",
+    "\n",
+    "For everything else, use one of:\n",
+    "  - providers.models.gemini.<alias> with an API key\n",
+    "  - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent\n",
+    "    Platform, or Gemini Enterprise\n",
+    "================================================================================",
+);
+
+/// English fallback for `cli-auth-gemini-per-user-quota-notice`, printed
+/// before a personal Google AI Ultra (`per_user_quota`) OAuth login.
+const GEMINI_PER_USER_QUOTA_NOTICE: &str = concat!(
+    "================================================================================\n",
+    "GEMINI PERSONAL OAUTH (GOOGLE AI ULTRA 30-DAY PILOT — PER-USER QUOTA)\n",
+    "================================================================================\n",
+    "This login requests the `generative-language.peruserquota` scope using PKCE\n",
+    "and RFC 9449 DPoP device-bound tokens, routing requests through\n",
+    "`POST /v1beta/interactions:createPerUserQuota`.\n",
+    "\n",
+    "Requirements & Terms (https://aistudio.google.com/docs/google-ai-plan-in-other-apps):\n",
+    "  - Google restricts this pilot to listed eligible apps, eligible personal\n",
+    "    Google AI Ultra accounts, and Google-allowlisted Desktop OAuth clients.\n",
+    "    ZeroClaw is not currently on Google's listed eligible-apps roster.\n",
+    "  - Proceeding does not confer Google approval or make an unlisted app eligible.\n",
+    "  - Pilot requests draw from a separate monthly third-party allowance and are\n",
+    "    governed by Google's Unpaid Services data terms (prompts/code may be used\n",
+    "    to improve models; do not route confidential enterprise code here).\n",
+    "================================================================================",
+);
 
 pub struct GeminiFlow;
 
 impl GeminiFlow {
-    /// Look up the per-alias OAuth client credentials. The auth profile
-    /// name doubles as the Gemini family alias key
-    /// (`[providers.models.gemini.<profile>]`); the alias config carries
-    /// the operator's Google Cloud OAuth app credentials.
-    fn alias_creds<'a>(config: &'a Config, profile: &str) -> Result<(&'a str, &'a str)> {
-        let alias_cfg = config.providers.models.gemini.get(profile).ok_or_else(|| {
+    /// Locate the Gemini alias configuration for `profile`, falling back to
+    /// the sole configured Gemini alias with `oauth_client_id` when the user
+    /// runs `zeroclaw auth login --model-provider gemini` with the default
+    /// profile name and only one Gemini OAuth alias exists.
+    fn resolve_alias_entry<'a>(
+        config: &'a Config,
+        profile: &str,
+    ) -> Option<&'a zeroclaw_config::schema::GeminiModelProviderConfig> {
+        if let Some(exact) = config.providers.models.gemini.get(profile) {
+            return Some(exact);
+        }
+        if profile == DEFAULT_PROFILE_NAME {
+            let mut candidates = config.providers.models.gemini.values().filter(|cfg| {
+                cfg.oauth_client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|id| !id.is_empty())
+            });
+            if let Some(first) = candidates.next()
+                && candidates.next().is_none()
+            {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    /// Resolve OAuth mode and client credentials for `[providers.models.gemini.<profile>]`.
+    ///
+    /// - If `oauth_mode` is explicitly set, uses it.
+    /// - If `oauth_mode` is unset and `oauth_client_secret` is unset, defaults
+    ///   to `PerUserQuota` (public PKCE + RFC 9449 DPoP Desktop client).
+    /// - If `oauth_mode` is unset and `oauth_client_secret` is set, preserves
+    ///   backward-compatible `CodeAssist`.
+    /// - `CodeAssist` requires both `oauth_client_id` and `oauth_client_secret`.
+    /// - `PerUserQuota` requires `oauth_client_id`; `oauth_client_secret` is
+    ///   optional because PKCE + DPoP Desktop clients may be public clients.
+    fn alias_oauth_config<'a>(
+        config: &'a Config,
+        profile: &str,
+        format_cli: Option<CliTextFormatter<'_>>,
+    ) -> Result<(
+        zeroclaw_config::schema::GeminiOAuthMode,
+        &'a str,
+        Option<&'a str>,
+    )> {
+        let cli_msg = |key: &str, args: &[(&str, &str)], fallback: String| -> String {
+            match format_cli {
+                Some(fmt) => fmt(key, args, &fallback),
+                None => fallback,
+            }
+        };
+
+        let alias_cfg = Self::resolve_alias_entry(config, profile).ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -1347,10 +1671,18 @@ impl GeminiFlow {
                     })),
                 "auth: gemini OAuth missing alias config"
             );
-            anyhow::Error::msg(format!(
-                "Gemini OAuth requires `[providers.models.gemini.{profile}]` to exist with \
-                 `oauth_client_id` and `oauth_client_secret` set. Register a Google Cloud \
-                 OAuth app and configure the credentials before running this auth flow.",
+            anyhow::Error::msg(cli_msg(
+                "cli-auth-gemini-missing-alias-config",
+                &[("profile", profile)],
+                format!(
+                    "Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{profile}]`.\n\
+                     Configure a Google-allowlisted Desktop OAuth client for the personal Ultra pilot:\n\
+                       zeroclaw config set providers.models.gemini.{profile}.auth_mode o_auth\n\
+                       zeroclaw config set providers.models.gemini.{profile}.oauth_mode per_user_quota\n\
+                       zeroclaw config set providers.models.gemini.{profile}.oauth_client_id <client-id>\n\
+                     Or import an existing credentials file:\n\
+                       zeroclaw auth login --model-provider gemini --profile {profile} --import ~/.gemini/oauth_creds.json"
+                ),
             ))
         })?;
         let client_id = alias_cfg
@@ -1370,32 +1702,55 @@ impl GeminiFlow {
                         })),
                     "auth: gemini OAuth missing oauth_client_id"
                 );
-                anyhow::Error::msg(format!(
-                    "Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{profile}]`.",
+                anyhow::Error::msg(cli_msg(
+                    "cli-auth-gemini-missing-client-id",
+                    &[("profile", profile)],
+                    format!(
+                        "Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{profile}]`. \
+                         Set it with `zeroclaw config set providers.models.gemini.{profile}.oauth_client_id <client-id>`, \
+                         or import existing credentials with `--import <path>`."
+                    ),
                 ))
             })?;
         let client_secret = alias_cfg
             .oauth_client_secret
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "oauth_provider": "gemini",
-                            "profile": profile,
-                            "missing": "oauth_client_secret",
-                        })),
-                    "auth: gemini OAuth missing oauth_client_secret"
-                );
-                anyhow::Error::msg(format!(
-                    "Gemini OAuth requires `oauth_client_secret` on `[providers.models.gemini.{profile}]`.",
-                ))
-            })?;
-        Ok((client_id, client_secret))
+            .filter(|s| !s.is_empty());
+        let oauth_mode = alias_cfg.oauth_mode.unwrap_or_else(|| {
+            if client_secret.is_some() {
+                zeroclaw_config::schema::GeminiOAuthMode::CodeAssist
+            } else {
+                zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota
+            }
+        });
+        if oauth_mode == zeroclaw_config::schema::GeminiOAuthMode::CodeAssist
+            && client_secret.is_none()
+        {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "oauth_provider": "gemini",
+                        "profile": profile,
+                        "missing": "oauth_client_secret",
+                    })),
+                "auth: gemini OAuth missing oauth_client_secret"
+            );
+            anyhow::bail!(
+                "{}",
+                cli_msg(
+                    "cli-auth-gemini-code-assist-missing-secret",
+                    &[("profile", profile)],
+                    format!(
+                        "Gemini Code Assist OAuth requires `oauth_client_secret` on `[providers.models.gemini.{profile}]`. \
+                         For personal Google AI Ultra OAuth (public PKCE+DPoP client), set `oauth_mode = \"per_user_quota\"`."
+                    ),
+                )
+            );
+        }
+        Ok((oauth_mode, client_id, client_secret))
     }
 }
 
@@ -1408,26 +1763,136 @@ impl AuthProviderFlow for GeminiFlow {
         device_code: bool,
         import: Option<&std::path::Path>,
     ) -> Result<()> {
-        if import.is_some() {
-            anyhow::bail!(
-                "`auth login --import` currently supports only --model-provider openai-codex and xai.",
+        if let Some(import_path) = import {
+            let alias_cfg = Self::resolve_alias_entry(ctx.config, profile);
+            let fallback_client_id = alias_cfg.and_then(|cfg| cfg.oauth_client_id.as_deref());
+            let alias_is_per_user_quota = alias_cfg.is_some_and(|cfg| {
+                cfg.oauth_mode == Some(zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota)
+            });
+            let parsed = crate::auth::gemini_oauth::parse_gemini_import_file(
+                import_path,
+                profile,
+                fallback_client_id,
+                Some(ctx.format_cli),
+            )?;
+            crate::auth::gemini_oauth::confirm_gemini_pilot_import_stdio(
+                &parsed,
+                import_path,
+                profile,
+                alias_is_per_user_quota,
+                ctx.assume_yes,
+                Some(ctx.format_cli),
+            )
+            .await?;
+            crate::auth::gemini_oauth::store_parsed_gemini_import(
+                ctx.auth_service,
+                profile,
+                parsed,
+            )
+            .await?;
+            println!(
+                "{}",
+                ctx.cli_text(
+                    "cli-auth-gemini-imported",
+                    &[("path", &import_path.display().to_string())],
+                    "Imported Gemini auth profile"
+                )
+            );
+            println!(
+                "{}",
+                ctx.cli_text(
+                    "cli-auth-active-for",
+                    &[("provider", "gemini"), ("profile", profile)],
+                    "Active profile"
+                )
+            );
+            return Ok(());
+        }
+        let (oauth_mode, client_id, client_secret) =
+            Self::alias_oauth_config(ctx.config, profile, Some(ctx.format_cli))?;
+        let scopes = crate::auth::gemini_oauth::scopes_for_oauth_mode(oauth_mode);
+        let is_per_user_quota =
+            oauth_mode == zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota;
+
+        if is_per_user_quota {
+            eprintln!(
+                "{}",
+                ctx.cli_text(
+                    "cli-auth-gemini-per-user-quota-notice",
+                    &[],
+                    GEMINI_PER_USER_QUOTA_NOTICE
+                )
+            );
+        } else {
+            eprintln!(
+                "{}",
+                ctx.cli_text(
+                    "cli-auth-gemini-personal-account-warning",
+                    &[],
+                    GEMINI_PERSONAL_ACCOUNT_WARNING
+                )
             );
         }
-        let (client_id, client_secret) = Self::alias_creds(ctx.config, profile)?;
+
+        if device_code && is_per_user_quota {
+            anyhow::bail!(
+                "{}",
+                ctx.cli_text(
+                    "cli-auth-gemini-per-user-quota-no-device-code",
+                    &[("profile", profile)],
+                    "Gemini `per_user_quota` OAuth requires the browser PKCE + RFC 9449 DPoP flow \
+                     (Google's device-code grant does not support DPoP key binding). \
+                     Run `zeroclaw auth login --model-provider gemini` without `--device-code`, \
+                     or use `zeroclaw auth paste-redirect --model-provider gemini` on headless hosts."
+                )
+            );
+        }
 
         if device_code {
-            match crate::auth::gemini_oauth::start_device_code_flow(ctx.client, client_id).await {
+            match crate::auth::gemini_oauth::start_device_code_flow_with_scopes(
+                ctx.client, client_id, scopes,
+            )
+            .await
+            {
                 Ok(device) => {
-                    println!("Google/Gemini device-code login started.");
-                    println!("Visit: {}", device.verification_uri);
-                    println!("Code:  {}", device.user_code);
+                    println!(
+                        "{}",
+                        ctx.cli_text(
+                            "cli-auth-gemini-device-code-started",
+                            &[],
+                            "Google/Gemini device-code login started."
+                        )
+                    );
+                    println!(
+                        "{}",
+                        ctx.cli_text(
+                            "cli-auth-oauth-visit",
+                            &[("uri", &device.verification_uri)],
+                            "Visit"
+                        )
+                    );
+                    println!(
+                        "{}",
+                        ctx.cli_text(
+                            "cli-auth-oauth-code",
+                            &[("code", &device.user_code)],
+                            "Code"
+                        )
+                    );
                     if let Some(uri_complete) = &device.verification_uri_complete {
-                        println!("Fast link: {uri_complete}");
+                        println!(
+                            "{}",
+                            ctx.cli_text(
+                                "cli-auth-oauth-fast-link",
+                                &[("uri", uri_complete)],
+                                "Fast link"
+                            )
+                        );
                     }
                     let token_set = crate::auth::gemini_oauth::poll_device_code_tokens(
                         ctx.client,
                         client_id,
-                        client_secret,
+                        client_secret.unwrap_or(""),
                         &device,
                     )
                     .await?;
@@ -1438,8 +1903,18 @@ impl AuthProviderFlow for GeminiFlow {
                     ctx.auth_service
                         .store_gemini_tokens(profile, token_set, account_id, true)
                         .await?;
-                    println!("Saved profile {profile}");
-                    println!("Active profile for gemini: {profile}");
+                    println!(
+                        "{}",
+                        ctx.cli_text("cli-auth-saved", &[("profile", profile)], "Saved profile")
+                    );
+                    println!(
+                        "{}",
+                        ctx.cli_text(
+                            "cli-auth-active-for",
+                            &[("provider", "gemini"), ("profile", profile)],
+                            "Active profile"
+                        )
+                    );
                     return Ok(());
                 }
                 Err(e) => {
@@ -1449,7 +1924,17 @@ impl AuthProviderFlow for GeminiFlow {
         }
 
         let pkce = crate::auth::gemini_oauth::generate_pkce_state();
-        let authorize_url = crate::auth::gemini_oauth::build_authorize_url(client_id, &pkce)?;
+        let dpop_key = if is_per_user_quota {
+            Some(crate::auth::dpop::DpopKeyPair::generate()?)
+        } else {
+            None
+        };
+        let authorize_url = crate::auth::gemini_oauth::build_authorize_url_with_options(
+            client_id,
+            &pkce,
+            scopes,
+            dpop_key.as_ref().map(crate::auth::dpop::DpopKeyPair::jkt),
+        )?;
 
         let pending = PendingOAuthLogin {
             model_provider: "gemini".into(),
@@ -1457,10 +1942,20 @@ impl AuthProviderFlow for GeminiFlow {
             code_verifier: pkce.code_verifier.clone(),
             state: pkce.state.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            dpop_private_key_pkcs8: dpop_key
+                .as_ref()
+                .map(crate::auth::dpop::DpopKeyPair::to_pkcs8_b64),
         };
         save_pending_oauth_login(ctx.config, &pending)?;
 
-        println!("Open this URL in your browser and authorize access:");
+        println!(
+            "{}",
+            ctx.cli_text(
+                "cli-auth-gemini-open-oauth-url",
+                &[],
+                "Open this Google/Gemini OAuth URL in your browser and authorize access:"
+            )
+        );
         println!("{authorize_url}");
         println!();
 
@@ -1475,20 +1970,35 @@ impl AuthProviderFlow for GeminiFlow {
                 code
             }
             Err(e) => {
-                println!("Callback capture failed: {e}");
+                let err_str = e.to_string();
                 println!(
-                    "Run `zeroclaw auth paste-redirect --model-provider gemini --profile {profile}`",
+                    "{}",
+                    ctx.cli_text(
+                        "cli-auth-callback-capture-failed",
+                        &[("error", &err_str)],
+                        "Callback capture failed"
+                    )
+                );
+                println!(
+                    "{}",
+                    ctx.cli_text(
+                        "cli-auth-run-paste-redirect",
+                        &[("provider", "gemini"), ("profile", profile)],
+                        "Run `zeroclaw auth paste-redirect`"
+                    )
                 );
                 return Ok(());
             }
         };
 
-        let token_set = crate::auth::gemini_oauth::exchange_code_for_tokens(
+        let token_set = crate::auth::gemini_oauth::exchange_code_for_tokens_with_options(
             ctx.client,
+            crate::auth::gemini_oauth::GOOGLE_OAUTH_TOKEN_URL,
             client_id,
             client_secret,
             &code,
             &pkce,
+            dpop_key.as_ref(),
         )
         .await?;
         let account_id = token_set
@@ -1498,8 +2008,19 @@ impl AuthProviderFlow for GeminiFlow {
         ctx.auth_service
             .store_gemini_tokens(profile, token_set, account_id, true)
             .await?;
-        println!("Saved profile {profile}");
-        println!("Active profile for gemini: {profile}");
+        clear_pending_oauth_login(ctx.config, "gemini");
+        println!(
+            "{}",
+            ctx.cli_text("cli-auth-saved", &[("profile", profile)], "Saved profile")
+        );
+        println!(
+            "{}",
+            ctx.cli_text(
+                "cli-auth-active-for",
+                &[("provider", "gemini"), ("profile", profile)],
+                "Active profile"
+            )
+        );
         Ok(())
     }
 
@@ -1509,7 +2030,8 @@ impl AuthProviderFlow for GeminiFlow {
         profile: &str,
         input: Option<&str>,
     ) -> Result<()> {
-        let (client_id, client_secret) = Self::alias_creds(ctx.config, profile)?;
+        let (_oauth_mode, client_id, client_secret) =
+            Self::alias_oauth_config(ctx.config, profile, Some(ctx.format_cli))?;
         let pending = load_pending_oauth_login(ctx.config, "gemini")?.ok_or_else(|| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -1521,9 +2043,11 @@ impl AuthProviderFlow for GeminiFlow {
                     })),
                 "auth: no pending Gemini login"
             );
-            anyhow::Error::msg(
+            anyhow::Error::msg(ctx.cli_text(
+                "cli-auth-gemini-no-pending-login",
+                &[],
                 "No pending Gemini login found. Run `zeroclaw auth login --model-provider gemini` first.",
-            )
+            ))
         })?;
         if pending.profile != profile {
             anyhow::bail!(
@@ -1540,7 +2064,11 @@ impl AuthProviderFlow for GeminiFlow {
                     .with_attrs(::serde_json::json!({"oauth_provider": "gemini"})),
                 "auth: paste-redirect requires URL or code"
             );
-            anyhow::Error::msg("paste-redirect requires the redirect URL or OAuth code")
+            anyhow::Error::msg(ctx.cli_text(
+                "cli-auth-paste-redirect-requires-input",
+                &[],
+                "paste-redirect requires the redirect URL or OAuth code",
+            ))
         })?;
         let code =
             crate::auth::gemini_oauth::parse_manual_code_input(redirect_input, &pending.state)?;
@@ -1549,12 +2077,19 @@ impl AuthProviderFlow for GeminiFlow {
             code_challenge: String::new(),
             state: pending.state.clone(),
         };
-        let token_set = crate::auth::gemini_oauth::exchange_code_for_tokens(
+        let dpop_key = pending
+            .dpop_private_key_pkcs8
+            .as_deref()
+            .map(crate::auth::dpop::DpopKeyPair::from_pkcs8_b64)
+            .transpose()?;
+        let token_set = crate::auth::gemini_oauth::exchange_code_for_tokens_with_options(
             ctx.client,
+            crate::auth::gemini_oauth::GOOGLE_OAUTH_TOKEN_URL,
             client_id,
             client_secret,
             &code,
             &pkce,
+            dpop_key.as_ref(),
         )
         .await?;
         let account_id = token_set
@@ -1565,8 +2100,18 @@ impl AuthProviderFlow for GeminiFlow {
             .store_gemini_tokens(profile, token_set, account_id, true)
             .await?;
         clear_pending_oauth_login(ctx.config, "gemini");
-        println!("Saved profile {profile}");
-        println!("Active profile for gemini: {profile}");
+        println!(
+            "{}",
+            ctx.cli_text("cli-auth-saved", &[("profile", profile)], "Saved profile")
+        );
+        println!(
+            "{}",
+            ctx.cli_text(
+                "cli-auth-active-for",
+                &[("provider", "gemini"), ("profile", profile)],
+                "Active profile"
+            )
+        );
         Ok(())
     }
 
@@ -1575,8 +2120,8 @@ impl AuthProviderFlow for GeminiFlow {
         ctx: &AuthFlowContext<'_>,
         profile_override: Option<&str>,
     ) -> Result<RefreshStatus> {
-        let alias_name = profile_override.unwrap_or("default");
-        let alias_cfg = ctx.config.providers.models.gemini.get(alias_name);
+        let alias_name = profile_override.unwrap_or(DEFAULT_PROFILE_NAME);
+        let alias_cfg = Self::resolve_alias_entry(ctx.config, alias_name);
         let client_id = alias_cfg
             .and_then(|c| c.oauth_client_id.as_deref())
             .unwrap_or("");
@@ -1585,7 +2130,7 @@ impl AuthProviderFlow for GeminiFlow {
             .unwrap_or("");
         match ctx
             .auth_service
-            .get_valid_gemini_access_token(profile_override, client_id, client_secret)
+            .get_valid_gemini_credentials(profile_override, client_id, client_secret)
             .await?
         {
             Some(_) => Ok(RefreshStatus::Refreshed {
@@ -1720,6 +2265,7 @@ impl AuthProviderFlow for XaiFlow {
             code_verifier: pkce.code_verifier.clone(),
             state: pkce.state.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            dpop_private_key_pkcs8: None,
         };
         save_pending_oauth_login(ctx.config, &pending)?;
 
@@ -2170,6 +2716,9 @@ mod tests {
                         expires_at: None,
                         token_type: None,
                         scope: None,
+                        dpop_private_key_pkcs8: None,
+                        oauth_client_id: None,
+                        oauth_client_secret: None,
                     })
                 }
             },
@@ -2203,6 +2752,269 @@ mod tests {
             expires_at: Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
             token_type: Some("Bearer".to_string()),
             scope: Some("offline_access".to_string()),
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
         }
+    }
+
+    #[test]
+    fn gemini_flow_alias_config_infers_per_user_quota_and_resolves_single_alias() {
+        let mut config = Config::default();
+        config.providers.models.gemini.insert(
+            "ultra".to_string(),
+            zeroclaw_config::schema::GeminiModelProviderConfig {
+                oauth_client_id: Some("desktop-client.apps.googleusercontent.com".into()),
+                ..Default::default()
+            },
+        );
+
+        // `zeroclaw auth login --model-provider gemini` (default profile) falls
+        // back to the sole configured Gemini OAuth alias and infers public
+        // PKCE+DPoP `PerUserQuota` when `oauth_client_secret` is unset.
+        let (mode, client_id, secret) = GeminiFlow::alias_oauth_config(&config, "default", None)
+            .expect("single alias fallback");
+        assert_eq!(mode, zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota);
+        assert_eq!(client_id, "desktop-client.apps.googleusercontent.com");
+        assert_eq!(secret, None);
+
+        // Explicit secret without explicit oauth_mode preserves CodeAssist.
+        config.providers.models.gemini.insert(
+            "enterprise".to_string(),
+            zeroclaw_config::schema::GeminiModelProviderConfig {
+                oauth_client_id: Some("corp-client".into()),
+                oauth_client_secret: Some("corp-secret".into()),
+                ..Default::default()
+            },
+        );
+        let (corp_mode, corp_id, corp_secret) =
+            GeminiFlow::alias_oauth_config(&config, "enterprise", None).expect("enterprise alias");
+        assert_eq!(
+            corp_mode,
+            zeroclaw_config::schema::GeminiOAuthMode::CodeAssist
+        );
+        assert_eq!(corp_id, "corp-client");
+        assert_eq!(corp_secret, Some("corp-secret"));
+
+        // Fluent formatter is invoked for missing-secret error in CodeAssist mode.
+        config.providers.models.gemini.insert(
+            "codeassist-no-secret".to_string(),
+            zeroclaw_config::schema::GeminiModelProviderConfig {
+                oauth_mode: Some(zeroclaw_config::schema::GeminiOAuthMode::CodeAssist),
+                oauth_client_id: Some("corp-client".into()),
+                ..Default::default()
+            },
+        );
+        let err = GeminiFlow::alias_oauth_config(
+            &config,
+            "codeassist-no-secret",
+            Some(&|key, _args, _fallback| format!("KEY:{key}")),
+        )
+        .expect_err("code_assist without secret must fail");
+        assert_eq!(
+            err.to_string(),
+            "KEY:cli-auth-gemini-code-assist-missing-secret"
+        );
+    }
+
+    #[test]
+    fn pending_oauth_login_encrypts_dpop_private_key_and_redacts_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            config_path: dir.path().join("config.toml"),
+            ..Default::default()
+        };
+        let pending = PendingOAuthLogin {
+            model_provider: "gemini".into(),
+            profile: "ultra".into(),
+            code_verifier: "verifier-secret-value".into(),
+            state: "state-token-value".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            dpop_private_key_pkcs8: Some("dpop-pkcs8-secret-material".into()),
+        };
+
+        let dbg = format!("{pending:?}");
+        assert!(!dbg.contains("verifier-secret-value"));
+        assert!(!dbg.contains("dpop-pkcs8-secret-material"));
+
+        save_pending_oauth_login(&config, &pending).expect("save pending login");
+        let raw = std::fs::read_to_string(pending_oauth_login_path(&config, "gemini"))
+            .expect("read pending file");
+        assert!(!raw.contains("verifier-secret-value"));
+        assert!(!raw.contains("dpop-pkcs8-secret-material"));
+
+        let loaded = load_pending_oauth_login(&config, "gemini")
+            .expect("load pending login")
+            .expect("pending login should exist");
+        assert_eq!(loaded.code_verifier, "verifier-secret-value");
+        assert_eq!(
+            loaded.dpop_private_key_pkcs8.as_deref(),
+            Some("dpop-pkcs8-secret-material")
+        );
+    }
+
+    tokio::task_local! {
+        pub(super) static TEST_GEMINI_TOKEN_URL: String;
+    }
+
+    #[tokio::test]
+    async fn imported_gemini_unknown_expiry_refreshes_with_stored_client_credentials_and_dpop() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        struct ImportedRefreshResponder;
+        impl Respond for ImportedRefreshResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&request.body);
+                assert!(body.contains("grant_type=refresh_token"));
+                assert!(body.contains("refresh_token=test-imported-refresh"));
+                assert!(body.contains("client_id=imported-client-id"));
+                assert!(body.contains("client_secret=imported-client-secret"));
+                assert!(
+                    request.headers.get("dpop").is_some(),
+                    "DPoP proof header required when refreshing DPoP-bound imported credentials"
+                );
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "test-refreshed-token",
+                    "token_type": "DPoP",
+                    "expires_in": 3600,
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ImportedRefreshResponder)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(dir.path(), true);
+        let dpop = dpop::DpopKeyPair::generate().unwrap();
+        let import_file = dir.path().join("oauth_creds.json");
+        std::fs::write(
+            &import_file,
+            serde_json::json!({
+                "access_token": "test-stale-access",
+                "refresh_token": "test-imported-refresh",
+                "client_id": "imported-client-id",
+                "client_secret": "imported-client-secret",
+                "scope": gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES,
+                "dpop_private_key_pkcs8": dpop.to_pkcs8_b64()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        gemini_oauth::import_gemini_auth_profile(&auth_service, "imported", &import_file)
+            .await
+            .expect("import should succeed");
+
+        // Even with empty alias client credentials, refresh uses the imported
+        // client_id/client_secret because expiry was omitted on import.
+        let creds = TEST_GEMINI_TOKEN_URL
+            .scope(
+                format!("{}/token", server.uri()),
+                auth_service.get_valid_gemini_credentials(Some("imported"), "", ""),
+            )
+            .await
+            .expect("refresh should succeed")
+            .expect("credentials should exist");
+        assert_eq!(creds.access_token, "test-refreshed-token");
+        assert!(creds.is_per_user_quota());
+        assert_eq!(
+            creds.dpop_private_key_pkcs8.as_deref(),
+            Some(dpop.to_pkcs8_b64().as_str())
+        );
+
+        let profile = auth_service
+            .get_gemini_profile(Some("imported"))
+            .await
+            .unwrap()
+            .expect("profile persisted");
+        let persisted = profile.token_set.expect("token set persisted");
+        assert_eq!(
+            persisted.oauth_client_id.as_deref(),
+            Some("imported-client-id")
+        );
+        assert_eq!(
+            persisted.oauth_client_secret.as_deref(),
+            Some("imported-client-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_flow_login_import_requires_confirmation_unless_assume_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(dir.path(), true);
+        let config = Config::default();
+        let client = reqwest::Client::new();
+        let formatter = |key: &str, _args: &[(&str, &str)], _fallback: &str| format!("KEY:{key}");
+
+        let dpop = crate::auth::dpop::DpopKeyPair::generate().unwrap();
+        let import_file = dir.path().join("pilot_dpop.json");
+        std::fs::write(
+            &import_file,
+            serde_json::json!({
+                "access_token": "test-pilot-access",
+                "token_type": "DPoP",
+                "scope": gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES,
+                "dpop_private_key_pkcs8": dpop.to_pkcs8_b64(),
+                "expiry_date": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Without assume_yes in non-interactive test runner, login --import fails closed
+        // and does not persist the profile.
+        let ctx_no_yes = AuthFlowContext {
+            config: &config,
+            auth_service: &auth_service,
+            client: &client,
+            format_cli: &formatter,
+            assume_yes: false,
+        };
+        let err = gemini_oauth::TEST_INTERACTIVE_TTY
+            .scope(
+                false,
+                GeminiFlow.login(&ctx_no_yes, "ultra", false, Some(&import_file)),
+            )
+            .await
+            .expect_err("non-interactive pilot import without --yes must fail closed");
+        assert_eq!(
+            err.to_string(),
+            "KEY:cli-auth-gemini-import-confirmation-required"
+        );
+        assert!(
+            auth_service
+                .get_gemini_profile(Some("ultra"))
+                .await
+                .unwrap()
+                .is_none(),
+            "aborted/unconfirmed import must not persist credentials"
+        );
+
+        // With assume_yes (--yes), login --import persists the DPoP profile.
+        let ctx_yes = AuthFlowContext {
+            config: &config,
+            auth_service: &auth_service,
+            client: &client,
+            format_cli: &formatter,
+            assume_yes: true,
+        };
+        GeminiFlow
+            .login(&ctx_yes, "ultra", false, Some(&import_file))
+            .await
+            .expect("pilot import with --yes should succeed");
+        let stored = auth_service
+            .get_valid_gemini_credentials(Some("ultra"), "", "")
+            .await
+            .unwrap()
+            .expect("stored pilot credentials expected");
+        assert_eq!(stored.access_token, "test-pilot-access");
+        assert!(stored.is_per_user_quota());
     }
 }

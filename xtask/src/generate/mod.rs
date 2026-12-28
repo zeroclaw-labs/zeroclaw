@@ -9,6 +9,7 @@ pub mod docker_tags;
 pub mod docs;
 pub mod flake;
 pub mod install_sh;
+pub mod openrpc;
 pub mod packaging;
 pub mod release;
 pub mod review_docs;
@@ -55,7 +56,7 @@ fn registry() -> Vec<Surface> {
         },
         Surface {
             name: "runtime-locales",
-            file: "crates/zeroclaw-runtime/src/generated_locales.rs",
+            file: "crates/zeroclaw-i18n/src/generated_locales.rs",
             render: runtime_locales::render_file,
         },
         Surface {

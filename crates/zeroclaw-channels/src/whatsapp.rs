@@ -254,7 +254,7 @@ pub struct WhatsAppChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
@@ -868,10 +868,30 @@ impl WhatsAppChannel {
 
         Ok(())
     }
+
+    /// Send `content` as one or more text messages, each within the Cloud
+    /// API's `text.body` limit.
+    async fn post_text(&self, to: &str, content: &str) -> anyhow::Result<()> {
+        for body in text_message_bodies(to, content) {
+            self.post_message(body).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The marker kinds the Cloud API backend extracts from outgoing text.
 const LOCATION_MARKER_KIND: &[&str] = &["LOCATION"];
+
+/// The text left after taking `[LOCATION:...]` markers out of `message`, and
+/// those markers. With inline attachments off, no marker is taken and the
+/// content is sent as written.
+fn location_markers_for(message: &SendMessage) -> (String, Vec<(String, String)>) {
+    if message.inline_attachments {
+        crate::util::parse_attachment_markers_of_kinds(&message.content, LOCATION_MARKER_KIND)
+    } else {
+        (message.content.clone(), Vec::new())
+    }
+}
 
 fn text_message_body(to: &str, content: &str) -> serde_json::Value {
     serde_json::json!({
@@ -884,6 +904,39 @@ fn text_message_body(to: &str, content: &str) -> serde_json::Value {
             "body": content
         }
     })
+}
+
+/// Maximum length of a Cloud API text message body, in characters.
+const WHATSAPP_TEXT_MAX_CHARS: usize = 4096;
+
+/// Text message bodies for `content`, split so that none exceeds the
+/// Cloud API's `text.body` limit.
+fn text_message_bodies(to: &str, content: &str) -> Vec<serde_json::Value> {
+    split_text_body(content)
+        .into_iter()
+        .map(|chunk| text_message_body(to, chunk))
+        .collect()
+}
+
+/// Split `content` into pieces of at most `WHATSAPP_TEXT_MAX_CHARS`
+/// characters, preferring to break after the last newline that fits.
+fn split_text_body(content: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut rest = content;
+    while let Some((limit, _)) = rest.char_indices().nth(WHATSAPP_TEXT_MAX_CHARS) {
+        let window = rest.get(..limit).unwrap_or(rest);
+        let cut = match window.rfind('\n') {
+            Some(i) if i > 0 => i + 1,
+            _ => limit,
+        };
+        let Some((head, tail)) = rest.split_at_checked(cut) else {
+            break;
+        };
+        chunks.push(head);
+        rest = tail;
+    }
+    chunks.push(rest);
+    chunks
 }
 
 fn location_message_body(to: &str, loc: &crate::util::WhatsAppLocation) -> serde_json::Value {
@@ -935,18 +988,15 @@ impl Channel for WhatsAppChannel {
 
         // Native location pins ([LOCATION:...]) are the only marker kind this
         // backend can deliver; markers of any other kind stay in the text.
-        let (text, location_markers) =
-            crate::util::parse_attachment_markers_of_kinds(&message.content, LOCATION_MARKER_KIND);
+        let (text, location_markers) = location_markers_for(message);
 
         if location_markers.is_empty() {
             // No pins: send the content untouched (extraction trims the text).
-            return self
-                .post_message(text_message_body(to, &message.content))
-                .await;
+            return self.post_text(to, &message.content).await;
         }
 
         if !text.is_empty() {
-            self.post_message(text_message_body(to, &text)).await?;
+            self.post_text(to, &text).await?;
         }
 
         let mut failed_markers = 0usize;
@@ -1079,6 +1129,10 @@ impl Channel for WhatsAppChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // The text transport has no verified literal confirmation renderer.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let token = crate::util::new_approval_token();
         let text = crate::util::build_yesno_approval_prompt(
             &token,
@@ -1091,7 +1145,10 @@ impl Channel for WhatsAppChannel {
             &self.alias,
             recipient,
             self.approval_timeout_secs,
-            || async { self.send(&SendMessage::new(text, recipient)).await },
+            || async {
+                self.send(&crate::util::approval_prompt_message(text, recipient))
+                    .await
+            },
         )
         .await?;
         Ok(Some(attributed))
@@ -1145,6 +1202,68 @@ impl Channel for WhatsAppChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = WhatsAppChannel::new(
+            "test-token".into(),
+            "123".into(),
+            "verify".into(),
+            "strict-denial-test",
+            Arc::new(Vec::new),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(
+            !PENDING_APPROVALS
+                .lock()
+                .await
+                .values()
+                .any(|pending| pending.alias == "strict-denial-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn consumed_webhook_reply_with_dead_receiver_is_not_unknown_chat() {
+        let token = "receiver-gone";
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        PENDING_APPROVALS.lock().await.insert(
+            token.to_string(),
+            PendingApproval {
+                sender: tx,
+                alias: "test".to_string(),
+                destination: "+123".to_string(),
+            },
+        );
+        let channel = WhatsAppChannel::new(
+            "access-token".to_string(),
+            "endpoint".to_string(),
+            "verify-token".to_string(),
+            "test",
+            Arc::new(|| vec!["+123".to_string()]),
+        );
+
+        assert!(
+            channel
+                .resolve_pending_approval(token, ChannelApprovalResponse::Approve, "+123", "+123",)
+                .await
+        );
+        assert!(!PENDING_APPROVALS.lock().await.contains_key(token));
+    }
 
     fn make_channel() -> WhatsAppChannel {
         WhatsAppChannel::new(
@@ -1457,6 +1576,74 @@ mod tests {
         });
 
         assert!(ch.parse_webhook_payload(&payload).is_empty());
+    }
+
+    #[test]
+    fn long_text_is_split_into_bodies_within_the_cloud_api_limit() {
+        // 3150 + 2000 characters: over the 4096-character `text.body` limit.
+        let first = "one line of a long reply\n".repeat(126);
+        let second = "x".repeat(2000);
+        let content = format!("{first}{second}");
+        assert!(content.chars().count() > WHATSAPP_TEXT_MAX_CHARS);
+
+        let bodies = text_message_bodies("15551234567", &content);
+        let sent: Vec<&str> = bodies
+            .iter()
+            .map(|b| b["text"]["body"].as_str().unwrap())
+            .collect();
+        let lengths: Vec<usize> = sent.iter().map(|c| c.chars().count()).collect();
+        assert_eq!(
+            sent.len(),
+            2,
+            "expected two messages, got lengths {lengths:?}"
+        );
+        for chunk in &sent {
+            assert!(
+                chunk.chars().count() <= WHATSAPP_TEXT_MAX_CHARS,
+                "body is {} characters",
+                chunk.chars().count()
+            );
+        }
+        assert_eq!(sent[0], first);
+        assert_eq!(sent.concat(), content);
+        assert!(bodies.iter().all(|b| b["to"] == "15551234567"));
+    }
+
+    #[test]
+    fn split_text_body_keeps_short_text_and_char_boundaries() {
+        assert_eq!(split_text_body("hello"), vec!["hello"]);
+        let long = "é".repeat(WHATSAPP_TEXT_MAX_CHARS + 1);
+        let chunks = split_text_body(&long);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), WHATSAPP_TEXT_MAX_CHARS);
+        assert_eq!(chunks.concat(), long);
+    }
+
+    #[test]
+    fn location_markers_for_respects_inline_attachments() {
+        let content = "Meet [LOCATION:40.7128,-74.0060,Liberty Island] here";
+        let message = SendMessage::new(content, "+1555");
+
+        let (text, markers) = location_markers_for(&message);
+        assert_eq!(text, "Meet  here");
+        assert_eq!(
+            markers,
+            vec![(
+                "LOCATION".to_string(),
+                "40.7128,-74.0060,Liberty Island".to_string()
+            )]
+        );
+
+        for content in [content, "[LOCATION:999,999]"] {
+            let message = SendMessage::new(content, "+1555").with_inline_attachments(false);
+            let (text, markers) = location_markers_for(&message);
+            assert_eq!(text, content);
+            assert!(markers.is_empty(), "{content}");
+            assert_eq!(
+                text_message_body("1555", &message.content)["text"]["body"],
+                content
+            );
+        }
     }
 
     #[test]

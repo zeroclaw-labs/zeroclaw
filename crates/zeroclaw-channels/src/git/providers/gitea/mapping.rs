@@ -151,4 +151,36 @@ mod tests {
         assert_eq!(event.event_type(), "issue_comment.created");
         assert_eq!(event.dedup_id(), "ghc_99");
     }
+
+    #[test]
+    fn pull_request_comment_falls_back_to_pull_request_url() {
+        let comment: GiteaComment = serde_json::from_value(serde_json::json!({
+            "id": 100,
+            "body": "@bot please address the review feedback",
+            "user": {"login": "alice"},
+            "created_at": "2026-06-13T01:05:00Z",
+            "issue_url": "",
+            "pull_request_url": "https://forgejo.example/forge/project/pulls/2"
+        }))
+        .unwrap();
+        assert_eq!(comment.issue_number(), Some(2));
+        let event = from_comment(&comment, &repo()).unwrap();
+        assert_eq!(event.event_type(), "issue_comment.created");
+        assert_eq!(event.dedup_id(), "ghc_100");
+    }
+
+    #[test]
+    fn comment_without_issue_or_pull_request_url_is_dropped() {
+        let comment: GiteaComment = serde_json::from_value(serde_json::json!({
+            "id": 101,
+            "body": "@bot hello",
+            "user": {"login": "alice"},
+            "created_at": "2026-06-13T01:05:00Z",
+            "issue_url": "",
+            "pull_request_url": ""
+        }))
+        .unwrap();
+        assert_eq!(comment.issue_number(), None);
+        assert!(from_comment(&comment, &repo()).is_none());
+    }
 }

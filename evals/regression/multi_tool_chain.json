@@ -48,7 +48,17 @@
   "expects": {
     "response_contains": ["first", "second", "third"],
     "tools_used": ["echo"],
-    "max_tool_calls": 3,
-    "all_tools_succeeded": true
+    "exact_tool_calls": 3,
+    "all_tools_succeeded": true,
+    "tool_arguments_contain": [
+      { "tool": "echo", "needle": "\"message\":\"first\"", "call_index": 0 },
+      { "tool": "echo", "needle": "\"message\":\"second\"", "call_index": 1 },
+      { "tool": "echo", "needle": "\"message\":\"third\"", "call_index": 2 }
+    ],
+    "tool_results_contain": [
+      { "tool": "echo", "needle": "first", "call_index": 0 },
+      { "tool": "echo", "needle": "second", "call_index": 1 },
+      { "tool": "echo", "needle": "third", "call_index": 2 }
+    ]
   }
 }

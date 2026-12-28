@@ -1,4 +1,4 @@
-//! Fail-closed SOP approval-timeout behavior (EPIC C, C2). [SEC-FLIP]
+//! Fail-closed SOP approval-timeout behavior.
 
 use super::decision::{ApprovalDecision, ResolveOutcome};
 use super::ledger::{GateEventKind, GateLedgerEntry};
@@ -27,7 +27,7 @@ pub fn apply_timeout_action(
                 log_audit_skip(run_id, "escalate", &e);
                 return None;
             }
-            // EPIC G (Phase 10): if this step's approval policy names a distinct
+            // If this step's approval policy names a distinct
             // second route, deliver an escalation notice to it (best-effort; the gate
             // stays open regardless). With no policy/route this is a no-op, so the
             // default behavior (re-surface to the same route) is unchanged.
@@ -97,7 +97,7 @@ fn log_audit_skip(run_id: &str, action: &str, e: &impl std::fmt::Display) {
     );
 }
 
-/// EPIC G (Phase 10): deliver a timeout escalation notice to the policy's explicit
+/// Deliver a timeout escalation notice to the policy's explicit
 /// escalation route, or re-surface it to the request route when no distinct route
 /// is configured. Best-effort - a missing policy, missing route, or delivery error
 /// never affects the (still-open) gate.

@@ -6,8 +6,8 @@
 //! When the cache is off the decorator is a transparent pass-through and
 //! recall is byte-identical to the inner backend.
 //!
-//! `Memory` exposes a single hybrid backend-recall operation today, so the
-//! decorator makes exactly one backend recall per query. It does NOT split
+//! The backend owns the search strategy for each query. The decorator
+//! makes one backend recall per cache miss. It does NOT split
 //! that call into distinct FTS and vector stages: `[memory] retrieval_stages`
 //! only toggles the hot cache (via a `"cache"` entry), and the `"fts"` /
 //! `"vector"` names plus `fts_early_return_score` are reserved for a future
@@ -24,7 +24,8 @@
 //! documented limitation of the opt-in cache.
 
 use super::traits::{
-    ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, ProceduralMessage, StoreOptions,
+    ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope,
+    ProceduralMessage, RecallOptions, SearchMode, StoreOptions,
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -48,24 +49,20 @@ struct RetrievalCacheKey {
     namespace: Option<String>,
     since: Option<String>,
     until: Option<String>,
+    // None delegates to the backend default, which this layer does not own.
+    search_mode: Option<SearchMode>,
 }
 
 impl RetrievalCacheKey {
-    fn new(
-        query: &str,
-        limit: usize,
-        session_id: Option<&str>,
-        namespace: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
-    ) -> Self {
+    fn new(query: &str, limit: usize, namespace: Option<&str>, options: RecallOptions<'_>) -> Self {
         Self {
             query: query.to_string(),
             limit,
-            session_id: session_id.map(str::to_string),
+            session_id: options.session_id.map(str::to_string),
             namespace: namespace.map(str::to_string),
-            since: since.map(str::to_string),
-            until: until.map(str::to_string),
+            since: options.since.map(str::to_string),
+            until: options.until.map(str::to_string),
+            search_mode: options.search_mode,
         }
     }
 }
@@ -128,7 +125,7 @@ impl RetrievalPipeline {
         }
     }
 
-    /// Build a cache key from query parameters.
+    #[cfg(test)]
     fn cache_key(
         query: &str,
         limit: usize,
@@ -137,7 +134,12 @@ impl RetrievalPipeline {
         since: Option<&str>,
         until: Option<&str>,
     ) -> RetrievalCacheKey {
-        RetrievalCacheKey::new(query, limit, session_id, namespace, since, until)
+        RetrievalCacheKey::new(
+            query,
+            limit,
+            namespace,
+            RecallOptions::new(session_id, since, until),
+        )
     }
 
     /// Check the hot cache for a live (non-expired) result.
@@ -211,18 +213,16 @@ impl RetrievalPipeline {
         &self,
         query: &str,
         limit: usize,
-        session_id: Option<&str>,
         namespace: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
+        options: RecallOptions<'_>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        if !self.config.cache_enabled {
-            return self
-                .backend_recall(query, limit, session_id, namespace, since, until)
-                .await;
+        // The key has no allowlist dimension. Never serve a cross-agent
+        // request from the cache for this handle's ordinary reads.
+        if !self.config.cache_enabled || options.allowed_agent_ids.is_some() {
+            return self.backend_recall(query, limit, namespace, options).await;
         }
 
-        let ck = Self::cache_key(query, limit, session_id, namespace, since, until);
+        let ck = RetrievalCacheKey::new(query, limit, namespace, options);
         if let Some(cached) = self.check_cache(&ck) {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -237,7 +237,7 @@ impl RetrievalPipeline {
         // mutation turns the eventual store into a no-op (store_in_cache_if_current).
         let generation = self.generation.load(Ordering::SeqCst);
         let results = self
-            .backend_recall(query, limit, session_id, namespace, since, until)
+            .backend_recall(query, limit, namespace, options)
             .await?;
         if !results.is_empty() {
             self.store_in_cache_if_current(ck, results.clone(), generation);
@@ -245,27 +245,28 @@ impl RetrievalPipeline {
         Ok(results)
     }
 
-    /// One hybrid backend recall; `namespace` picks the scoped variant.
+    /// Only the legacy namespaced entry point supplies a namespace.
     async fn backend_recall(
         &self,
         query: &str,
         limit: usize,
-        session_id: Option<&str>,
         namespace: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
+        options: RecallOptions<'_>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         match namespace {
             Some(ns) => {
                 self.memory
-                    .recall_namespaced(ns, query, limit, session_id, since, until)
+                    .recall_namespaced(
+                        ns,
+                        query,
+                        limit,
+                        options.session_id,
+                        options.since,
+                        options.until,
+                    )
                     .await
             }
-            None => {
-                self.memory
-                    .recall(query, limit, session_id, since, until)
-                    .await
-            }
+            None => self.memory.recall_with_options(query, limit, options).await,
         }
     }
 
@@ -279,8 +280,13 @@ impl RetrievalPipeline {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.cached_recall(query, limit, session_id, namespace, since, until)
-            .await
+        self.cached_recall(
+            query,
+            limit,
+            namespace,
+            RecallOptions::new(session_id, since, until),
+        )
+        .await
     }
 
     /// Invalidate the hot cache after a mutation and advance the generation so
@@ -308,6 +314,111 @@ impl Memory for RetrievalPipeline {
         self.memory.name()
     }
 
+    // Private recalls bypass the shared-plane hot cache. Its key has no
+    // principal dimension, so caching them there would cross owner boundaries.
+    async fn store_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let result = self
+            .memory
+            .store_for_principal(scope, key, content, category, session_id)
+            .await;
+        self.invalidate_cache();
+        result
+    }
+
+    async fn recall_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.memory
+            .recall_for_principal(scope, query, limit, session_id, since, until)
+            .await
+    }
+
+    async fn list_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        category: Option<&MemoryCategory>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.memory
+            .list_for_principal(scope, category, session_id)
+            .await
+    }
+
+    async fn get_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+    ) -> anyhow::Result<Option<MemoryEntry>> {
+        self.memory.get_for_principal(scope, key).await
+    }
+
+    async fn forget_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+    ) -> anyhow::Result<bool> {
+        let result = self.memory.forget_for_principal(scope, key).await;
+        if !matches!(&result, Ok(false)) {
+            self.invalidate_cache();
+        }
+        result
+    }
+
+    async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
+        self.memory.count_for_principal(scope).await
+    }
+
+    async fn export_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        filter: &ExportFilter,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.memory.export_for_principal(scope, filter).await
+    }
+
+    async fn purge_namespace_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        namespace: &str,
+    ) -> anyhow::Result<usize> {
+        let result = self
+            .memory
+            .purge_namespace_for_principal(scope, namespace)
+            .await;
+        if !matches!(&result, Ok(0)) {
+            self.invalidate_cache();
+        }
+        result
+    }
+
+    async fn purge_session_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        session_id: &str,
+    ) -> anyhow::Result<usize> {
+        let result = self
+            .memory
+            .purge_session_for_principal(scope, session_id)
+            .await;
+        if !matches!(&result, Ok(0)) {
+            self.invalidate_cache();
+        }
+        result
+    }
+
     async fn store(
         &self,
         key: &str,
@@ -330,8 +441,22 @@ impl Memory for RetrievalPipeline {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.cached_recall(query, limit, session_id, None, since, until)
-            .await
+        self.cached_recall(
+            query,
+            limit,
+            None,
+            RecallOptions::new(session_id, since, until),
+        )
+        .await
+    }
+
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.cached_recall(query, limit, None, options).await
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -435,6 +560,22 @@ impl Memory for RetrievalPipeline {
         self.memory.health_check().await
     }
 
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        let result = self
+            .memory
+            .supersede_for_agent(superseded_ids, replacement, agent_id)
+            .await;
+        if !superseded_ids.is_empty() || result.is_err() {
+            self.invalidate_cache();
+        }
+        result
+    }
+
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
         let result = self.memory.supersede(superseded_ids, new_id).await;
         // A real supersede (non-empty ids) or an uncertain outcome (error)
@@ -453,6 +594,10 @@ impl Memory for RetrievalPipeline {
         let result = self.memory.store_procedural(messages, session_id).await;
         self.invalidate_cache();
         result
+    }
+
+    fn upserts_by_owner_and_key(&self) -> bool {
+        self.memory.upserts_by_owner_and_key()
     }
 
     async fn count_in_scope(
@@ -496,8 +641,13 @@ impl Memory for RetrievalPipeline {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.cached_recall(query, limit, session_id, Some(namespace), since, until)
-            .await
+        self.cached_recall(
+            query,
+            limit,
+            Some(namespace),
+            RecallOptions::new(session_id, since, until),
+        )
+        .await
     }
 
     async fn export(&self, filter: &ExportFilter) -> anyhow::Result<Vec<MemoryEntry>> {
@@ -566,12 +716,8 @@ impl Memory for RetrievalPipeline {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        // Cross-agent reads are not cached: a correct cache key would have to
-        // canonicalize the allowlist so one agent's rows never serve another.
-        // That is out of scope here, so this always hits the backend directly.
-        self.memory
-            .recall_for_agents(allowed_agent_ids, query, limit, session_id, since, until)
-            .await
+        let options = RecallOptions::new(session_id, since, until).for_agents(allowed_agent_ids);
+        self.cached_recall(query, limit, None, options).await
     }
 
     async fn ensure_agent_uuid(&self, alias: &str) -> anyhow::Result<String> {
@@ -586,7 +732,6 @@ mod tests {
     use crate::sqlite::SqliteMemory;
     use crate::traits::MemoryCategory;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zeroclaw_config::schema::SearchMode;
 
     /// Cache config with the opt-in hot cache enabled (the production default
     /// keeps it off).
@@ -793,7 +938,7 @@ mod tests {
     struct DetEmbedding;
 
     #[async_trait]
-    impl crate::embeddings::EmbeddingProvider for DetEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for DetEmbedding {
         fn name(&self) -> &str {
             "det"
         }
@@ -989,6 +1134,79 @@ mod tests {
         assert_ne!(base, different_until);
         assert_ne!(absent_since, empty_since);
         assert_ne!(delimiter_in_query, delimiter_in_limit_shape);
+    }
+
+    #[tokio::test]
+    async fn explicit_agent_filters_bypass_warm_mode_cache() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sqlite = Arc::new(SqliteMemory::new("sqlite", dir.path())?);
+        let owner = sqlite.ensure_agent_uuid("owner").await?;
+        let other = sqlite.ensure_agent_uuid("other").await?;
+        let scoped = crate::AgentScopedMemory::new(sqlite, &owner, []);
+        let pipeline = RetrievalPipeline::new(Arc::new(scoped), cached_config());
+        pipeline
+            .store("note", "cobalt", MemoryCategory::Core, None)
+            .await?;
+        let options = RecallOptions {
+            search_mode: Some(SearchMode::Bm25),
+            ..RecallOptions::default()
+        };
+        let hits = pipeline.recall_with_options("cobalt", 5, options).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(pipeline.cache_size(), 1);
+        let denied = pipeline
+            .recall_with_options("cobalt", 5, options.for_agents(&[&other]))
+            .await?;
+        assert!(denied.is_empty());
+        let allowed = pipeline
+            .recall_with_options("cobalt", 5, options.for_agents(&[&owner]))
+            .await?;
+        assert_eq!(allowed[0].key, "note");
+        assert_eq!(pipeline.cache_size(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_pipeline_keeps_private_recalls_per_owner() {
+        // The hot cache key has no owner dimension, so private recalls must
+        // not go through it: two owners asking the same query each see only
+        // their own rows, and a shared recall of that query sees neither.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sqlite: Arc<dyn Memory> = Arc::new(SqliteMemory::new("sqlite", tmp.path()).unwrap());
+        let pipeline = RetrievalPipeline::new(sqlite, cached_config());
+        let alice = PrincipalScope::new("user:alice");
+        let bob = PrincipalScope::new("user:bob");
+        pipeline
+            .store_for_principal(&alice, "a", "cacheprobe alice", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        pipeline
+            .store_for_principal(&bob, "b", "cacheprobe bob", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+
+        let contents = |entries: Vec<MemoryEntry>| -> Vec<String> {
+            entries.into_iter().map(|entry| entry.content).collect()
+        };
+        for _ in 0..2 {
+            let seen_by_alice = pipeline
+                .recall_for_principal(&alice, "cacheprobe", 10, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(contents(seen_by_alice), ["cacheprobe alice"]);
+            let seen_by_bob = pipeline
+                .recall_for_principal(&bob, "cacheprobe", 10, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(contents(seen_by_bob), ["cacheprobe bob"]);
+            let shared = Memory::recall(&pipeline, "cacheprobe", 10, None, None, None)
+                .await
+                .unwrap();
+            assert!(
+                shared.is_empty(),
+                "shared recall saw private rows: {shared:?}"
+            );
+        }
     }
 
     #[tokio::test]

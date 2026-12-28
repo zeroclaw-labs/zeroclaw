@@ -87,7 +87,7 @@ fn relay_outer_acceptor() -> TlsAcceptor {
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let cert = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        ck.key_pair.serialize_der(),
+        ck.signing_key.serialize_der(),
     ));
     let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -304,6 +304,7 @@ where
     let open_wedged = Control::Open {
         conn_id: WEDGED_CONN,
         peer_hint: None,
+        client_addr: None,
     };
     if ws.send(Message::text(open_wedged.to_json())).await.is_err() {
         return;
@@ -330,6 +331,7 @@ where
         let open = Control::Open {
             conn_id: 100 + offset,
             peer_hint: None,
+            client_addr: None,
         };
         if ws.send(Message::text(open.to_json())).await.is_err() {
             return;
@@ -419,6 +421,7 @@ where
     let open_sibling = Control::Open {
         conn_id: SIBLING_CONN,
         peer_hint: Some(PEER_HINT_ENROLL.to_string()),
+        client_addr: None,
     };
     ws.send(Message::text(open_sibling.to_json()))
         .await
@@ -544,6 +547,7 @@ fn bridge_config(
         data_dir: data_dir.to_path_buf(),
         node_id_rotation_days: 0,
         rotation_allowed: false,
+        dashboard: None,
     }
 }
 

@@ -1,4 +1,4 @@
-//! Fuzz the binary DATA frame decoder + the flow-control helpers (A12). Neither
+//! Fuzz the binary DATA frame decoder + the flow-control helpers. Neither
 //! `decode_data` nor `ConnWindow` may panic on arbitrary bytes, and
 //! `encode_data(decode) == identity` for any frame that decodes.
 #![no_main]

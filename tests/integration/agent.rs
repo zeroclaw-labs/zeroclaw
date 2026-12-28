@@ -21,7 +21,7 @@ async fn e2e_simple_text_response() {
     let mut agent = build_agent(model_provider, vec![Box::new(EchoTool)]);
 
     let response = agent.turn("hi").await.unwrap();
-    assert!(!response.is_empty(), "Expected non-empty text response");
+    assert_eq!(response, "Hello from mock model_provider");
 }
 
 #[tokio::test]
@@ -95,6 +95,34 @@ async fn e2e_xml_dispatcher_tool_call() {
     assert!(
         !response.is_empty(),
         "Expected non-empty response from XML dispatcher"
+    );
+}
+
+#[tokio::test]
+async fn xml_tool_call_writes_file_with_flat_arguments() {
+    let workspace = tempfile::tempdir().unwrap();
+    let tool =
+        zeroclaw::tools::FileWriteTool::new(Arc::new(zeroclaw_config::policy::SecurityPolicy {
+            workspace_dir: workspace.path().to_owned(),
+            ..Default::default()
+        }));
+    let model_provider = Box::new(MockModelProvider::new(vec![
+        text_response(
+            r##"<tool_call>
+{"name":"file_write","content":"# Tasks\n\n- [ ] Feed the cat\n","path":"vault/tasks.md"}
+</tool_call>"##,
+        ),
+        text_response("Done"),
+    ]));
+    let mut agent = build_agent_xml(model_provider, vec![Box::new(tool)]);
+
+    agent
+        .turn("Create vault/tasks.md with one task: Feed the cat.")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(workspace.path().join("vault/tasks.md")).unwrap(),
+        b"# Tasks\n\n- [ ] Feed the cat\n"
     );
 }
 

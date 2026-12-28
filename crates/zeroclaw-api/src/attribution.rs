@@ -99,6 +99,8 @@ pub enum ChannelKind {
     GmailPush,
     #[strum(serialize = "imessage")]
     IMessage,
+    /// Retained after the built-in IRC channel moved to the `irc` plugin so
+    /// historical attribution records that name it still deserialize.
     Irc,
     Lark,
     Line,
@@ -107,16 +109,23 @@ pub enum ChannelKind {
     Mattermost,
     #[strum(serialize = "mochat")]
     MoChat,
+    #[strum(serialize = "msteams")]
+    MsTeams,
     NextcloudTalk,
     Nostr,
     Notion,
     Qq,
     Reddit,
+    Sendblue,
     Signal,
     Slack,
     Telegram,
+    /// Retained after the built-in Twitch channel moved to the `twitch`
+    /// plugin so historical attribution records that name it still
+    /// deserialize.
     Twitch,
     Twitter,
+    SpeechToSpeech,
     VoiceCall,
     VoiceWake,
     /// Retained after the WATI channel was removed so historical
@@ -130,18 +139,23 @@ pub enum ChannelKind {
     Wechat,
     WhatsappBusiness,
     WhatsappWeb,
+    Zulip,
     Plugin,
+    Xmpp,
 }
 
 impl ChannelKind {
     /// Whether this channel can deliver inbound events that fan into an SOP.
     /// `Cli` is a local interactive session, `Plugin` is a synthetic attribution
-    /// bucket, and `Wati` is retained only for historical attribution records;
-    /// none is a live background event source. Every other kind is a real inbound
-    /// channel a SOP can trigger on.
+    /// bucket, and `Irc`, `Twitch`, and `Wati` are retained only for historical
+    /// attribution records; none is a live background event source. Every other
+    /// kind is a real inbound channel a SOP can trigger on.
     #[must_use]
     pub fn inbound_capable(self) -> bool {
-        !matches!(self, Self::Cli | Self::Plugin | Self::Wati)
+        !matches!(
+            self,
+            Self::Cli | Self::Plugin | Self::Irc | Self::Twitch | Self::Wati
+        )
     }
 
     /// Canonical snake_case wire string, single-sourced from `IntoStaticStr`.
@@ -254,8 +268,8 @@ pub enum ModelProviderKind {
     Ollama,
     HailoOllama,
     Gemini,
-    GeminiCli,
     GrokCli,
+    AntigravityCli,
     GoogleAi,
     Mistral,
     Groq,
@@ -345,6 +359,7 @@ pub enum TranscriptionProviderKind {
     Groq,
     AssemblyAi,
     Google,
+    Custom,
     Plugin,
 }
 
@@ -372,7 +387,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
-    Lucid,
+    Mariadb,
     None,
     Plugin,
 }
@@ -474,11 +489,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speech_to_speech_channel_kind_as_wire() {
+        assert_eq!(ChannelKind::SpeechToSpeech.as_wire(), "speech_to_speech");
+    }
+
+    #[test]
     fn channel_kind_snake_case() {
         assert_eq!(<&'static str>::from(ChannelKind::Telegram), "telegram");
         assert_eq!(
             <&'static str>::from(ChannelKind::WhatsappBusiness),
             "whatsapp_business"
+        );
+        assert_eq!(ChannelKind::Xmpp.as_wire(), "xmpp");
+    }
+
+    #[test]
+    fn xmpp_attribution_round_trips_as_a_string() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct StoredAttribution {
+            #[serde(with = "super::channel_kind_opt_serde")]
+            channel_type: Option<ChannelKind>,
+        }
+
+        let attribution = StoredAttribution {
+            channel_type: Some(ChannelKind::Xmpp),
+        };
+        let encoded = serde_json::to_string(&attribution).unwrap();
+        assert_eq!(encoded, r#"{"channel_type":"xmpp"}"#);
+        assert_eq!(
+            serde_json::from_str::<StoredAttribution>(&encoded).unwrap(),
+            attribution
         );
     }
 
@@ -494,6 +534,23 @@ mod tests {
             .expect("historical WATI attribution must remain readable");
         assert_eq!(stored.channel_type, Some(ChannelKind::Wati));
         assert!(!ChannelKind::Wati.inbound_capable());
+    }
+
+    #[test]
+    fn retired_irc_and_twitch_kinds_still_deserialize_from_historical_attribution() {
+        #[derive(serde::Deserialize)]
+        struct StoredAttribution {
+            #[serde(default, with = "super::channel_kind_opt_serde")]
+            channel_type: Option<ChannelKind>,
+        }
+
+        for (wire, kind) in [("irc", ChannelKind::Irc), ("twitch", ChannelKind::Twitch)] {
+            let stored: StoredAttribution =
+                serde_json::from_str(&format!(r#"{{"channel_type":"{wire}"}}"#))
+                    .expect("historical attribution must remain readable");
+            assert_eq!(stored.channel_type, Some(kind));
+            assert!(!kind.inbound_capable());
+        }
     }
 
     #[test]

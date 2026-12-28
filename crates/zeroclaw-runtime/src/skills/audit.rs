@@ -501,14 +501,7 @@ fn normalize_markdown_target(raw_target: &str) -> &str {
 }
 
 fn strip_query_and_fragment(input: &str) -> &str {
-    let mut end = input.len();
-    if let Some(idx) = input.find('#') {
-        end = end.min(idx);
-    }
-    if let Some(idx) = input.find('?') {
-        end = end.min(idx);
-    }
-    &input[..end]
+    input.split_once(['#', '?']).map_or(input, |(path, _)| path)
 }
 
 fn url_scheme(target: &str) -> Option<&str> {

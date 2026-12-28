@@ -40,10 +40,16 @@ jobs:
       - name: Fetch trusted classifier and policy
         run: |
           set -euo pipefail
+          # Resolve the trusted ref once so the classifier and its policy come from the same commit.
+          trusted_sha="$(gh api "repos/$REPOSITORY/commits/$TRUSTED_REF" --jq .sha)"
+          [[ "$trusted_sha" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "could not resolve the trusted ref to a commit: $TRUSTED_REF" >&2
+            exit 1
+          }
           fetch_trusted() {
             local path="$1"
             local output="$2"
-            gh api "repos/$REPOSITORY/contents/$path?ref=$TRUSTED_REF" \
+            gh api "repos/$REPOSITORY/contents/$path?ref=$trusted_sha" \
               --jq .content | base64 --decode > "$output"
             test -s "$output" || {
               echo "trusted file fetch produced an empty file: $path" >&2

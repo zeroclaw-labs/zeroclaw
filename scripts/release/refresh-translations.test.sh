@@ -7,7 +7,23 @@ SCRIPT_SOURCE="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/refresh-transl
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
+mkdir "$TMP_ROOT/bin"
+cat > "$TMP_ROOT/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> ../cargo-calls
+case "$*" in
+  "mdbook sync --model-provider fixture")
+    echo translated >> docs/book/po/es.po ;;
+  "mdbook check --release-examples")
+    exit "${CHECK_RESULT:-0}" ;;
+  *) echo "unexpected cargo call" >&2; exit 90 ;;
+esac
+EOF
+chmod +x "$TMP_ROOT/bin/cargo"
+
 git_env=(
+  PATH="$TMP_ROOT/bin:$PATH"
   GIT_AUTHOR_NAME=Test
   GIT_AUTHOR_EMAIL=test@example.com
   GIT_COMMITTER_NAME=Test
@@ -76,6 +92,32 @@ if [[ "$remote_main" == "$base_commit" ]]; then
 fi
 assert_equal "$remote_main" "$remote_tag" "tag should point at refreshed remote main"
 assert_equal "$remote_main" "$pinned_head" "main repo should pin the refreshed tag"
+assert_equal "mdbook check --release-examples" "$(cat "$success_root/cargo-calls")" "prepared check"
+
+for mode in fresh prepared; do
+  root="$(setup_fixture "$mode")"
+  repo="$root/zeroclaw"
+  remote="$root/translations.git"
+  before="$(git --git-dir="$remote" rev-parse refs/heads/main)"
+  args=(--model-provider fixture)
+  expected=$'mdbook sync --model-provider fixture\nmdbook check --release-examples'
+  if [[ "$mode" == prepared ]]; then
+    args=(--no-translate)
+    expected="mdbook check --release-examples"
+    echo prepared >> "$repo/docs/book/po/es.po"
+  fi
+  result=0
+  env "${git_env[@]}" CHECK_RESULT=41 "$repo/scripts/release/refresh-translations.sh" \
+    "${args[@]}" >"$root/output.log" 2>&1 || result=$?
+  assert_equal 41 "$result" "$mode should propagate the release check failure"
+  assert_equal "$expected" "$(cat "$root/cargo-calls")" "$mode should check after any sync"
+  assert_equal "$before" "$(git --git-dir="$remote" rev-parse refs/heads/main)" "remote main"
+  assert_equal "$before" "$(git -C "$repo/docs/book/po" rev-parse HEAD)" "submodule HEAD"
+  assert_equal "" "$(git --git-dir="$remote" tag --list)" "no remote tag"
+  assert_equal "" "$(git -C "$repo/docs/book/po" tag --list)" "no local tag"
+  git -C "$repo/docs/book/po" diff --cached --quiet
+  git -C "$repo" diff --cached --quiet
+done
 
 stale_root="$(setup_fixture stale)"
 stale_repo="$stale_root/zeroclaw"

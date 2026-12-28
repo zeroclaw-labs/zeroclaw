@@ -6,14 +6,17 @@ bot creation through the first authorized conversation.
 
 ## How the current implementation is wired
 
-Telegram setup has three separate sources of truth. The channel block owns the
-Telegram connection, the agent block owns routing, and peer groups own inbound
-authorization:
+Telegram setup has separate sources of truth. The channel block owns the
+Telegram connection, the agent block owns routing, peer groups own sender
+authorization, and the optional `trusted_groups` and `trusted_dm_users` lists
+add group-, topic-, and direct-message admission:
 
 ```mermaid
 flowchart LR
     T["channels.telegram.home<br/>token and channel behavior"] --> C["TelegramChannel<br/>alias = home"]
     P["matching peer groups<br/>authorized Telegram identities"] --> C
+    TG["channels.telegram.home.trusted_groups<br/>trusted group or topic scopes"] --> C
+    TD["channels.telegram.home.trusted_dm_users<br/>trusted DM user IDs"] --> C
     G["Telegram Bot API<br/>getUpdates long poll"] --> C
     C -->|"authorized ChannelMessage"| R["AgentRouter"]
     A["agents.primary<br/>channels includes telegram.home"] --> R
@@ -27,8 +30,52 @@ sender's numeric Telegram user ID or username, then hands an authorized
 `ChannelMessage` to the shared channel dispatch and agent-turn lifecycle.
 
 There is no `allowed_users` field under `[channels.telegram.<alias>]`.
-Authorization lives in [Peer Groups](./peer-groups.md); that page is the
+Sender authorization lives in [Peer Groups](./peer-groups.md); that page is the
 canonical reference for peer-group fields, matching, and multi-agent behavior.
+Telegram also supports opt-in channel-level grants, `trusted_groups` and
+`trusted_dm_users`, described below.
+
+## Streaming voice preparation
+
+When Telegram draft streaming and voice replies are enabled, speech synthesis
+can start while the model is still generating text. The opening chunk is a
+sentence grown to at least 60 characters when possible, capped at 280; later
+chunks follow paragraphs with a 1,200-character ceiling. Smaller configured
+TTS limits cap these boundaries as well, including unbroken Unicode text.
+Incomplete paragraphs remain buffered until their boundary or finalization.
+
+Each draft owns one synthesis worker. Token updates replace a bounded latest
+text snapshot rather than creating an unbounded work queue. Only sanitized,
+leak-checked assistant text enters preparation; reasoning and tool-status text
+do not. A new assistant phase or rewritten final response discards incompatible
+speculative audio. Cancellation drops the draft's worker. Installed outbound
+hook handlers make synthesis wait for final approval so a hook can reject or
+rewrite the text before it reaches the TTS provider. An enabled hook runner
+with no installed handlers does not defer synthesis. Preparation reads the
+current per-turn route on every text update; text-only or redirected replies
+cancel preparation for the original destination. Segments sent before a route
+change cannot be retracted from the configured provider.
+
+Finalization waits for the worker, reuses matching completed clips and encodes
+one OGG/Opus file for one Telegram voice upload. There is no quiet-period timer
+and no shared audio buffer between replies. Text delivery still follows
+the existing peer modality and per-turn voice routing. Non-streaming sends
+synthesize after the response is complete. Rejected or empty speech and
+synthesis/upload failures retain the existing voice-error logging behavior.
+Explicit voice finalization transfers the prepared job before cancelling the
+draft placeholder. A failed preview deletion is logged and cannot veto the
+final reply; cleanup waits at most two seconds. If pacing drops a final
+operation, it also cancels the owned draft and prepared speech. If speculative
+synthesis failed, final delivery makes one fresh synthesis attempt using only
+the approved final text; it never uploads
+partially prepared audio. A failed final attempt is logged without further retries.
+
+This reduces the remaining synthesis work after generation, rather than
+removing it: a slower TTS backend can build a backlog, and the final encode and
+upload still take time. ffmpeg with libopus remains required. Audio staging uses
+private temporary files and, on Unix, a directory created with mode `0700`;
+owned temporary paths are removed on success, error or task cancellation.
+No separate live-call transport is introduced.
 
 ## 1. Create a Telegram bot
 
@@ -83,6 +130,73 @@ started and served by the resolved default enabled agent. Declare explicit
 bindings as shown above so an unlisted bot is genuinely inactive rather than
 silently running under the default agent.
 
+### Tables and rich messages
+
+Telegram HTML has no table tag. Markdown tables are sent as preformatted text
+so a grid stays together instead of being split mid-row or read as inline HTML.
+A table longer than one Telegram message continues on the next message with
+its header repeated.
+
+Set `rich_messages = true` on the channel alias to send final replies with Bot
+API `sendRichMessage`. Headings, lists, quotes, and tables then render
+natively. Some clients still show those messages as unsupported, so leave the
+flag off unless every client in use can render them.
+
+```toml
+[channels.telegram.home]
+rich_messages = true
+```
+
+Tables wider than 20 columns stay fenced as code, which is the Bot API column
+limit. A fenced table longer than one rich message continues as code: each
+piece closes the fence, and the next piece opens it again, so the text after
+the table stays outside the block. If `sendRichMessage` fails, the reply is
+sent as HTML. A retry continues after the HTML pieces Telegram already
+accepted. Draft updates while a reply is still being written stay plain text.
+
+Inbound updates that carry only `rich_message` (including a reply to one of
+those messages) are projected to GitHub-flavored markdown before the agent
+sees them. The same markdown is what the WebUI chat already renders for
+assistant messages: headings, lists, quotes, tables, and fenced code. A
+Telegram client that does not implement Bot API 10.1 still shows its own
+"message is not supported" placeholder for the native rich bubble; that
+placeholder is client-side and is not the text ZeroClaw stores.
+
+### Captioned media
+
+When an outbound message contains both text and an `[IMAGE:...]`,
+`[VIDEO:...]`, or `[DOCUMENT:...]` marker, the first such marker carries the
+text as its caption instead of the text going out as its own message; further
+media in the same message is sent without a caption. Captions are rendered
+from markdown as Telegram HTML, matching the text-message path. If Telegram
+rejects the caption, the attachment is retried without it and the text is sent
+as a separate message.
+
+The Bot API also accepts captions on audio and voice messages, but ZeroClaw
+keeps the text next to `[AUDIO:...]` and `[VOICE:...]` markers in its own
+message so the marker grammar behaves the same on every channel. A message
+whose text is longer than the Bot API's 1024-character caption limit also
+keeps the text in its own message.
+
+### Voice-note transcripts
+
+When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.
+
+Set `send_transcript = true` on the channel alias to have ZeroClaw send the transcript back to the sender first, as a plain text message in the same chat or topic, for recordings that start an active turn.
+
+```toml
+[channels.telegram.home]
+send_transcript = true
+```
+
+The echo is off by default. It is a direct text message and is not part of the message the agent receives, so it is never read by the model or spoken in a voice reply. If the echo cannot be sent, a warning is logged and the recording is still processed. Each successfully transcribed active recording can produce one extra message, so enable it only where that is acceptable.
+
+### Passive group recordings
+
+`passive_group_context = true` is a separate, default-off group listening setting. In groups with `mention_only = true`, setting it alongside enabled `[transcription]` also admits eligible unaddressed voice notes and ordinary Telegram audio file messages. ZeroClaw checks sender and chat authorization before downloading the recording and sending its audio to the configured transcription service. The normal duration and audio size limits still apply. If that service is remote, the audio leaves the local runtime and can incur additional provider charges. Successful transcripts and any nonempty captions become passive shared group or topic history that can inform later addressed model turns.
+
+There is no separate Telegram passive-audio switch. If both listening and transcription are already enabled in a mention-only group, upgrading begins this audio processing without another configuration change. With `passive_group_context = false`, unaddressed recordings in mention-only groups are skipped. Disable transcription to retain passive text listening without transcribing recordings, which also disables transcription for addressed recordings. Photos, documents, and media groups are still skipped when unaddressed. Passive recordings do not start an agent turn, change voice-reply mode, send a transcript echo even with `send_transcript = true`, or send a failure notice.
+
 ## 3. Choose how the first users are authorized
 
 Choose one of the following paths before starting the bot.
@@ -124,6 +238,102 @@ channel instance. This includes a wildcard peer group.
 > any tools its risk profile permits. Use a wildcard only for a deliberately
 > public bot with a suitably restricted agent; it is not a shortcut for private
 > setup.
+
+### Trust a group or specific topics
+
+`trusted_groups` is a group- or topic-level grant: messages from a listed group
+or supergroup are accepted from **any** member, even when that sender has no
+peer-group entry. Groups and topics without a matching entry keep using the
+normal sender allowlist.
+
+```toml
+[channels.telegram.home]
+trusted_groups = [
+  "-1001234567890",     # whole group: every topic and the general chat
+  "-1009876543210:42",  # topic 42 only in another supergroup
+]
+```
+
+A plain entry is a negative numeric group/supergroup `chat.id` and grants every
+message in that group. An entry with one `:` is `<chat_id>:<thread_id>` and
+grants only the exact forum topic, where `thread_id` is the positive numeric
+`message_thread_id`. Topic entries require `is_topic_message = true`; a general
+chat message without a thread, and an ordinary reply-thread that only carries
+`message_thread_id`, is not covered by a topic entry. The exact wildcard `"*"`
+grants every group and topic the bot can see. User IDs, usernames, positive chat
+IDs, partial wildcards, and entries with more than one `:` are rejected by
+config validation.
+
+A group with one or more topic entries and no whole-group entry is in
+**topic-only mode**. Only the listed topics are active; every other message in
+that group, including the general chat and ordinary reply-threads, is ignored
+silently for every sender, including peer-authorized members. No agent turn and
+no unauthorized notice is sent. Add the plain `chat_id` entry to trust the whole
+group and disable topic-only mode; the whole-group or wildcard entry always wins
+over topic entries for the same chat.
+
+The grant applies to text, voice, attachments, and media groups; direct messages
+are unaffected. A media group must keep one chat, sender, and topic, so an album
+cannot mix messages from different topics. `trusted_groups` does not count as a
+peer grant for startup pairing, so DM pairing behavior is unchanged.
+
+`trusted_groups` does **not** bypass `mention_only`, and `ignore` deny entries
+still win. It also does not grant approval authority: a trusted-group or
+trusted-topic member can talk to the agent, but operations that require approval
+must still be approved by a sender authorized through peer groups in the same
+chat. The non-approval model picker follows the grant, but only in the same
+topic.
+
+### Trust direct-message users
+
+`trusted_dm_users` is a private-chat grant: a listed user can message the bot
+directly without a peer-group entry. Like `trusted_groups`, it is additive and
+does not affect group messages.
+
+```toml
+[channels.telegram.home]
+trusted_dm_users = ["111111111", "222222222"]
+```
+
+Entries must be positive numeric Telegram user IDs, or the exact wildcard `"*"`
+to admit any user who starts a private chat. Negative IDs, usernames,
+`@username`, and partial wildcards are rejected by config validation. The grant
+applies to text, voice, attachments, and media groups in private chats. It does
+not bypass `ignore` deny entries and does not grant approval authority. Pairing
+is not disabled: if no peer grant resolves at startup, the one-time bind code is
+still issued, and `/bind <code>` reaches the pairing handler instead of the
+agent.
+
+### Public bot mode
+
+Combine both wildcards to let anyone reach the bot without granting peer or
+approval rights:
+
+```toml
+[channels.telegram.home]
+mention_only = true
+trusted_groups = ["*"]
+trusted_dm_users = ["*"]
+```
+
+Use only one grant to open one side. `trusted_groups = ["*"]` admits every
+group the bot is in but leaves direct messages on the peer/pairing path;
+`trusted_dm_users = ["*"]` admits every direct sender but leaves groups
+unchanged.
+
+> [!CAUTION]
+> A public bot can be reached by anyone who knows its username or adds it to a
+> group. Every admitted sender can drive the agent and any tools its risk
+> profile permits, so expect spam, token spend, and prompt injection. Enable
+> wildcards deliberately, set `mention_only = true` for groups, keep `ignore`
+> entries for abusive senders, use a restricted agent/tool profile, and apply
+> platform-side controls such as BotFather `/setjoingroups`. Approval-gated
+> work is still peer-only: a trusted sender can start such a task but cannot
+> approve it.
+>
+> In topic-only mode, a topic is not a separate membership list: anyone who can
+> write in that topic gets access. Enable it only for groups and topics whose
+> membership you control.
 
 ### What an unauthorized sender is told
 
@@ -238,6 +448,7 @@ running channel would read. For a valid alias it creates or updates
 | `zeroclaw channel bind-telegram ...` with a detected running systemd, OpenRC, or launchd service | The CLI saves the config and restarts the managed service automatically. |
 | `bind-telegram` while `zeroclaw daemon` or `zeroclaw channel start` is running in another terminal | After you stop and restart that foreground process. The CLI process changed the file, not the other process's in-memory config. |
 | Direct `config.toml` edit or standalone `zeroclaw config set` change | After a daemon reload or process restart. Saving alone does not rebuild long-running listeners. |
+| `trusted_groups` or `trusted_dm_users` changed through the running config authority | On the next message; the channel resolves the grants from live config. |
 | Restart with no matching peers | A new one-time pairing code is generated. |
 | Restart after a peer was saved | The peer remains authorized and startup pairing is not activated. |
 
@@ -277,6 +488,41 @@ Telegram.
   route, `/model --user <hint>` / `/model --agent <hint>` for the broader
   scopes (if permitted), and `/models <provider>` to list models of a provider.
 
+## Voice and audio failures
+
+If a recording is permanently rejected, for example because it is too large or uses an unsupported format, ZeroClaw discards the pending update. For active recordings it also attempts to notify the sender. Temporary download or transcription failures are retried up to ten consecutive failed attempts for the same voice or audio update.
+
+After those ten failures, ZeroClaw logs an error and acknowledges and discards the update without delivering it to the agent. This allows later messages to proceed. For active recordings, it also attempts to send a notice asking the sender to resend. The notice is best effort, and passive group recordings never produce a notice. **A voice or audio message can therefore be lost without the sender receiving a notice.**
+
+Service recovery does not automatically replay a discarded update. The sender
+must resend the recording after service recovers, or send its contents as
+text. Discarding an update does not delete the recording from the Telegram
+chat. Operators can look for `Transient failure budget exhausted` in the logs
+when investigating a missing voice or audio message.
+
+The ten-attempt limit is not an elapsed-time deadline: a download or
+transcription request that remains pending can still delay processing. This
+retry limit applies only to voice and audio, not photo, document, or
+media-group downloads.
+
+## Streaming and reasoning
+
+Telegram streams replies via the `stream_mode` setting: `off` (default) posts the
+whole reply once the agent finishes, `partial` posts a draft and edits it in place,
+and `multi_message` posts each paragraph as its own message. `draft_update_interval_ms`
+paces the edits; raise it if Telegram rate-limits them.
+
+`stream_reasoning` controls what that draft shows while the model is generating:
+
+- **`off`** (default): the draft is unchanged.
+- **`status`**: the draft shows a liveness-only thinking line, with no reasoning text.
+- **`full`**: the draft shows the model's raw reasoning as a collapsed blockquote above
+  the in-progress answer.
+
+It is only effective with `stream_mode = "partial"`: the other modes have no editable
+draft to carry it, so the setting is inert. Reasoning is draft-only chrome: the
+finalized reply is rewritten from the answer alone and never contains it.
+
 ## Logs and troubleshooting
 
 For an installed service:
@@ -297,7 +543,8 @@ logging is enabled, events are also written under the install directory at
 | The bot still asks for operator approval after `bind-telegram` | The running foreground process has not reloaded, or the identity was bound to the wrong alias. Restart it and verify the `--alias` value. |
 | The bot is silent | Confirm `enabled = true`, confirm an enabled agent owns `telegram.<alias>`, run `zeroclaw channel doctor`, then inspect logs. |
 | `Telegram polling conflict (409)` | More than one process is using the same bot token. Stop the duplicate daemon or channel process. |
-| Group messages are ignored | With `mention_only = true`, mention the bot or reply directly to one of its messages. Direct messages are still processed. |
+| Group messages are ignored | With `mention_only = true`, mention the bot or reply directly to one of its messages. If the sender has no peer-group entry, add the group's negative `chat.id` (or one topic as `<chat_id>:<thread_id>`) to `channels.telegram.<alias>.trusted_groups`, use `"*"`, or authorize the sender. Direct messages are still processed. |
+| Direct messages are ignored | Authorize the sender through peer groups, add their positive user ID to `channels.telegram.<alias>.trusted_dm_users` (or use `"*"`), or pair them with `/bind <code>`. A `trusted_groups` entry does not admit direct messages. |
 | Draft edits report `Too Many Requests` | Increase `channels.telegram.<alias>.draft_update_interval_ms` or disable streaming. |
 | Teammates in one group or forum topic do not see each other's context | Group sessions are keyed per sender by default. Set `channels.telegram.<alias>.per_user_session = false` to share one session per chat (and per forum topic, when present). The shared session shares its controls: any member's `/new` resets the conversation for the whole group/topic, and a session-level `/model` override applies to every member, while `/stop` stays personal to each sender. Direct messages are unaffected. |
 

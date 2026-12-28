@@ -6,21 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Environment variables coding CLI subprocesses may inherit after the
-/// executor clears the ambient environment.
-///
-/// Keep these lists shared so every adapter reconstructs the same base
-/// environment without propagating variables that are irrelevant to the host
-/// platform.
+/// Unix environment variables shared by coding CLI and MCP stdio subprocesses.
 #[cfg(not(target_os = "windows"))]
-#[cfg(any(
-    test,
-    feature = "tool-claude-code",
-    feature = "tool-codex-cli",
-    feature = "tool-gemini-cli",
-    feature = "tool-opencode-cli"
-))]
-const SAFE_ENV_VARS: &[&str] = &[
+pub(crate) const SAFE_ENV_VARS: &[&str] = &[
     "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
 ];
 
@@ -31,7 +19,6 @@ const SAFE_ENV_VARS: &[&str] = &[
     test,
     feature = "tool-claude-code",
     feature = "tool-codex-cli",
-    feature = "tool-gemini-cli",
     feature = "tool-opencode-cli"
 ))]
 const SAFE_ENV_VARS: &[&str] = &[
@@ -229,7 +216,6 @@ where
 {
     Ok(match program.to_str() {
         Some("codex") => OsString::from("codex.cmd"),
-        Some("gemini") => OsString::from("gemini.cmd"),
         Some("claude") => find_claude().unwrap_or_else(|| OsString::from("claude.cmd")),
         _ => program.to_os_string(),
     })
@@ -257,26 +243,103 @@ pub fn add_safe_env(command: &mut CodingCliCommand, safe_vars: &[&str], passthro
 #[cfg(any(
     feature = "tool-claude-code",
     feature = "tool-codex-cli",
-    feature = "tool-gemini-cli",
     feature = "tool-opencode-cli"
 ))]
 pub(crate) fn add_coding_cli_env(command: &mut CodingCliCommand, passthrough: &[String]) {
     add_safe_env(command, SAFE_ENV_VARS, passthrough);
 }
 
+/// Resolve a coding-CLI tool's optional `working_directory` argument to a
+/// canonical directory inside `workspace`, or `workspace` itself when absent.
+///
+/// Both paths must exist: a non-existent path is refused rather than falling
+/// back to the raw value, which could bypass the containment check via
+/// symlinks or specially crafted path components. `Err` is the refusal the
+/// tool returns.
+#[cfg(any(
+    feature = "tool-claude-code",
+    feature = "tool-claude-code-runner",
+    feature = "tool-codex-cli",
+    feature = "tool-opencode-cli"
+))]
+pub(crate) fn resolve_working_directory(
+    workspace: &std::path::Path,
+    args: &serde_json::Value,
+) -> Result<PathBuf, zeroclaw_api::tool::ToolResult> {
+    use zeroclaw_api::tool::ToolResult;
+
+    let Some(wd) = args.get("working_directory").and_then(|v| v.as_str()) else {
+        return Ok(workspace.to_path_buf());
+    };
+    let wd_path = PathBuf::from(wd);
+    let wd_path = if wd_path.is_relative() {
+        workspace.join(&wd_path)
+    } else {
+        wd_path
+    };
+    let canonical_wd = wd_path.canonicalize().map_err(|_| {
+        ToolResult::err(format!(
+            "working_directory '{wd}' does not exist or is not accessible"
+        ))
+    })?;
+    let canonical_ws = workspace.canonicalize().map_err(|_| {
+        ToolResult::err(format!(
+            "workspace directory '{}' does not exist or is not accessible",
+            workspace.display()
+        ))
+    })?;
+    if !canonical_wd.starts_with(&canonical_ws) {
+        return Err(ToolResult::err(format!(
+            "working_directory '{wd}' is outside the workspace '{}'",
+            workspace.display()
+        )));
+    }
+    Ok(canonical_wd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_executor_preserves_argument_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let arguments = [
+            "",
+            "two words",
+            "--option-looking-prompt",
+            "问题🦀 e\u{301}",
+            "line one\nline two",
+            "\"quoted\" 'single' \\ path",
+            "$(printf expanded); * $HOME",
+            "",
+        ];
+        let mut command = CodingCliCommand::new("/bin/sh", dir.path().to_path_buf(), 10);
+        // The fixed probe prints each positional argument with a NUL delimiter;
+        // argument contents are never interpolated into the shell program.
+        command.args(["-c", "printf '%s\\0' \"$@\"", "argv-probe"]);
+        command.args(arguments);
+
+        let output = DirectCodingCliExecutor.output(command).await.unwrap();
+        assert!(
+            output.status.success(),
+            "argument probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut expected = Vec::new();
+        for argument in arguments {
+            expected.extend_from_slice(argument.as_bytes());
+            expected.push(0);
+        }
+        assert_eq!(output.stdout, expected);
+    }
 
     #[test]
     fn host_native_windows_program_preserves_known_cli_shims() {
         assert_eq!(
             host_native_windows_program_with(OsStr::new("codex"), || None).unwrap(),
             OsString::from("codex.cmd")
-        );
-        assert_eq!(
-            host_native_windows_program_with(OsStr::new("gemini"), || None).unwrap(),
-            OsString::from("gemini.cmd")
         );
         assert_eq!(
             host_native_windows_program_with(OsStr::new("claude"), || None).unwrap(),
@@ -373,7 +436,6 @@ mod tests {
     #[cfg(any(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     #[cfg(target_os = "windows")]
@@ -484,26 +546,22 @@ mod tests {
         );
     }
 
-    /// The adapter tests need all four coding-CLI tools compiled in.
+    /// The adapter tests need all three coding-CLI tools compiled in.
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     mod adapters {
         use super::*;
         use crate::claude_code::ClaudeCodeTool;
         use crate::codex_cli::CodexCliTool;
-        use crate::gemini_cli::GeminiCliTool;
         use crate::opencode_cli::OpenCodeCliTool;
         use std::sync::Mutex;
         use zeroclaw_api::tool::Tool;
         use zeroclaw_config::autonomy::AutonomyLevel;
         use zeroclaw_config::policy::SecurityPolicy;
-        use zeroclaw_config::schema::{
-            ClaudeCodeConfig, CodexCliConfig, GeminiCliConfig, OpenCodeCliConfig,
-        };
+        use zeroclaw_config::schema::{ClaudeCodeConfig, CodexCliConfig, OpenCodeCliConfig};
 
         #[derive(Default)]
         struct RecordingExecutor {
@@ -521,6 +579,88 @@ mod tests {
                     .expect("recorded command lock should not be poisoned")
                     .push(command);
                 Err(CodingCliExecutionError::Timeout)
+            }
+        }
+
+        #[cfg(any(unix, windows))]
+        struct UnicodeOutputExecutor;
+
+        #[cfg(any(unix, windows))]
+        #[async_trait]
+        impl CodingCliExecutor for UnicodeOutputExecutor {
+            async fn output(
+                &self,
+                _command: CodingCliCommand,
+            ) -> Result<Output, CodingCliExecutionError> {
+                #[cfg(unix)]
+                use std::os::unix::process::ExitStatusExt;
+                #[cfg(windows)]
+                use std::os::windows::process::ExitStatusExt;
+
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: "a🦀éZ".as_bytes().to_vec(),
+                    stderr: b"diagnostic".to_vec(),
+                })
+            }
+        }
+
+        #[cfg(any(unix, windows))]
+        #[tokio::test]
+        async fn every_adapter_caps_unicode_stdout_at_a_complete_codepoint() {
+            let workspace = tempfile::tempdir().unwrap();
+            let security = Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                workspace_dir: workspace.path().to_path_buf(),
+                ..SecurityPolicy::default()
+            });
+            let executor = Arc::new(UnicodeOutputExecutor);
+            for (cap, expected) in [
+                (0, "\n... [output truncated]"),
+                (4, "a\n... [output truncated]"),
+                (5, "a🦀\n... [output truncated]"),
+                (8, "a🦀éZ"),
+            ] {
+                let tools: Vec<Box<dyn Tool>> = vec![
+                    Box::new(ClaudeCodeTool::new_with_executor(
+                        security.clone(),
+                        ClaudeCodeConfig {
+                            max_output_bytes: cap,
+                            ..ClaudeCodeConfig::default()
+                        },
+                        executor.clone(),
+                    )),
+                    Box::new(CodexCliTool::new_with_executor(
+                        security.clone(),
+                        CodexCliConfig {
+                            max_output_bytes: cap,
+                            ..CodexCliConfig::default()
+                        },
+                        executor.clone(),
+                    )),
+                    Box::new(OpenCodeCliTool::new_with_executor(
+                        security.clone(),
+                        OpenCodeCliConfig {
+                            max_output_bytes: cap,
+                            ..OpenCodeCliConfig::default()
+                        },
+                        executor.clone(),
+                    )),
+                ];
+                for tool in tools {
+                    let result = tool
+                        .execute(serde_json::json!({"prompt": "output probe"}))
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{} at cap {cap}", tool.name());
+                    assert_eq!(
+                        result.output.as_str(),
+                        expected,
+                        "{} at cap {cap}",
+                        tool.name()
+                    );
+                    assert_eq!(result.error.as_deref(), Some("diagnostic"));
+                }
             }
         }
 
@@ -560,14 +700,6 @@ mod tests {
                     },
                     recorder.clone(),
                 )),
-                Box::new(GeminiCliTool::new_with_executor(
-                    security.clone(),
-                    GeminiCliConfig {
-                        env_passthrough: passthrough.clone(),
-                        ..GeminiCliConfig::default()
-                    },
-                    recorder.clone(),
-                )),
                 Box::new(OpenCodeCliTool::new_with_executor(
                     security,
                     OpenCodeCliConfig {
@@ -594,9 +726,7 @@ mod tests {
                     .iter()
                     .map(|command| command.program.clone())
                     .collect::<Vec<_>>(),
-                ["claude", "codex", "gemini", "opencode"]
-                    .map(OsString::from)
-                    .to_vec()
+                ["claude", "codex", "opencode"].map(OsString::from).to_vec()
             );
 
             // Compare names only so assertion failures cannot expose host paths.
@@ -624,6 +754,169 @@ mod tests {
                     "{} must keep configured passthrough explicit at runtime boundaries",
                     command.program.to_string_lossy()
                 );
+            }
+        }
+    }
+
+    /// Every coding-CLI tool confines `working_directory` to the workspace the
+    /// same way: the same refusals with the same text, and the same directory
+    /// handed to the CLI when the path is accepted. No CLI is ever started: the
+    /// three direct adapters get an executor that only records the directory,
+    /// and the runner gets an invalid `slack_channel`, which it refuses before
+    /// starting tmux.
+    #[cfg(any(
+        feature = "tool-claude-code",
+        feature = "tool-claude-code-runner",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
+    #[tokio::test]
+    async fn coding_cli_tools_confine_working_directory_to_workspace() {
+        use zeroclaw_api::tool::{Tool, ToolOutput};
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::policy::SecurityPolicy;
+
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<PathBuf>>);
+
+        #[async_trait]
+        impl CodingCliExecutor for Recorder {
+            async fn output(
+                &self,
+                command: CodingCliCommand,
+            ) -> Result<Output, CodingCliExecutionError> {
+                self.0.lock().unwrap().push(command.working_dir);
+                Err(CodingCliExecutionError::Timeout)
+            }
+        }
+
+        type Build = fn(Arc<SecurityPolicy>, Arc<Recorder>) -> Box<dyn Tool>;
+        let tools: &[Build] = &[
+            #[cfg(feature = "tool-claude-code")]
+            |security, recorder| {
+                Box::new(crate::claude_code::ClaudeCodeTool::new_with_executor(
+                    security,
+                    Default::default(),
+                    recorder,
+                ))
+            },
+            #[cfg(feature = "tool-claude-code-runner")]
+            |security, _| {
+                Box::new(crate::claude_code_runner::ClaudeCodeRunnerTool::new(
+                    security,
+                    Default::default(),
+                    "http://localhost:3000".into(),
+                ))
+            },
+            #[cfg(feature = "tool-codex-cli")]
+            |security, recorder| {
+                Box::new(crate::codex_cli::CodexCliTool::new_with_executor(
+                    security,
+                    Default::default(),
+                    recorder,
+                ))
+            },
+            #[cfg(feature = "tool-opencode-cli")]
+            |security, recorder| {
+                Box::new(crate::opencode_cli::OpenCodeCliTool::new_with_executor(
+                    security,
+                    Default::default(),
+                    recorder,
+                ))
+            },
+        ];
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let ws = workspace.path().to_path_buf();
+        std::fs::create_dir(ws.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), ws.join("link")).unwrap();
+        let gone = ws.join("gone");
+        // An existing directory outside the workspace, spelled losslessly.
+        #[cfg(unix)]
+        let out = "/";
+        #[cfg(not(unix))]
+        let out = outside.path().to_str().expect("UTF-8 temp path");
+        // Spellings that differ from their canonical form, so the directory the
+        // CLI gets shows whether it was canonicalized.
+        let ws_dotted = ws.join("sub").join("..");
+        let sub_dotted = "sub/../sub";
+        let missing = "working_directory 'missing' does not exist or is not accessible";
+        let outside_ws = |wd: &str| {
+            format!(
+                "working_directory '{wd}' is outside the workspace '{}'",
+                ws.display()
+            )
+        };
+        // (workspace_dir, working_directory, Ok(directory the CLI gets) or Err(refusal))
+        let cases = [
+            (ws_dotted.clone(), None, Ok(ws_dotted.clone())),
+            (
+                ws.clone(),
+                Some(sub_dotted),
+                Ok(ws.join("sub").canonicalize().unwrap()),
+            ),
+            (ws.clone(), Some("missing"), Err(missing.to_string())),
+            (ws.clone(), Some(out), Err(outside_ws(out))),
+            (
+                gone.clone(),
+                Some(out),
+                Err(format!(
+                    "workspace directory '{}' does not exist or is not accessible",
+                    gone.display()
+                )),
+            ),
+            (gone.clone(), Some("missing"), Err(missing.to_string())),
+            #[cfg(unix)]
+            (ws.clone(), Some("link"), Err(outside_ws("link"))),
+        ];
+
+        for build in tools {
+            for (workspace_dir, working_directory, expected) in &cases {
+                let recorder = Arc::new(Recorder::default());
+                let tool = build(
+                    Arc::new(SecurityPolicy {
+                        autonomy: AutonomyLevel::Full,
+                        workspace_dir: workspace_dir.clone(),
+                        ..SecurityPolicy::default()
+                    }),
+                    Arc::clone(&recorder),
+                );
+                let mut args = serde_json::json!({
+                    "prompt": "hello",
+                    "slack_channel": "not-a-channel",
+                });
+                if let Some(wd) = working_directory {
+                    args["working_directory"] = serde_json::json!(wd);
+                }
+                let result = tool.execute(args).await.unwrap();
+                let name = tool.name();
+                let started = recorder.0.lock().unwrap().clone();
+                match expected {
+                    Err(refusal) => {
+                        assert!(!result.success, "{name}: {working_directory:?}");
+                        assert_eq!(result.error.as_deref(), Some(refusal.as_str()), "{name}");
+                        assert_eq!(result.output, ToolOutput::default(), "{name}");
+                        assert!(started.is_empty(), "{name}: {working_directory:?}");
+                    }
+                    Ok(_) if name == "claude_code_runner" => {
+                        let error = result.error.as_deref().unwrap_or_default();
+                        assert!(error.starts_with("slack_channel must be"), "{error}");
+                    }
+                    // Claude Code strips a Windows verbatim prefix before dispatch.
+                    Ok(dir) if name == "claude_code" => {
+                        let dir = crate::util_helpers::clean_verbatim_path(dir);
+                        assert_eq!(started, [dir], "{name}: {working_directory:?}");
+                    }
+                    Ok(dir) => {
+                        assert_eq!(
+                            started,
+                            std::slice::from_ref(dir),
+                            "{name}: {working_directory:?}"
+                        );
+                    }
+                }
             }
         }
     }

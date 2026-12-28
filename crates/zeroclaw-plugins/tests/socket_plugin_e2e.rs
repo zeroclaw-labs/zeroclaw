@@ -119,11 +119,11 @@ impl TestPki {
         let mut ca_params =
             rcgen::CertificateParams::new(vec!["Socket E2E CA".to_string()]).expect("CA params");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key).expect("self-sign CA");
+        let ca = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).expect("self-sign CA");
         let server_key = rcgen::KeyPair::generate().expect("server key");
         let server = rcgen::CertificateParams::new(vec!["localhost".to_string()])
             .expect("server params")
-            .signed_by(&server_key, &ca, &ca_key)
+            .signed_by(&server_key, &ca)
             .expect("sign server");
         Self {
             ca_pem: ca.pem(),
