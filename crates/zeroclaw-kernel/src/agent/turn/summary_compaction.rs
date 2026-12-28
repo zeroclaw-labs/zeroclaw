@@ -1,11 +1,13 @@
 //! Turn-end summary compaction: when the context nears the token budget, the
 //! oldest whole turns are summarized by the turn's own model and the summary
 //! takes the trim-breadcrumb slot. Whole-turn trimming still runs afterwards
-//! as the hard bound, so a failed summary changes nothing.
+//! as the hard bound. Failed summaries leave history intact, but a Goal
+//! accounting failure must reach the engine before candidate persistence.
 
 use super::events::{DraftEvent, ProgressEvent, send_progress};
 use super::execution::{
-    ModelQueryControl, ModelQueryInterruption, ResolvedModelAccess, SettledAttemptSummary,
+    ModelQueryControl, ModelQueryFailure, ModelQueryInterruption, ResolvedModelAccess,
+    SettledAttemptSummary,
 };
 use super::knobs::SummaryCompaction;
 use super::{MemoryPreamble, remap_memory_after_trim, retained_context_snapshot, retention_layout};
@@ -331,10 +333,57 @@ pub(crate) fn install_summary(
     region_end - body_start
 }
 
-enum SummaryCall {
-    Done(anyhow::Result<zeroclaw_providers::ChatResponse>),
-    TimedOut,
-    Cancelled,
+fn accounting_cause(
+    error: &anyhow::Error,
+) -> Option<&zeroclaw_goal::accounting::GoalAccountingFailure> {
+    error
+        .downcast_ref()
+        .or_else(|| error.chain().find_map(|cause| cause.downcast_ref()))
+}
+
+enum SummaryFailure {
+    Optional(anyhow::Error),
+    Accounting(anyhow::Error),
+}
+
+/// Keep the query error intact for ordinary turns. In a Goal, a release or
+/// settlement error remains terminal even if the durable marker is clear.
+fn compaction_failure(failure: ModelQueryFailure) -> SummaryFailure {
+    use crate::agent::cost::{
+        OperationSettlementFailure, visible_error_detail, with_goal_diagnostic_context,
+    };
+    use zeroclaw_goal::accounting::{GoalAccountingFailure, GoalUnsettledOperation};
+    if !crate::agent::cost::goal_operation_accounting_is_scoped() {
+        return SummaryFailure::Optional(failure.into_error());
+    }
+    let (error, phase) = match failure {
+        ModelQueryFailure::Operation(error) => (error, None),
+        ModelQueryFailure::Release(error) => (error, Some(GoalUnsettledOperation::NeverDispatched)),
+        ModelQueryFailure::Settlement(error) => (error, Some(GoalUnsettledOperation::Dispatched)),
+    };
+    if let Some(settled) = error
+        .downcast_ref::<OperationSettlementFailure>()
+        .and_then(|combined| accounting_cause(combined.settlement()))
+        .cloned()
+    {
+        let detail = error.to_string();
+        return SummaryFailure::Accounting(
+            anyhow::Error::new(settled.with_source(error)).context(detail),
+        );
+    }
+    if accounting_cause(&error).is_some() {
+        return SummaryFailure::Accounting(with_goal_diagnostic_context(
+            error,
+            "Goal history compaction failed",
+        ));
+    }
+    match phase {
+        Some(phase) => SummaryFailure::Accounting(anyhow::Error::new(
+            GoalAccountingFailure::unsettled(phase, &visible_error_detail(&error))
+                .with_source(error),
+        )),
+        None => SummaryFailure::Optional(error),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,15 +403,15 @@ pub(crate) async fn compact_after_turn(
     observer: &dyn Observer,
     agent_alias: Option<&str>,
     turn_id: &str,
-) -> CompactionOutcome {
+) -> anyhow::Result<CompactionOutcome> {
     let Some(trigger) = trigger_tokens(settings.threshold_ratio, &context_limits) else {
-        return CompactionOutcome::Skipped;
+        return Ok(CompactionOutcome::Skipped);
     };
     let tokens_before = estimate_history_tokens(history);
     let estimated = tokens_before + tool_schema_tokens;
     let used = reported_input_tokens.map_or(estimated, |reported| reported.max(estimated));
     if used < trigger {
-        return CompactionOutcome::Skipped;
+        return Ok(CompactionOutcome::Skipped);
     }
     // Land inside 80% of the trigger so the next turn does not fire again.
     let tail_budget = (trigger * 4 / 5).saturating_sub(
@@ -376,7 +425,7 @@ pub(crate) async fn compact_after_turn(
     // however much the provider's count exceeds it.
     let tail_budget = tail_budget.saturating_mul(estimated) / used.max(1);
     let Some(region_end) = select_region(history, *crumb_present, tail_budget) else {
-        return CompactionOutcome::Skipped;
+        return Ok(CompactionOutcome::Skipped);
     };
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
     let body_start = leading_system + usize::from(*crumb_present);
@@ -412,7 +461,7 @@ pub(crate) async fn compact_after_turn(
     let result = zeroclaw_api::REASONING_EFFORT_OVERRIDE
         .scope(
             None,
-            access.run_model_query_controlled(
+            access.run_classified_query(
                 ChatRequest {
                     messages: &messages,
                     tools: None,
@@ -427,18 +476,9 @@ pub(crate) async fn compact_after_turn(
             ),
         )
         .await;
-    let call = match result {
-        Ok(response) => SummaryCall::Done(Ok(response)),
-        Err(error) => match error.downcast_ref::<ModelQueryInterruption>().copied() {
-            Some(ModelQueryInterruption::TimedOut) => SummaryCall::TimedOut,
-            Some(ModelQueryInterruption::Cancelled) => SummaryCall::Cancelled,
-            None => SummaryCall::Done(Err(error)),
-        },
-    };
     super::max_iter::emit_summary_attempt_usage(event_tx, &attempts).await;
-
-    let failure = match call {
-        SummaryCall::Done(Ok(response)) => {
+    let (failure, outcome) = match result.map_err(compaction_failure) {
+        Ok(response) => {
             let summary = response
                 .text
                 .as_deref()
@@ -467,18 +507,31 @@ pub(crate) async fn compact_after_turn(
                         turn_id,
                     )
                     .await;
-                    return CompactionOutcome::Compacted {
+                    return Ok(CompactionOutcome::Compacted {
                         dropped_messages,
                         tokens_before,
                         tokens_after,
-                    };
+                    });
                 }
-                None => "summary response was empty".to_string(),
+                None => (
+                    "summary response was empty".to_string(),
+                    Ok(CompactionOutcome::Failed),
+                ),
             }
         }
-        SummaryCall::Done(Err(error)) => super::max_iter::summary_error_for_log(&error),
-        SummaryCall::TimedOut => format!("summary call timed out after {}s", settings.timeout_secs),
-        SummaryCall::Cancelled => "summary call cancelled".to_string(),
+        Err(SummaryFailure::Accounting(error)) => {
+            (super::max_iter::summary_error_for_log(&error), Err(error))
+        }
+        Err(SummaryFailure::Optional(error)) => {
+            let detail = match error.downcast_ref::<ModelQueryInterruption>() {
+                Some(ModelQueryInterruption::TimedOut) => {
+                    format!("summary call timed out after {}s", settings.timeout_secs)
+                }
+                Some(ModelQueryInterruption::Cancelled) => "summary call cancelled".to_string(),
+                None => super::max_iter::summary_error_for_log(&error),
+            };
+            (detail, Ok(CompactionOutcome::Failed))
+        }
     };
     ::zeroclaw_log::record!(
         WARN,
@@ -493,7 +546,7 @@ pub(crate) async fn compact_after_turn(
             })),
         "Summary compaction skipped; history left unchanged"
     );
-    CompactionOutcome::Failed
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -580,6 +633,7 @@ pub(super) mod tests {
     enum Reply {
         Text(String),
         Error,
+        AccountingError,
         Hang,
     }
 
@@ -641,6 +695,13 @@ pub(super) mod tests {
                     reasoning_content: None,
                 }),
                 Reply::Error => anyhow::bail!("upstream unavailable"),
+                Reply::AccountingError => Err(
+                    zeroclaw_goal::accounting::GoalAccountingFailure::incomplete(
+                        zeroclaw_goal::GoalAccountingState::Missing,
+                        false,
+                    )
+                    .into(),
+                ),
                 Reply::Hang => std::future::pending().await,
             }
         }
@@ -750,6 +811,7 @@ pub(super) mod tests {
             "turn-test",
         )
         .await
+        .unwrap()
     }
 
     struct InterruptedCompactionProvider {
@@ -840,7 +902,7 @@ pub(super) mod tests {
         cancel: Option<&CancellationToken>,
         events: &Sender<TurnEvent>,
         trace_id: &str,
-    ) -> CompactionOutcome {
+    ) -> anyhow::Result<CompactionOutcome> {
         let mut history = conversation(6);
         let original = snapshot(&history);
         let mut crumb = false;
@@ -911,7 +973,7 @@ pub(super) mod tests {
                 ),
             )
             .await;
-        assert_eq!(outcome, CompactionOutcome::Failed);
+        assert_eq!(outcome.unwrap(), CompactionOutcome::Failed);
         accountant.quiesce().await;
         assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
@@ -1038,7 +1100,8 @@ pub(super) mod tests {
                     Some(Arc::clone(&accountant)),
                     run_interrupted_compaction(&provider, Some(&token), &tx, "turn-test")
                 )
-                .await,
+                .await
+                .unwrap(),
             CompactionOutcome::Failed
         );
         accountant.quiesce().await;
@@ -1093,7 +1156,7 @@ pub(super) mod tests {
                 run_interrupted_compaction(&provider, None, &tx, "turn-test"),
             )
             .await;
-        assert_eq!(outcome, CompactionOutcome::Failed);
+        assert_eq!(outcome.unwrap(), CompactionOutcome::Failed);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let usage = *turn_usage.lock();
         assert_eq!((usage.input_tokens, usage.output_tokens), (80, 5));
@@ -1142,20 +1205,16 @@ pub(super) mod tests {
             60_000,
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
-        assert_eq!(
-            zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
-                .scope(
-                    Some(Arc::clone(&accountant)),
-                    run_interrupted_compaction(
-                        &provider,
-                        None,
-                        &tx,
-                        "compaction-ledger-failure-test"
-                    )
-                )
-                .await,
-            CompactionOutcome::Failed
-        );
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(Arc::clone(&accountant)),
+                run_interrupted_compaction(&provider, None, &tx, "compaction-ledger-failure-test"),
+            )
+            .await
+            .unwrap_err();
+        assert!(accounting_cause(&error).is_some());
+        assert!(error.to_string().contains("model query timed out"));
+        assert!(error.to_string().contains("usage settlement"));
         accountant.quiesce().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
@@ -1574,7 +1633,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn failed_summary_leaves_history_untouched() {
-        for reply in [Reply::Error, Reply::Text("   ".into())] {
+        for reply in [
+            Reply::Error,
+            Reply::AccountingError,
+            Reply::Text("   ".into()),
+        ] {
             let provider = ScriptedProvider::new(reply);
             let mut history = conversation(6);
             let before = snapshot(&history);
