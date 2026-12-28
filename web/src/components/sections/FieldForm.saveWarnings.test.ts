@@ -601,6 +601,35 @@ test("config saves and toggles retain warnings only for the relevant result", as
       await act(async () => { auth.setOidcSession(null); await flushEffects(); });
     });
 
+    await t.test("Section Save shows the retried warning inline exactly once", async () => {
+      await showBrowser(true);
+      await clearNotices();
+      mode = "warning";
+      const original = globalThis.fetch;
+      let attempts = 0;
+      globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith("/api/auth/session")) {
+          return Response.json({ ...session, csrf_token: "fixture-refreshed" });
+        }
+        if (init?.method === "PATCH" && ++attempts === 1) {
+          return Response.json({ reason: "csrf" }, { status: 403 });
+        }
+        return original(input, init);
+      };
+      try {
+        await act(async () => { auth.setOidcSession(session); await flushEffects(); });
+        await edit("14900");
+        await click(form, "Save");
+        assert.equal(attempts, 2);
+        assert.match(form.textContent ?? "", /Saved 1 field/);
+        assert.equal(form.textContent?.match(/fixture retained diagnostic/g)?.length, 1);
+        assert.doesNotMatch(banner.textContent ?? "", /fixture retained diagnostic/);
+      } finally {
+        globalThis.fetch = original;
+        await act(async () => { auth.setOidcSession(null); await flushEffects(); });
+      }
+    });
+
     let savedRates = 0;
     await act(async () => {
       root?.render(React.createElement(ConfigDraftProvider, null,
