@@ -12860,8 +12860,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     &month_by_model,
                                 );
                             if !unpriced.is_empty() {
-                                let uncosted_tokens: u64 =
-                                    unpriced.iter().map(|m| m.unpriced_tokens).sum();
+                                let uncosted_tokens: u64 = unpriced
+                                    .iter()
+                                    .map(|m| m.unpriced_tokens)
+                                    .fold(0, u64::saturating_add);
                                 let count = unpriced.len().to_string();
                                 let tokens = uncosted_tokens.to_string();
                                 let models = unpriced

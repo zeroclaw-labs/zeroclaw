@@ -334,6 +334,9 @@ pub enum BudgetCheck {
 }
 
 /// Cost summary for reporting.
+///
+/// Token counts in summaries and their breakdowns saturate independently at
+/// [`u64::MAX`]. The ledger retains the usage of each individual attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostSummary {
     /// Total cost for the session

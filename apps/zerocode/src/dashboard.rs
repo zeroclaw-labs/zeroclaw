@@ -1679,9 +1679,9 @@ impl Dashboard {
                 let (paid_tok, free_tok) =
                     summary.by_model.values().fold((0u64, 0u64), |(p, f), m| {
                         if m.cost_usd > 0.0 {
-                            (p + m.total_tokens, f)
+                            (p.saturating_add(m.total_tokens), f)
                         } else {
-                            (p, f + m.total_tokens)
+                            (p, f.saturating_add(m.total_tokens))
                         }
                     });
                 let cost_style = if summary.session_cost_usd > 0.0 {
@@ -1693,11 +1693,11 @@ impl Dashboard {
                     Span::styled(format!("  {label:<10}"), theme::body_style()),
                     Span::styled(format!("{:>12.4}", summary.session_cost_usd), cost_style),
                     Span::styled(
-                        format!("{:>12}", format_tokens(paid_tok)),
+                        format!(" {:>11}", format_tokens(paid_tok)),
                         theme::accent_style(),
                     ),
                     Span::styled(
-                        format!("{:>12}", format_tokens(free_tok)),
+                        format!(" {:>11}", format_tokens(free_tok)),
                         theme::success_style(),
                     ),
                     Span::styled(format!("{:>7}", summary.request_count), theme::dim_style()),
@@ -4197,6 +4197,67 @@ mod tests {
         let row = detail_action_line("配置", "value", "edit").to_string();
         let (label, _) = row.split_once("value").unwrap();
         assert_eq!(crate::display_width::display_width(label), 12);
+    }
+
+    // The RPC caps each model independently. Grouping them for display
+    // must keep both period totals readable even at the cap.
+    #[tokio::test]
+    async fn cost_period_caps_paid_and_free_tokens_independently() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "local", false);
+        let mut summary: CostSummaryResult = serde_json::from_value(serde_json::json!({
+            "session_cost_usd":2.0, "daily_cost_usd":2.0, "monthly_cost_usd":2.0,
+            "total_tokens":u64::MAX, "request_count":4,
+            "by_model": {
+                "a":{"model":"a","cost_usd":1.0,"total_tokens":7,"request_count":1},
+                "b":{"model":"b","cost_usd":1.0,"total_tokens":u64::MAX,"request_count":1},
+                "c":{"model":"c","cost_usd":0.0,"total_tokens":11,"request_count":1},
+                "d":{"model":"d","cost_usd":0.0,"total_tokens":u64::MAX,"request_count":1}
+            }
+        }))
+        .unwrap();
+        dashboard.cost = Some(summary.clone());
+        dashboard
+            .cost_periods
+            .push(("Both".into(), summary.clone()));
+        summary.by_model.get_mut("d").unwrap().total_tokens = 2;
+        dashboard
+            .cost_periods
+            .push(("Paid".into(), summary.clone()));
+        summary.by_model.get_mut("b").unwrap().total_tokens = 3;
+        dashboard.cost_periods.push(("Small".into(), summary));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal
+            .draw(|frame| dashboard.draw_cost(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let max = format_tokens(u64::MAX);
+        for (label, paid, free) in [
+            ("Both", max.as_str(), max.as_str()),
+            ("Paid", &max, "13"),
+            ("Small", "10", "13"),
+        ] {
+            let row = (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .find(|row| row.split_whitespace().any(|word| word == label))
+                .expect("period row");
+            assert!(
+                row.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(5)
+                    .any(|fields| fields == [label, "2.0000", paid, free, "4"]),
+                "{row}"
+            );
+        }
     }
 
     #[test]

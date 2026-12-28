@@ -1713,6 +1713,7 @@ enum AnthropicCase {
     UnmatchedHandoff,
     HandoffRefusal,
     NoHandoff,
+    OverflowingNativeInput,
     MissingTerminalModel,
     CompleteRefusal,
     CompleteHandoff,
@@ -2250,7 +2251,10 @@ impl ScriptedLease {
             }
         } else if matches!(case, AnthropicCase::UnattributedTerminalRefusal) {
             serde_json::json!([{"type": "fallback", "trigger": {"type": "refusal", "category": "cyber"}}])
-        } else if matches!(case, AnthropicCase::NoHandoff) {
+        } else if matches!(
+            case,
+            AnthropicCase::NoHandoff | AnthropicCase::OverflowingNativeInput
+        ) {
             serde_json::json!([{"type": "text", "text": "done"}])
         } else {
             serde_json::json!([{"type": "fallback"}, {"type": "text", "text": "done"}])
@@ -2281,7 +2285,17 @@ impl ScriptedLease {
         };
         let mut usage =
             serde_json::json!({"input_tokens": terminal_input, "output_tokens": terminal_output});
-        if matches!(case, AnthropicCase::UnmatchedHandoff) {
+        if matches!(case, AnthropicCase::OverflowingNativeInput) {
+            // The top-level input only agrees with the exact iteration if
+            // the extra cache token is silently lost to saturation.
+            usage = serde_json::json!({
+                "input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 0,
+                "iterations": [{
+                    "type": "message", "input_tokens": u64::MAX - 1,
+                    "cache_read_input_tokens": 1, "output_tokens": 0
+                }]
+            });
+        } else if matches!(case, AnthropicCase::UnmatchedHandoff) {
             usage["iterations"] = serde_json::json!([{
                 "type": "fallback_message",
                 "model": "model-b",
@@ -6202,23 +6216,29 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
         return;
     }
 
-    for case in [
+    let cases = [
         AnthropicCase::Handoff,
         AnthropicCase::UnmatchedHandoff,
         AnthropicCase::HandoffRefusal,
         AnthropicCase::NoHandoff,
+        AnthropicCase::OverflowingNativeInput,
         AnthropicCase::MissingTerminalModel,
         AnthropicCase::CompleteRefusal,
         AnthropicCase::CompleteHandoff,
         AnthropicCase::CompleteHandoffStreamed,
         AnthropicCase::UnattributedTerminal,
         AnthropicCase::CostLimitedUnpricedHandoff,
-    ] {
+    ];
+    for (case, ingress) in cases.into_iter().flat_map(|case| {
+        [matrix_ingress(), zerocode_ingress("main")].map(|ingress| (case, ingress))
+    }) {
+        let overflow = matches!(case, AnthropicCase::OverflowingNativeInput);
         let cost_limited_unpriced = matches!(case, AnthropicCase::CostLimitedUnpricedHandoff);
-        let mut fixture = EngineFixture::new(
+        let mut fixture = EngineFixture::with_ingress(
             &[],
             &[SCRIPTED_COMPLETE],
             Some(ScriptedFault::ParentAnthropic(case)),
+            ingress,
         )
         .await;
         assert_eq!(
@@ -6228,7 +6248,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                     fixture.scope.task_id(),
                     fixture.scope.session_id(),
                     fixture.scope.execution_epoch(),
-                    Some(1_000),
+                    (!overflow).then_some(1_000),
                     cost_limited_unpriced.then_some(1.0),
                 )
                 .await
@@ -6246,6 +6266,9 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             ("(unattributed).input".to_owned(), 99.0),
             ("(unattributed).output".to_owned(), 99.0),
         ]);
+        if overflow {
+            rates.insert("model-b.cached_input".to_owned(), 0.5);
+        }
         if cost_limited_unpriced {
             rates.remove("model-b.input");
             rates.remove("model-b.output");
@@ -6369,7 +6392,9 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                 .get_strict_usage_totals_for_task_with_pricing(fixture.scope.task_id())
                 .unwrap()
                 .0,
-            if streamed {
+            if overflow {
+                u64::MAX
+            } else if streamed {
                 34
             } else if chain {
                 165
@@ -6377,11 +6402,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                 55
             }
         );
-        let ledger = std::fs::read_to_string(&fixture.driver.ledger_file).unwrap();
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = fixture.cost_records();
         assert_eq!(rows.len(), if chain { 2 } else { 1 }, "{case:?}");
         assert!(
             rows[..rows.len() - 1]
@@ -6393,7 +6414,13 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             assert_eq!(rows[0].usage.total_tokens, if streamed { 17 } else { 110 });
         }
         let terminal = rows.last().unwrap();
-        assert_eq!(terminal.usage.total_tokens, if streamed { 17 } else { 55 });
+        if overflow {
+            assert_eq!(terminal.usage.input_tokens, u64::MAX);
+            assert_eq!(terminal.usage.output_tokens, 0);
+            assert_eq!(terminal.usage.cached_input_tokens, 1);
+        } else {
+            assert_eq!(terminal.usage.total_tokens, if streamed { 17 } else { 55 });
+        }
         assert_eq!(
             terminal.usage.model,
             if no_handoff {

@@ -191,6 +191,11 @@ records presence only. `false` means no count was supplied. A missing flag
 distinction unknown. This field
 is specific to the raw ledger and does not change pricing or summary totals.
 
+Ordinary cost reports cap each token count at the largest unsigned 64-bit
+value. If a count reaches that value, the report gives a lower bound.
+The ledger retains each attempt's usage and price. Spending limits still
+use the recorded dollar amounts.
+
 Each `TokenUsage` record carries two pricing-provenance fields:
 
 - `unpriced_tokens`: the input, cached-input, or output token subset whose

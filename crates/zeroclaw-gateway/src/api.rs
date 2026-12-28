@@ -3713,23 +3713,32 @@ pub(crate) mod tests {
         let config = zeroclaw_config::schema::Config::default();
         let ledger = temp.path().join("state").join("costs.jsonl");
         std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
-        let lines: String = ["gw_chat-1", "chat-1", "gw_gw_chat-1", "gw_chat-2", ""]
-            .into_iter()
-            .map(|conversation| {
-                let usage = zeroclaw_config::cost::types::TokenUsage::new(
-                    "test/model",
-                    1000,
-                    500,
-                    200,
-                    3.0,
-                    15.0,
-                    0.5,
-                );
-                let record = zeroclaw_config::cost::types::CostRecord::new("tracker", usage)
-                    .with_conversation_id(Some(conversation.into()));
-                format!("{}\n", serde_json::to_string(&record).unwrap())
-            })
-            .collect();
+        let lines: String = [
+            "gw_chat-1",
+            "chat-1",
+            "gw_gw_chat-1",
+            "gw_chat-2",
+            "",
+            "large",
+            "gw_large",
+        ]
+        .into_iter()
+        .map(|conversation| {
+            let large = conversation.ends_with("large");
+            let usage = zeroclaw_config::cost::types::TokenUsage::new(
+                "test/model",
+                if large { u64::MAX } else { 1000 },
+                if large { 0 } else { 500 },
+                200,
+                3.0,
+                15.0,
+                0.5,
+            );
+            let record = zeroclaw_config::cost::types::CostRecord::new("tracker", usage)
+                .with_conversation_id(Some(conversation.into()));
+            format!("{}\n", serde_json::to_string(&record).unwrap())
+        })
+        .collect();
         std::fs::write(&ledger, lines).unwrap();
         let tracker =
             zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
@@ -3746,6 +3755,15 @@ pub(crate) mod tests {
         assert_eq!(with["conversation"]["request_count"], 2);
         assert_eq!(with["conversation"]["input_tokens"], 2000);
         assert_eq!(with["conversation"]["cached_input_tokens"], 400);
+
+        let (status, large) = conversation_cost_response(state.clone(), "large").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(large["conversation"]["request_count"], 2);
+        assert_eq!(
+            large["conversation"]["total_tokens"].as_u64(),
+            Some(u64::MAX)
+        );
+        assert_eq!(large["conversation"]["cached_input_tokens"], 400);
 
         let (status, prefixed) = conversation_cost_response(state.clone(), "gw_chat-1").await;
         assert_eq!(status, StatusCode::OK);
