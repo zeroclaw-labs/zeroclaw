@@ -2038,6 +2038,7 @@ async fn emit_rejected_attempt_usage(
                     model_context_window: None,
                     provider_ref: billable.attempt.provider_ref().to_string(),
                     model: billable.attempt.model().to_string(),
+                    accepted_route_model: None,
                     accepted: false,
                     // Rejected attempt telemetry never feeds the context
                     // meter, so it carries no display estimate.
@@ -8873,8 +8874,12 @@ vision_model_provider = "custom.vision"
                             model,
                             accepted,
                             cost_usd,
+                            accepted_route_model,
                             ..
-                        } => Some((model, accepted, cost_usd)),
+                        } => {
+                            assert!(accepted_route_model.is_none());
+                            Some((model, accepted, cost_usd))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -8916,17 +8921,28 @@ vision_model_provider = "custom.vision"
                         provider_ref,
                         context_token_budget,
                         model_context_window,
+                        accepted_route_model,
                         ..
-                    } => Some((
-                        model,
-                        input_tokens,
-                        output_tokens,
-                        cost_usd,
-                        accepted,
-                        context_token_budget,
-                        model_context_window,
-                        provider_ref,
-                    )),
+                    } => {
+                        let unknown = (case.prior || case.handoff)
+                            && case.terminal_model.is_none()
+                            && case.top_model.is_none();
+                        assert_eq!(
+                            accepted_route_model.as_deref(),
+                            (accepted && unknown).then_some(case.requested),
+                            "{case:?}"
+                        );
+                        Some((
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cost_usd,
+                            accepted,
+                            context_token_budget,
+                            model_context_window,
+                            provider_ref,
+                        ))
+                    }
                     _ => None,
                 })
                 .collect();

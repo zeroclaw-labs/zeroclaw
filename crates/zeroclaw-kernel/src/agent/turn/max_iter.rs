@@ -69,6 +69,7 @@ pub(crate) async fn emit_summary_attempt_usage(
                     model_context_window: None,
                     provider_ref: summary.provider_ref.clone(),
                     model: summary.model.clone(),
+                    accepted_route_model: summary.accepted_route_model.clone(),
                     accepted: summary.accepted,
                     estimated_input_tokens: summary.estimated_input_tokens,
                 })

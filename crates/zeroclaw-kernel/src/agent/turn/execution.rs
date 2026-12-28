@@ -95,6 +95,18 @@ pub struct ResolvedModelAccess<'a> {
     pub temperature: Option<f64>,
 }
 
+/// Carry the selected model only when the accepted attempt cannot itself
+/// supply a request address. Both identities come from the same dispatch.
+pub(super) fn accepted_route_model(
+    route: Option<&zeroclaw_providers::dispatch::AcceptedRoute>,
+    attempt: Option<&AccountedAttempt>,
+) -> Option<String> {
+    attempt
+        .filter(|a| !a.is_model_attributed())
+        .and(route)
+        .map(|r| r.model().to_owned())
+}
+
 /// Owned per-attempt usage summary for a finished `run_model_query` call.
 /// The seam settles costs but owns no event sink, so callers that do (the
 /// max-iteration summary path) project these as `TurnEvent::Usage` to keep
@@ -103,6 +115,8 @@ pub struct ResolvedModelAccess<'a> {
 pub struct SettledAttemptSummary {
     pub provider_ref: String,
     pub model: String,
+    /// Follow-up model for an accepted attempt without model attribution.
+    pub accepted_route_model: Option<String>,
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -122,6 +136,7 @@ fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[A
         out.push(SettledAttemptSummary {
             provider_ref: billable.attempt.provider_ref().to_string(),
             model: billable.attempt.model().to_string(),
+            accepted_route_model: None,
             input_tokens: billable.usage.input_tokens,
             cached_input_tokens: billable.usage.cached_input_tokens,
             output_tokens: billable.usage.output_tokens,
@@ -210,6 +225,8 @@ impl ResolvedModelAccess<'_> {
                     extend_rejected_summaries(settled_out, attempts);
                     return Err(anyhow::Error::new(SemanticEmptyTerminalCompletion));
                 }
+                let accepted_route_model =
+                    accepted_route_model(accepted_route.as_ref(), accepted_attempt);
                 zeroclaw_providers::dispatch::commit_accepted_provider_route(accepted_route);
                 crate::agent::cost::settle_provider_attempts(
                     &attempts[..attempts.len().saturating_sub(1)],
@@ -236,6 +253,7 @@ impl ResolvedModelAccess<'_> {
                 settled_out.push(SettledAttemptSummary {
                     provider_ref: accounted_provider.to_string(),
                     model: accounted_model.to_string(),
+                    accepted_route_model,
                     input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
                     cached_input_tokens: response
                         .usage
@@ -1120,6 +1138,22 @@ mod run_model_query_tests {
                 }
             );
             assert!(summaries[1].accepted);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(summaries.len());
+            super::super::max_iter::emit_summary_attempt_usage(Some(&tx), &summaries).await;
+            for summary in &summaries {
+                let expected_route = (summary.accepted && !attributed).then_some("model-a");
+                assert_eq!(summary.accepted_route_model.as_deref(), expected_route);
+                let zeroclaw_api::agent::TurnEvent::Usage {
+                    provider_ref,
+                    accepted_route_model,
+                    ..
+                } = rx.try_recv().unwrap()
+                else {
+                    panic!("expected summary usage");
+                };
+                assert_eq!(provider_ref, "anthropic.test");
+                assert_eq!(accepted_route_model.as_deref(), expected_route);
+            }
             let expected = if attributed { 170.0 / 1_000_000.0 } else { 0.0 };
             assert!((summaries[1].cost_usd.unwrap() - expected).abs() < 1e-12);
             let usage = *turn_usage.lock();
