@@ -110,6 +110,19 @@ function transcriptText(message: ChatMessage): string {
   return message.local ? message.content : normalizeServerUserContent(message.content);
 }
 
+/** Resolve a result id to its newest pending card first, then its newest
+ *  completed card with the same id for repeated updates. */
+function toolCardIndexByResultId(messages: readonly ChatMessage[], resultId: string): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const toolCall = messages[i]!.toolCall;
+    if (toolCall?.id === resultId && toolCall.output === undefined) return i;
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]!.toolCall?.id === resultId) return i;
+  }
+  return -1;
+}
+
 function preserveAcpChatDetails(
   saved: ChatMessage[],
   displayed: ChatMessage[],
@@ -1334,10 +1347,10 @@ export function AgentProvider({
           // Correlate the result to its pending card by gateway tool_call_id so
           // out-of-order parallel results land on the right card; see
           // resolveToolResultIndex for the id-less fallback.
-          const prevIdx = resultId === undefined
-            ? -1
-            : prev.findIndex((message) => message.toolCall?.id === resultId);
-          const idx = prevIdx !== -1 ? prevIdx : resolveToolResultIndex(prev, resultId);
+          const sameIdIdx = resultId !== undefined
+            ? toolCardIndexByResultId(prev, resultId)
+            : -1;
+          const idx = sameIdIdx !== -1 ? sameIdIdx : resolveToolResultIndex(prev, resultId);
           if (idx !== -1) {
             const updated = [...prev];
             const existing = prev[idx]!;
@@ -1349,9 +1362,9 @@ export function AgentProvider({
           }
           if (keepsLocalTranscripts()) {
             const cached = persistedToUiMessages(loadChatHistory(activeSessionIdRef.current));
-            const cachedIdx = resultId === undefined
-              ? resolveToolResultIndex(cached, resultId)
-              : cached.findIndex((message) => message.toolCall?.id === resultId);
+            const cachedIdx = resultId !== undefined
+              ? toolCardIndexByResultId(cached, resultId)
+              : resolveToolResultIndex(cached, resultId);
             if (cachedIdx !== -1) {
               const card = cached[cachedIdx]!;
               const updatedCard = {

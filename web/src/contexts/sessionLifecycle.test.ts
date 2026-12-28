@@ -1622,6 +1622,126 @@ test('an early tool result only updates a cached card with its own id', async ()
   await unmount(mounted.renderer);
 });
 
+test('a reused tool result id updates the current pending card, not an older completed one', async () => {
+  const runtime = new FakeSessionRuntime();
+  const hydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => hydration.promise);
+  const timestamp = '2026-10-18T00:00:00Z';
+  saveChatHistory('A', [
+    {
+      id: 'old-card',
+      role: 'agent',
+      content: 'Ran shell',
+      timestamp,
+      toolCall: { id: 'call-1', name: 'shell', args: { command: 'ls' }, output: '/old' },
+    },
+  ]);
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'tool_call', id: 'call-1', name: 'shell', args: { command: 'pwd' },
+    });
+  });
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'tool_result', id: 'call-1', name: 'shell', output: '/new',
+    });
+  });
+  await settle();
+
+  const messages = mounted.context().messages;
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0]?.id, 'old-card');
+  assert.equal(messages[0]?.toolCall?.output, '/old');
+  assert.equal(messages[1]?.toolCall?.id, 'call-1');
+  assert.equal(messages[1]?.toolCall?.output, '/new');
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'tool_result', id: 'call-1', name: 'shell', output: '/newer',
+    });
+  });
+  await settle();
+  const repeated = mounted.context().messages;
+  assert.equal(repeated.length, 2);
+  assert.equal(repeated[0]?.toolCall?.output, '/old');
+  assert.equal(repeated[1]?.toolCall?.output, '/newer');
+  await unmount(mounted.renderer);
+});
+
+test('an empty-string tool result id still matches its pending card', async () => {
+  const runtime = new FakeSessionRuntime();
+  const hydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => hydration.promise);
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'tool_call', id: 'call-1', name: 'shell', args: { command: 'ls' },
+    });
+  });
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'tool_call', id: '', name: 'shell', args: { command: 'pwd' },
+    });
+  });
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'tool_result', id: '', name: 'shell', output: '/empty',
+    });
+  });
+  await settle();
+
+  const messages = mounted.context().messages;
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0]?.toolCall?.id, 'call-1');
+  assert.equal(messages[0]?.toolCall?.output, undefined);
+  assert.equal(messages[1]?.toolCall?.id, '');
+  assert.equal(messages[1]?.toolCall?.output, '/empty');
+  await unmount(mounted.renderer);
+});
+
+test('a reused tool result id updates the pending cached card, not an older completed one', async () => {
+  const runtime = new FakeSessionRuntime();
+  const hydration = new Deferred<SessionMessagesResponse>();
+  const timestamp = '2026-10-18T00:00:00Z';
+  saveChatHistory('B', [
+    {
+      id: 'old-card',
+      role: 'agent',
+      content: 'Ran shell',
+      timestamp,
+      toolCall: { id: 'call-1', name: 'shell', args: { command: 'ls' }, output: '/old' },
+    },
+    {
+      id: 'new-card',
+      role: 'agent',
+      content: 'Ran shell',
+      timestamp,
+      toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' } },
+    },
+  ]);
+  const mounted = await mountWithDeferredBHistory(runtime, hydration);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'tool_result', id: 'call-1', name: 'shell', output: '/new',
+    });
+  });
+  await act(async () => {
+    resolveFallbackHistory(hydration, 'B', 'no session persistence');
+  });
+  await settle();
+
+  const messages = mounted.context().messages;
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0]?.id, 'old-card');
+  assert.equal(messages[0]?.toolCall?.output, '/old');
+  assert.equal(messages[1]?.id, 'new-card');
+  assert.equal(messages[1]?.toolCall?.output, '/new');
+  await unmount(mounted.renderer);
+});
+
 test('a repeated tool result updates its cached card once', async () => {
   const runtime = new FakeSessionRuntime();
   const hydration = new Deferred<SessionMessagesResponse>();
