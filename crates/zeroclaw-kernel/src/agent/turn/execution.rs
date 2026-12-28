@@ -189,6 +189,19 @@ impl std::fmt::Display for ModelQueryInterruption {
 
 impl std::error::Error for ModelQueryInterruption {}
 
+impl ModelQueryInterruption {
+    async fn release_unstarted(self) -> Result<(), ModelQueryFailure> {
+        release_unstarted_goal_operation_if_scoped()
+            .await
+            .map_err(|error| {
+                ModelQueryFailure::Release(crate::agent::cost::with_visible_context(
+                    error,
+                    &format!("while handling {self}"),
+                ))
+            })
+    }
+}
+
 impl ModelQueryControl<'_> {
     fn current(self) -> Option<ModelQueryInterruption> {
         if self
@@ -226,6 +239,32 @@ impl ModelQueryControl<'_> {
     }
 }
 
+/// Optional maintenance can ignore a provider failure only when the
+/// corresponding accounting operation also finished successfully.
+#[derive(Debug)]
+pub(super) enum ModelQueryFailure {
+    Operation(anyhow::Error),
+    Release(anyhow::Error),
+    Settlement(anyhow::Error),
+}
+
+impl ModelQueryFailure {
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Operation(error) | Self::Release(error) | Self::Settlement(error) => error,
+        }
+    }
+
+    fn after_rejection(error: anyhow::Error, settlement: anyhow::Result<()>) -> Self {
+        match settlement {
+            Ok(()) => Self::Operation(error),
+            Err(failure) => {
+                Self::Settlement(crate::agent::cost::with_settlement_failure(error, failure))
+            }
+        }
+    }
+}
+
 impl ResolvedModelAccess<'_> {
     pub async fn run_model_query(
         &self,
@@ -249,18 +288,30 @@ impl ResolvedModelAccess<'_> {
         settled_out: &mut Vec<SettledAttemptSummary>,
         control: ModelQueryControl<'_>,
     ) -> anyhow::Result<ChatResponse> {
+        self.run_classified_query(request, settled_out, control)
+            .await
+            .map_err(ModelQueryFailure::into_error)
+    }
+
+    pub(super) async fn run_classified_query(
+        &self,
+        request: ChatRequest<'_>,
+        settled_out: &mut Vec<SettledAttemptSummary>,
+        control: ModelQueryControl<'_>,
+    ) -> Result<ChatResponse, ModelQueryFailure> {
+        use ModelQueryFailure::{Operation, Release, Settlement};
         if let Some(interruption) = control.current() {
-            return Err(interruption.into());
+            return Err(Operation(interruption.into()));
         }
         // Fail closed before spending a provider call when the enclosing turn's
         // cost budget is already exhausted. No-op when unscoped.
         if let Err(error) = crate::agent::turn::provider_call::enforce_tool_loop_budget() {
             if crate::agent::cost::goal_operation_accounting_is_scoped() {
-                return Err(
+                return Err(Operation(
                     zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, true).into(),
-                );
+                ));
             }
-            return Err(error);
+            return Err(Operation(error));
         }
         // This one-shot seam does not run the full multimodal preparation
         // (`prepare_messages_for_provider`): callers that want images in the
@@ -287,23 +338,24 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         if let Some(interruption) = control.current() {
-            return Err(interruption.into());
+            return Err(Operation(interruption.into()));
         }
         // Admission may commit a durable pending marker. Do not race and drop
         // that future: after it completes, release it if no dispatch began.
         let _goal_admission = admit_goal_operation_if_scoped(self.provider_name, self.model)
             .await
-            .map_err(|error| crate::agent::cost::mark_goal_budget_refusal(error, true))?;
+            .map_err(|error| {
+                let release_failed = error.is::<crate::agent::cost::OperationSettlementFailure>();
+                let error = crate::agent::cost::mark_goal_budget_refusal(error, true);
+                if release_failed {
+                    Release(error)
+                } else {
+                    Operation(error)
+                }
+            })?;
         if let Some(interruption) = control.current() {
-            release_unstarted_goal_operation_if_scoped()
-                .await
-                .map_err(|error| {
-                    crate::agent::cost::with_visible_context(
-                        error,
-                        &format!("while handling {interruption}"),
-                    )
-                })?;
-            return Err(interruption.into());
+            interruption.release_unstarted().await?;
+            return Err(Operation(interruption.into()));
         }
         let mut dispatch_start = if crate::agent::cost::goal_operation_accounting_is_scoped() {
             let start = match crate::agent::cost::begin_goal_dispatch_if_scoped().await {
@@ -312,25 +364,20 @@ impl ResolvedModelAccess<'_> {
                     let error = crate::agent::cost::mark_goal_budget_refusal(error, true);
                     let release = release_unstarted_goal_operation_if_scoped().await;
                     return Err(match release {
-                        Ok(()) => error,
-                        Err(release_error) => crate::agent::cost::with_goal_budget_release_failure(
-                            error,
-                            release_error,
-                        ),
+                        Ok(()) => Operation(error),
+                        Err(release_error) => {
+                            Release(crate::agent::cost::with_goal_budget_release_failure(
+                                error,
+                                release_error,
+                            ))
+                        }
                     });
                 }
             };
             if let Some(interruption) = control.current() {
                 drop(start);
-                release_unstarted_goal_operation_if_scoped()
-                    .await
-                    .map_err(|error| {
-                        crate::agent::cost::with_visible_context(
-                            error,
-                            &format!("while handling {interruption}"),
-                        )
-                    })?;
-                return Err(interruption.into());
+                interruption.release_unstarted().await?;
+                return Err(Operation(interruption.into()));
             }
             start
         } else {
@@ -377,22 +424,15 @@ impl ResolvedModelAccess<'_> {
                     crate::agent::cost::settle_interrupted_provider_attempts(attempts)
                         .await
                         .map_err(|error| {
-                            crate::agent::cost::with_visible_context(
+                            Settlement(crate::agent::cost::with_visible_context(
                                 error,
                                 &format!("while handling {interruption}"),
-                            )
+                            ))
                         })?;
                 } else if !dispatch_polled {
-                    release_unstarted_goal_operation_if_scoped()
-                        .await
-                        .map_err(|error| {
-                            crate::agent::cost::with_visible_context(
-                                error,
-                                &format!("while handling {interruption}"),
-                            )
-                        })?;
+                    interruption.release_unstarted().await?;
                 }
-                return Err(interruption.into());
+                return Err(Operation(interruption.into()));
             }
         };
         unsettled.disarm();
@@ -422,14 +462,10 @@ impl ResolvedModelAccess<'_> {
                 if response.is_semantically_empty_terminal() {
                     extend_rejected_summaries(settled_out, attempts);
                     let error = anyhow::Error::new(SemanticEmptyTerminalCompletion);
-                    return Err(
-                        match crate::agent::cost::settle_provider_attempts(attempts, None).await {
-                            Ok(()) => error,
-                            Err(settlement) => {
-                                crate::agent::cost::with_settlement_failure(error, settlement)
-                            }
-                        },
-                    );
+                    return Err(ModelQueryFailure::after_rejection(
+                        error,
+                        crate::agent::cost::settle_provider_attempts(attempts, None).await,
+                    ));
                 }
                 let accepted_route_model =
                     accepted_route_model(accepted_route.as_ref(), accepted_attempt);
@@ -505,19 +541,15 @@ impl ResolvedModelAccess<'_> {
                     // after the final-summary event.
                     estimated_input_tokens: None,
                 });
-                settlement?;
+                settlement.map_err(Settlement)?;
                 Ok(response)
             }
             Err(error) => {
                 extend_rejected_summaries(settled_out, attempts);
-                Err(
-                    match crate::agent::cost::settle_provider_attempts(attempts, None).await {
-                        Ok(()) => error,
-                        Err(settlement) => {
-                            crate::agent::cost::with_settlement_failure(error, settlement)
-                        }
-                    },
-                )
+                Err(ModelQueryFailure::after_rejection(
+                    error,
+                    crate::agent::cost::settle_provider_attempts(attempts, None).await,
+                ))
             }
         }
     }
@@ -831,7 +863,9 @@ mod run_model_query_tests {
                 Arc::clone(&store),
                 scope.clone(),
                 if release_fails {
-                    DispatchProbeMode::LowerBudgetReleaseFailed
+                    DispatchProbeMode::LowerBudgetReleaseFailed(
+                        "fixture release outcome uncertain after commit",
+                    )
                 } else {
                     DispatchProbeMode::LowerBudgetBeforeStart
                 },

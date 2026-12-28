@@ -354,7 +354,8 @@ fn lookup_prop_field(
 /// Only diagnostics already present in the baseline and safely unrelated to
 /// the candidate's mutation set are returned as warnings. The config crate
 /// owns the fail-closed classification; this adapter preserves one gateway
-/// warning log per retained diagnostic.
+/// warning log per retained diagnostic. Paths and messages can contain
+/// configuration values and belong only in authorized responses.
 fn scoped_validate(
     working: &zeroclaw_config::schema::Config,
     baseline: &zeroclaw_config::schema::Config,
@@ -370,17 +371,15 @@ fn scoped_validate(
             )
         }
     })?;
-    for warning in &warnings {
+    for _ in &warnings {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"path": warning.path.as_str()})),
-            &format!(
-                "pre-existing validation error outside this edit's mutation set is retained; \
-                 saving and surfacing it as a warning: {}",
-                warning.message
-            )
+                .with_attrs(::serde_json::json!({
+                    "warning_code": zeroclaw_config::validation_warnings::PRE_EXISTING_VALIDATION_ERROR
+                })),
+            "Configuration edit validation retained a pre-existing error"
         );
     }
     Ok(warnings)
@@ -6987,6 +6986,128 @@ mod tests {
             Some("delegate.timeout_secs"),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_log_excludes_retained_paths_and_values() {
+        const AGENT: &str = "warning_probe_agent";
+        const PROVIDER: &str = "invalid-provider-warning-probe-7183";
+        const CASE: &str = "editor-validation-retained";
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let installed = zeroclaw_log::current_broadcast_hook().is_none();
+        let mut receiver = zeroclaw_log::subscribe_or_install();
+
+        for (baseline_error, reject) in [(false, false), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = temp_config(&tmp);
+            if baseline_error {
+                config.gateway.host.clear();
+                config.risk_profiles.entry("default".into()).or_default();
+                config.agents.insert(
+                    AGENT.into(),
+                    zeroclaw_config::schema::AliasedAgentConfig {
+                        risk_profile: "default".into(),
+                        model_provider: PROVIDER.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            config.save().await.unwrap();
+            let path = config.config_path.clone();
+            let before = std::fs::read_to_string(&path).unwrap();
+            let state = test_state(config);
+            let revision = state.config.revision();
+            let mut edits = vec![serde_json::json!({
+                "op":"replace", "path":"/gateway/websocket_ping_interval_secs", "value":45
+            })];
+            if reject {
+                edits.push(
+                    serde_json::json!({"op":"replace","path":"/delegate/timeout_secs","value":0}),
+                );
+            }
+            let response = ::zeroclaw_log::scope!(test_case: CASE, => async {
+                handle_patch(State(state.clone()), None, HeaderMap::new(), axum::Json(serde_json::Value::Array(edits))).await
+            }).await;
+            let (status, json) = response_json(response).await;
+            let after = std::fs::read_to_string(&path).unwrap();
+            if reject {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+                assert_eq!(state.config.revision(), revision);
+                assert_eq!(after, before);
+                assert_ne!(state.config.read().gateway.websocket_ping_interval_secs, 45);
+            } else {
+                assert_eq!(status, StatusCode::OK, "{json}");
+                let persisted = zeroclaw_config::migration::migrate_to_current(&after).unwrap();
+                for saved in [&*state.config.read(), &persisted] {
+                    assert_eq!(saved.gateway.websocket_ping_interval_secs, 45);
+                    if baseline_error {
+                        assert!(saved.gateway.host.is_empty());
+                        assert_eq!(saved.agents[AGENT].model_provider.to_string(), PROVIDER);
+                    }
+                }
+                if baseline_error {
+                    let warnings: Vec<_> = json["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w["code"] == "pre_existing_validation_error")
+                        .collect();
+                    assert_eq!(warnings.len(), 2, "{json}");
+                    assert_eq!(warnings[0]["path"], "gateway.host");
+                    assert!(
+                        warnings[0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("gateway.host must not be empty")
+                    );
+                    assert_eq!(
+                        warnings[1]["path"],
+                        "agents.warning_probe_agent.model_provider"
+                    );
+                    assert!(warnings[1]["message"].as_str().unwrap().contains(PROVIDER));
+                }
+            }
+            let mut retained = 0;
+            let mut captured = String::new();
+            loop {
+                let event = match receiver.try_recv() {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(error) => panic!("incomplete capture: {error}"),
+                };
+                if event["attributes"]["test_case"] != CASE {
+                    continue;
+                }
+                captured.push_str(&event.to_string());
+                if event["attributes"]["warning_code"] == "pre_existing_validation_error" {
+                    retained += 1;
+                    assert_eq!(event["severity_text"], "WARN");
+                    assert_eq!(event["event"]["action"], "note");
+                    assert_eq!(
+                        event["message"],
+                        "Configuration edit validation retained a pre-existing error"
+                    );
+                    assert!(event.pointer("/attributes/path").is_none());
+                }
+            }
+            for marker in [
+                PROVIDER,
+                AGENT,
+                "gateway.host",
+                "agents.warning_probe_agent.model_provider",
+            ] {
+                assert!(
+                    !captured.contains(marker),
+                    "configuration leaked into event: {marker}"
+                );
+            }
+            assert_eq!(retained, if baseline_error && !reject { 2 } else { 0 });
+        }
+        if installed {
+            zeroclaw_log::clear_broadcast_hook();
+        }
     }
 
     #[tokio::test]

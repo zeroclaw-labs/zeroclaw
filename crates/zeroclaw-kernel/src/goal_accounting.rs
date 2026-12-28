@@ -475,10 +475,10 @@ impl GoalOperationAccountant {
         .context("join strict Goal usage lookup")
         .and_then(|result| result)
         .map_err(|error| {
-            error.context(GoalAccountingFailure::incomplete(
-                GoalAccountingState::Complete,
-                false,
-            ))
+            anyhow::Error::new(
+                GoalAccountingFailure::incomplete(GoalAccountingState::Complete, false)
+                    .with_source(error),
+            )
         })
     }
 
@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
         FenceBeforeStart,
         QueueFenceAfterStart,
         LowerBudgetBeforeStart,
-        LowerBudgetReleaseFailed,
+        LowerBudgetReleaseFailed(&'static str),
     }
 
     pub(crate) struct DispatchProbe {
@@ -1413,7 +1413,7 @@ pub(crate) mod tests {
             if matches!(
                 self.mode,
                 DispatchProbeMode::LowerBudgetBeforeStart
-                    | DispatchProbeMode::LowerBudgetReleaseFailed
+                    | DispatchProbeMode::LowerBudgetReleaseFailed(_)
             ) {
                 assert_eq!(
                     self.store
@@ -1477,8 +1477,8 @@ pub(crate) mod tests {
             self.releases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.release_unstarted().await?;
-            if matches!(self.mode, DispatchProbeMode::LowerBudgetReleaseFailed) {
-                bail!("fixture release outcome uncertain after commit");
+            if let DispatchProbeMode::LowerBudgetReleaseFailed(detail) = self.mode {
+                bail!("{detail}");
             }
             Ok(())
         }
@@ -1700,6 +1700,11 @@ pub(crate) mod tests {
                 .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
                 .is_some(),
             "an unreadable ledger must be classified as an accounting failure"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>())
         );
         assert!(
             error

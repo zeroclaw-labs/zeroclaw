@@ -49,6 +49,12 @@ impl CompletionLimit {
     }
 }
 
+/// Scrub the full diagnostic before the provider formatter bounds its length.
+/// The caller keeps the original error for accounting and stop classification.
+pub(super) fn summary_error_for_log(error: &anyhow::Error) -> String {
+    zeroclaw_providers::sanitize_api_error(&crate::security::scrub(&error.to_string()))
+}
+
 /// Project a finished summary call's settled attempts as `TurnEvent::Usage`
 /// so the gateway ledger includes the final-summary billed work. Mirrors
 /// `emit_rejected_attempt_usage`, but carries each summary's own `accepted`
@@ -497,7 +503,7 @@ pub(crate) async fn finish_after_max_iterations(
                         "provider": provider_name,
                         "limit": format!("{limit:?}"),
                         "trace_id": turn_id,
-                        "error": format!("{e}"),
+                        "error": summary_error_for_log(&e),
                     })),
                 "final summary LLM call failed after iteration exhaustion; bailing"
             );
@@ -974,12 +980,21 @@ mod graceful_summary_metering_tests {
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    enum AccountingFault {
+        #[default]
+        None,
+        Release,
+        Settlement,
+        DurableRejection,
+    }
+
     #[derive(Default)]
     struct SummaryAccounting {
         admissions: AtomicUsize,
         releases: AtomicUsize,
         cancel_on_admit: Option<tokio_util::sync::CancellationToken>,
-        fail_settlement: bool,
+        fault: AccountingFault,
         settlements: parking_lot::Mutex<Vec<zeroclaw_goal::accounting::GoalOperationSettlement>>,
     }
 
@@ -1011,14 +1026,24 @@ mod graceful_summary_metering_tests {
             settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
         ) -> anyhow::Result<()> {
             self.settlements.lock().push(settlement);
-            if self.fail_settlement {
-                anyhow::bail!("fixture settlement failed");
+            match self.fault {
+                AccountingFault::Settlement => anyhow::bail!("fixture settlement failed"),
+                AccountingFault::DurableRejection => {
+                    Err(zeroclaw_goal::accounting::GoalAccountingFailure::settled(
+                        zeroclaw_goal::GoalAccountingState::Invalid,
+                        &["fixture durable rejection".into()],
+                    )
+                    .into())
+                }
+                _ => Ok(()),
             }
-            Ok(())
         }
 
         async fn release_unstarted(&self) -> anyhow::Result<()> {
             self.releases.fetch_add(1, Ordering::SeqCst);
+            if matches!(self.fault, AccountingFault::Release) {
+                anyhow::bail!("fixture release failed");
+            }
             Ok(())
         }
 
@@ -1381,24 +1406,20 @@ mod graceful_summary_metering_tests {
         );
     }
 
-    #[tokio::test]
-    async fn graceful_summary_goal_budget_refusal_preserves_budget_stop() {
+    async fn settle_twelve_tokens(
+        accountant: &dyn zeroclaw_goal::accounting::GoalOperationAccounting,
+    ) {
         use zeroclaw_goal::accounting::{
-            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
-            GoalUsageEvent, GoalUsagePricing,
+            GoalOperationRequest, GoalOperationSettlement, GoalUsageEvent, GoalUsagePricing,
         };
-        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
 
-        let (store, factory, _tracker, scope, _directory) =
-            crate::goal_accounting::tests::fixture().await;
-        let accountant = factory.for_scope(scope.clone());
         accountant
             .admit(GoalOperationRequest::new("fallback", "model"))
             .await
             .unwrap();
         accountant
             .settle(GoalOperationSettlement {
-                accounting_state: GoalAccountingState::Complete,
+                accounting_state: zeroclaw_goal::GoalAccountingState::Complete,
                 events: vec![GoalUsageEvent {
                     provider_ref: "fallback".into(),
                     model: "model".into(),
@@ -1414,6 +1435,217 @@ mod graceful_summary_metering_tests {
             })
             .await
             .unwrap();
+    }
+
+    async fn assert_failed_summary(
+        accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        limit: CompletionLimit,
+        detail: &str,
+    ) {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingUsageProvider {
+            calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
+        };
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting),
+                run_summary_with_limit(&provider, String::new(), None, None, limit, None),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+            limit.code(),
+            "{limit:?}"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>()),
+            "{limit:?}"
+        );
+        assert_eq!(error.to_string().matches(detail).count(), 1, "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    const SUMMARY_LIMITS: [CompletionLimit; 3] = [
+        CompletionLimit::LocalIterations(2),
+        CompletionLimit::ExecutionTree,
+        CompletionLimit::LoopDetected,
+    ];
+
+    #[tokio::test]
+    async fn graceful_summary_release_failure_keeps_accounting_type_and_limit() {
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode, fixture};
+        use zeroclaw_goal::accounting::{GoalOperationAccounting, GoalOperationAccountingFactory};
+
+        const DETAIL: &str = "fixture release outcome uncertain after commit";
+        for limit in SUMMARY_LIMITS {
+            let (store, factory, _tracker, scope, _directory) = fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            settle_twelve_tokens(accountant.as_ref()).await;
+            let probe = Arc::new(DispatchProbe::new(
+                accountant,
+                store,
+                scope,
+                DispatchProbeMode::LowerBudgetReleaseFailed(DETAIL),
+            ));
+            let accounting: Arc<dyn GoalOperationAccounting> = probe.clone();
+            assert_failed_summary(accounting, limit, DETAIL).await;
+            assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn summary_error_log_scrubs_before_truncation() {
+        let prefix = format!(
+            "{}https://example.org/bot",
+            " ".repeat(490 - "https://example.org/bot".len())
+        );
+        let error = anyhow::Error::msg(format!("{prefix}123456:ABC-def_GHI/getUpdates"));
+        let logged = super::summary_error_for_log(&error);
+        assert!(logged.starts_with(&format!("{prefix}[REDACTED")));
+        assert!(logged.ends_with("..."));
+        assert_eq!(logged.len(), 503);
+        let query =
+            anyhow::Error::msg("failure at https://example.org/path?detail=private-query#fragment");
+        let logged = super::summary_error_for_log(&query);
+        assert!(logged.contains("example.org/path"));
+        assert!(!logged.contains("private-query"));
+        assert!(!logged.contains("fragment"));
+    }
+
+    #[tokio::test]
+    async fn summary_error_log_preserves_only_safe_details_at_both_sinks() {
+        use super::super::summary_compaction::tests::run_interrupted_compaction;
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode, fixture};
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalOperationAccounting, GoalOperationAccountingFactory,
+        };
+
+        const CASE: &str = "summary-log-release";
+        const CLEAN: &str = "fixture release outcome uncertain";
+        const SENSITIVE: &str =
+            "fixture release failed for https://api.telegram.org/bot123456:ABC-def_GHI/getUpdates";
+        let _guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let installed = zeroclaw_log::current_broadcast_hook().is_none();
+        let mut logs = zeroclaw_log::subscribe_or_install();
+        let mut leaked = Vec::new();
+        for detail in [CLEAN, SENSITIVE] {
+            for compact in [false, true] {
+                let (store, factory, _tracker, scope, _directory) = fixture().await;
+                let accountant = factory.for_scope(scope.clone());
+                settle_twelve_tokens(accountant.as_ref()).await;
+                let probe = Arc::new(DispatchProbe::new(
+                    accountant,
+                    store,
+                    scope,
+                    DispatchProbeMode::LowerBudgetReleaseFailed(detail),
+                ));
+                let accounting: Arc<dyn GoalOperationAccounting> = probe.clone();
+                ::zeroclaw_log::scope!(test_case: CASE, => async {
+                    if compact {
+                        let calls = Arc::new(AtomicUsize::new(0));
+                        let provider = CountingUsageProvider { calls: calls.clone(), delay: Duration::ZERO };
+                        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+                        let outcome = GOAL_OPERATION_ACCOUNTING.scope(Some(accounting),
+                            run_interrupted_compaction(&provider, None, &tx, CASE)).await;
+                        let error = outcome.unwrap_err();
+                        assert!(error.chain().any(|cause| cause.is::<zeroclaw_goal::accounting::GoalAccountingFailure>()));
+                        assert_eq!(error.to_string().matches(detail).count(), 1);
+                        assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    } else {
+                        assert_failed_summary(accounting, SUMMARY_LIMITS[0], detail).await;
+                    }
+                }).await;
+                assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+                let mut matched = 0;
+                loop {
+                    let record = match logs.try_recv() {
+                        Ok(record) => record,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(error) => panic!("incomplete capture: {error}"),
+                    };
+                    let attrs = &record["attributes"];
+                    if attrs["test_case"] != CASE {
+                        continue;
+                    }
+                    if record.to_string().contains("123456:ABC-def_GHI") {
+                        leaked.push(record["message"].clone());
+                    }
+                    let Some(error) = attrs["error"].as_str() else {
+                        continue;
+                    };
+                    matched += 1;
+                    assert_eq!(record["event"]["action"], "fail");
+                    assert_eq!(record["event"]["outcome"], "failure");
+                    if compact {
+                        assert_eq!(
+                            record["message"],
+                            "Summary compaction skipped; history left unchanged"
+                        );
+                        assert_eq!(record["severity_text"], "WARN");
+                        assert_eq!(attrs["trace_id"], CASE);
+                        assert_eq!(attrs["model_provider"], "fallback");
+                        assert_eq!(attrs["model"], "model");
+                    } else {
+                        assert_eq!(
+                            record["message"],
+                            "final summary LLM call failed after iteration exhaustion; bailing"
+                        );
+                        assert_eq!(record["severity_text"], "ERROR");
+                        assert_eq!(attrs["trace_id"], "trace-req-test");
+                        assert_eq!(attrs["provider"], "custom");
+                        assert_eq!(attrs["model"], "test-model");
+                        assert_eq!(attrs["limit"], "LocalIterations(2)");
+                    }
+                    if detail == CLEAN {
+                        assert_eq!(error.matches(CLEAN).count(), 1);
+                    } else {
+                        assert!(error.contains("fixture release failed"));
+                        if !error.contains("123456:ABC-def_GHI") {
+                            assert_eq!(error.matches("[REDACTED_BOT_TOKEN]").count(), 1);
+                        }
+                    }
+                }
+                assert_eq!(matched, 1);
+            }
+        }
+        if installed {
+            zeroclaw_log::clear_broadcast_hook();
+        }
+        assert!(leaked.is_empty(), "unscrubbed summary records: {leaked:?}");
+    }
+
+    #[tokio::test]
+    async fn graceful_summary_unreadable_ledger_keeps_accounting_type_and_limit() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        for limit in SUMMARY_LIMITS {
+            let (_store, factory, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            std::fs::create_dir_all(directory.path().join("state/costs.jsonl")).unwrap();
+            let detail = format!(
+                "{:#}",
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap_err()
+            );
+            assert_failed_summary(factory.for_scope(scope), limit, &detail).await;
+        }
+    }
+    #[tokio::test]
+    async fn graceful_summary_goal_budget_refusal_preserves_budget_stop() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        use zeroclaw_goal::{GoalTaskRegistry, GoalTransitionResult};
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        settle_twelve_tokens(accountant.as_ref()).await;
         assert_eq!(
             store
                 .update_session_goal_limits(
@@ -1432,11 +1664,7 @@ mod graceful_summary_metering_tests {
             calls: Arc::clone(&calls),
             delay: Duration::ZERO,
         };
-        for limit in [
-            CompletionLimit::LocalIterations(2),
-            CompletionLimit::ExecutionTree,
-            CompletionLimit::LoopDetected,
-        ] {
+        for limit in SUMMARY_LIMITS {
             let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
                 .scope(
                     Some(accountant.clone()),
@@ -1662,6 +1890,158 @@ mod graceful_summary_metering_tests {
         assert_real_goal_interruption_settles(false).await;
     }
 
+    async fn failed_compaction(
+        provider: &dyn ModelProvider,
+        fault: AccountingFault,
+        token: Option<&tokio_util::sync::CancellationToken>,
+        expected_usage: &[(u64, u64, bool)],
+    ) -> anyhow::Error {
+        use super::super::summary_compaction::tests::run_interrupted_compaction;
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let release = matches!(fault, AccountingFault::Release);
+        let accountant = Arc::new(SummaryAccounting {
+            cancel_on_admit: token.filter(|_| release).cloned(),
+            fault,
+            ..Default::default()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant.clone()),
+                run_interrupted_compaction(provider, token, &tx, "compaction-accounting"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>())
+        );
+        assert!(!super::super::is_tool_loop_cancelled(&error));
+        assert_eq!(accountant.admissions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            accountant.releases.load(Ordering::SeqCst),
+            usize::from(release)
+        );
+        assert_eq!(accountant.settlements.lock().len(), usize::from(!release));
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                TurnEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    accepted,
+                    ..
+                } => {
+                    events.push((input_tokens.unwrap(), output_tokens.unwrap(), accepted));
+                }
+                TurnEvent::HistoryTrimmed { .. } => panic!("failed compaction replaced history"),
+                _ => {}
+            }
+        }
+        assert_eq!(events, expected_usage);
+        let detail = match fault {
+            AccountingFault::Release => "fixture release failed",
+            AccountingFault::Settlement => "fixture settlement failed",
+            AccountingFault::DurableRejection => "fixture durable rejection",
+            AccountingFault::None => unreachable!(),
+        };
+        assert_eq!(error.to_string().matches(detail).count(), 1, "{error}");
+        error
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_failed_settlement_keeps_response_usage_and_operation_cause() {
+        let provider = CountingUsageProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        };
+        let error = failed_compaction(
+            &provider,
+            AccountingFault::Settlement,
+            None,
+            &[(100, 20, true)],
+        )
+        .await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error.root_cause().to_string(), "fixture settlement failed");
+        for fault in [
+            AccountingFault::Settlement,
+            AccountingFault::DurableRejection,
+        ] {
+            let error = failed_compaction(
+                &SemanticEmptySummaryProvider,
+                fault,
+                None,
+                &[(100, 20, false)],
+            )
+            .await;
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.is::<SemanticEmptyTerminalCompletion>())
+            );
+            assert_eq!(
+                error.to_string().contains("did not become durable"),
+                matches!(fault, AccountingFault::Settlement)
+            );
+        }
+        let error = failed_compaction(
+            &FailingSummaryProvider,
+            AccountingFault::Settlement,
+            None,
+            &[],
+        )
+        .await;
+        assert!(error.root_cause().to_string().contains("upstream exploded"));
+        assert_eq!(error.to_string().matches("detail-7").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_failed_cleanup_takes_precedence_over_cancellation() {
+        use tokio_util::sync::CancellationToken;
+        let token = CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingUsageProvider {
+            calls: calls.clone(),
+            delay: Duration::ZERO,
+        };
+        let error = failed_compaction(&provider, AccountingFault::Release, Some(&token), &[]).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(error.to_string().contains("never dispatched"));
+        assert_eq!(
+            error.to_string().matches("model query cancelled").count(),
+            1
+        );
+
+        let token = CancellationToken::new();
+        let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "fallback".into(),
+                Box::new(InterruptedSummaryProvider {
+                    calls: calls.clone(),
+                    cancel_on_second: Some(token.clone()),
+                }),
+            )],
+            1,
+            50,
+        );
+        let error = failed_compaction(
+            &provider,
+            AccountingFault::Settlement,
+            Some(&token),
+            &[(80, 5, false)],
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(error.to_string().contains("usage settlement"));
+        assert_eq!(
+            error.to_string().matches("model query cancelled").count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn graceful_summary_settlement_failure_preserves_usage_and_error() {
         let token = tokio_util::sync::CancellationToken::new();
@@ -1679,7 +2059,7 @@ mod graceful_summary_metering_tests {
             50,
         );
         let accountant = Arc::new(SummaryAccounting {
-            fail_settlement: true,
+            fault: AccountingFault::Settlement,
             ..SummaryAccounting::default()
         });
         let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
@@ -1733,7 +2113,7 @@ mod graceful_summary_metering_tests {
         };
         let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
             Arc::new(SummaryAccounting {
-                fail_settlement: true,
+                fault: AccountingFault::Settlement,
                 ..SummaryAccounting::default()
             });
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);

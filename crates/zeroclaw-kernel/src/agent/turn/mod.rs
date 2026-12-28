@@ -4163,7 +4163,7 @@ async fn run_tool_call_loop_scoped<'a>(
             turn_state.push_dual(msg);
             // Compaction runs whether or not the provider reported usage: its
             // own estimate decides the trigger when the measurement is absent.
-            if let Some(settings) = knobs.summary_compaction {
+            let compaction = if let Some(settings) = knobs.summary_compaction {
                 Box::pin(summary_compaction::compact_after_turn(
                     settings,
                     &ResolvedModelAccess {
@@ -4187,8 +4187,11 @@ async fn run_tool_call_loop_scoped<'a>(
                     agent_alias,
                     turn_id,
                 ))
-                .await;
-            }
+                .await
+                .map(|_| ())
+            } else {
+                Ok(())
+            };
             if let Some(reported) = reported_input_tokens {
                 // Terminal response: no next request will be dispatched, so no
                 // hook reserve is carried — enforcement never executes a
@@ -4219,6 +4222,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 .await;
             }
             *history_has_trim_breadcrumb = turn_state.crumb_present;
+            compaction?;
             return Ok(accumulated_display_text);
         }
 

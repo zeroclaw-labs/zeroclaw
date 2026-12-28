@@ -930,6 +930,13 @@ pub(crate) struct OperationSettlementFailure {
     settlement: anyhow::Error,
 }
 
+impl OperationSettlementFailure {
+    /// The standard error chain follows the operation, not the settlement.
+    pub(crate) fn settlement(&self) -> &anyhow::Error {
+        &self.settlement
+    }
+}
+
 impl std::fmt::Display for OperationSettlementFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -973,10 +980,10 @@ pub(crate) fn with_goal_budget_release_failure(
     let detail = format!("{release_error:#}");
     let combined = with_settlement_failure(operation_error, release_error);
     if is_budget {
-        combined.context(GoalAccountingFailure::unsettled(
-            GoalUnsettledOperation::NeverDispatched,
-            &detail,
-        ))
+        anyhow::Error::new(
+            GoalAccountingFailure::unsettled(GoalUnsettledOperation::NeverDispatched, &detail)
+                .with_source(combined),
+        )
     } else {
         combined
     }
@@ -1011,14 +1018,24 @@ impl std::fmt::Display for VisibleErrorContext {
     }
 }
 
-pub(crate) fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
-    let detail = if error.downcast_ref::<VisibleErrorContext>().is_some()
+pub(crate) fn visible_error_detail(error: &anyhow::Error) -> String {
+    // A release accounting failure already includes its settlement detail.
+    let includes_release_detail = error
+        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+        .and_then(std::error::Error::source)
+        .is_some_and(|source| source.is::<OperationSettlementFailure>());
+    if includes_release_detail
+        || error.downcast_ref::<VisibleErrorContext>().is_some()
         || error.downcast_ref::<OperationSettlementFailure>().is_some()
     {
         error.to_string()
     } else {
         format!("{error:#}")
-    };
+    }
+}
+
+pub(crate) fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
+    let detail = visible_error_detail(&error);
     error.context(VisibleErrorContext(format!("{context}: {detail}")))
 }
 
@@ -2063,6 +2080,27 @@ mod tests {
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert!(record.usage.pricing_available);
         assert_eq!(record.usage.unpriced_tokens, 0);
+    }
+
+    #[test]
+    fn goal_budget_release_failure_is_typed_and_shows_its_detail_once() {
+        use zeroclaw_goal::accounting::{GoalAccountingFailure, GoalBudgetExhausted};
+
+        const DETAIL: &str = "fixture release outcome uncertain";
+        let error = with_goal_budget_release_failure(
+            GoalBudgetExhausted::default().into(),
+            anyhow::Error::msg(DETAIL),
+        );
+        let error = with_goal_diagnostic_context(error, "final summary failed");
+        assert_eq!(error.to_string().matches(DETAIL).count(), 1);
+        let error = with_visible_context(error, "outer context");
+        assert_eq!(error.to_string().matches(DETAIL).count(), 1);
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>())
+        );
+        assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
     }
 
     #[tokio::test]
