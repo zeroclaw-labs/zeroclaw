@@ -488,10 +488,7 @@ impl GoalExecutionSupervisor {
                     Ok(None) => Err(error),
                     current => {
                         let error = match current {
-                            Err(read_error) => with_visible_context(
-                                error,
-                                &format!("failed to recheck Goal lifecycle: {read_error:#}"),
-                            ),
+                            Err(read_error) => with_lifecycle_recheck_failure(error, read_error),
                             Ok(_) => error,
                         };
                         match engine.fail(&scope, "executor_failed").await {
@@ -1592,6 +1589,16 @@ impl std::fmt::Display for VisibleErrorContext {
     }
 }
 
+fn with_lifecycle_recheck_failure(
+    error: anyhow::Error,
+    read_error: anyhow::Error,
+) -> anyhow::Error {
+    with_visible_context(
+        error,
+        &format!("failed to recheck Goal lifecycle: {read_error:#}"),
+    )
+}
+
 fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
     let detail = if error.downcast_ref::<VisibleErrorContext>().is_some()
         || error.downcast_ref::<GoalAccountingFailure>().is_some()
@@ -1673,14 +1680,17 @@ impl GoalExecutionEngine {
         let mut lease = match acquired {
             Ok(lease) => lease,
             Err(error) => {
+                let error = error.context("acquire Goal session execution lease");
                 // A restart can close local admission without committing its
                 // durable pause. Withdrawing the waiter isn't executor failure.
-                if checkpoint.is_closed()
-                    || self.exact_running_task_or_fenced(&scope).await?.is_none()
-                {
+                if checkpoint.is_closed() {
                     return Ok(GoalExecutionOutcome::Fenced);
                 }
-                return Err(error).context("acquire Goal session execution lease");
+                return match self.exact_running_task_or_fenced(&scope).await {
+                    Ok(None) => Ok(GoalExecutionOutcome::Fenced),
+                    Ok(Some(_)) => Err(error),
+                    Err(read_error) => Err(with_lifecycle_recheck_failure(error, read_error)),
+                };
             }
         };
 
@@ -2267,10 +2277,7 @@ impl GoalExecutionEngine {
                         .fail_with(
                             scope,
                             LIFECYCLE_PERSISTENCE_FAILED,
-                            with_visible_context(
-                                error,
-                                &format!("failed to recheck Goal lifecycle: {read_error:#}"),
-                            ),
+                            with_lifecycle_recheck_failure(error, read_error),
                         )
                         .await),
                 }

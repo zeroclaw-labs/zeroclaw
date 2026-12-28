@@ -868,13 +868,16 @@ impl GoalDeferredReady {
             Some(gate) => match gate.admit(&command).await {
                 Ok(admission) => admission,
                 Err(error) => {
-                    control
+                    return match control
                         .guard
                         .settle(GoalControlIntentSettlement::Abandoned {
                             reason: "refused_admission".into(),
                         })
-                        .await?;
-                    return Err(error);
+                        .await
+                    {
+                        Ok(()) => Err(error),
+                        Err(cause) => Err(cause.context(error)),
+                    };
                 }
             },
             None => None,

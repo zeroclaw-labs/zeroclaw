@@ -3671,6 +3671,7 @@ mod supervisor_error_contract {
     }
 
     struct HeldDriver {
+        refuse_acquisition: Mutex<Option<Arc<WorkerFailure>>>,
         inner: Arc<ScriptedDriver>,
         turn: HeldTurn,
         entered: Arc<Semaphore>,
@@ -3718,6 +3719,12 @@ mod supervisor_error_contract {
             scope: &GoalExecutionScope,
             checkpoint: &GoalParentTurnCheckpoint,
         ) -> anyhow::Result<Box<dyn GoalSessionExecutionLease>> {
+            let refusal = self.refuse_acquisition.lock().unwrap().take();
+            if let Some(fault) = refusal {
+                fault.entered.notify_one();
+                fault.release.notified().await;
+                anyhow::bail!("fixture acquisition refused");
+            }
             Ok(Box::new(HeldLease {
                 inner: self
                     .inner
@@ -4318,6 +4325,7 @@ mod supervisor_error_contract {
                 ledger_file: directory.path().join("state/costs.jsonl"),
             });
             let driver = Arc::new(HeldDriver {
+                refuse_acquisition: Mutex::default(),
                 inner,
                 turn,
                 entered: Arc::new(Semaphore::new(0)),
@@ -6224,6 +6232,51 @@ mod supervisor_error_contract {
         })
         .await;
         (fixture, fault)
+    }
+
+    #[tokio::test]
+    async fn acquisition_refusal_survives_failed_lifecycle_recheck() {
+        for paused in [false, true] {
+            let (mut fixture, fault) = launch_fixture().await;
+            *fixture.driver.refuse_acquisition.lock().unwrap() = Some(fault.clone());
+            fixture
+                .supervisor
+                .launch_after_response(&fixture.source, &mut fixture.started.take().unwrap())
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), fault.entered.notified())
+                .await
+                .expect("worker must attempt acquisition");
+            if paused {
+                fixture.pause_epoch().await;
+            }
+            fault.fail_recheck.store(true, Ordering::SeqCst);
+            fault.release.notify_one();
+            let error = timeout(
+                Duration::from_secs(3),
+                fixture.supervisor.drain(&fixture.scope),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("fixture acquisition refused"), "{message}");
+            assert!(
+                message.contains("fixture lifecycle read failed"),
+                "{message}"
+            );
+            assert_eq!(fault.writes.load(Ordering::SeqCst), usize::from(!paused));
+            if paused {
+                assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+                assert_eq!(
+                    fixture.goal().await.pause_reason,
+                    Some(GoalPauseReason::OperatorPaused)
+                );
+            } else {
+                assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+                assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
+            }
+        }
     }
 
     async fn hold_worker_objective() -> (Fixture, Arc<WorkerFailure>) {

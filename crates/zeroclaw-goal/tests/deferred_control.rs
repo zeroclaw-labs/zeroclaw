@@ -1473,10 +1473,11 @@ async fn revoked_live_bind_preserves_the_error_without_disclosing_task_state() {
     ));
 }
 
-#[tokio::test]
-async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
-    let config = goal_config();
-    let (driver, ingress) = serialized_fixture();
+async fn restart_supervisor() -> (
+    Arc<Registry>,
+    zeroclaw_goal::GoalExecutionRestartCoordinator,
+    Arc<GoalExecutionSupervisor>,
+) {
     let registry = Arc::new(Registry::default());
     let coordinator = zeroclaw_goal::GoalExecutionRestartCoordinator::new();
     let runtime = GoalRuntime::new(registry.clone());
@@ -1485,6 +1486,19 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
             runtime.execution_engine(Arc::new(NoModelAccounting)),
         ))
         .await;
+    (registry, coordinator, supervisor)
+}
+
+async fn queue_restart_start(
+    config: &Config,
+    driver: &Arc<SerializedBoundaryDriver>,
+    ingress: &GoalIngressContext,
+    supervisor: &Arc<GoalExecutionSupervisor>,
+) -> (
+    tokio::sync::OwnedMutexGuard<()>,
+    GoalCommand,
+    GoalDeferredControl,
+) {
     let ordinary = driver.boundary.clone().lock_owned().await;
     let start = GoalCommand::Start {
         budget: GoalBudgetSelection::Defaults,
@@ -1493,7 +1507,7 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
     let deferred = queued(
         supervisor
             .admit_control(
-                &settings(&config),
+                &settings(config),
                 ingress.clone(),
                 driver.clone(),
                 start.clone(),
@@ -1502,6 +1516,55 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
             .unwrap(),
         GoalQueuedControl::Start,
     );
+    (ordinary, start, deferred)
+}
+
+#[tokio::test]
+async fn restart_refusal_survives_failed_audit_settlement() {
+    let config = goal_config();
+    let (driver, ingress) = serialized_fixture();
+    let (registry, coordinator, supervisor) = restart_supervisor().await;
+    let (ordinary, _, deferred) =
+        queue_restart_start(&config, &driver, &ingress, &supervisor).await;
+    drop(ordinary);
+    let limit = Duration::from_secs(3);
+    let ready = tokio::time::timeout(limit, deferred.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(limit, coordinator.quiesce_for_restart())
+        .await
+        .unwrap()
+        .unwrap();
+    registry.0.lock().unwrap().fail_next_settlement = true;
+    let result = tokio::time::timeout(limit, ready.commit(&settings(&config)))
+        .await
+        .unwrap();
+    let error = result.expect_err("restart must refuse the ready Start");
+    assert_eq!(
+        error.to_string(),
+        "Goal execution is quiescing for daemon restart"
+    );
+    assert!(format!("{error:#}").contains("fixture intent settlement unavailable"));
+    assert_exact_retry(
+        &registry,
+        GoalControlIntentSettlement::Abandoned {
+            reason: "refused_admission".into(),
+        },
+    )
+    .await;
+    let state = registry.0.lock().unwrap();
+    assert!(state.task.is_none());
+    assert!(state.transitions.is_empty());
+}
+
+#[tokio::test]
+async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
+    let config = goal_config();
+    let (driver, ingress) = serialized_fixture();
+    let (registry, coordinator, supervisor) = restart_supervisor().await;
+    let (ordinary, start, deferred) =
+        queue_restart_start(&config, &driver, &ingress, &supervisor).await;
     let (retired, restarted) = tokio::join!(
         retire_without_waiting(&supervisor),
         tokio::time::timeout(Duration::from_secs(1), coordinator.quiesce_for_restart()),
