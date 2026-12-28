@@ -607,6 +607,7 @@ mod tests {
             provider_ref: provider_ref.into(),
             model: model.into(),
             accepted,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         }
     }
@@ -684,6 +685,7 @@ mod tests {
             provider_ref: "llamacpp.default".into(),
             model: "local-model".into(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: Some(4_200),
         });
         let totals = fold.totals(None).expect("usage arrived");

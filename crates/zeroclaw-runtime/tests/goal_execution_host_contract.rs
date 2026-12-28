@@ -1937,6 +1937,7 @@ enum ScriptedFault {
 #[derive(Clone, Copy, Debug)]
 enum AnthropicCase {
     Handoff,
+    UnmatchedHandoff,
     HandoffRefusal,
     NoHandoff,
     MissingTerminalModel,
@@ -2434,7 +2435,14 @@ impl ScriptedLease {
         };
         let mut usage =
             serde_json::json!({"input_tokens": terminal_input, "output_tokens": terminal_output});
-        if matches!(
+        if matches!(case, AnthropicCase::UnmatchedHandoff) {
+            usage["iterations"] = serde_json::json!([{
+                "type": "fallback_message",
+                "model": "model-b",
+                "input_tokens": terminal_input,
+                "output_tokens": terminal_output,
+            }]);
+        } else if matches!(
             case,
             AnthropicCase::MissingTerminalModel
                 | AnthropicCase::CompleteRefusal
@@ -8043,6 +8051,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
 
     for case in [
         AnthropicCase::Handoff,
+        AnthropicCase::UnmatchedHandoff,
         AnthropicCase::HandoffRefusal,
         AnthropicCase::NoHandoff,
         AnthropicCase::MissingTerminalModel,
