@@ -765,36 +765,41 @@ async fn send_unless_lost(
     }
 }
 
-/// Forward one shared broadcast event to a chat socket when it belongs to the
-/// socket's session. Returns `None` when the event was filtered or the
-/// broadcast channel lagged or closed, so no frame was sent. A lagged receiver
-/// has already missed the oldest queued frames, which are skipped rather than
-/// replayed.
+/// Whether this socket still belongs to the current agent and session
+/// incarnations. A delete or rename that committed advances a generation and
+/// leaves the socket stale until its next frame is refused.
+async fn chat_incarnation_current(
+    state: &AppState,
+    agent_alias: &str,
+    agent_generation: u64,
+    session_key: &str,
+    session_generation: u64,
+) -> bool {
+    state.agent_lifecycle.alias_generation(agent_alias) == agent_generation
+        && (state.session_backend.is_none()
+            || state.session_queue.lifecycle_generation(session_key).await == session_generation)
+}
+
+fn chat_broadcast_event_applies(event: &serde_json::Value, session_id: &str) -> bool {
+    event_matches_session(event, session_id) && !is_observability_telemetry(event)
+}
+
+/// Forward one shared broadcast event already filtered for this socket's
+/// session. A lagged receiver has already had its oldest queued frames skipped
+/// by the caller rather than replayed.
 async fn forward_chat_broadcast_event(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     session: &mut Option<crate::dashboard_session::SessionWatch>,
     state: &AppState,
-    session_id: &str,
-    event: Result<serde_json::Value, tokio::sync::broadcast::error::RecvError>,
-) -> Option<Sent> {
-    use tokio::sync::broadcast::error::RecvError;
-    let event = match event {
-        Ok(event) => event,
-        Err(RecvError::Lagged(_)) => return None,
-        Err(RecvError::Closed) => return None,
-    };
-    if !event_matches_session(&event, session_id) || is_observability_telemetry(&event) {
-        return None;
-    }
-    Some(
-        send_unless_lost(
-            sender,
-            Message::Text(event.to_string().into()),
-            session,
-            state,
-        )
-        .await,
+    event: serde_json::Value,
+) -> Sent {
+    send_unless_lost(
+        sender,
+        Message::Text(event.to_string().into()),
+        session,
+        state,
     )
+    .await
 }
 
 /// Answer a turn the agent lifecycle did not admit. Returns `true` when the
@@ -1458,13 +1463,20 @@ async fn handle_socket(
                 continue;
             }
             event = broadcast_rx.recv() => {
+                let Ok(event) = event else { continue };
+                if !chat_broadcast_event_applies(&event, &session_id) {
+                    continue;
+                }
                 // Do not forward events on behalf of a stale incarnation that
                 // the post-first-frame checks below will refuse.
-                if state.agent_lifecycle.alias_generation(&agent_alias)
-                    != hs.handshake_generation
-                    || (state.session_backend.is_some()
-                        && state.session_queue.lifecycle_generation(&session_key).await
-                            != session_generation)
+                if !chat_incarnation_current(
+                    &state,
+                    &agent_alias,
+                    hs.handshake_generation,
+                    &session_key,
+                    session_generation,
+                )
+                .await
                 {
                     continue;
                 }
@@ -1472,14 +1484,13 @@ async fn handle_socket(
                     &mut sender,
                     &mut session_watch,
                     &state,
-                    &session_id,
                     event,
                 )
                 .await
                 {
-                    None | Some(Sent::Delivered) => {}
-                    Some(Sent::PeerGone) => return,
-                    Some(Sent::SessionLost(code)) => {
+                    Sent::Delivered => {}
+                    Sent::PeerGone => return,
+                    Sent::SessionLost(code) => {
                         close_with(&mut sender, &mut receiver, code, "dashboard session ended")
                             .await;
                         return;
@@ -2268,17 +2279,31 @@ async fn handle_socket(
 
             // ── Broadcast event (cron/heartbeat results) ──────────────
             event = broadcast_rx.recv() => {
+                let Ok(event) = event else { continue };
+                if !chat_broadcast_event_applies(&event, &session_id) {
+                    continue;
+                }
+                if !chat_incarnation_current(
+                    &state,
+                    &agent_alias,
+                    turn_generation,
+                    &session_key,
+                    session_generation,
+                )
+                .await
+                {
+                    continue;
+                }
                 match forward_chat_broadcast_event(
                     &mut sender,
                     &mut session_watch,
                     &state,
-                    &session_id,
                     event,
                 )
                 .await
                 {
-                    None | Some(Sent::Delivered | Sent::PeerGone) => {}
-                    Some(Sent::SessionLost(code)) => {
+                    Sent::Delivered | Sent::PeerGone => {}
+                    Sent::SessionLost(code) => {
                         close_with(&mut sender, &mut receiver, code, "dashboard session ended")
                             .await;
                         break;
@@ -9909,6 +9934,91 @@ data: {\"type\":\"message_stop\"}\n\n",
         let refusal = next_text_frame(&mut client).await;
         assert_eq!(refusal["type"], "error");
         assert_eq!(refusal["code"], "SESSION_NOT_FOUND");
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn chat_does_not_forward_events_after_alias_replaces_after_its_first_frame() {
+        run_ws_regression(
+            "ws-stale-alias-event-after-first-frame",
+            chat_does_not_forward_events_after_alias_replaces_after_its_first_frame_inner,
+        );
+    }
+
+    async fn chat_does_not_forward_events_after_alias_replaces_after_its_first_frame_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "stale-alias-event-after-first-frame";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+        fixture.start_parked_turn(&mut client, "first prompt").await;
+        fixture.release_next();
+        while next_text_frame(&mut client).await["type"] != "done" {}
+        fixture.wait_for_turn_to_settle(&session_key).await;
+
+        {
+            let mut delete = fixture
+                .state
+                .agent_lifecycle
+                .begin_delete("web")
+                .expect("an idle alias grants its delete reservation");
+            delete.commit_destructive_mutation();
+        }
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "stale incarnation event",
+                "source": "api"
+            }))
+            .expect("broadcast event");
+
+        let leaked = tokio::time::timeout(Duration::from_millis(200), client.next()).await;
+        assert!(
+            leaked.is_err(),
+            "the replaced socket must not receive an event for its stale incarnation"
+        );
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn chat_does_not_forward_events_after_session_deletes_after_its_first_frame() {
+        run_ws_regression(
+            "ws-stale-session-event-after-first-frame",
+            chat_does_not_forward_events_after_session_deletes_after_its_first_frame_inner,
+        );
+    }
+
+    async fn chat_does_not_forward_events_after_session_deletes_after_its_first_frame_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "stale-session-event-after-first-frame";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+        fixture.start_parked_turn(&mut client, "first prompt").await;
+        fixture.release_next();
+        while next_text_frame(&mut client).await["type"] != "done" {}
+        fixture.wait_for_turn_to_settle(&session_key).await;
+
+        fixture.state.session_queue.invalidate(&session_key).await;
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "deleted session event",
+                "source": "api"
+            }))
+            .expect("broadcast event");
+
+        let leaked = tokio::time::timeout(Duration::from_millis(200), client.next()).await;
+        assert!(
+            leaked.is_err(),
+            "the deleted socket must not receive an event for its stale session"
+        );
         fixture.shutdown();
     }
 
