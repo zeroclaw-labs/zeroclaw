@@ -972,7 +972,7 @@ impl WebSearchTool {
         for i in 0..count {
             let caps = &link_matches[i];
             let url_str = decode_ddg_redirect_url(&caps[1]);
-            let title = strip_tags(&caps[2]);
+            let title = html_fragment_text(&caps[2]);
 
             let mut block = vec![
                 format!("{}. {}", i + 1, title.trim()),
@@ -981,7 +981,7 @@ impl WebSearchTool {
 
             // Add snippet if available
             if i < snippet_matches.len() {
-                let snippet = strip_tags(&snippet_matches[i][1]);
+                let snippet = html_fragment_text(&snippet_matches[i][1]);
                 let snippet = snippet.trim();
                 if !snippet.is_empty() {
                     block.push(format!("   {}", cap_result_content(snippet)));
@@ -3329,6 +3329,13 @@ fn strip_tags(content: &str) -> String {
     RE.replace_all(content, "").to_string()
 }
 
+/// Plain text of a scraped HTML fragment: tags are dropped first, then
+/// character references (`&amp;`, `&#x27;`, ...) are decoded, so an escaped
+/// `&lt;b&gt;` comes through as literal text instead of being stripped.
+fn html_fragment_text(fragment: &str) -> String {
+    nanohtml2text::html2text(&strip_tags(fragment))
+}
+
 #[async_trait]
 impl Tool for WebSearchTool {
     fn name(&self) -> &str {
@@ -4146,6 +4153,19 @@ mod tests {
         let result = tool.parse_duckduckgo_results(html, "test").unwrap();
         assert!(result.contains("https://example.com/path?a=1"));
         assert!(!result.contains("rut=test"));
+    }
+
+    #[test]
+    fn test_parse_duckduckgo_results_decodes_html_entities() {
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
+        let html = r#"
+            <a class="result__a" href="https://example.com">Tom &amp; Jerry&#x27;s <b>Guide</b></a>
+            <a class="result__snippet">It&#x27;s a &quot;classic&quot; &lt;b&gt; tag</a>
+        "#;
+        let result = tool.parse_duckduckgo_results(html, "test").unwrap();
+        assert!(result.contains("1. Tom & Jerry's Guide"), "{result}");
+        assert!(result.contains("It's a \"classic\" <b> tag"), "{result}");
+        assert!(!result.contains("&amp;"), "{result}");
     }
 
     #[test]
