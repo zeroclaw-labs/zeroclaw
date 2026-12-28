@@ -20886,7 +20886,8 @@ pub async fn deliver_announcement(
 /// declaration is checked before anything is sent; a refusal is returned as a
 /// [`PeerRouteError`](zeroclaw_api::channel::PeerRouteError) the caller can
 /// downcast. A routed message is posted for its peer, and the channel renders
-/// the mention.
+/// the mention. Only a [`Direct`](zeroclaw_api::channel::PeerAddressing::Direct)
+/// delivery keeps the channel's inline attachments on.
 pub async fn deliver_announcement_addressed(
     config: &zeroclaw_config::schema::Config,
     channel: &str,
@@ -20905,12 +20906,17 @@ pub async fn deliver_announcement_addressed(
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
 
+    // A direct delivery (a job or heartbeat announcement, `channel send`) may
+    // upload files through markers in its text. A message to an external peer
+    // is text a tool call wrote, so it stays text.
+    let inline_attachments = matches!(addressing, zeroclaw_api::channel::PeerAddressing::Direct);
     let make_msg = |ch: &dyn Channel, s: &str| -> anyhow::Result<SendMessage> {
         let routed = addressing.check(ch.supports_peer_routes())?;
         Ok(SendMessage::new(s, target)
             .in_thread(thread_id.clone())
             .with_unfurl(unfurl)
-            .with_routed_peer(routed))
+            .with_routed_peer(routed)
+            .with_inline_attachments(inline_attachments))
     };
 
     // Snapshot out of the sync RwLock before awaiting. Use the live
@@ -26820,6 +26826,45 @@ temperature = 0.3
             addressing,
         )
         .await
+    }
+
+    /// A message to an external peer is text a tool call wrote, so a file
+    /// marker in it must not become an upload. A direct delivery keeps the
+    /// channel's marker handling.
+    #[tokio::test]
+    async fn only_direct_deliveries_keep_inline_attachments() {
+        use zeroclaw_api::channel::{PeerAddressing, RoutedPeer};
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+        let routed = PeerAddressing::Routed(RoutedPeer {
+            peer: "111".to_string(),
+            mention: true,
+        });
+
+        for (addressing, peer_routes, inline_attachments) in [
+            (PeerAddressing::Direct, false, true),
+            (PeerAddressing::Peer, false, false),
+            (routed, true, false),
+        ] {
+            let recorder = Arc::new(SendMessageRecordingChannel {
+                channel_name: "chat",
+                peer_routes,
+                ..SendMessageRecordingChannel::default()
+            });
+            deliver_addressed_via(&recorder, addressing.clone())
+                .await
+                .unwrap();
+            let sent = recorder.sent_messages.lock().await;
+            assert_eq!(sent.len(), 1, "{addressing:?}");
+            assert_eq!(
+                sent[0].inline_attachments, inline_attachments,
+                "{addressing:?}"
+            );
+        }
     }
 
     #[tokio::test]

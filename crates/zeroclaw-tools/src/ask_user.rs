@@ -314,7 +314,7 @@ impl Tool for AskUserTool {
 
         // Format and send the question
         let text = format_question(&question, choices.as_deref());
-        let msg = SendMessage::new(&text, "");
+        let msg = SendMessage::new(&text, "").with_inline_attachments(false);
         if let Err(e) = channel.send(&msg).await {
             return Ok(ToolResult {
                 success: false,
@@ -355,6 +355,61 @@ impl Tool for AskUserTool {
                     "No response received within {timeout_secs} seconds"
                 )),
             }),
+        }
+    }
+}
+
+/// Channel stub that keeps every message as it was sent, shared with the
+/// escalate and poll tests.
+#[cfg(test)]
+pub(crate) mod message_stub {
+    use super::*;
+
+    /// Accepts every send and answers `listen` with one reply.
+    pub(crate) struct MessageRecorder {
+        pub(crate) sent: Arc<RwLock<Vec<SendMessage>>>,
+    }
+
+    impl MessageRecorder {
+        pub(crate) fn new() -> Self {
+            Self {
+                sent: Arc::new(RwLock::new(Vec::new())),
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for MessageRecorder {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Channel(
+                ::zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for MessageRecorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+
+        async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+            self.sent.write().push(message.clone());
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            let reply = ChannelMessage {
+                content: "noted".to_string(),
+                ..Default::default()
+            };
+            let _ = tx.send(reply).await;
+            Ok(())
         }
     }
 }
@@ -624,6 +679,35 @@ mod tests {
         assert_eq!(spec.name, "ask_user");
         assert_eq!(spec.description, tool.description());
         assert!(spec.parameters["required"].is_array());
+    }
+
+    // ── Outgoing message tests ──
+
+    /// The question and its choices are text written by the model, so a file
+    /// marker or a bare path in them must reach the channel as text.
+    #[tokio::test]
+    async fn question_is_sent_as_text_without_inline_attachments() {
+        for (args, written) in [
+            (json!({ "question": "Is [FILE:/x] right?" }), "[FILE:/x]"),
+            (json!({ "question": "out/report.pdf" }), "out/report.pdf"),
+            (
+                json!({ "question": "Which one?", "choices": ["[IMAGE:a.png]", "none"] }),
+                "[IMAGE:a.png]",
+            ),
+        ] {
+            let channel = Arc::new(message_stub::MessageRecorder::new());
+            let sent = Arc::clone(&channel.sent);
+            let tool = make_tool_with_channels(vec![("recorder", channel)]);
+
+            let result = tool.execute(args).await.unwrap();
+
+            assert!(result.success, "{written}: {:?}", result.error);
+            let sent = sent.read();
+            assert_eq!(sent.len(), 1, "{written}");
+            assert!(sent[0].content.contains(written), "{}", sent[0].content);
+            assert!(sent[0].attachments.is_empty(), "{written}");
+            assert!(!sent[0].inline_attachments, "{written}");
+        }
     }
 
     // ── Format question tests ──

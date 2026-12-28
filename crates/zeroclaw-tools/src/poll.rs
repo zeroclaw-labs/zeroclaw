@@ -400,7 +400,7 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
 
         let poll_text = format_text_poll(&question, &options, duration_minutes, multi_select);
 
-        let msg = SendMessage::new(&poll_text, &recipient_id);
+        let msg = SendMessage::new(&poll_text, &recipient_id).with_inline_attachments(false);
         if let Err(e) = channel.send(&msg).await {
             return Ok(ToolResult {
                 success: false,
@@ -429,6 +429,7 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ask_user::message_stub::MessageRecorder;
     use zeroclaw_api::channel::ChannelMessage;
 
     struct StubChannel {
@@ -656,6 +657,36 @@ mod tests {
         assert!(result.success, "error: {:?}", result.error);
         assert!(result.output.contains("Lunch?"));
         assert!(result.output.contains("Pizza"));
+    }
+
+    /// The question and options are text written by the model, so a file
+    /// marker in them must reach the channel as text.
+    #[tokio::test]
+    async fn text_poll_is_sent_as_text_without_inline_attachments() {
+        let channel = Arc::new(MessageRecorder::new());
+        let sent = Arc::clone(&channel.sent);
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![channel]),
+        );
+
+        let result = tool
+            .execute(json!({
+                "question": "Use [FILE:/x]?",
+                "options": ["[IMAGE:a.png]", "no"],
+                "channel": "recorder",
+                "recipient": "general"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        let sent = sent.read();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].content.contains("[FILE:/x]"));
+        assert!(sent[0].content.contains("[IMAGE:a.png]"));
+        assert!(sent[0].attachments.is_empty());
+        assert!(!sent[0].inline_attachments);
     }
 
     #[tokio::test]

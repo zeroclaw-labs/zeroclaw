@@ -605,9 +605,16 @@ and bare paths in `body` are delivered as plain text and never become uploads.
 Files go through `attachments` only. Ordinary replies keep their channel's
 marker handling.
 
-A plugin channel receives `body` as written, with no inline-attachments flag,
+Questions from `ask_user`, text polls from `poll`, messages from
+`escalate_to_human`, including its alerts, and messages that
+`send_message_to_peer` sends to an external peer go out the same way: a marker
+or path in them stays text. These tools have no `attachments` argument, so to
+share a file, send it with `send_via` or in the reply. Announcements from
+scheduled jobs and the heartbeat keep their channel's marker handling.
+
+A plugin channel receives the text as written, with no inline-attachments flag,
 because the plugin interface does not carry one. A plugin that turns markers
-into media still does so for a `send_via` message. A plugin runs in its own
+into media still does so for these messages. A plugin runs in its own
 sandbox with no access to host files, so it cannot upload a file from the
 workspace this way.
 

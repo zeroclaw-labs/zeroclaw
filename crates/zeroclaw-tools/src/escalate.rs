@@ -129,7 +129,7 @@ impl EscalateToHumanTool {
             if is_origin && outcome.origin_accepted {
                 continue;
             }
-            let msg = SendMessage::new(text, "");
+            let msg = SendMessage::new(text, "").with_inline_attachments(false);
             if let Err(e) = ch.send(&msg).await {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -443,7 +443,7 @@ impl Tool for EscalateToHumanTool {
         // Send the escalation message. A failure here is not the end of the
         // call: a congested or refusing origin is precisely when the configured
         // alert targets earn their keep, so the fan-out below still runs.
-        let msg = SendMessage::new(&text, "");
+        let msg = SendMessage::new(&text, "").with_inline_attachments(false);
         let origin_error = match channel.send(&msg).await {
             Ok(()) => None,
             Err(e) => Some(format!("{e}")),
@@ -585,6 +585,7 @@ impl Tool for EscalateToHumanTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ask_user::message_stub::MessageRecorder;
     use parking_lot::RwLock;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1329,6 +1330,39 @@ mod tests {
             json!([]),
             "the origin channel must not be counted as an alert target",
         );
+    }
+
+    /// The summary and context are text written by the model, so a file marker
+    /// in them must reach the origin and every alert channel as text.
+    #[tokio::test]
+    async fn escalation_and_alerts_are_sent_as_text_without_inline_attachments() {
+        let origin = Arc::new(MessageRecorder::new());
+        let alert = Arc::new(MessageRecorder::new());
+        let recorded = [Arc::clone(&origin.sent), Arc::clone(&alert.sent)];
+        let tool = make_tool_with_channels_and_alerts(
+            vec![("origin", origin), ("pager", alert)],
+            vec!["pager"],
+        );
+
+        let result = tool
+            .execute(json!({
+                "summary": "Look at [FILE:/x]",
+                "context": "see [IMAGE:a.png]",
+                "urgency": "critical",
+                "channel": "origin",
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        for (channel, sent) in ["origin", "pager"].into_iter().zip(&recorded) {
+            let sent = sent.read();
+            assert_eq!(sent.len(), 1, "{channel}");
+            assert!(sent[0].content.contains("[FILE:/x]"), "{channel}");
+            assert!(sent[0].content.contains("[IMAGE:a.png]"), "{channel}");
+            assert!(sent[0].attachments.is_empty(), "{channel}");
+            assert!(!sent[0].inline_attachments, "{channel}");
+        }
     }
 
     #[tokio::test]
