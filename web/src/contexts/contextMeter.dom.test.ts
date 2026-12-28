@@ -1102,3 +1102,25 @@ test('usage separates cache coverage and partial reasoning without adding to out
     await chat.unmount();
   }
 });
+
+test('an open Usage panel follows the space left below its header on resize', async () => {
+  const chat = await mountMeter();
+  try {
+    await chat.receive({ type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false });
+    await chat.click('Usage');
+    await settle();
+    const panel = document.getElementById(chat.button('Usage').getAttribute('aria-controls')!);
+    assert.ok(panel);
+    const viewport = window.visualViewport;
+    const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+    panel.getBoundingClientRect = () => new DOMRect(0, bottom - 240, 280, 320);
+    window.dispatchEvent(new Event('resize'));
+    assert.equal(panel.style.getPropertyValue('--usage-room'), '234px');
+    panel.getBoundingClientRect = () => new DOMRect(0, bottom - 400, 280, 320);
+    window.dispatchEvent(new Event('resize'));
+    assert.equal(panel.style.getPropertyValue('--usage-room'), '394px');
+  } finally {
+    await chat.unmount();
+  }
+});

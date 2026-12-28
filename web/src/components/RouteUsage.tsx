@@ -256,6 +256,35 @@ export default function RouteUsage({
 }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
+  const panelRef = useRef<HTMLElement>(null);
+  // A fraction of the viewport alone can extend past a wrapped header or
+  // the bottom of a split pane. Keep the whole report reachable by scrolling.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const pane = panel.closest('[role="tabpanel"]');
+    const fit = () => {
+      const viewport = window.visualViewport;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const limit = Math.min(bottom, pane?.getBoundingClientRect().bottom ?? bottom);
+      const room = Math.floor(limit - panel.getBoundingClientRect().top - 6);
+      if (room > 0) panel.style.setProperty('--usage-room', `${room}px`);
+      else panel.style.removeProperty('--usage-room');
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    if (pane) observer.observe(pane);
+    if (panel.parentElement) observer.observe(panel.parentElement);
+    window.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('scroll', fit);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('scroll', fit);
+    };
+  }, [open]);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const route = resolveRoutePresentation(activeRoute, currentModel, codexUsageAvailable);
@@ -346,9 +375,10 @@ export default function RouteUsage({
 
       {open && (
         <section
+          ref={panelRef}
           id={panelId}
           aria-label={title}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem,var(--usage-room,68dvh))] overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
         >
           <div className="flex items-center justify-between gap-2">
             <p className="min-w-0 [overflow-wrap:anywhere] text-pc-text">
