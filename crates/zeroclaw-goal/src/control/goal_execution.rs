@@ -40,7 +40,8 @@ use super::{
     GoalExecutionRequest, GoalExecutionScope, GoalHostSettings, GoalHostSettingsSource,
     GoalIngressContext, GoalParentTurn, GoalResponse, GoalRuntime, GoalRuntimeSubmission,
     GoalSessionDriver, GoalSessionExecutionLease, GoalSessionLease, GoalStatusProjection,
-    GoalTurnBoundary, GoalVerifierAttribution, GoalVerifierTurn, goal_verifier_feedback_message,
+    GoalTurnBoundary, GoalVerifierAttribution, GoalVerifierTurn, SubmissionGuards,
+    goal_verifier_feedback_message,
 };
 
 mod deferred_control;
@@ -614,7 +615,11 @@ impl GoalExecutionSupervisor {
         } else {
             self.engine
                 .runtime
-                .apply_submission(settings, submission, Some(&mut launch_guard))
+                .apply_submission(
+                    settings,
+                    submission,
+                    SubmissionGuards::direct(&mut launch_guard),
+                )
                 .await?
         };
         Ok(self.execution_submission(

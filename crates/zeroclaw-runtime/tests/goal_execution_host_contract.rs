@@ -5680,31 +5680,61 @@ mod supervisor_error_contract {
         assert!(format!("{error:#}").contains("fixture provider failed"));
     }
 
+    async fn queue_resume(fixture: &Fixture) -> zeroclaw_goal::GoalDeferredControl {
+        let zeroclaw_goal::GoalControlAdmission::Queued { response, deferred } = fixture
+            .supervisor
+            .admit_control(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("Resume must queue against the paused predecessor");
+        };
+        assert!(matches!(response, GoalResponse::Queued(_)));
+        deferred
+    }
+
+    #[tokio::test]
+    async fn supervisor_deferred_resume_projection_error_keeps_durable_applied_audit() {
+        let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, None).await;
+        fixture.start().await;
+        drop(fixture.pause().await);
+        let deferred = queue_resume(&fixture).await;
+        fixture.driver.release.add_permits(1);
+        let ready = timeout(Duration::from_secs(1), deferred.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let db =
+            rusqlite::Connection::open(fixture._directory.path().join("control/control_plane.db"))
+                .unwrap();
+        super::inject_projection_failure(&db, true, false);
+        drop(db);
+        let error = ready
+            .commit(&host_settings(&fixture.config))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("get goal task"), "{error:#}");
+        let task = fixture.task().await;
+        assert_eq!(task.id, fixture.scope.task_id());
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.execution_epoch, fixture.scope.execution_epoch() + 3);
+        assert_eq!(fixture.driver.entered.available_permits(), 0);
+        assert_eq!(fixture.intent_states(), vec![("applied".to_owned(), None)]);
+    }
+
     #[tokio::test]
     async fn supervisor_duplicate_deferred_resume_is_superseded_after_successor_launch() {
         let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, None).await;
         fixture.start().await;
         drop(fixture.pause().await);
 
-        let queue_resume = || async {
-            let zeroclaw_goal::GoalControlAdmission::Queued { response, deferred } = fixture
-                .supervisor
-                .admit_control(
-                    &host_settings(&fixture.config),
-                    matrix_ingress(),
-                    fixture.driver.clone(),
-                    GoalCommand::Resume { response: None },
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("both Resume commands must queue against the same paused predecessor");
-            };
-            assert!(matches!(response, GoalResponse::Queued(_)));
-            deferred
-        };
-        let first = queue_resume().await;
-        let second = queue_resume().await;
+        let first = queue_resume(&fixture).await;
+        let second = queue_resume(&fixture).await;
         assert_eq!(
             fixture.intent_states(),
             vec![("pending".to_owned(), None); 2]
@@ -12168,6 +12198,33 @@ async fn launch_rebind_failure_settles_the_admitted_goal_before_returning() {
     assert_launch_rebind_failure_outcome(false).await;
 }
 
+fn inject_projection_failure(connection: &rusqlite::Connection, resume: bool, cancelled: bool) {
+    // Corrupt only the projection payload after the real transition.
+    // Neither injection substitutes the registry or introduces an await.
+    let transition = if cancelled {
+        "UPDATE tasks SET status = 'cancelled', execution_epoch = execution_epoch + 1,
+             finished_at = 'fixture-finished', error = 'fixture-cancelled'
+             WHERE id = NEW.task_id;"
+    } else {
+        ""
+    };
+    let trigger = if resume {
+        format!(
+            "CREATE TRIGGER fail_projection AFTER UPDATE OF pause_reason ON goal_tasks
+             WHEN NEW.pause_reason IS NULL
+             BEGIN UPDATE goal_tasks SET blockers_json = 'invalid-json'
+                   WHERE task_id = NEW.task_id; {transition} END;"
+        )
+    } else {
+        format!(
+            "CREATE TRIGGER fail_projection AFTER INSERT ON goal_tasks
+             BEGIN UPDATE goal_tasks SET blockers_json = 'invalid-json'
+                   WHERE task_id = NEW.task_id; {transition} END;"
+        )
+    };
+    connection.execute_batch(&trigger).unwrap();
+}
+
 async fn assert_post_commit_projection_failure_is_settled(resume: bool, cancelled: bool) {
     for ingress in [matrix_ingress(), zerocode_ingress("main")] {
         let directory = TempDir::new().unwrap();
@@ -12212,30 +12269,7 @@ async fn assert_post_commit_projection_failure_is_settled(resume: bool, cancelle
         }
         let connection =
             rusqlite::Connection::open(directory.path().join("control_plane.db")).unwrap();
-        // Corrupt only the projection payload after the real transition.
-        // Neither injection substitutes the registry or introduces an await.
-        let transition = if cancelled {
-            "UPDATE tasks SET status = 'cancelled', execution_epoch = execution_epoch + 1,
-             finished_at = 'fixture-finished', error = 'fixture-cancelled'
-             WHERE id = NEW.task_id;"
-        } else {
-            ""
-        };
-        let trigger = if resume {
-            format!(
-                "CREATE TRIGGER fail_projection AFTER UPDATE OF pause_reason ON goal_tasks
-             WHEN NEW.pause_reason IS NULL
-             BEGIN UPDATE goal_tasks SET blockers_json = 'invalid-json'
-                   WHERE task_id = NEW.task_id; {transition} END;"
-            )
-        } else {
-            format!(
-                "CREATE TRIGGER fail_projection AFTER INSERT ON goal_tasks
-             BEGIN UPDATE goal_tasks SET blockers_json = 'invalid-json'
-                   WHERE task_id = NEW.task_id; {transition} END;"
-            )
-        };
-        connection.execute_batch(&trigger).unwrap();
+        inject_projection_failure(&connection, resume, cancelled);
         let command = if resume {
             GoalCommand::Resume { response: None }
         } else {
