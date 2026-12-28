@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, useCallback, useSyncExternalStore } from 'react';
+import { followUps, type QueueView, type QueueChange } from './followUps';
 import type {
   ApprovalDecision,
   PendingApproval,
@@ -159,7 +160,9 @@ function preserveAcpChatDetails(
 
 export interface AgentContextValue {
   messages: ChatMessage[];
-  sendMessage: (content: string) => void;
+  sendMessage: (content: string) => boolean;
+  followUpQueue: QueueView;
+  changeQueue: (action: QueueChange) => boolean;
   /** Ready to send; a per-socket conversation first waits for `session_start`. */
   connected: boolean;
   /** The gateway refused this conversation at the account's conversation limit;
@@ -329,6 +332,7 @@ export interface SessionSocket {
   disconnect(): void;
   readonly connected: boolean;
   sendMessage(content: string): void;
+  acceptsFollowUps?(expectedSessionId: string): boolean;
   checkCodexUsage?(expectedSessionId: string): Promise<unknown>;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
   abortSession?(): Promise<void>;
@@ -415,6 +419,32 @@ export function AgentProvider({
   const [sessionId, setSessionId] = useState(
     () => initialSessionId ?? getActiveSessionId(agentAlias),
   );
+  const [queue] = useState(() => followUps(sessionId));
+  const followUpQueue = useSyncExternalStore(queue.subscribe, queue.snapshot);
+  useEffect(() => {
+    // This queue is private to this operator. Never carry a queued prompt
+    // through a change of pairing or signed-in principal, even in another tab.
+    let previous = getOidcSession();
+    const unsubscribe = subscribeOidcSession(next => {
+      // An ordinary expiry refresh is not a new sign-in. Match the identity
+      // of the last notification, even if the provider stays mounted.
+      const sameOperator = next?.admin && next.features.chat && keepsLocalTranscripts()
+        && next.principal_id === previous?.principal_id && next.provider === previous.provider
+        && next.csrf_token === previous.csrf_token;
+      previous = next;
+      if (!sameOperator) queue.reset();
+    });
+    const onStorage = (e: StorageEvent) => {
+      if (!getOidcSession() && (e.key === 'zeroclaw_token' || e.key === null)) queue.reset();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, queue.reset);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, queue.reset);
+    };
+  }, [queue]);
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
     if (!keepsLocalTranscripts()) return [];
     const persisted = loadChatHistory(sessionId);
@@ -574,6 +604,7 @@ export function AgentProvider({
   // another, or a restart ended it). Those messages are no longer its context,
   // so they must not look like it.
   const showStartedOver = useCallback(() => {
+    queue.clear();
     localMessageMutationVersionRef.current += 1;
     setMessages([
       {
@@ -586,7 +617,7 @@ export function AgentProvider({
       },
     ]);
     setContextInput(EMPTY_CONTEXT_INPUT);
-  }, []);
+  }, [queue]);
 
   // A `session_start` reporting no stored messages cannot tell, on its own,
   // between a conversation the gateway started over and its first turn still
@@ -1045,6 +1076,7 @@ export function AgentProvider({
       }
 
       case 'turn_reset':
+        queue.interrupt();
         foldTurnStream({ type: 'reset' });
         setStreamingContent('');
         setStreamingThinking('');
@@ -1092,6 +1124,10 @@ export function AgentProvider({
             },
           ]);
         }
+        // Only a successful terminal on our own active socket advances the queue.
+        // A restored transcript, an empty diagnostic, or an idle UI never does.
+        if (msg.type === 'done' && !msg.replayed_completion && msg.success !== false && outcome?.kind !== 'diagnostic') queue.done();
+        else queue.interrupt();
         // Extract context window info from "done" frame (sent by gateway).
         if (msg.type === 'done') {
           setContextLimits(contextLimitsFromDoneFrame(msg));
@@ -1314,6 +1350,7 @@ export function AgentProvider({
         break;
 
       case 'aborted': {
+        queue.interrupt();
         // Gateway sends this after a cancelled turn; the parked approval (if
         // any) is no longer valid because its request_id belongs to the old
         // turn. Clear so the banner does not linger across the abort.
@@ -1373,6 +1410,7 @@ export function AgentProvider({
         }
         // The refusal is shown above; the turn itself is still running.
         if (!errorEndsTurn(msg.code)) break;
+        queue.interrupt();
         setTyping(false);
         foldTurnStream({ type: 'error' });
         setStreamingContent('');
@@ -1381,7 +1419,7 @@ export function AgentProvider({
         break;
       }
     }
-  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver, applyPrimaryRoute]);
+  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver, applyPrimaryRoute, queue]);
 
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
@@ -1439,6 +1477,8 @@ export function AgentProvider({
         setPendingApproval(null);
       }
       if (version !== wsVersionRef.current) return;
+      if (ev.code === WS_CLOSE_SESSION_ENDED || ev.code === WS_CLOSE_ACCESS_LOST) queue.reset();
+      else queue.interrupt();
       setConnected(false);
       setCodexUsageAvailable(false);
       setRouteReady(false);
@@ -1553,6 +1593,7 @@ export function AgentProvider({
 
     ws.onError = () => {
       if (version !== wsVersionRef.current) return;
+      queue.interrupt();
       // During the post-write reconnect we let onClose deliver the final
       // verdict. A socket failure during the config write is still an ordinary
       // connection error and does not make the persisted write disappear.
@@ -1569,10 +1610,11 @@ export function AgentProvider({
       if (version !== wsVersionRef.current) return;
       if (msg.type === 'approval_request' && msg.request_id) {
         approvalSocketVersionRef.current = version;
+        if (queue.snapshot().items.length) queue.change(activeSessionIdRef.current, { type: 'pause' });
       }
       handleWsMessage(msg);
     };
-  }, [handleWsMessage, foldTurnStream, perSocket]);
+  }, [handleWsMessage, foldTurnStream, perSocket, queue]);
 
   // WebSocket bound to the configured agent and the active conversation.
   // Re-keys (via the outer <AgentProvider key={alias}>) when the alias changes,
@@ -1599,6 +1641,7 @@ export function AgentProvider({
     wsRef.current = ws;
 
     return () => {
+      queue.interrupt();
       ws.disconnect();
       // switchModel and clearAllMessages replace the socket this effect
       // created. Before sessions were switchable the effect only re-ran on an
@@ -1610,7 +1653,7 @@ export function AgentProvider({
         wsRef.current.disconnect();
       }
     };
-  }, [attachSocketCallbacks, agentAlias, sessionId, sessionRuntime, perSocket, scopedSessionId]);
+  }, [attachSocketCallbacks, agentAlias, sessionId, sessionRuntime, perSocket, scopedSessionId, queue]);
 
   // Fetch current model and available models from config.
   useEffect(() => {
@@ -1696,7 +1739,8 @@ export function AgentProvider({
   }, [modelInfoVersion, agentAlias]);
 
   const sendMessage = useCallback((content: string) => {
-    if (perSocket && (pendingSendRef.current !== null || closingScopedSocketRef.current !== null)) return;
+    if (activeSessionIdRef.current !== sessionId || typingRef.current || queue.snapshot().owned || queue.snapshot().ready) return false;
+    if (perSocket && (pendingSendRef.current !== null || closingScopedSocketRef.current !== null)) return false;
     if (perSocket && !wsRef.current?.connected) {
       // No conversation is open: this message starts one on a new socket.
       pendingSendRef.current = content;
@@ -1715,29 +1759,44 @@ export function AgentProvider({
         },
       ]);
       setScopedSessionId(newSessionId());
-      return;
+      return true;
     }
-    if (!wsRef.current?.connected) return;
+    if (!wsRef.current?.connected) return false;
+    const owned = !perSocket && wsRef.current.acceptsFollowUps?.(sessionId);
+    const id = generateUUID();
     try {
       wsRef.current.sendMessage(content);
-
-      setTyping(true);
-      foldTurnStream({ type: 'turn_start' });
-      localMessageMutationVersionRef.current += 1;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: generateUUID(),
-          role: 'user',
-          content,
-          timestamp: new Date(),
-          local: true,
-        },
-      ]);
     } catch {
       setError(t('agent.send_error'));
+      return false;
     }
-  }, [foldTurnStream, perSocket]);
+    if (owned) queue.started();
+    setTyping(true);
+    foldTurnStream({ type: 'turn_start' });
+    localMessageMutationVersionRef.current += 1;
+    setMessages((prev) => [
+      ...prev, { id, role: 'user', content, timestamp: new Date(), local: true },
+    ]);
+    return true;
+  }, [foldTurnStream, perSocket, sessionId, queue]);
+
+  const queueAllowed = useCallback(() => !perSocket && hydrated && connected && !pendingApproval && !modelLoading
+    && !pendingModelSwitchRef.current && !detachedTurnWatchRef.current && activeSessionIdRef.current === sessionId
+    && keepsLocalTranscripts() && wsRef.current?.acceptsFollowUps?.(sessionId) === true,
+  [perSocket, hydrated, connected, pendingApproval, modelLoading, sessionId]);
+  const changeQueue = (action: QueueChange) => {
+    if (sessionId !== activeSessionIdRef.current) return false;
+    if ((action.type === 'add' || action.type === 'resume') && (!queueAllowed() || (typing && !queue.snapshot().owned))) return false;
+    return queue.change(sessionId, action);
+  };
+  useEffect(() => {
+    if (!followUpQueue.ready || followUpQueue !== queue.snapshot()) return;
+    if (typing || !queueAllowed()) {
+      queue.interrupt();
+      return;
+    }
+    queue.dispatch(sessionId, sendMessage);
+  }, [followUpQueue, queue, queueAllowed, sessionId, sendMessage, typing]);
 
   const abortLiveSession = useCallback(async (target: string | null): Promise<{ status: string } | undefined> => {
     if (!target) return undefined;
@@ -1766,6 +1825,7 @@ export function AgentProvider({
 
   const switchModel = useCallback(async (model: string) => {
     if (modelLoading) return; // debounce
+    queue.interrupt();
     setModelLoading(true);
     pendingModelSwitchRef.current = model;
     modelSwitchConfigCommittedRef.current = false;
@@ -1892,7 +1952,7 @@ export function AgentProvider({
       setModelLoading(false);
       setError(err instanceof Error ? err.message : t('agent.failed_switch_model'));
     }
-  }, [attachSocketCallbacks, modelLoading, typing, agentAlias, foldTurnStream, perSocket, scopedSessionId, abortLiveSession]);
+  }, [attachSocketCallbacks, modelLoading, typing, agentAlias, foldTurnStream, perSocket, scopedSessionId, abortLiveSession, queue]);
 
   const deleteMessage = useCallback((id: string) => {
     localMessageMutationVersionRef.current += 1;
@@ -1968,6 +2028,7 @@ export function AgentProvider({
       });
     }
 
+    queue.select(nextSessionId);
     resetTranscriptState();
     // Invalidate the hydration marker in the same batch. Without it, switching
     // A -> B -> A before B's fetch lands would leave the marker on A while
@@ -1991,9 +2052,10 @@ export function AgentProvider({
     setSessionId(nextSessionId);
     onSessionChange?.(nextSessionId);
     return true;
-  }, [agentAlias, onSessionChange, resetTranscriptState, abortLiveSession]);
+  }, [agentAlias, onSessionChange, resetTranscriptState, abortLiveSession, queue]);
 
   const clearAllMessages = useCallback(() => {
+    queue.clear();
     if (perSocket) {
       const oldWs = wsRef.current;
       const finishClear = () => {
@@ -2103,7 +2165,7 @@ export function AgentProvider({
         ws.connect();
       }
     })();
-  }, [agentAlias, attachSocketCallbacks, perSocket, resetTranscriptState, transitionToSession]);
+  }, [agentAlias, attachSocketCallbacks, perSocket, resetTranscriptState, transitionToSession, queue]);
 
   const goToSession = useCallback((nextSessionId: string): boolean => (
     transitionToSession(nextSessionId)
@@ -2146,6 +2208,7 @@ export function AgentProvider({
     }
     // The browser cache is a second copy of the same transcript; a delete that
     // leaves it behind is not a delete.
+    queue.forget(targetSessionId);
     removeChatHistory(targetSessionId);
     // Decide at completion, not at invocation. The target may have become
     // active while the request was in flight (B delete -> select B), or may
@@ -2155,7 +2218,7 @@ export function AgentProvider({
     if (targetSessionId === activeSessionIdRef.current) {
       transitionToSession(sessionRuntimeRef.current.mintId(), { force: true });
     }
-  }, [transitionToSession]);
+  }, [transitionToSession, queue]);
 
   const renameConversation = useCallback(async (targetSessionId: string, name: string) => {
     if (sessionPersistence !== true) {
@@ -2186,6 +2249,8 @@ export function AgentProvider({
   const value: AgentContextValue = {
     messages,
     sendMessage,
+    followUpQueue,
+    changeQueue,
     connected,
     conversationLimited,
     retryConnection,
@@ -2221,6 +2286,7 @@ export function AgentProvider({
     sessionListVersion,
     addLocalMessage,
     abortSession: async () => {
+      queue.interrupt();
       // Clear local approval state immediately — the in-flight request_id
       // belongs to the turn we're cancelling and will be rejected by the
       // backend on a late click anyway. Don't wait for the `aborted` frame

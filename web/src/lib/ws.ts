@@ -146,11 +146,13 @@ export class WebSocketClient {
     this.ws = socket;
 
     this.ws.onopen = () => {
+      if (this.ws !== socket) return;
       this.currentDelay = this.reconnectDelay;
       this.onOpen?.();
     };
 
     this.ws.onmessage = (ev: MessageEvent) => {
+      if (this.ws !== socket) return;
       try {
         const msg = JSON.parse(ev.data);
         if (msg?.type === 'codex_usage') {
@@ -168,6 +170,7 @@ export class WebSocketClient {
 
     this.ws.onclose = (ev: CloseEvent) => {
       if (this.codexUsage?.socket === socket) this.codexUsage.finish(null);
+      if (this.ws !== socket && !(this.ws === null && this.intentionallyClosed)) return;
       this.onClose?.(ev);
       if (this.intentionallyClosed) return;
       // Retrying on a timer would only hit the limit again; the owner calls
@@ -182,8 +185,16 @@ export class WebSocketClient {
 
     this.ws.onerror = (ev: Event) => {
       if (this.codexUsage?.socket === socket) this.codexUsage.finish(null);
+      if (this.ws !== socket) return;
       this.onError?.(ev);
     };
+  }
+
+  /** Only dispatch queued text on the same live operator connection. */
+  acceptsFollowUps(expectedSessionId: string): boolean {
+    const session = getOidcSession();
+    return this.sessionId === expectedSessionId && this.connected && this.codexCredentialCurrent?.() === true
+      && (!session || (session.admin && session.features.operator_pages && session.features.chat));
   }
 
   /** Ask this chat's server-side Agent, not a caller-supplied route. */

@@ -3,6 +3,8 @@ import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
+import FollowUpList from '@/components/FollowUpList';
+import { plainFollowUp, QUEUE_LIMIT } from '@/contexts/followUps';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
@@ -216,6 +218,8 @@ export function AgentChatInner({
   const {
     messages,
     sendMessage,
+    followUpQueue,
+    changeQueue,
     connected,
     conversationLimited,
     retryConnection,
@@ -265,9 +269,9 @@ export function AgentChatInner({
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
   const canSend = connected || startsConversationOnSend;
-  // Nothing can be typed while the conversation is connecting, still loading,
-  // or mid-turn.
-  const composerDisabled = !canSend || typing || !hydrated;
+  // Never infer ownership from a busy indicator: restored chats may be observers.
+  const canDraft = operator && !conversationPerSocket && followUpQueue.owned && !modelLoading;
+  const composerDisabled = !canSend || !hydrated || (typing && !canDraft);
   // The live bubble shows only visible prose. A model can stream blank lines
   // (or nothing but blank lines) around a tool call.
   const liveContent = visibleStreamText(streamingContent);
@@ -433,8 +437,7 @@ export function AgentChatInner({
     onStatus?.({ typing, messageCount: messages.length });
   }, [typing, messages.length, onStatus]);
 
-  // The message box is disabled for the whole turn, which drops the focus
-  // handleSend gave it. Give it back when the turn ends, unless this pane is
+  // Some conversations lock the box while running. Restore focus unless this pane is
   // hidden or the user focused something else meanwhile.
   const refocusArmedRef = useRef(false);
   const composerActionRef = useRef<HTMLSpanElement>(null);
@@ -620,7 +623,25 @@ export function AgentChatInner({
   const [voiceSubmitRequested, setVoiceSubmitRequested] = useState<string | null>(null);
   const cancelVoiceCapture = useRef<(() => void) | null>(null);
   const cancelVoiceAutoSend = useRef<(() => void) | null>(null);
+  const finishInput = () => {
+    setShowCommandHint(false);
+    writeInput('');
+    clearDraft();
+    releaseExplicitSend(draftKey, input);
+    if (inputRef.current) {
+      inputRef.current.style.height = 'auto';
+      inputRef.current.focus();
+    }
+  };
+  const enqueue = () => {
+    if (composerDisabled || !typing || !canDraft || input !== inputValueRef.current || isComposingRef.current) return;
+    if (!changeQueue({type: 'add', text: input})) return;
+    cancelVoiceAutoSend.current?.();
+    cancelVoiceCapture.current?.();
+    finishInput();
+  };
   const handleSend = () => {
+    if (typing || followUpQueue.ready || !hydrated || input !== inputValueRef.current) return;
     const trimmed = input.trim();
     if (!trimmed) return;
     const command = isSlashCommand(trimmed);
@@ -640,16 +661,9 @@ export function AgentChatInner({
       if (!canSend) return;
       // `//` is the documented escape for a literal leading slash;
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
-      sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed);
+      if (!sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed)) return;
     }
-    setShowCommandHint(false);
-    writeInput('');
-    clearDraft();
-    releaseExplicitSend(draftKey, input);
-    if (inputRef.current) {
-      inputRef.current.style.height = 'auto';
-      inputRef.current.focus();
-    }
+    finishInput();
   };
 
   useEffect(() => {
@@ -670,6 +684,8 @@ export function AgentChatInner({
       setShowCommandHint(false);
       return;
     }
+    // Enter is a newline while drafting during a turn. Only Queue schedules work.
+    if (typing) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
       e.preventDefault();
       handleSend();
@@ -684,6 +700,8 @@ export function AgentChatInner({
   // trip. Failures surface as chat-local messages (same channel as unknown
   // slash commands), never as sent messages.
   const [uploading, setUploading] = useState(false);
+  const queueFull = followUpQueue.items.length >= QUEUE_LIMIT || followUpQueue.parkedFull;
+  const plain = plainFollowUp(input);
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // dragenter/dragleave fire per child element; a depth counter keeps the
@@ -721,7 +739,7 @@ export function AgentChatInner({
   const handleDragEnter = (e: React.DragEvent) => {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
-    if (!operator) return;
+    if (!operator || typing) return;
     dragDepthRef.current += 1;
     setDragActive(true);
   };
@@ -740,7 +758,7 @@ export function AgentChatInner({
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
-    if (!operator) return;
+    if (!operator || typing) return;
     void uploadImages(e.dataTransfer.files);
   };
 
@@ -876,6 +894,7 @@ export function AgentChatInner({
     <div
       translate="no"
       className="notranslate relative flex flex-col h-full min-h-0"
+      data-follow-up-pane={canDraft || followUpQueue.items.length > 0 || undefined}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1019,8 +1038,12 @@ export function AgentChatInner({
         </div>
       )}
 
-      {messages.length > 0 && (
-        <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
+      {(messages.length > 0 || followUpQueue.items.length > 0) && (
+        <div data-chat-actions="" className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
+          {visible && followUpQueue.items.length > 0 && (
+            <FollowUpList key={draftKey} queue={followUpQueue} change={changeQueue}
+              canResume={!composerDisabled && !modelLoading && !pendingApproval && (!typing || canDraft)} />
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -1071,6 +1094,7 @@ export function AgentChatInner({
       <div
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
+        data-chat-transcript=""
         className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
@@ -1144,9 +1168,12 @@ export function AgentChatInner({
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
+      <div data-chat-composer="" className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
+        {typing && canDraft && (queueFull || (input.trim() && !plain)) && (
+          <p role="status" className="text-xs text-pc-text-muted">{t(queueFull ? 'agent.queue_full' : 'agent.queue_plain')}</p>
+        )}
         {/* Slash-command autocomplete popover */}
-        {showCommandHint && matchedCommands.length > 0 && (
+        {!typing && showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
             <div
               className="absolute bottom-1 left-0 rounded-xl border shadow-lg z-50 py-1 min-w-[260px] overflow-hidden"
@@ -1177,7 +1204,13 @@ export function AgentChatInner({
         )}
         <div className="flex items-end gap-3 max-w-4xl mx-auto">
           <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} autoSendCancelRef={cancelVoiceAutoSend} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
-          {operator && (
+          {typing && canDraft ? (
+            <button type="button" className="chat-queue shrink-0 min-h-11 px-2 text-sm text-pc-accent disabled:opacity-50"
+              disabled={composerDisabled || uploading || !!pendingApproval || queueFull || !plain}
+              aria-label={t('agent.queue_next')} title={t('agent.queue_next')} onClick={enqueue}>
+              {t('agent.queue')}
+            </button>
+          ) : operator && (
             <>
               <input
                 ref={fileInputRef}
@@ -1219,19 +1252,20 @@ export function AgentChatInner({
               : !hydrated
                 ? t('agent.session_loading')
                 : typing
-                  ? t('agent.running')
+                  ? (canDraft ? t('agent.queue_draft') : t('agent.running'))
                   : t('agent.type_message')}
             disabled={composerDisabled}
-            className="flex-1 px-4 text-sm resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
-            style={{ minHeight: '40px', maxHeight: '200px', paddingTop: '9px', paddingBottom: '9px' }}
+            className="min-w-0 flex-1 px-4 text-sm resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
+            style={{ minHeight: '40px', maxHeight: canDraft ? 'min(200px, max(44px, 10dvh))' : '200px', paddingTop: '9px', paddingBottom: '9px' }}
           />
-          {/* Stop and Send render as the same <button>; the refocus effect
-              reads it here so pressing Stop still returns focus to the box. */}
+          {/* Separate keys: releasing Stop across a completion must not send a draft. */}
           <span ref={composerActionRef} className="contents">
           {typing ? (
             <Button
               variant="danger"
               size="md"
+              key="stop"
+              onPointerDown={() => changeQueue({ type: 'pause' })}
               onClick={handleAbort}
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.stop')}
@@ -1243,8 +1277,9 @@ export function AgentChatInner({
             <Button
               variant="primary"
               size="md"
+              key="send"
               onClick={handleSend}
-              disabled={!canSend || !hydrated || !input.trim()}
+              disabled={!canSend || !hydrated || followUpQueue.ready || !input.trim()}
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.send')}
             >

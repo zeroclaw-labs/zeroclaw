@@ -193,6 +193,7 @@ class FakeSocket implements SessionSocket {
   connectCalls = 0;
   disconnectCalls = 0;
   sent: string[] = [];
+  acceptsFollowUps(sid: string): boolean { return this.connected && sid === this.sessionId; }
   approvalResponses: Array<{ requestId: string; decision: ApprovalDecision }> = [];
   private open = false;
 
@@ -1110,7 +1111,7 @@ test('the composer takes focus back when a turn ends, unless hidden or focus mov
 
   async function runTurn(reply: string): Promise<number> {
     await act(async () => { mounted.context().sendMessage(`ask ${reply}`); });
-    assert.equal(textarea(mounted.renderer).props.disabled, true, 'locked during the turn');
+    assert.equal(textarea(mounted.renderer).props.disabled, false, 'can draft during the attached turn');
     const before = composerFocusCalls;
     await act(async () => {
       runtime.sockets[0]!.emitMessage({ type: 'done', full_response: reply });
@@ -3641,4 +3642,196 @@ test('whitespace streamed around a tool call never renders as blank lines', asyn
   });
   assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
   await unmount(mounted.renderer);
+});
+
+async function queueFixture() {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+  const { context, renderer } = mounted;
+  const socket = runtime.sockets[0]!;
+  await act(async () => { context().sendMessage('start'); });
+  const add = async (text: string) => {
+    await typeInComposer(renderer, text);
+    const button = renderer.root.findAllByType('button').find(b => b.props['aria-label'] === 'Queue for next turn');
+    assert.ok(button && !button.props.disabled);
+    await act(async () => { button.props.onClick(); });
+    assert.equal(textarea(renderer).props.value, '');
+  };
+  const done = async () => { await act(async () => { socket.emitMessage({ type: 'done', full_response: 'result' }); }); };
+  return { runtime, mounted, context, renderer, socket, add, done };
+}
+
+test('only explicit Queue and successful attached completion send one item and preserve a new draft', async () => {
+  const { renderer, socket, add, done, context } = await queueFixture();
+  try {
+    await add('next');
+    await add('last');
+    await typeInComposer(renderer, 'another draft');
+    await act(async () => { textarea(renderer).props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} }); });
+    assert.deepEqual(socket.sent, ['start']);
+    assert.equal(context().messages.some(m => m.content === 'next'), false);
+    await act(async () => { socket.emitMessage({type:'error',code:'STEERING_CLOSED',message:'refused'}); });
+    assert.equal(context().typing, true);
+    await done();
+    assert.deepEqual(socket.sent, ['start','next']);
+    assert.equal(context().typing, true);
+    assert.equal(textarea(renderer).props.value, 'another draft');
+    await done(); await done();
+    assert.deepEqual(socket.sent, ['start','next','last']);
+    assert.equal(context().followUpQueue.items.length, 0);
+  } finally { await unmount(renderer); }
+});
+
+for (const event of ['aborted','stop','stop pointer down','error','empty','failed completion','replay','reset','approval','disconnect','closing','stale credentials','write failure'] as const) {
+  test(`follow-ups pause on ${event}; a late done cannot send`, async () => {
+    const { renderer, socket, add, done, context } = await queueFixture();
+    try {
+      await add('wait');
+      await act(async () => {
+        switch (event) {
+          case 'aborted': socket.emitMessage({type:'aborted'}); break;
+          case 'stop': await context().abortSession(); break;
+          case 'stop pointer down': renderer.root.findAllByType('button')
+            .find(b => b.props['aria-label'] === 'Stop')!.props.onPointerDown(); break;
+          case 'error': socket.emitMessage({type:'error', code:'AGENT_ERROR', message:'failure'}); break;
+          case 'empty': socket.emitMessage({type:'done', full_response:''}); break;
+          case 'replay': socket.emitMessage({type:'done', full_response:'replay', replayed_completion:true}); break;
+          case 'reset': socket.emitMessage({type:'turn_reset'}); break;
+          case 'failed completion': socket.emitMessage({type:'done', success:false, full_response:'failed'}); break;
+          case 'approval': socket.emitMessage({type:'approval_request', request_id:'fixture', tool:'sample', timeout_secs:120}); break;
+          case 'disconnect': socket.emitClose(); socket.emitOpen(); break;
+          case 'closing': socket.beginClosing(); break;
+          case 'stale credentials': socket.acceptsFollowUps = () => false; break;
+          case 'write failure': socket.sendMessage = () => { throw Error('closed'); }; break;
+        }
+      });
+      await done();
+      assert.deepEqual(socket.sent,['start']);
+      assert.equal(context().followUpQueue.paused,true);
+      assert.equal(context().followUpQueue.items[0]?.text,'wait');
+    } finally { await unmount(renderer); }
+  });
+}
+
+test('same-alias navigation parks the old queue and ignores old socket completions', async () => {
+  const { mounted, renderer, runtime, add, done, context } = await queueFixture();
+  try {
+    await add('A only');
+    assert.equal(await goToSession(mounted,'B'),true);
+    await openSocket(runtime,1); await settle(); await done();
+    assert.equal(context().followUpQueue.items.length,0);
+    assert.deepEqual(runtime.sockets[1]!.sent,[]);
+    assert.equal(await goToSession(mounted,'A'),true);
+    await openSocket(runtime,2); await settle();
+    assert.equal(context().followUpQueue.paused,true);
+    assert.deepEqual(runtime.sockets[2]!.sent,[]);
+    await act(async () => { assert.equal(context().changeQueue({type:'resume'}),true); });
+    assert.deepEqual(runtime.sockets[2]!.sent,['A only']);
+  } finally { await unmount(renderer); }
+});
+
+test('queue bounds and edits do not introduce commands or attachments', async () => {
+  const { renderer, socket, done, context } = await queueFixture();
+  try {
+    const change = context().changeQueue;
+    await act(async () => {
+      for (const text of ['   ','/clear','[IMAGE:demo.png]','x'.repeat(16385)]) assert.equal(change({type:'add', text}), false);
+      for(let i=1; i<=32; i++) assert.equal(change({type:'add',text:`task ${i}`}),true);
+      assert.equal(change({type:'add',text:'overflow'}),false);
+      assert.equal(change({type:'edit',id:1,text:'/new'}),false);
+      change({type:'pause'}); change({type:'up', id:2}); change({type:'remove', id:1}); change({type:'edit',id:2,text:'edited'});
+    });
+    await done(); assert.deepEqual(socket.sent,['start']);
+    await act(async () => { context().changeQueue({type:'resume'}); });
+    assert.deepEqual(socket.sent,['start','edited']);
+    await act(async () => { context().clearAllMessages(); });
+    assert.equal(context().followUpQueue.items.length,0);
+  } finally { await unmount(renderer); }
+});
+
+test('auth loss clears pending work and never replays a submitted follow-up', async () => {
+  const { renderer, socket, add, done, context } = await queueFixture();
+  try {
+    await add('once'); await add('never'); await done();
+    await act(async () => { socket.emitClose(4403); socket.emitOpen(); });
+    await settle(); await done();
+    assert.equal(context().followUpQueue.items.length, 0);
+    assert.deepEqual(socket.sent, ['start', 'once']);
+  } finally { await unmount(renderer); }
+});
+
+test('queue survives an ordinary refresh but not a changed sign-in, including parked text', async () => {
+  const admin = { ...scopedSession, admin: true, features: { chat: true, operator_pages: true } };
+  await withSession(admin, async () => {
+    const { context, mounted, renderer, runtime, add } = await queueFixture();
+    try {
+      await add('A only');
+      await act(async () => setOidcSession({ ...admin, expires_at: admin.expires_at + 1 }));
+      assert.equal(context().followUpQueue.items.length, 1);
+      assert.equal(await goToSession(mounted, 'B'), true);
+      await openSocket(runtime, 1); await settle();
+      await act(async () => { context().sendMessage('start B'); });
+      await add('B only');
+      await act(async () => setOidcSession({ ...admin, csrf_token: 'csrf-2' }));
+      assert.equal(context().followUpQueue.items.length, 0);
+      assert.equal(await goToSession(mounted, 'A'), true);
+      await openSocket(runtime, 2); await settle();
+      assert.equal(context().followUpQueue.items.length, 0);
+    } finally { await unmount(renderer); }
+  });
+});
+
+test('a mounted queue compares each operator with the last one, not the first', async () => {
+  const a = { ...scopedSession, admin: true, features: { chat: true, operator_pages: true } };
+  const b = { ...a, principal_id: 'principal-b' };
+  await withSession(a, async () => {
+    const { context, renderer, add, done } = await queueFixture();
+    try {
+      await add('first account');
+      // Real account switches reload. Exercise the subscriber directly as a fallback.
+      await act(async () => setOidcSession(b));
+      assert.equal(context().followUpQueue.items.length, 0);
+      await done();
+      await act(async () => { context().sendMessage('another turn'); });
+      await add('second account');
+      await act(async () => setOidcSession({ ...b }));
+      assert.equal(context().followUpQueue.items.length, 1);
+      await act(async () => setOidcSession(a));
+      assert.equal(context().followUpQueue.items.length, 0);
+    } finally { await unmount(renderer); }
+  });
+});
+
+test('switching models pauses follow-ups until the replacement socket opens and the user resumes', async () => {
+  const { runtime, context, renderer, socket, add, done } = await queueFixture();
+  try {
+    await add('//literal');
+    await act(async () => { await context().switchModel('kilo.new-model'); });
+    assert.equal(context().followUpQueue.paused, true);
+    assert.equal(context().changeQueue({ type: 'resume' }), false);
+    await done(); await openSocket(runtime, 1); await settle();
+    assert.deepEqual(socket.sent, ['start']);
+    assert.deepEqual(runtime.sockets[1]!.sent, []);
+    await act(async () => { assert.equal(context().changeQueue({ type: 'resume' }), true); });
+    assert.deepEqual(runtime.sockets[1]!.sent, ['/literal']);
+  } finally { await unmount(renderer); }
+});
+
+test('full parked-chat capacity refuses enqueue until a slot opens', async () => {
+  const { followUps } = await import('./followUps.ts');
+  const queue = followUps('0');
+  assert.equal(queue.change('0', { type: 'pause' }), false);
+  for (let n = 0; n < 32; n++) {
+    queue.started();
+    assert.ok(queue.change(String(n), { type: 'add', text: 'later' }));
+    queue.select(String(n + 1));
+  }
+  queue.started();
+  assert.ok(queue.snapshot().parkedFull);
+  assert.equal(queue.change('32', { type: 'add', text: 'next' }), false);
+  queue.forget('0');
+  assert.ok(!queue.snapshot().parkedFull);
+  assert.ok(queue.change('32', { type: 'add', text: 'next' }));
 });
