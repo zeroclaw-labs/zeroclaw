@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  appendLateHydrationMessages,
+  mergeHydrationBaselineUpdates,
   normalizeServerUserContent,
   uncommittedLocalTail,
   type HydrationBubble,
@@ -9,6 +11,8 @@ import {
 const stamp = (prompt: string) => `[CURRENT DATE & TIME: 2026-10-01 10:00:00 UTC]\n\n${prompt}`;
 const user = (content: string, local = false): HydrationBubble => ({ role: 'user', content, local });
 const agent = (content: string): HydrationBubble => ({ role: 'agent', content });
+const cloneBubbles = <T extends HydrationBubble>(bubbles: readonly T[]): T[] =>
+  bubbles.map((bubble) => ({ ...bubble }));
 
 test('strips the runtime date prefix the gateway persists on user rows', () => {
   assert.equal(normalizeServerUserContent(stamp('long task')), 'long task');
@@ -90,10 +94,14 @@ test('known limit: a repeated prompt is lost when the local copy was truncated b
   assert.deepEqual(uncommittedLocalTail(committed, local), []);
 });
 
-const tool = (content: string): HydrationBubble => ({
+const tool = (
+  content: string,
+  name = 'search',
+  details: { args?: unknown; output?: string } = {},
+): HydrationBubble => ({
   role: 'agent',
   content,
-  toolCall: { name: 'search' },
+  toolCall: { name, ...details },
 });
 
 test('every pending prompt is kept, with the tool bubbles between them', () => {
@@ -119,6 +127,281 @@ test('answered turns are not brought back with a pending prompt', () => {
     user('three', true), agent('a3'),
   ];
   assert.deepEqual(uncommittedLocalTail([], local), [user('three', true), agent('a3')]);
+});
+
+test('late hydration messages are appended when the snapshot predates them', () => {
+  const snapshot = [agent('from B')];
+  const late = [agent('pushed while loading')];
+  assert.deepEqual(appendLateHydrationMessages(snapshot, [], late), [
+    ...snapshot,
+    ...late,
+  ]);
+});
+
+test('a late hydration message already present in the snapshot is not duplicated', () => {
+  const snapshot = [agent('from B'), agent('pushed while loading')];
+  const expected = cloneBubbles(snapshot);
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, [agent('from B')], [agent('pushed while loading')]),
+    expected,
+  );
+});
+
+test('identical late messages count against extra snapshot occurrences', () => {
+  const snapshot = [agent('from B'), agent('repeat'), agent('repeat')];
+  const baseline = [agent('from B'), agent('repeat')];
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, baseline, [agent('repeat'), agent('repeat')]),
+    [...snapshot, agent('repeat')],
+  );
+});
+
+test('unmatched late messages keep their order before an anchor and at the end', () => {
+  const snapshot = [agent('from B'), agent('anchor')];
+  const baseline = [agent('from B')];
+  const pending = [
+    user('first', true),
+    agent('middle'),
+    agent('anchor'),
+    user('tail 1', true),
+    agent('tail 2'),
+  ];
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, baseline, pending),
+    [
+      agent('from B'),
+      user('first', true),
+      agent('middle'),
+      agent('anchor'),
+      user('tail 1', true),
+      agent('tail 2'),
+    ],
+  );
+});
+
+test('known limit: an identical push with no baseline occurrence matches existing server history', () => {
+  const snapshot = [agent('repeat')];
+  const expected = cloneBubbles(snapshot);
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, [], [agent('repeat')]),
+    expected,
+  );
+});
+
+test('late notices survive hydration with their extra fields', () => {
+  const notice: HydrationBubble & { notice: true; ephemeral: true } = {
+    role: 'agent',
+    content: 'history trimmed',
+    notice: true,
+    ephemeral: true,
+  };
+  assert.deepEqual(
+    appendLateHydrationMessages([agent('from B')], [], [notice]),
+    [agent('from B'), notice],
+  );
+  assert.deepEqual(
+    appendLateHydrationMessages([agent('from B'), notice], [], [notice]),
+    [agent('from B'), notice],
+  );
+});
+
+test('a matched late message adds client-only fields the snapshot row lacks', () => {
+  const late: HydrationBubble = {
+    role: 'agent',
+    content: 'same',
+    thinking: 'reasoning',
+    notice: true,
+    ephemeral: true,
+    markdown: true,
+  };
+  assert.deepEqual(
+    appendLateHydrationMessages([agent('same')], [], [late]),
+    [{
+      role: 'agent',
+      content: 'same',
+      thinking: 'reasoning',
+      notice: true,
+      ephemeral: true,
+      markdown: true,
+    }],
+  );
+});
+
+test('a matched late message keeps client-only fields already on the snapshot row', () => {
+  const snapshot: HydrationBubble[] = [{
+    role: 'agent',
+    content: 'same',
+    thinking: 'snapshot reasoning',
+    notice: false,
+    ephemeral: false,
+    markdown: false,
+  }];
+  const expected = cloneBubbles(snapshot);
+  const late: HydrationBubble = {
+    role: 'agent',
+    content: 'same',
+    thinking: 'late reasoning',
+    notice: true,
+    ephemeral: true,
+    markdown: true,
+  };
+  assert.deepEqual(appendLateHydrationMessages(snapshot, [], [late]), expected);
+});
+
+test('late messages are matched by role as well as content', () => {
+  const local = user('same');
+  const server = agent('same');
+  assert.deepEqual(appendLateHydrationMessages([server], [], [local]), [server, local]);
+  assert.deepEqual(
+    appendLateHydrationMessages([user('same')], [], [agent('same')]),
+    [user('same'), agent('same')],
+  );
+});
+
+test('late messages with different tool calls are not treated as duplicates', () => {
+  const snapshot = [tool('same')];
+  const late = [tool('same', 'fetch'), agent('same')];
+  assert.deepEqual(appendLateHydrationMessages(snapshot, [], late), [...snapshot, ...late]);
+});
+
+test('same-name tool calls with different arguments or output are distinct', () => {
+  const snapshot = [tool('same', 'search', { args: { q: 'a' } })];
+  const late = [
+    tool('same', 'search', { args: { q: 'b' } }),
+    tool('same', 'search', { args: { q: 'a' }, output: 'done' }),
+  ];
+  assert.deepEqual(appendLateHydrationMessages(snapshot, [], late), [...snapshot, ...late]);
+});
+
+test('a late local prompt matches a date-prefixed server row', () => {
+  const snapshot = [user(stamp('long task'))];
+  const expected = cloneBubbles(snapshot);
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, [], [user('long task', true)]),
+    expected,
+  );
+});
+
+test('agent content starting with the runtime prefix compares verbatim', () => {
+  const literal = agent(stamp('agent reply'));
+  const stripped = agent('agent reply');
+  assert.deepEqual(appendLateHydrationMessages([literal], [], [stripped]), [literal, stripped]);
+  assert.deepEqual(appendLateHydrationMessages([literal], [], [literal]), [literal]);
+});
+
+test('a baseline update with a matching base id replaces that row in place', () => {
+  const base = [
+    { id: 'card', role: 'agent' as const, content: 'Ran shell', toolCall: { id: 'call-1' } },
+    { id: 'answer', role: 'agent' as const, content: 'answer' },
+  ];
+  const baseline = [base[0]!];
+  const updated = [
+    { ...base[0]!, toolCall: { id: 'call-1', output: '/workspace' } },
+  ];
+  assert.deepEqual(mergeHydrationBaselineUpdates(base, baseline, updated), [
+    updated[0],
+    base[1],
+  ]);
+});
+
+test('a baseline update missing from base is inserted before the next matching baseline row', () => {
+  const base = [
+    { id: 'server-u1', role: 'user' as const, content: 'earlier' },
+    { id: 'server-a1', role: 'agent' as const, content: 'answer' },
+  ];
+  const baseline = [
+    { id: 'client-u1', role: 'user' as const, content: 'earlier' },
+    {
+      id: 'card',
+      role: 'agent' as const,
+      content: 'Ran shell',
+      toolCall: { id: 'call-1' },
+    },
+    { id: 'client-a1', role: 'agent' as const, content: 'answer' },
+  ];
+  const updated = [
+    { ...baseline[1]!, toolCall: { id: 'call-1', output: '/workspace' } },
+  ];
+  assert.deepEqual(mergeHydrationBaselineUpdates(base, baseline, updated), [
+    base[0],
+    updated[0],
+    base[1],
+  ]);
+});
+
+test('a missing baseline update targets the matching occurrence of a repeated anchor', () => {
+  const base = [
+    { id: 's1', role: 'agent' as const, content: 'same' },
+    { id: 's2', role: 'agent' as const, content: 'same' },
+  ];
+  const baseline = [
+    { id: 'b1', role: 'agent' as const, content: 'same' },
+    {
+      id: 'card',
+      role: 'agent' as const,
+      content: 'Ran shell',
+      toolCall: { id: 'call-1' },
+    },
+    { id: 'b2', role: 'agent' as const, content: 'same' },
+  ];
+  const updated = [
+    { ...baseline[1]!, toolCall: { id: 'call-1', output: '/workspace' } },
+  ];
+  assert.deepEqual(mergeHydrationBaselineUpdates(base, baseline, updated), [
+    base[0],
+    updated[0],
+    base[1],
+  ]);
+});
+
+test('a missing anchor occurrence falls through to the next matching baseline row', () => {
+  const base = [
+    { id: 's1', role: 'agent' as const, content: 'same' },
+    { id: 's2', role: 'agent' as const, content: 'end' },
+  ];
+  const baseline = [
+    { id: 'b1', role: 'agent' as const, content: 'same' },
+    {
+      id: 'card',
+      role: 'agent' as const,
+      content: 'Ran shell',
+      toolCall: { id: 'call-1' },
+    },
+    { id: 'b2', role: 'agent' as const, content: 'same' },
+    { id: 'b3', role: 'agent' as const, content: 'end' },
+  ];
+  const updated = [
+    { ...baseline[1]!, toolCall: { id: 'call-1', output: '/workspace' } },
+  ];
+  assert.deepEqual(mergeHydrationBaselineUpdates(base, baseline, updated), [
+    base[0],
+    updated[0],
+    base[1],
+  ]);
+});
+
+test('a trailing baseline update stays before a later appended message', () => {
+  const base = [
+    { id: 'prompt', role: 'user' as const, content: 'pending prompt' },
+    { id: 'push', role: 'agent' as const, content: 'pushed' },
+  ];
+  const baseline = [
+    { id: 'prompt', role: 'user' as const, content: 'pending prompt' },
+    {
+      id: 'card',
+      role: 'agent' as const,
+      content: 'Ran shell',
+      toolCall: { id: 'call-1' },
+    },
+  ];
+  const updated = [
+    { ...baseline[1]!, toolCall: { id: 'call-1', output: '/workspace' } },
+  ];
+  assert.deepEqual(mergeHydrationBaselineUpdates(base, baseline, updated), [
+    base[0],
+    updated[0],
+    base[1],
+  ]);
 });
 
 test('a prompt that begins with the runtime prefix is compared verbatim while it is still local', () => {
