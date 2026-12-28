@@ -495,6 +495,34 @@ impl DingTalkChannel {
         }
     }
 
+    /// Text of a robot callback. Plain messages carry it in `text.content`;
+    /// text sent together with an inline picture arrives as msgtype
+    /// `richText`, whose `content.richText` list holds the text segments
+    /// alongside the picture items.
+    fn extract_text(data: &serde_json::Value) -> String {
+        if data.get("msgtype").and_then(|t| t.as_str()) == Some("richText") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("richText"))
+                .and_then(|r| r.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+        }
+        data.get("text")
+            .and_then(|t| t.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
     fn resolve_chat_id(data: &serde_json::Value, sender_id: &str) -> String {
         let is_private_chat = data
             .get("conversationType")
@@ -605,7 +633,24 @@ impl Channel for DingTalkChannel {
                 .await
                 .map_err(reqwest::Error::without_url)?;
 
-            crate::util::ensure_success(resp, "webhook reply").await?;
+            let resp = crate::util::ensure_success(resp, "webhook reply").await?;
+
+            // DingTalk rejects a reply (expired session webhook, rate limit,
+            // oversized content) with HTTP 200 and a non-zero `errcode`;
+            // success is {"errcode":0,"errmsg":"ok"}. A body that cannot be
+            // read means the reply's outcome is unknown, so it is a failed
+            // send; a readable body that is not JSON or has no `errcode` is
+            // still taken as delivered.
+            let text = resp.text().await.map_err(reqwest::Error::without_url)?;
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+            if errcode != 0 {
+                let errmsg = result
+                    .get("errmsg")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                anyhow::bail!("DingTalk webhook reply error (errcode={errcode}): {errmsg}");
+            }
 
             Ok(())
         }
@@ -777,12 +822,8 @@ impl Channel for DingTalkChannel {
                     };
 
                     // Extract message content
-                    let content = data
-                        .get("text")
-                        .and_then(|t| t.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .trim();
+                    let content = Self::extract_text(&data);
+                    let content = content.trim();
 
                     if content.is_empty() {
                         continue;
@@ -1214,6 +1255,129 @@ mod tests {
         }
     }
 
+    /// DingTalk reports a rejected reply (expired session webhook, rate
+    /// limit, oversized content) as HTTP 200 with a non-zero `errcode`.
+    #[tokio::test]
+    async fn send_reports_a_nonzero_errcode_in_a_200_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errcode": 300001,
+                "errmsg": "session expired",
+            })))
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("a non-zero errcode is a failed send");
+        let chain = format!("{err:#}");
+        assert!(chain.contains("errcode=300001"), "{chain}");
+        assert!(chain.contains("session expired"), "{chain}");
+    }
+
+    /// A reply whose body breaks off before Content-Length is reached cannot
+    /// be checked for an `errcode`, so the send is reported as failed.
+    #[tokio::test]
+    async fn send_reports_a_truncated_reply_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SESSION: &str = "DINGTALK-TEST-SESSION-0123456789";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                          content-length: 100\r\n\r\n{\"errcode\":3",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("http://{addr}/robot/sendBySession?session={SESSION}"),
+        );
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("a truncated reply body is a failed send");
+        for rendered in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(
+                !rendered.contains(SESSION),
+                "body read error carries the session webhook URL: {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_non_json_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_zero_errcode_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errcode": 0,
+                "errmsg": "ok",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+    }
+
     #[test]
     fn test_user_allowed_wildcard() {
         let ch = DingTalkChannel::new(
@@ -1324,6 +1488,52 @@ client_secret = "secret"
             parsed.get("text").and_then(|v| v.get("content")),
             Some(&serde_json::json!("hello"))
         );
+    }
+
+    #[tokio::test]
+    async fn listener_forwards_text_of_a_rich_text_message() {
+        time::timeout(TEST_TIMEOUT, async {
+            let (mut channel, _gateway, socket) = mock_stream_gateway().await;
+            channel.peer_resolver = Arc::new(|| vec!["*".to_string()]);
+            let (tx, mut rx) = mpsc::channel::<ChannelMessage>(1);
+            // Shape from DingTalk's robot message callback: text with an
+            // inline picture arrives as msgtype `richText`, not `text`.
+            let data = serde_json::json!({
+                "msgtype": "richText",
+                "content": {
+                    "richText": [
+                        {"text": "what is in"},
+                        {"type": "picture", "downloadCode": "dl-1"},
+                        {"text": "this picture?"}
+                    ]
+                },
+                "senderStaffId": "staff-1",
+                "conversationType": "1",
+            });
+            let frame = serde_json::json!({
+                "type": "CALLBACK",
+                "headers": {"topic": DINGTALK_BOT_CALLBACK_TOPIC, "messageId": "m-1"},
+                "data": data.to_string(),
+            });
+            let peer = async {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut stream = accept_async(stream).await.unwrap();
+                stream
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+                let message = rx.recv().await.expect("rich text message was dropped");
+                assert_eq!(message.content, "what is in\nthis picture?");
+                assert_eq!(message.sender, "staff-1");
+                stream
+            };
+            tokio::select! {
+                _ = peer => {}
+                result = channel.listen(tx) => panic!("listener exited: {result:?}"),
+            }
+        })
+        .await
+        .expect("rich text message was not forwarded");
     }
 
     #[test]

@@ -3427,6 +3427,42 @@ pub struct CommentLlmModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── DropRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DropRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl DropRouterEndpoint {
+    /// Canonical DropRouter endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `DropRouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://droprouter.com/v1";
+}
+
+impl ModelEndpoint for DropRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.droprouter"]
+pub struct DropRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -4817,6 +4853,7 @@ impl_default_family_endpoint! {
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
     CommentLlmModelProviderConfig,
+    DropRouterModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,

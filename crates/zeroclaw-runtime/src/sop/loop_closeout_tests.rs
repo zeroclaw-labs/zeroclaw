@@ -23,8 +23,10 @@ fn text_response() -> ChatResponse {
     }
 }
 
+#[derive(Default)]
 struct ScriptedProvider {
     responses: Mutex<Vec<ChatResponse>>,
+    requests: Mutex<Vec<Vec<ChatMessage>>>,
 }
 
 impl zeroclaw_api::attribution::Attributable for ScriptedProvider {
@@ -56,10 +58,14 @@ impl ModelProvider for ScriptedProvider {
 
     async fn chat(
         &self,
-        _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+        request: zeroclaw_api::model_provider::ChatRequest<'_>,
         _model: &str,
         _temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.requests
+            .lock()
+            .expect("request log lock")
+            .push(request.messages.to_vec());
         let mut queue = self.responses.lock().expect("script queue lock");
         if queue.is_empty() {
             return Ok(text_response());
@@ -245,6 +251,7 @@ async fn loop_closeout_settles_sop_queued_by_a_completed_sibling_tool() {
             usage: None,
             reasoning_content: None,
         }]),
+        ..Default::default()
     };
     let tools = registry_with(vec![
         Box::new(EchoTool {
@@ -281,6 +288,86 @@ async fn loop_closeout_settles_sop_queued_by_a_completed_sibling_tool() {
         run.step_results[0].status,
         crate::sop::types::SopStepStatus::Completed
     );
+}
+
+#[tokio::test]
+async fn a_loop_note_waits_until_a_nested_step_reply_is_no_longer_last() {
+    crate::install_default_ports();
+    let (engine, _, action) =
+        super::turn_reassembly_tests::start_single_step_with_capability(None, None);
+    let calls = |tool_calls| ChatResponse {
+        text: None,
+        tool_calls,
+        usage: None,
+        reasoning_content: None,
+    };
+    let mut first: Vec<_> = (0..3)
+        .map(|i| tool_call(&format!("repeat-{i}"), "repeat", serde_json::json!({"n":1})))
+        .collect();
+    first.push(tool_call("sop", "queue_sop", serde_json::json!({})));
+    let provider = ScriptedProvider {
+        responses: Mutex::new(vec![
+            calls(first),
+            text_response(),
+            calls(vec![tool_call(
+                "other",
+                "other",
+                serde_json::json!({"n":2}),
+            )]),
+        ]),
+        ..Default::default()
+    };
+    let tools = registry_with(vec![
+        Box::new(EchoTool {
+            name: "repeat".into(),
+        }),
+        Box::new(EchoTool {
+            name: "other".into(),
+        }),
+        Box::new(QueueSopForLoopReview {
+            engine: Arc::clone(&engine),
+            action,
+        }),
+    ]);
+    let mut history = vec![ChatMessage::system("test"), ChatMessage::user("run")];
+    run_loop_review_scenario(
+        &provider,
+        &tools,
+        None,
+        &mut history,
+        &LoopKnobs {
+            dedup_enabled: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("turn completes");
+
+    let requests = provider.requests.lock().expect("request log lock");
+    // The parent, the nested step, then the parent twice more.
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2].last().expect("a message").role, "assistant");
+    for pair in requests[1..].windows(2) {
+        let same = pair[0]
+            .iter()
+            .zip(&pair[1])
+            .all(|(before, after)| before.role == after.role && before.content == after.content);
+        assert!(same, "an earlier message changed");
+    }
+    let notes = |messages: &[ChatMessage]| -> usize {
+        messages
+            .iter()
+            .map(|message| message.content.matches("Loop detection").count())
+            .sum()
+    };
+    let (last, earlier) = requests[3].split_last().expect("a message");
+    assert_eq!(last.role, "tool");
+    assert_eq!(notes(std::slice::from_ref(last)), 1);
+    assert_eq!(
+        notes(earlier) + requests[..3].iter().map(|r| notes(r)).sum::<usize>(),
+        0
+    );
+    assert_eq!(notes(&history), 0);
 }
 
 fn registry_with(

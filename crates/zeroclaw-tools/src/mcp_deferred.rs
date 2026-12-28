@@ -200,10 +200,12 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Split an identifier (snake_case, camelCase, kebab-case) or free text into
-/// lowercase word tokens so a query word only matches a whole word.
+/// lowercase word tokens so a query word only matches a whole word. CJK text
+/// ends a word too, so `查询milestone` yields `查询` and `milestone`.
 fn push_search_tokens(text: &str, out: &mut Vec<String>) {
     let mut current = String::new();
     let mut prev_lower_or_digit = false;
+    let mut prev_cjk = false;
     for c in text.chars() {
         if !c.is_alphanumeric() {
             if !current.is_empty() {
@@ -212,11 +214,12 @@ fn push_search_tokens(text: &str, out: &mut Vec<String>) {
             prev_lower_or_digit = false;
             continue;
         }
-        let is_upper = c.is_uppercase();
-        if is_upper && prev_lower_or_digit && !current.is_empty() {
+        let new_word = (c.is_uppercase() && prev_lower_or_digit) || is_cjk(c) != prev_cjk;
+        if new_word && !current.is_empty() {
             out.push(std::mem::take(&mut current).to_lowercase());
         }
         prev_lower_or_digit = c.is_lowercase() || c.is_ascii_digit();
+        prev_cjk = is_cjk(c);
         current.push(c);
     }
     if !current.is_empty() {
@@ -229,8 +232,9 @@ fn push_search_tokens(text: &str, out: &mut Vec<String>) {
 /// Words are split on anything that is not alphanumeric, so identifiers such as
 /// `get_secret_value` or `getSecretValue` yield the same words. English
 /// stopwords are dropped, and CJK runs, which carry no spaces, are indexed as
-/// character bigrams so a Chinese query matches. When a query consists only of
-/// stopwords the unfiltered tokens are kept so it still searches for something.
+/// character bigrams so a Chinese query matches. A single CJK character, such as
+/// `年` in `2023年`, is dropped too. When nothing else is left the unfiltered
+/// tokens are kept so the query still searches for something.
 pub(crate) fn query_search_terms(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     push_search_tokens(query, &mut tokens);
@@ -238,12 +242,8 @@ pub(crate) fn query_search_terms(query: &str) -> Vec<String> {
     for token in &tokens {
         if token.chars().any(is_cjk) {
             let chars: Vec<char> = token.chars().collect();
-            if chars.len() <= 2 {
-                terms.push(token.clone());
-            } else {
-                for pair in chars.windows(2) {
-                    terms.push(pair.iter().collect::<String>());
-                }
+            for pair in chars.windows(2) {
+                terms.push(pair.iter().collect::<String>());
             }
             continue;
         }
@@ -273,34 +273,41 @@ pub(crate) fn query_search_terms(query: &str) -> Vec<String> {
     terms
 }
 
+/// A searchable field of a tool, split into words once for all query terms.
+struct SearchField {
+    tokens: Vec<String>,
+    text: String,
+}
+
+impl SearchField {
+    fn new(text: &str) -> Self {
+        let mut tokens = Vec::new();
+        push_search_tokens(text, &mut tokens);
+        Self {
+            tokens,
+            text: text.to_lowercase(),
+        }
+    }
+}
+
 /// Score one query term against a tool's name, parameter names and description.
 ///
 /// A whole-word match is worth more than a prefix, and a name match more than a
 /// description or parameter match. Terms shorter than three characters only
 /// match a whole word, so `id` never matches inside `provided`.
-fn score_search_term(term: &str, name: &str, parameters: &str, description: &str) -> usize {
-    let name_tokens = {
-        let mut v = Vec::new();
-        push_search_tokens(name, &mut v);
-        v
-    };
-    let param_tokens = {
-        let mut v = Vec::new();
-        push_search_tokens(parameters, &mut v);
-        v
-    };
-    let desc_tokens = {
-        let mut v = Vec::new();
-        push_search_tokens(description, &mut v);
-        v
-    };
-    if name_tokens.iter().any(|t| t == term) {
+fn score_search_term(
+    term: &str,
+    name: &SearchField,
+    parameters: &SearchField,
+    description: &SearchField,
+) -> usize {
+    if name.tokens.iter().any(|t| t == term) {
         return 4;
     }
-    if param_tokens.iter().any(|t| t == term) {
+    if parameters.tokens.iter().any(|t| t == term) {
         return 3;
     }
-    if desc_tokens.iter().any(|t| t == term) {
+    if description.tokens.iter().any(|t| t == term) {
         return 2;
     }
     // Short Latin words such as `id`, `by` or `to` are too common to match
@@ -308,18 +315,16 @@ fn score_search_term(term: &str, name: &str, parameters: &str, description: &str
     if term.is_ascii() && term.chars().count() < 3 {
         return 0;
     }
-    if name_tokens.iter().any(|t| t.starts_with(term)) {
+    if name.tokens.iter().any(|t| t.starts_with(term)) {
         return 2;
     }
-    if param_tokens.iter().any(|t| t.starts_with(term)) {
+    if parameters.tokens.iter().any(|t| t.starts_with(term)) {
         return 2;
     }
-    if desc_tokens.iter().any(|t| t.starts_with(term)) {
+    if description.tokens.iter().any(|t| t.starts_with(term)) {
         return 1;
     }
-    if name.to_lowercase().contains(term)
-        || parameters.to_lowercase().contains(term)
-        || description.to_lowercase().contains(term)
+    if name.text.contains(term) || parameters.text.contains(term) || description.text.contains(term)
     {
         return 1;
     }
@@ -333,9 +338,12 @@ pub(crate) fn deferred_search_score(
     parameters: &str,
     terms: &[String],
 ) -> usize {
+    let name = SearchField::new(name);
+    let parameters = SearchField::new(parameters);
+    let description = SearchField::new(description);
     terms
         .iter()
-        .map(|term| score_search_term(term, name, parameters, description))
+        .map(|term| score_search_term(term, &name, &parameters, &description))
         .sum()
 }
 
