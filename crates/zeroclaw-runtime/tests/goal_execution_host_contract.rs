@@ -1883,7 +1883,7 @@ enum ScriptedStep {
 
 #[derive(Clone, Copy)]
 enum ScriptedFault {
-    ConversationAttribution,
+    ConversationAttribution { verifier_input: u64, pause: bool },
     FailAppend,
     ParentSpendRefusal,
     VerifierSpendRefusal,
@@ -1941,6 +1941,7 @@ enum AnthropicCase {
     UnmatchedHandoff,
     HandoffRefusal,
     NoHandoff,
+    OverflowingNativeInput,
     MissingTerminalModel,
     CompleteRefusal,
     CompleteHandoff,
@@ -2150,20 +2151,28 @@ struct ScriptedLease {
 }
 
 impl ScriptedLease {
-    async fn settle_conversation_fixture(&self, providers: &[&str]) -> anyhow::Result<()> {
+    async fn settle_conversation_fixture(
+        &self,
+        providers: &[&str],
+        input: u64,
+        pause: Option<&GoalExecutionScope>,
+    ) -> anyhow::Result<()> {
         let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
             .try_with(Clone::clone)?
             .expect("fixture requires Goal accounting");
         accountant
             .admit(GoalOperationRequest::new("primary", "model"))
             .await?;
+        if let Some(scope) = pause {
+            self.pause(scope).await;
+        }
         let events = providers
             .iter()
             .map(|provider| zeroclaw_goal::accounting::GoalUsageEvent {
                 provider_ref: (*provider).to_owned(),
                 model: "model".to_owned(),
                 usage: zeroclaw_api::model_provider::TokenUsage {
-                    input_tokens: Some(1),
+                    input_tokens: Some(input),
                     output_tokens: Some(1),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
@@ -2470,7 +2479,10 @@ impl ScriptedLease {
             }
         } else if matches!(case, AnthropicCase::UnattributedTerminalRefusal) {
             serde_json::json!([{"type": "fallback", "trigger": {"type": "refusal", "category": "cyber"}}])
-        } else if matches!(case, AnthropicCase::NoHandoff) {
+        } else if matches!(
+            case,
+            AnthropicCase::NoHandoff | AnthropicCase::OverflowingNativeInput
+        ) {
             serde_json::json!([{"type": "text", "text": "done"}])
         } else {
             serde_json::json!([{"type": "fallback"}, {"type": "text", "text": "done"}])
@@ -2501,7 +2513,17 @@ impl ScriptedLease {
         };
         let mut usage =
             serde_json::json!({"input_tokens": terminal_input, "output_tokens": terminal_output});
-        if matches!(case, AnthropicCase::UnmatchedHandoff) {
+        if matches!(case, AnthropicCase::OverflowingNativeInput) {
+            // The top-level input only agrees with the exact iteration if
+            // the extra cache token is silently lost to saturation.
+            usage = serde_json::json!({
+                "input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 0,
+                "iterations": [{
+                    "type": "message", "input_tokens": u64::MAX - 1,
+                    "cache_read_input_tokens": 1, "output_tokens": 0
+                }]
+            });
+        } else if matches!(case, AnthropicCase::UnmatchedHandoff) {
             usage["iterations"] = serde_json::json!([{
                 "type": "fallback_message",
                 "model": "model-b",
@@ -2796,8 +2818,8 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
-            Some(ScriptedFault::ConversationAttribution) => {
-                self.settle_conversation_fixture(&["primary", "fallback"])
+            Some(ScriptedFault::ConversationAttribution { .. }) => {
+                self.settle_conversation_fixture(&["primary", "fallback"], 1, None)
                     .await?;
             }
             Some(
@@ -3292,8 +3314,20 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
-            Some(ScriptedFault::ConversationAttribution | ScriptedFault::RealCompaction { .. }) => {
-                self.settle_conversation_fixture(&["verifier"]).await?;
+            Some(ScriptedFault::ConversationAttribution {
+                verifier_input,
+                pause,
+            }) => {
+                self.settle_conversation_fixture(
+                    &["verifier"],
+                    verifier_input,
+                    pause.then_some(scope),
+                )
+                .await?;
+            }
+            Some(ScriptedFault::RealCompaction { .. }) => {
+                self.settle_conversation_fixture(&["verifier"], 1, None)
+                    .await?;
             }
             Some(ScriptedFault::VerifierOwnBudget) => {
                 let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
@@ -3703,6 +3737,14 @@ impl EngineFixture {
             .unwrap()
             .into_iter()
             .map(|message| (message.role, message.content))
+            .collect()
+    }
+
+    fn cost_records(&self) -> Vec<zeroclaw_config::cost::types::CostRecord> {
+        std::fs::read_to_string(&self.driver.ledger_file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
@@ -6740,6 +6782,16 @@ fn real_goal_accounting(
     Arc<zeroclaw_config::cost::CostTracker>,
     Arc<zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory>,
 ) {
+    goal_accounting_with_rates(fixture, Default::default())
+}
+
+fn goal_accounting_with_rates(
+    fixture: &EngineFixture,
+    rates: zeroclaw_runtime::agent::cost::ModelProviderPricing,
+) -> (
+    Arc<zeroclaw_config::cost::CostTracker>,
+    Arc<zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory>,
+) {
     let tracker = Arc::new(
         zeroclaw_config::cost::CostTracker::new(
             zeroclaw_config::schema::CostConfig {
@@ -6751,9 +6803,7 @@ fn real_goal_accounting(
         .unwrap(),
     );
     let pricer = Arc::new(
-        zeroclaw_runtime::goal_accounting::ModelProviderGoalUsagePricer::new(Arc::new(
-            std::collections::HashMap::new(),
-        )),
+        zeroclaw_runtime::goal_accounting::ModelProviderGoalUsagePricer::new(Arc::new(rates)),
     );
     let factory = Arc::new(
         zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
@@ -6949,13 +6999,156 @@ impl GoalOperationAccounting for SummaryFaultAccounting {
     }
 }
 
+async fn check_verifier_total(tokens: Option<u64>, cost: Option<f64>, overflow: bool, pause: bool) {
+    for ingress in [matrix_ingress(), zerocode_ingress("main")] {
+        check_verifier_total_for_ingress(ingress, tokens, cost, overflow, pause).await;
+    }
+}
+
+async fn check_verifier_total_for_ingress(
+    ingress: GoalIngressContext,
+    tokens: Option<u64>,
+    cost: Option<f64>,
+    overflow: bool,
+    pause: bool,
+) {
+    let verifier_input = u64::MAX - 5 + u64::from(overflow);
+    let mut fixture = EngineFixture::with_ingress(
+        &["candidate"],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::ConversationAttribution {
+            verifier_input,
+            pause,
+        }),
+        ingress,
+    )
+    .await;
+    let scope = &fixture.scope;
+    assert_eq!(
+        fixture
+            .store
+            .update_session_goal_limits(
+                scope.task_id(),
+                scope.session_id(),
+                scope.execution_epoch(),
+                tokens,
+                cost,
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let rates = ["primary", "fallback", "verifier"]
+        .into_iter()
+        .map(|provider| {
+            (
+                provider.to_owned(),
+                std::collections::HashMap::from([
+                    ("model.input".to_owned(), 1.0),
+                    ("model.output".to_owned(), 2.0),
+                ]),
+            )
+        })
+        .collect();
+    let (tracker, factory) = goal_accounting_with_rates(&fixture, rates);
+    // One unrelated token would make even the exact-MAX control overflow
+    // if admission used the session total instead of the bound task.
+    tracker
+        .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+            vec![(
+                zeroclaw_config::cost::types::TokenUsage::new("model", 1, 0, 0, 0.0, 0.0, 0.0),
+                "primary".into(),
+            )],
+            Some("main"),
+            Some("other-task".into()),
+            None,
+        )
+        .unwrap();
+    let result = fixture.run_with_factory(factory).await;
+    let scope = &fixture.scope;
+    let goal = fixture
+        .store
+        .get_goal_task(scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+    assert_eq!(
+        fixture
+            .history()
+            .iter()
+            .filter(|(_, text)| text == "candidate")
+            .count(),
+        1
+    );
+    let records = fixture.cost_records();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].task_id.as_deref(), Some("other-task"));
+    let amounts = records
+        .into_iter()
+        .filter(|row| row.task_id.as_deref() == Some(scope.task_id()))
+        .map(|row| row.usage.total_tokens)
+        .collect::<Vec<_>>();
+    assert_eq!(amounts, [2, 2, verifier_input + 1]);
+    let totals = tracker.get_strict_usage_totals_for_task_with_pricing(scope.task_id());
+    if overflow {
+        assert!(totals.is_err());
+        assert_eq!(
+            goal.accounting_state,
+            GoalAccountingState::Invalid,
+            "{result:?}"
+        );
+        assert!(result.is_err());
+        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some("accounting_missing_or_invalid")
+        );
+    } else {
+        let (tokens, _, priced) = totals.unwrap();
+        assert_eq!(tokens, u64::MAX);
+        assert!(priced);
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        assert_eq!(
+            result.unwrap(),
+            zeroclaw_goal::GoalExecutionOutcome::Completed
+        );
+    }
+}
+
+#[tokio::test]
+async fn verifier_total_unlimited() {
+    check_verifier_total(None, None, false, false).await;
+    check_verifier_total(None, None, true, false).await;
+}
+
+#[tokio::test]
+async fn verifier_total_token_limit_allows_representable_overshoot() {
+    check_verifier_total(Some(100), None, false, false).await;
+    check_verifier_total(Some(100), None, true, false).await;
+}
+
+#[tokio::test]
+async fn verifier_total_cost_limit_preserves_invalid_state() {
+    check_verifier_total(None, Some(1.0), false, false).await;
+    check_verifier_total(None, Some(1.0), true, false).await;
+}
+
+#[tokio::test]
+async fn verifier_total_overflow_fails_the_immediate_pause() {
+    check_verifier_total(None, None, true, true).await;
+}
+
 #[tokio::test]
 async fn engine_records_conversation_for_parent_fallback_and_verifier() {
     for conflicting in [false, true] {
         let mut fixture = EngineFixture::with_ingress(
             &["candidate"],
             &[SCRIPTED_COMPLETE],
-            Some(ScriptedFault::ConversationAttribution),
+            Some(ScriptedFault::ConversationAttribution {
+                verifier_input: 1,
+                pause: false,
+            }),
             zerocode_ingress("main"),
         )
         .await;
@@ -6971,12 +7164,7 @@ async fn engine_records_conversation_for_parent_fallback_and_verifier() {
             .await
             .unwrap();
         assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::Completed);
-        let records: Vec<zeroclaw_config::cost::types::CostRecord> =
-            std::fs::read_to_string(&fixture.driver.ledger_file)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+        let records = fixture.cost_records();
         assert_eq!(records.len(), 3);
         assert_eq!(
             records
@@ -7003,12 +7191,7 @@ async fn engine_dropped_settlement_retains_conversation() {
     let (_tracker, factory) = real_goal_accounting(&fixture);
     let outcome = fixture.run_with_factory(factory).await.unwrap();
     assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::Completed);
-    let records: Vec<zeroclaw_config::cost::types::CostRecord> =
-        std::fs::read_to_string(&fixture.driver.ledger_file)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+    let records = fixture.cost_records();
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].conversation_id.as_deref(),
@@ -7250,6 +7433,53 @@ async fn engine_empty_candidate_keeps_its_error_when_pause_wins() {
     assert!(chain.contains("Goal parent returned an empty candidate"));
     assert!(chain.contains("Goal failure lost its execution fence"));
     assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+}
+
+#[tokio::test]
+async fn engine_rejects_malformed_verifier_shapes_after_one_append() {
+    for raw in [
+        r#"["complete","done",[]]"#,
+        r#"["continue","again",[]]"#,
+        r#"{"decision":"blocked","reason":"wait","blockers":[["needs_user_input","choose",{}]]}"#,
+        r#"{"decision":{"complete":null},"reason":"done","blockers":[]}"#,
+        r#"{"decision":"complete","reason":"done"}"#,
+    ] {
+        for ingress in [matrix_ingress(), zerocode_ingress("main")] {
+            let mut fixture = EngineFixture::with_ingress(
+                &["answer", "extra"],
+                &[raw, SCRIPTED_COMPLETE],
+                None,
+                ingress,
+            )
+            .await;
+            let error = fixture.run().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Goal verifier response is invalid"),
+                "{raw}"
+            );
+            assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("verifier_protocol_invalid")
+            );
+            assert_eq!(
+                fixture.steps(),
+                vec![
+                    ScriptedStep::Parent(Vec::new()),
+                    ScriptedStep::Append(
+                        "answer".into(),
+                        TaskStatus::Running,
+                        fixture.scope.execution_epoch()
+                    ),
+                    ScriptedStep::Verifier("answer".into()),
+                ]
+            );
+            assert_eq!(
+                fixture.history(),
+                vec![("assistant".into(), "answer".into())]
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -9095,23 +9325,29 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
         return;
     }
 
-    for case in [
+    let cases = [
         AnthropicCase::Handoff,
         AnthropicCase::UnmatchedHandoff,
         AnthropicCase::HandoffRefusal,
         AnthropicCase::NoHandoff,
+        AnthropicCase::OverflowingNativeInput,
         AnthropicCase::MissingTerminalModel,
         AnthropicCase::CompleteRefusal,
         AnthropicCase::CompleteHandoff,
         AnthropicCase::CompleteHandoffStreamed,
         AnthropicCase::UnattributedTerminal,
         AnthropicCase::CostLimitedUnpricedHandoff,
-    ] {
+    ];
+    for (case, ingress) in cases.into_iter().flat_map(|case| {
+        [matrix_ingress(), zerocode_ingress("main")].map(|ingress| (case, ingress))
+    }) {
+        let overflow = matches!(case, AnthropicCase::OverflowingNativeInput);
         let cost_limited_unpriced = matches!(case, AnthropicCase::CostLimitedUnpricedHandoff);
-        let mut fixture = EngineFixture::new(
+        let mut fixture = EngineFixture::with_ingress(
             &[],
             &[SCRIPTED_COMPLETE],
             Some(ScriptedFault::ParentAnthropic(case)),
+            ingress,
         )
         .await;
         assert_eq!(
@@ -9121,7 +9357,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                     fixture.scope.task_id(),
                     fixture.scope.session_id(),
                     fixture.scope.execution_epoch(),
-                    Some(1_000),
+                    (!overflow).then_some(1_000),
                     cost_limited_unpriced.then_some(1.0),
                 )
                 .await
@@ -9139,6 +9375,9 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             ("(unattributed).input".to_owned(), 99.0),
             ("(unattributed).output".to_owned(), 99.0),
         ]);
+        if overflow {
+            rates.insert("model-b.cached_input".to_owned(), 0.5);
+        }
         if cost_limited_unpriced {
             rates.remove("model-b.input");
             rates.remove("model-b.output");
@@ -9259,7 +9498,9 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                 .get_strict_usage_totals_for_task_with_pricing(fixture.scope.task_id())
                 .unwrap()
                 .0,
-            if streamed {
+            if overflow {
+                u64::MAX
+            } else if streamed {
                 34
             } else if chain {
                 165
@@ -9267,11 +9508,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                 55
             }
         );
-        let ledger = std::fs::read_to_string(&fixture.driver.ledger_file).unwrap();
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = fixture.cost_records();
         assert_eq!(rows.len(), if chain { 2 } else { 1 }, "{case:?}");
         assert!(
             rows[..rows.len() - 1]
@@ -9283,7 +9520,13 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             assert_eq!(rows[0].usage.total_tokens, if streamed { 17 } else { 110 });
         }
         let terminal = rows.last().unwrap();
-        assert_eq!(terminal.usage.total_tokens, if streamed { 17 } else { 55 });
+        if overflow {
+            assert_eq!(terminal.usage.input_tokens, u64::MAX);
+            assert_eq!(terminal.usage.output_tokens, 0);
+            assert_eq!(terminal.usage.cached_input_tokens, 1);
+        } else {
+            assert_eq!(terminal.usage.total_tokens, if streamed { 17 } else { 55 });
+        }
         assert_eq!(
             terminal.usage.model,
             if no_handoff {

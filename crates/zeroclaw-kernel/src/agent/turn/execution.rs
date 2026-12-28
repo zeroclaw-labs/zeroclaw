@@ -2105,20 +2105,43 @@ mod run_model_query_tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
-        for attributed in [true, false] {
+        for (attributed, overflow) in [(true, false), (false, false), (true, true)] {
             let server = MockServer::start().await;
-            let terminal = if attributed {
-                serde_json::json!({"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5})
+            let (prior_input, prior_output, input, read, output) = if overflow {
+                (7, 0, u64::MAX - 1, 1, 0)
             } else {
-                serde_json::json!({"type": "fallback_message"})
+                (100, 10, 50, 0, 5)
             };
+            let mut usage = serde_json::json!({"input_tokens": input, "output_tokens": output});
+            if overflow {
+                usage["cache_read_input_tokens"] = serde_json::json!(read);
+            }
+            let mut terminal = serde_json::json!({"type": "fallback_message"});
+            if attributed {
+                terminal["model"] = serde_json::json!("model-b");
+                terminal
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(usage.as_object().unwrap().clone());
+            }
+            usage["iterations"] = serde_json::json!([
+                {"type": "message", "model": "model-a", "input_tokens": prior_input, "output_tokens": prior_output},
+                terminal
+            ]);
+            let mut content = Vec::new();
+            if overflow {
+                // Zero output needs an aligned, explicitly billable handoff.
+                content.push(serde_json::json!({
+                    "type": "fallback",
+                    "from": {"model": "model-a"}, "to": {"model": "model-b"},
+                    "trigger": {"type": "refusal", "category": "reasoning_extraction"}
+                }));
+            }
+            content.push(serde_json::json!({"type": "text", "text": "done"}));
             let mut body = serde_json::json!({
-                "content": [{"type": "text", "text": "done"}],
+                "content": content,
                 "stop_reason": "end_turn",
-                "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
-                    {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10},
-                    terminal
-                ]}
+                "usage": usage
             });
             if attributed {
                 body["model"] = serde_json::json!("model-b");
@@ -2151,6 +2174,7 @@ mod run_model_query_tests {
                         ("model-a.output".to_string(), 2.0),
                         ("model-b.input".to_string(), 3.0),
                         ("model-b.output".to_string(), 4.0),
+                        ("model-b.cached_input".to_string(), 0.5),
                         ("(unattributed).input".to_string(), 99.0),
                         ("(unattributed).output".to_string(), 99.0),
                     ]),
@@ -2184,7 +2208,8 @@ mod run_model_query_tests {
             assert_eq!(summaries.len(), 2);
             assert_eq!(summaries[0].model, "model-a");
             assert!(!summaries[0].accepted);
-            assert!((summaries[0].cost_usd.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
+            let prior_cost = if overflow { 7.0 } else { 120.0 } / 1_000_000.0;
+            assert!((summaries[0].cost_usd.unwrap() - prior_cost).abs() < 1e-12);
             assert_eq!(
                 summaries[1].model,
                 if attributed {
@@ -2210,7 +2235,13 @@ mod run_model_query_tests {
                 assert_eq!(provider_ref, "anthropic.test");
                 assert_eq!(accepted_route_model.as_deref(), expected_route);
             }
-            let expected = if attributed { 170.0 / 1_000_000.0 } else { 0.0 };
+            let expected = if overflow {
+                (input as f64 * 3.0 + 0.5) / 1_000_000.0
+            } else if attributed {
+                170.0 / 1_000_000.0
+            } else {
+                0.0
+            };
             assert!((summaries[1].cost_usd.unwrap() - expected).abs() < 1e-12);
             let usage = *turn_usage.lock();
             assert_eq!(
@@ -2219,9 +2250,13 @@ mod run_model_query_tests {
                     usage.output_tokens,
                     usage.last_input_tokens
                 ),
-                (150, 15, 50)
+                if overflow {
+                    (u64::MAX, 0, u64::MAX)
+                } else {
+                    (150, 15, 50)
+                }
             );
-            assert!((usage.cost_usd - (120.0 / 1_000_000.0 + expected)).abs() < 1e-12);
+            assert!((usage.cost_usd - (prior_cost + expected)).abs() < 1e-12);
             let ledger =
                 std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
                     .expect("persisted cost ledger");
@@ -2231,7 +2266,7 @@ mod run_model_query_tests {
                 .collect();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].usage.model, "model-a");
-            assert_eq!(rows[0].usage.total_tokens, 110);
+            assert_eq!(rows[0].usage.total_tokens, prior_input + prior_output);
             assert_eq!(
                 rows[1].usage.model,
                 if attributed {
@@ -2240,7 +2275,10 @@ mod run_model_query_tests {
                     "(unattributed)"
                 }
             );
-            assert_eq!(rows[1].usage.total_tokens, 55);
+            assert_eq!(rows[1].usage.total_tokens, input + read + output);
+            assert_eq!(rows[1].usage.cached_input_tokens, read);
+            assert_eq!(rows[0].usage.cost_usd, summaries[0].cost_usd.unwrap());
+            assert_eq!(rows[1].usage.cost_usd, summaries[1].cost_usd.unwrap());
             assert_eq!(rows[1].usage.pricing_available, attributed);
             assert_eq!(
                 rows[1].usage.unpriced_tokens,
@@ -3193,9 +3231,9 @@ mod run_model_query_tests {
     }
 
     #[tokio::test]
-    async fn goal_fallback_missing_output_bio_keeps_unknown_charge_unpriced() {
+    async fn goal_fallback_missing_output_bio_prices_known_input_and_stops() {
         if super::super::run_anthropic_test_in_fresh_process(
-            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_bio_keeps_unknown_charge_unpriced",
+            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_bio_prices_known_input_and_stops",
             "ZEROCLAW_GOAL_MISSING_BIO_OUTPUT_TEST_CHILD",
         ) {
             return;
@@ -3204,7 +3242,7 @@ mod run_model_query_tests {
             Some("bio"),
             0,
             true,
-            None,
+            Some(0.000535),
             Some(2_000),
             None,
             false,

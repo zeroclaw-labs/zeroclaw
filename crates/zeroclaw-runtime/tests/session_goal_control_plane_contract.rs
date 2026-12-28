@@ -1522,63 +1522,45 @@ async fn delayed_settlement_cannot_clear_a_later_operation_with_a_fresh_id() {
 async fn boot_recovery_pauses_clean_goals_and_fails_unsettled_operations() {
     let directory = tempfile::tempdir().expect("create temporary control-plane directory");
     let store = SqliteTaskStore::new(directory.path()).expect("initialize store");
-    assert_eq!(
-        store
-            .create_or_replace_session_goal(
-                session_goal_task("clean", "clean-session"),
-                session_goal_extension("clean"),
-            )
-            .await
-            .expect("create clean Goal"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .create_or_replace_session_goal(
-                session_goal_task("pending", "pending-session"),
-                session_goal_extension("pending"),
-            )
-            .await
-            .expect("create pending Goal"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .create_or_replace_session_goal(
-                session_goal_task("missing", "missing-session"),
-                session_goal_extension("missing"),
-            )
-            .await
-            .expect("create missing-usage Goal"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .admit_pending_operation("pending", "pending-session", 1, "operation-pending")
-            .await
-            .expect("admit pending operation"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .admit_pending_operation("missing", "missing-session", 1, "operation-missing")
-            .await
-            .expect("admit missing-usage operation"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .settle_pending_operation(
-                "missing",
-                "missing-session",
-                1,
-                "operation-missing",
-                GoalAccountingState::Missing,
-            )
-            .await
-            .expect("record missing usage"),
-        GoalTransitionResult::Applied
-    );
+    let cases = [
+        ("clean", None),
+        ("pending", None),
+        ("missing", Some(GoalAccountingState::Missing)),
+        ("invalid", Some(GoalAccountingState::Invalid)),
+    ];
+    for (id, settlement) in cases {
+        let session = format!("{id}-session");
+        assert_eq!(
+            store
+                .create_or_replace_session_goal(
+                    session_goal_task(id, &session),
+                    session_goal_extension(id),
+                )
+                .await
+                .expect("create recovery Goal"),
+            GoalTransitionResult::Applied
+        );
+        if id == "clean" {
+            continue;
+        }
+        let operation = format!("operation-{id}");
+        assert_eq!(
+            store
+                .admit_pending_operation(id, &session, 1, &operation)
+                .await
+                .expect("admit operation"),
+            GoalTransitionResult::Applied
+        );
+        if let Some(state) = settlement {
+            assert_eq!(
+                store
+                    .settle_pending_operation(id, &session, 1, &operation, state)
+                    .await
+                    .expect("record incomplete accounting"),
+                GoalTransitionResult::Applied
+            );
+        }
+    }
     drop(store);
 
     let reopened = SqliteTaskStore::new(directory.path()).expect("reopen store");
@@ -1586,7 +1568,7 @@ async fn boot_recovery_pauses_clean_goals_and_fails_unsettled_operations() {
         reopened
             .reconcile_goal_boot_state("boot-new")
             .expect("reconcile previous boot"),
-        3
+        u64::try_from(cases.len()).unwrap()
     );
     let clean = reopened
         .current_goal_for_session("clean-session")
@@ -1618,14 +1600,36 @@ async fn boot_recovery_pauses_clean_goals_and_fails_unsettled_operations() {
         GoalAccountingState::OutcomeUnknown
     );
     assert!(pending_extension.pending_call_id.is_none());
-    assert_eq!(
-        reopened
-            .terminal_reason_for_session_goal("missing", "missing-session")
-            .await
-            .expect("read missing-usage terminal reason")
-            .as_deref(),
-        Some("accounting_missing_or_invalid")
-    );
+    for (id, state) in cases {
+        let Some(state) = state else { continue };
+        let session = format!("{id}-session");
+        assert_eq!(
+            reopened
+                .current_goal_for_session(&session)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            reopened
+                .get_goal_task(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .accounting_state,
+            state
+        );
+        assert_eq!(
+            reopened
+                .terminal_reason_for_session_goal(id, &session)
+                .await
+                .expect("read accounting failure reason")
+                .as_deref(),
+            Some("accounting_missing_or_invalid")
+        );
+    }
 }
 
 #[tokio::test]

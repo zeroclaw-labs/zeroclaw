@@ -3186,9 +3186,6 @@ async fn process_chat_message(
     // can reconstruct partial content on cancellation.
     let mut accumulated_text = String::new();
 
-    // Aggregate token usage across all LLM calls in this turn.
-    // The agent emits TurnEvent::Usage once per LLM call when the provider
-    // surfaces usage; we sum to produce a single done-frame total.
     // `UsageFold` holds both the usage aggregation (every usage-bearing attempt,
     // including rejected ones) and the accepted-serving snapshot (accepted
     // events only) that the done/cancel frames render.

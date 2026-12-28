@@ -191,6 +191,11 @@ records presence only. `false` means no count was supplied. A missing flag
 distinction unknown. This field
 is specific to the raw ledger and does not change pricing or summary totals.
 
+Ordinary cost reports cap each token count at the largest unsigned 64-bit
+value. If a count reaches that value, the report gives a lower bound.
+The ledger retains each attempt's usage and price. Spending limits still
+use the recorded dollar amounts.
+
 Each `TokenUsage` record carries two pricing-provenance fields:
 
 - `unpriced_tokens`: the input, cached-input, or output token subset whose
@@ -292,6 +297,10 @@ loop during one logical turn must retain the same `ToolLoopRecovery` across
 entries, so a later refusal cannot forget earlier tool work.
 If a failed provider attempt has an unknown usage outcome, a successful retry
 does not make that attempt's usage known; the Goal cannot safely continue.
+If the cumulative Goal token count exceeds the maximum unsigned 64-bit
+value, the ledger retains the reported attempts and the Goal fails with
+invalid accounting. This applies even to the final verifier call and to
+Goals with an unlimited budget.
 If a pause overlaps an operation whose usage is missing, invalid, or unknown,
 the Goal fails rather than remaining paused and falsely appearing resumable.
 

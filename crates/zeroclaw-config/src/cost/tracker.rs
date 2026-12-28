@@ -205,6 +205,14 @@ struct AgentTotals {
     request_count: u64,
 }
 
+impl AgentTotals {
+    fn record(&mut self, cost_usd: f64, total_tokens: u64) {
+        self.cost_usd += cost_usd;
+        self.total_tokens = self.total_tokens.saturating_add(total_tokens);
+        self.request_count = self.request_count.saturating_add(1);
+    }
+}
+
 /// Only the attempt recorder knows whether the adapter reported zero or
 /// omitted the counter. Existing tracker callers supply normalized usage.
 #[derive(Default)]
@@ -831,11 +839,7 @@ impl CostTracker {
             let mut session_totals = self.lock_session_totals();
             let entry = session_totals.entry(effective_alias).or_default();
             for (cost_usd, total_tokens) in totals {
-                entry.cost_usd += cost_usd;
-                // The durable append has already happened. Reporting totals
-                // must retain a lower bound instead of wrapping or panicking.
-                entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
-                entry.request_count = entry.request_count.saturating_add(1);
+                entry.record(cost_usd, total_tokens);
             }
         }
 
@@ -921,10 +925,10 @@ impl CostTracker {
 
         {
             let mut totals = self.lock_session_totals();
-            let entry = totals.entry(effective_alias).or_default();
-            entry.cost_usd += cost_usd;
-            entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
-            entry.request_count = entry.request_count.saturating_add(1);
+            totals
+                .entry(effective_alias)
+                .or_default()
+                .record(cost_usd, total_tokens);
         }
 
         drop(storage);
@@ -1046,9 +1050,10 @@ impl CostTracker {
             (d, m, models, recs, rejected)
         };
         let total_cost: f64 = records.iter().map(|r| r.usage.cost_usd).sum();
-        let total_tokens = records.iter().fold(0_u64, |total, record| {
-            total.saturating_add(record.usage.total_tokens)
-        });
+        let total_tokens: u64 = records
+            .iter()
+            .map(|r| r.usage.total_tokens)
+            .fold(0, u64::saturating_add);
         let request_count = records.len();
         let by_model = build_model_stats(records.iter());
         let by_agent = if self.config_snapshot().track_per_agent {
@@ -1129,11 +1134,16 @@ impl CostTracker {
             }
             let usage = &record.usage;
             stats.cost_usd += usage.cost_usd;
-            stats.input_tokens += usage.input_tokens;
-            stats.output_tokens += usage.output_tokens;
-            stats.cached_input_tokens += usage.cached_input_tokens;
-            stats.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-            stats.total_tokens += usage.total_tokens;
+            add_token_counts(
+                usage,
+                &mut stats.total_tokens,
+                &mut stats.input_tokens,
+                &mut stats.output_tokens,
+                &mut stats.cached_input_tokens,
+            );
+            stats.cache_creation_input_tokens = stats
+                .cache_creation_input_tokens
+                .saturating_add(usage.cache_creation_input_tokens);
             stats.request_count += 1;
             add_model_stats(&mut stats.by_model, &record);
         })?;
@@ -1437,16 +1447,30 @@ fn add_model_stats(by_model: &mut HashMap<String, ModelStats>, record: &CostReco
     add_usage_to_model_stats(entry, record);
 }
 
+// Each reported dimension is a lower bound on overflow. Cache hits are
+// already included in input, and the ledger retains each attempt unchanged.
+fn add_token_counts(
+    usage: &TokenUsage,
+    total: &mut u64,
+    input: &mut u64,
+    output: &mut u64,
+    cached: &mut u64,
+) {
+    *total = total.saturating_add(usage.total_tokens);
+    *input = input.saturating_add(usage.input_tokens);
+    *output = output.saturating_add(usage.output_tokens);
+    *cached = cached.saturating_add(usage.cached_input_tokens);
+}
+
 fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
-    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
-    entry.output_tokens = entry
-        .output_tokens
-        .saturating_add(record.usage.output_tokens);
-    entry.cached_input_tokens = entry
-        .cached_input_tokens
-        .saturating_add(record.usage.cached_input_tokens);
+    add_token_counts(
+        &record.usage,
+        &mut entry.total_tokens,
+        &mut entry.input_tokens,
+        &mut entry.output_tokens,
+        &mut entry.cached_input_tokens,
+    );
     if record.usage.unpriced_tokens > 0 {
         entry.unpriced_tokens = entry
             .unpriced_tokens
@@ -1496,14 +1520,13 @@ fn add_agent_stats(by_agent: &mut HashMap<String, AgentCostStats>, record: &Cost
 
 fn add_usage_to_agent_stats(entry: &mut AgentCostStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
-    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
-    entry.output_tokens = entry
-        .output_tokens
-        .saturating_add(record.usage.output_tokens);
-    entry.cached_input_tokens = entry
-        .cached_input_tokens
-        .saturating_add(record.usage.cached_input_tokens);
+    add_token_counts(
+        &record.usage,
+        &mut entry.total_tokens,
+        &mut entry.input_tokens,
+        &mut entry.output_tokens,
+        &mut entry.cached_input_tokens,
+    );
     entry.request_count = entry.request_count.saturating_add(1);
 }
 
@@ -2384,6 +2407,156 @@ mod tests {
         assert_eq!(appended.monthly, expected);
         let fresh = CostTracker::new(enabled_config(), tmp.path()).unwrap();
         assert_eq!(fresh.get_period_model_costs().unwrap(), appended);
+    }
+
+    #[test]
+    fn token_rollups_cap_session_totals_without_losing_rows_or_spend() {
+        for split in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = CostConfig {
+                track_per_agent: true,
+                daily_limit_usd: 1.0,
+                ..enabled_config()
+            };
+            let tracker = CostTracker::new(config.clone(), tmp.path()).unwrap();
+            let amounts = [7, u64::MAX - 7, 7, 1];
+            for (index, amount) in amounts.into_iter().enumerate() {
+                let mut row = record_at("model", 0.25, Utc::now(), None).usage;
+                row.input_tokens = amount;
+                row.output_tokens = 0;
+                row.total_tokens = amount;
+                let alias = if split && index >= 2 {
+                    "second"
+                } else {
+                    "first"
+                };
+                tracker
+                    .record_usage_attributed(
+                        row,
+                        Some(alias),
+                        Some("task".into()),
+                        Some("chat".into()),
+                    )
+                    .unwrap();
+                let summary = tracker.get_summary().unwrap();
+                assert_eq!(summary.total_tokens, if index == 0 { 7 } else { u64::MAX });
+                assert_eq!(summary.request_count, index + 1);
+            }
+            let summary = tracker.get_summary().unwrap();
+            assert_eq!(summary.session_cost_usd, 1.0);
+            assert_eq!(summary.by_agent["first"].total_tokens, u64::MAX);
+            assert_eq!(summary.by_model["model"].total_tokens, u64::MAX);
+            if split {
+                assert_eq!(
+                    tracker
+                        .get_summary_for_agent("second")
+                        .unwrap()
+                        .total_tokens,
+                    8
+                );
+            }
+            assert!(matches!(
+                tracker.check_budget(0.01).unwrap(),
+                BudgetCheck::Exceeded { .. }
+            ));
+            drop(tracker);
+            let reopened = CostTracker::new(config, tmp.path()).unwrap();
+            assert_eq!(reopened.get_summary().unwrap().total_tokens, 0);
+            let task = reopened.get_summary_for_task("task").unwrap();
+            assert_eq!(task.total_tokens, u64::MAX);
+            assert_eq!(task.request_count, 4);
+            assert_eq!(task.session_cost_usd, 1.0);
+            let records =
+                std::fs::read_to_string(resolve_storage_path(tmp.path()).unwrap()).unwrap();
+            assert_eq!(
+                records
+                    .lines()
+                    .map(|line| serde_json::from_str::<CostRecord>(line)
+                        .unwrap()
+                        .usage
+                        .total_tokens)
+                    .collect::<Vec<_>>(),
+                amounts
+            );
+        }
+    }
+
+    #[test]
+    fn token_rollups_bound_each_persisted_dimension_independently() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let rows = [u64::MAX, 7]
+            .into_iter()
+            .flat_map(|n| {
+                [(n, 0, n, 0), (n, 0, 0, n), (0, n, 0, 0)].map(|(input, output, read, write)| {
+                    let mut row = record_at("model", 0.25, now, Some("task"))
+                        .with_conversation_id(Some("chat".into()));
+                    row.usage.input_tokens = input;
+                    row.usage.output_tokens = output;
+                    row.usage.cached_input_tokens = read;
+                    row.usage.cache_creation_input_tokens = write;
+                    row.usage.total_tokens = n;
+                    row
+                })
+            })
+            .chain([record_at("other", 0.5, now, Some("other"))])
+            .collect::<Vec<_>>();
+        write_records(&resolve_storage_path(tmp.path()).unwrap(), &rows);
+        let tracker = CostTracker::new(
+            CostConfig {
+                track_per_agent: true,
+                ..enabled_config()
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        let chat = tracker.get_conversation_stats(&["chat"]).unwrap();
+        assert_eq!(chat.request_count, 6);
+        assert_eq!(chat.cost_usd, 1.5);
+        assert_eq!(
+            [
+                chat.input_tokens,
+                chat.output_tokens,
+                chat.cached_input_tokens,
+                chat.cache_creation_input_tokens,
+                chat.total_tokens
+            ],
+            [u64::MAX; 5]
+        );
+        let summary = tracker.get_summary_in_bounds(None, None).unwrap();
+        assert_eq!(summary.request_count, 7);
+        assert_eq!(summary.session_cost_usd, 2.0);
+        assert_eq!(summary.total_tokens, u64::MAX);
+        let agent = &summary.by_agent["fixture-agent"];
+        assert_eq!(
+            [
+                agent.input_tokens,
+                agent.output_tokens,
+                agent.cached_input_tokens,
+                agent.total_tokens
+            ],
+            [u64::MAX; 4]
+        );
+        let monthly = tracker.get_current_month_model_stats().unwrap();
+        for model in [
+            &monthly["model"],
+            &summary.by_model["model"],
+            &chat.by_model["model"],
+        ] {
+            assert_eq!(
+                [
+                    model.input_tokens,
+                    model.output_tokens,
+                    model.cached_input_tokens,
+                    model.total_tokens
+                ],
+                [u64::MAX; 4]
+            );
+        }
+        assert_eq!(
+            tracker.get_summary_for_task("other").unwrap().total_tokens,
+            20
+        );
     }
 
     #[test]
