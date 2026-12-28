@@ -638,6 +638,21 @@ impl GoalOperationAccountant {
                 combine_accounting_state(accounting_state, GoalAccountingState::Missing);
         }
 
+        // The operation permit serializes Goal writers from the strict
+        // admission read through settlement. A final verifier may have no
+        // subsequent admission to detect an unrepresentable task total.
+        if events
+            .iter()
+            .try_fold(operation.tokens, |total, (_, usage)| {
+                total.checked_add(usage.total_tokens)
+            })
+            .is_none()
+        {
+            causes.push("cumulative Goal token total overflows".to_owned());
+            accounting_state =
+                combine_accounting_state(accounting_state, GoalAccountingState::Invalid);
+        }
+
         // Preserve known usage before settling the operation state. If ledger
         // persistence fails, the durable pending marker remains for restart
         // recovery to classify as outcome-unknown rather than replaying.
@@ -4520,6 +4535,62 @@ pub(crate) mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn task_total_overflow_retains_every_attempt_and_stronger_failure() {
+        for (reported, expected) in [
+            (GoalAccountingState::Complete, GoalAccountingState::Invalid),
+            (
+                GoalAccountingState::OutcomeUnknown,
+                GoalAccountingState::OutcomeUnknown,
+            ),
+        ] {
+            let (store, factory, tracker, scope, directory) = fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .unwrap();
+            let amounts = [u64::MAX - 1, 2, 3];
+            let error = accountant
+                .settle(GoalOperationSettlement {
+                    accounting_state: reported,
+                    events: amounts
+                        .into_iter()
+                        .map(|input| usage_event("fallback", input, 0))
+                        .collect(),
+                })
+                .await
+                .unwrap_err();
+            assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+            assert_eq!(
+                format!("{error:#}")
+                    .matches("cumulative Goal token total overflows")
+                    .count(),
+                1
+            );
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected);
+            assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+            assert_eq!(
+                cost_records(&directory)
+                    .iter()
+                    .map(|row| row.usage.total_tokens)
+                    .collect::<Vec<_>>(),
+                amounts
+            );
+            assert!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .is_err()
+            );
+            let next = accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .unwrap_err();
+            assert!(next.downcast_ref::<GoalAccountingFailure>().is_some());
+        }
     }
 
     #[tokio::test]
