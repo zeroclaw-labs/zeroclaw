@@ -47,16 +47,16 @@ model = "qwen3.5-4b-4bit"
 
 ### Native tool calling
 
-This section applies to `custom` aliases on the **chat-completions** wire (`wire_api` unset or `"chat_completions"`). The `custom` slot defaults to **text-fallback**: ZeroClaw describes the tools in the system prompt and parses the model's `<tool_call>` XML from the reply instead of sending OpenAI `tools` in the request. A gateway that speaks the OpenAI tool-calling protocol should opt in per alias:
+This section applies to `custom` aliases on the **chat-completions** wire (`wire_api` unset or `"chat_completions"`). The `custom` slot defaults to **native** tool calling: the request carries OpenAI `tools`, and tool results are replayed as native `role = "tool"` messages. A gateway that rejects `tools`, `tool_choice`, or function-calling fields is detected; the turn retries once with prompt-guided tools and logs a warning. To skip the failing native request entirely, opt out per alias:
 
 ```toml
 [providers.models.custom.gateway]
 uri = "https://gateway.example.com/v1"
 model = "my-model"
-native_tools = true
+native_tools = false
 ```
 
-With `native_tools = true` the request carries `tools`, and tool results are replayed as native `role = "tool"` messages. Leave it unset (or `false`) for an endpoint that only understands the text protocol. Do not force `runtime_profiles.<profile>.tool_dispatcher = "native"` on a chat-completions alias that does not set `native_tools = true`: the dispatcher then expects native tool calls that the request never carries.
+With `native_tools = false` ZeroClaw describes the tools in the system prompt and parses the model's `<tool_call>` XML from the reply instead of sending OpenAI `tools` in the request. Do not force `runtime_profiles.<profile>.tool_dispatcher = "native"` on a chat-completions alias that sets `native_tools = false`: the dispatcher then expects native tool calls that the request never carries.
 
 A `custom` alias with `wire_api = "responses"` is not affected by any of the above. The factory selects the Responses provider before `native_tools` is consulted, so the alias ignores `native_tools` and retains native tool support; setting `native_tools = false` does not disable that support.
 

@@ -1592,6 +1592,9 @@ turn-interrupted-verify-work = The model stream stopped after output began. Chec
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
+turn-custom-native-tools-fallback-alias = Native tool calling failed for custom provider alias `{ $alias }`; this turn fell back to prompt-guided tools. Set `[providers.models.custom.{ $alias }] native_tools = false` to skip the failing native request next time.
+turn-custom-native-tools-fallback-url = Native tool calling failed for custom endpoint `{ $endpoint }`; this turn fell back to prompt-guided tools. A bare `custom:<url>` reference has no configuration entry to opt out with: define `[providers.models.custom.<name>]` with this `uri` and `native_tools = false`, then reference `custom.<name>` to skip the failing native request next time.
+turn-custom-native-tools-strict-error = The custom endpoint `{ $endpoint }` rejected native tool calling, and strict_tool_parsing forbids the prompt-guided text fallback. Set `native_tools = false` on the custom entry and strict_tool_parsing = false for this agent, or use an endpoint that supports native tool calling.
 turn-provider-images-quarantined =
     { $count_plural ->
         [one] 1 image that had not previously succeeded with this provider was omitted after the provider rejected the request.

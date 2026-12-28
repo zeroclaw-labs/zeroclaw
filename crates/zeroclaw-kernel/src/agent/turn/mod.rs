@@ -1124,12 +1124,40 @@ fn apply_builtin_prompt_scope(
 
 fn custom_native_tools_fallback_warning(target: provider_call::CustomProviderRef<'_>) -> String {
     match target {
-        provider_call::CustomProviderRef::Alias(alias) => format!(
-            "Native tool calling failed for custom provider alias `{alias}`; this turn fell back to prompt-guided tools. Set `[providers.models.custom.{alias}] native_tools = false` to skip the failing native request next time."
-        ),
-        provider_call::CustomProviderRef::Url(url) => format!(
-            "Native tool calling failed for custom endpoint `{}`; this turn fell back to prompt-guided tools. A bare `custom:<url>` reference has no configuration entry to opt out with: define `[providers.models.custom.<name>]` with this `uri` and `native_tools = false`, then reference `custom.<name>` to skip the failing native request next time.",
-            safe_endpoint_identifier(url)
+        provider_call::CustomProviderRef::Alias(alias) => {
+            crate::i18n::get_required_cli_string_with_args(
+                "turn-custom-native-tools-fallback-alias",
+                &[("alias", alias)],
+            )
+        }
+        provider_call::CustomProviderRef::Url(url) => {
+            let endpoint = safe_endpoint_identifier(url);
+            crate::i18n::get_required_cli_string_with_args(
+                "turn-custom-native-tools-fallback-url",
+                &[("endpoint", endpoint.as_str())],
+            )
+        }
+    }
+}
+
+/// Error surfaced when a custom endpoint rejects native tool calling but the
+/// agent runs with `strict_tool_parsing`, which forbids the prompt-guided text
+/// fallback that would otherwise recover the turn.
+fn custom_native_tools_strict_parsing_error(
+    target: provider_call::CustomProviderRef<'_>,
+) -> zeroclaw_providers::ProviderCapabilityError {
+    let endpoint = match target {
+        provider_call::CustomProviderRef::Alias(alias) => format!("custom.{alias}"),
+        provider_call::CustomProviderRef::Url(url) => {
+            format!("custom:{}", safe_endpoint_identifier(url))
+        }
+    };
+    zeroclaw_providers::ProviderCapabilityError {
+        model_provider: endpoint.clone(),
+        capability: "tool_protocol".to_string(),
+        message: crate::i18n::get_required_cli_string_with_args(
+            "turn-custom-native-tools-strict-error",
+            &[("endpoint", endpoint.as_str())],
         ),
     }
 }
@@ -1242,10 +1270,25 @@ fn ensure_prompt_guided_tool_instructions(
         .iter_mut()
         .find(|message| message.role == "system")
     {
+        // A channel's required session section has to stay last, so the
+        // instructions go in ahead of it.
+        let section = REQUIRED_SESSION_PROMPT_SECTION
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .filter(|section| system_message.content.ends_with(section.as_ref()));
+        let tail = section.map_or_else(String::new, |section| {
+            let body = system_message.content.len() - section.len();
+            system_message.content.split_off(body)
+        });
         if !system_message.content.is_empty() {
             system_message.content.push_str("\n\n");
         }
         system_message.content.push_str(&instructions);
+        if !tail.is_empty() {
+            system_message.content.push_str("\n\n");
+            system_message.content.push_str(&tail);
+        }
     } else {
         request_messages.insert(0, ChatMessage::system(instructions));
     }
@@ -1272,6 +1315,41 @@ fn prompt_guided_request_messages(
     refresh_scoped_tool_protocol_prompt(&mut history_system, &mut request, false);
     ensure_prompt_guided_tool_instructions(&mut request, tools);
     request
+}
+
+/// Record the prompt-guided tool instructions in durable history after a native
+/// tool-calling rejection, for the callers that do not supply
+/// `ToolProtocolPrompts` (for example the CLI and in-process `agent_turn`
+/// paths). Those callers' history prompt carries no `## Tools` section, and
+/// `refresh_scoped_tool_protocol_prompt` is a no-op for them, so without this
+/// the fallback request would have the instructions but every later request in
+/// the same turn and session — rebuilt from history — would lose them.
+///
+/// A turn with `ToolProtocolPrompts` already swaps in a caller-owned complete
+/// prompt and must not get a second section here. A channel turn owns its
+/// history prompt and the scoped refresh leaves it unchanged, so it is recorded.
+fn record_prompt_guided_tool_instructions_in_history(
+    history: &mut [ChatMessage],
+    tools: &[crate::tools::ToolSpec],
+) {
+    if current_tool_protocol_prompts().is_some() && !channel_session_prompt_scope_active() {
+        return;
+    }
+    let mut system: Vec<ChatMessage> = history
+        .iter()
+        .find(|message| message.role == "system")
+        .cloned()
+        .into_iter()
+        .collect();
+    if system.is_empty() {
+        return;
+    }
+    ensure_prompt_guided_tool_instructions(&mut system, tools);
+    if let Some(updated) = system.into_iter().next()
+        && let Some(target) = history.iter_mut().find(|message| message.role == "system")
+    {
+        target.content = updated.content;
+    }
 }
 
 pub struct ToolLoop<'a> {
@@ -3713,6 +3791,18 @@ async fn run_tool_call_loop_scoped<'a>(
                 .is_none()
             && zeroclaw_providers::rejects_native_tool_calling(err.as_ref())
         {
+            // The prompt-guided fallback is delivered as text instructions the
+            // model answers with text tool calls. `strict_tool_parsing` refuses
+            // to read those, so retrying would ask the endpoint for a reply the
+            // turn cannot execute; refuse instead of sending a dead request.
+            if strict_tool_parsing {
+                return Err(custom_native_tools_strict_parsing_error(custom_ref).into());
+            }
+            // Own the specs for the rest of this block: the history refresh
+            // below must run after `iteration_tool_specs.use_native_tools` is
+            // mutated, which lands after the borrowed slice is last used.
+            let fallback_tool_specs = tool_specs.to_vec();
+            let tool_specs = fallback_tool_specs.as_slice();
             let fallback_messages = prompt_guided_request_messages(
                 turn_state.history,
                 &provider_request_messages,
@@ -3799,6 +3889,7 @@ async fn run_tool_call_loop_scoped<'a>(
             native_tools_rejected_by = Some(active_model_provider_name.to_string());
             refresh_prompt_anchor(turn_state.history, false);
             refresh_scoped_tool_protocol_prompt(turn_state.history, &mut [], false);
+            record_prompt_guided_tool_instructions_in_history(turn_state.history, tool_specs);
         }
         let ProviderCallOutcome {
             chat_result,
@@ -6897,14 +6988,29 @@ mod native_tool_fallback_tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum PromptScope {
+        Agent,
+        Unscoped,
+        Channel,
+    }
+
+    const CHANNEL_SECTION: &str = "## Required Channel Section";
+
     /// Runs one turn against an endpoint that rejects native tool
     /// specifications and accepts prompt-guided tools, asserting the turn
     /// completes on the fallback with a single native attempt. Returns the
-    /// streamed warning text.
+    /// streamed warning text and the final history.
+    ///
+    /// `scope` selects whether the turn supplies `ToolProtocolPrompts` (the
+    /// direct `Agent` path), runs unscoped (the CLI / in-process path), or
+    /// carries a required session section (the channel path).
     async fn run_native_tools_rejection_turn(
         build_provider: impl FnOnce(std::net::SocketAddr) -> (Box<dyn ModelProvider>, String),
         expected_native_attempts: usize,
-    ) -> String {
+        scope: PromptScope,
+        strict_tool_parsing: bool,
+    ) -> Result<(String, Vec<ChatMessage>)> {
         let native_attempts = Arc::new(AtomicUsize::new(0));
         let prompt_guided_attempts = Arc::new(AtomicUsize::new(0));
         let saw_prompt_guided_tools = Arc::new(AtomicBool::new(false));
@@ -6947,7 +7053,9 @@ mod native_tool_fallback_tests {
                         .and_then(|message| message.get("content"))
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|content| {
-                            content.contains("## Tools") && content.contains("lookup_status")
+                            content.contains("lookup_status")
+                                && (content.contains("## Tools")
+                                    || content.contains("## Tool Use Protocol"))
                         });
                     saw_prompt_guided_tools.store(saw_tools, Ordering::Relaxed);
                     if prompt_guided_call == 0 {
@@ -7037,8 +7145,12 @@ mod native_tool_fallback_tests {
             crate::security::AutonomyLevel::default(),
         );
         let prompts = Arc::new(ToolProtocolPrompts::new(native_prompt.clone(), text_prompt));
+        let system_prompt = match scope {
+            PromptScope::Channel => format!("{native_prompt}\n\n{CHANNEL_SECTION}"),
+            PromptScope::Agent | PromptScope::Unscoped => native_prompt,
+        };
         let mut history = vec![
-            ChatMessage::system(native_prompt),
+            ChatMessage::system(system_prompt),
             ChatMessage::user("check status"),
         ];
         let (tx, mut rx) = tokio::sync::mpsc::channel::<DraftEvent>(256);
@@ -7065,7 +7177,7 @@ mod native_tool_fallback_tests {
             activated_tools: None,
             model_switch_callback: None,
             pacing: &pacing,
-            strict_tool_parsing: false,
+            strict_tool_parsing,
             parallel_tools: false,
             max_tool_result_chars: 0,
             keep_tool_context_turns: 0,
@@ -7075,36 +7187,41 @@ mod native_tool_fallback_tests {
             knobs: &knobs,
         };
 
-        let result = scope_tool_protocol_prompts(
-            prompts,
-            run_tool_call_loop(ToolLoop {
-                exec,
-                history: &mut history,
-                history_has_trim_breadcrumb: &mut false,
-                injected_memory_preamble: &mut None,
-                channel_name: "test",
-                channel_reply_target: None,
-                cancellation_token: None,
-                on_delta: Some(tx),
-                shared_budget: None,
-                channel: None,
-                collected_receipts: None,
-                event_tx: None,
-                steering: None,
-                new_messages_out: None,
-                image_cache: None,
-                ingress: IngressContext::sub_turn(),
-                memory: None,
-                agent_alias: None,
-                parent_agent_alias: None,
-                served_route_sink: None,
-                turn_id: "native-tool-fallback-test",
-                sop_reassembly: None,
-                capability_binding: None,
-            }),
-        )
-        .await
-        .expect("turn should complete on the prompt-guided fallback");
+        let mut history_has_trim_breadcrumb = false;
+        let mut injected_memory_preamble = None;
+        let loop_future = Box::pin(run_tool_call_loop(ToolLoop {
+            exec,
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
+            injected_memory_preamble: &mut injected_memory_preamble,
+            channel_name: "test",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: Some(tx),
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            ingress: IngressContext::sub_turn(),
+            memory: None,
+            agent_alias: None,
+            parent_agent_alias: None,
+            served_route_sink: None,
+            turn_id: "native-tool-fallback-test",
+            sop_reassembly: None,
+            capability_binding: None,
+        }));
+        let result = match scope {
+            PromptScope::Agent => scope_tool_protocol_prompts(prompts, loop_future).await,
+            PromptScope::Unscoped => loop_future.await,
+            PromptScope::Channel => {
+                scope_required_session_prompt_section(Some(Arc::from(CHANNEL_SECTION)), loop_future)
+                    .await
+            }
+        }?;
 
         assert_eq!(result, "completed on prompt-guided tools");
         // The rejected native request is sent once; the second iteration of the
@@ -7125,12 +7242,12 @@ mod native_tool_fallback_tests {
                 warning_text.push_str(&text);
             }
         }
-        warning_text
+        Ok((warning_text, history))
     }
 
     #[tokio::test]
     async fn custom_native_tools_rejection_falls_back_to_prompt_guided_tools_with_alias_warning() {
-        let warning_text = run_native_tools_rejection_turn(
+        let (warning_text, _history) = run_native_tools_rejection_turn(
             |addr| {
                 let provider: Box<dyn ModelProvider> = Box::new(
                     OpenAiCompatibleModelProvider::builder("rejector")
@@ -7143,8 +7260,11 @@ mod native_tool_fallback_tests {
                 (provider, "custom.rejector".to_string())
             },
             1,
+            PromptScope::Agent,
+            false,
         )
-        .await;
+        .await
+        .expect("turn should complete on the prompt-guided fallback");
         assert!(warning_text.contains("native_tools = false"));
         assert!(warning_text.contains("rejector"));
     }
@@ -7153,7 +7273,7 @@ mod native_tool_fallback_tests {
     async fn bare_custom_url_native_tools_rejection_falls_back_to_prompt_guided_tools() {
         // Built through the real `custom:<url>` factory path, which now defaults
         // to native tools, so the fallback must cover URL references too.
-        let warning_text = run_native_tools_rejection_turn(
+        let (warning_text, _history) = run_native_tools_rejection_turn(
             |addr| {
                 let name = format!("custom:http://{addr}");
                 let resolved = zeroclaw_providers::create_model_provider_from_ref_with_model(
@@ -7168,11 +7288,118 @@ mod native_tool_fallback_tests {
                 (resolved.provider, name)
             },
             1,
+            PromptScope::Agent,
+            false,
         )
-        .await;
+        .await
+        .expect("turn should complete on the prompt-guided fallback");
         assert!(warning_text.contains("custom endpoint"));
         assert!(warning_text.contains("native_tools = false"));
         assert!(warning_text.contains("custom.<name>"));
+    }
+
+    #[tokio::test]
+    async fn unscoped_native_tools_rejection_records_prompt_guided_instructions_in_history() {
+        // Callers that supply no `ToolProtocolPrompts` (CLI / in-process
+        // `agent_turn`) have no history prompt the scoped refresh can swap.
+        // After the downgrade, the turn's follow-up requests are rebuilt from
+        // that history, so the prompt-guided tool instructions must be durable
+        // there or every later request in the turn loses them.
+        let (warning_text, history) = run_native_tools_rejection_turn(
+            |addr| {
+                let provider: Box<dyn ModelProvider> = Box::new(
+                    OpenAiCompatibleModelProvider::builder("rejector")
+                        .display_name("Custom")
+                        .base_url(&format!("http://{addr}"))
+                        .credential(None)
+                        .auth_style(AuthStyle::Bearer)
+                        .build(),
+                );
+                (provider, "custom.rejector".to_string())
+            },
+            1,
+            PromptScope::Unscoped,
+            false,
+        )
+        .await
+        .expect("turn should complete on the prompt-guided fallback");
+        assert!(warning_text.contains("native_tools = false"));
+        let system = &history[0];
+        assert_eq!(system.role, "system");
+        assert!(
+            system.content.contains("## Tool Use Protocol"),
+            "unscoped history must retain the prompt-guided tool instructions: {}",
+            system.content
+        );
+        assert!(system.content.contains("lookup_status"));
+        assert_eq!(
+            system.content.matches("## Tool Use Protocol").count(),
+            1,
+            "instructions are added exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_native_tools_rejection_keeps_instructions_ahead_of_the_required_section() {
+        let (_warning_text, history) = run_native_tools_rejection_turn(
+            |addr| {
+                let provider: Box<dyn ModelProvider> = Box::new(
+                    OpenAiCompatibleModelProvider::builder("rejector")
+                        .display_name("Custom")
+                        .base_url(&format!("http://{addr}"))
+                        .credential(None)
+                        .auth_style(AuthStyle::Bearer)
+                        .build(),
+                );
+                (provider, "custom.rejector".to_string())
+            },
+            1,
+            PromptScope::Channel,
+            false,
+        )
+        .await
+        .expect("channel turn should complete on the prompt-guided fallback");
+        let system = &history[0].content;
+        assert!(system.ends_with(CHANNEL_SECTION), "{system}");
+        assert_eq!(
+            system.matches("## Tool Use Protocol").count(),
+            1,
+            "{system}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_tool_parsing_refuses_the_prompt_guided_retry() {
+        // `strict_tool_parsing` does not read text tool calls, so the
+        // prompt-guided retry could never yield a usable reply. The downgrade
+        // must surface an actionable error instead of sending that dead request.
+        let error = run_native_tools_rejection_turn(
+            |addr| {
+                let provider: Box<dyn ModelProvider> = Box::new(
+                    OpenAiCompatibleModelProvider::builder("rejector")
+                        .display_name("Custom")
+                        .base_url(&format!("http://{addr}"))
+                        .credential(None)
+                        .auth_style(AuthStyle::Bearer)
+                        .build(),
+                );
+                (provider, "custom.rejector".to_string())
+            },
+            1,
+            PromptScope::Agent,
+            true,
+        )
+        .await
+        .expect_err("strict_tool_parsing must refuse the prompt-guided fallback");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("strict_tool_parsing"),
+            "error must name the blocking setting: {message}"
+        );
+        assert!(
+            message.contains("native_tools = false"),
+            "error must name the opt-out: {message}"
+        );
     }
 
     /// A TCP endpoint that answers every request with a 500, standing in for a
@@ -7204,7 +7431,7 @@ mod native_tool_fallback_tests {
         // entry. The runtime only recovers when the ACTIVE provider is custom, so
         // the custom fallback entry must stay prompt-guided: no native request
         // may reach the endpoint that rejects `tools`.
-        let warning_text = run_native_tools_rejection_turn(
+        let (warning_text, _history) = run_native_tools_rejection_turn(
             |addr| {
                 let primary = spawn_failing_endpoint();
                 let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
@@ -7240,8 +7467,11 @@ api_key = "test-key"
                 (provider, "vllm.primary".to_string())
             },
             0,
+            PromptScope::Agent,
+            false,
         )
-        .await;
+        .await
+        .expect("turn should complete on the prompt-guided fallback");
         assert!(
             !warning_text.contains("native_tools = false"),
             "no runtime fallback should have been needed: {warning_text}"
@@ -7364,6 +7594,37 @@ native_tools = true
         assert_eq!(custom_provider_ref("custom:"), None);
         assert_eq!(custom_provider_ref("openai"), None);
         assert_eq!(custom_provider_ref("anthropic-custom:https://x"), None);
+    }
+
+    #[test]
+    fn fallback_warnings_and_strict_error_render_from_fluent_keys() {
+        // User-facing runtime text goes through the Fluent catalogue, so the
+        // rendered strings must be the template with the interpolated argument
+        // rather than a bare hardcoded literal in the code.
+        let alias = provider_call::custom_provider_ref("custom.gw").expect("alias ref");
+        let expected_alias = crate::i18n::get_english_cli_string_with_args(
+            "turn-custom-native-tools-fallback-alias",
+            &[("alias", "gw")],
+        );
+        assert_eq!(custom_native_tools_fallback_warning(alias), expected_alias);
+        assert!(!expected_alias.starts_with("turn-custom-native-tools"));
+
+        let url = provider_call::custom_provider_ref("custom:https://gw.example.com/v1")
+            .expect("url ref");
+        let expected_url = crate::i18n::get_english_cli_string_with_args(
+            "turn-custom-native-tools-fallback-url",
+            &[("endpoint", "https://gw.example.com/v1")],
+        );
+        assert_eq!(custom_native_tools_fallback_warning(url), expected_url);
+
+        let error = custom_native_tools_strict_parsing_error(alias);
+        let expected_message = crate::i18n::get_english_cli_string_with_args(
+            "turn-custom-native-tools-strict-error",
+            &[("endpoint", "custom.gw")],
+        );
+        assert_eq!(error.message, expected_message);
+        assert_eq!(error.model_provider, "custom.gw");
+        assert_eq!(error.capability, "tool_protocol");
     }
 }
 
