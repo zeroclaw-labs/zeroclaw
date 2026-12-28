@@ -9421,6 +9421,9 @@ fn install_daemon_sigbus_reset() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "agent-runtime")]
+    zeroclaw::composition::install();
+
     let command = Cli::command();
 
     // Locale detection runs while clap builds localized help, so expose the CLI
