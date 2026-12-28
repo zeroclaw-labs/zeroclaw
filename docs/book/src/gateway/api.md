@@ -189,7 +189,8 @@ alone can still be rejected because the later error cannot be classified as
 pre-existing. A batch correcting both may be required.
 Initialization responses include a `warnings` field when warnings are present.
 Secret responses do not include warnings; a pre-existing error retained during
-such a write is saved unchanged and reported in the gateway log.
+such a write is saved unchanged. For each retained validation error, the
+gateway logs the warning code without the configuration path or message.
 
 The complete write set is authorized before this cross-field validation. A
 caller without `Config:Read` receives a generic validation failure instead of
