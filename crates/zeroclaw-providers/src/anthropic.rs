@@ -837,6 +837,22 @@ struct AnthropicUsage {
 }
 
 impl AnthropicUsage {
+    // The three input buckets are disjoint. Only a reported uncached
+    // count and a representable sum can certify the input measurement.
+    fn exact_input(&self) -> Option<u64> {
+        Self::checked_input_sum(
+            self.input_tokens?,
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+        )
+    }
+
+    fn checked_input_sum(input: u64, read: Option<u64>, creation: Option<u64>) -> Option<u64> {
+        input
+            .checked_add(read.unwrap_or(0))?
+            .checked_add(creation.unwrap_or(0))
+    }
+
     // A delta supplies snapshots, not increments. Missing fields do not
     // erase snapshots from the opening event or an earlier delta.
     fn observe_sse(&mut self, usage: Option<&serde_json::Value>) -> bool {
@@ -2677,10 +2693,8 @@ impl AnthropicModelProvider {
         cache_create: Option<u64>,
     ) -> TokenUsage {
         let any_input = input.is_some() || cache_read.is_some() || cache_create.is_some();
-        let total = input
-            .unwrap_or(0)
-            .saturating_add(cache_read.unwrap_or(0))
-            .saturating_add(cache_create.unwrap_or(0));
+        let total = AnthropicUsage::checked_input_sum(input.unwrap_or(0), cache_read, cache_create)
+            .unwrap_or(u64::MAX);
         TokenUsage {
             input_tokens: any_input.then_some(total),
             output_tokens: output,
@@ -2708,15 +2722,9 @@ impl AnthropicModelProvider {
         let cache_create = counter(&iteration.cache_creation_input_tokens);
         // Cache counts are disjoint from uncached input, not a substitute
         // for a missing input measurement. Keep them as a lower bound.
-        well_formed &= input.is_some();
-        if input
-            .unwrap_or(0)
-            .checked_add(cache_read.unwrap_or(0))
-            .and_then(|total| total.checked_add(cache_create.unwrap_or(0)))
-            .is_none()
-        {
-            well_formed = false;
-        }
+        well_formed &= input
+            .and_then(|n| AnthropicUsage::checked_input_sum(n, cache_read, cache_create))
+            .is_some();
         let model = iteration
             .model
             .as_ref()
@@ -2921,18 +2929,10 @@ impl AnthropicModelProvider {
         // The normalized observation is still useful as a lower bound,
         // but cache counts cannot fill in missing uncached input and an
         // overflowing sum is not an exact measurement.
-        let incomplete_input = response.usage.as_ref().is_some_and(|usage| {
-            usage
-                .input_tokens
-                .and_then(|input| {
-                    input
-                        .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                        .and_then(|sum| {
-                            sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
-                        })
-                })
-                .is_none()
-        });
+        let incomplete_input = response
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.exact_input().is_none());
         let Some(iterations) = iterations else {
             let handoff = response
                 .content
@@ -3232,11 +3232,11 @@ impl AnthropicModelProvider {
         }
         // An overflowing disjoint sum is not a usable input measurement.
         let input_tokens = if has_input {
-            usage
-                .input_tokens
-                .unwrap_or(0)
-                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                .and_then(|total| total.checked_add(usage.cache_creation_input_tokens.unwrap_or(0)))
+            AnthropicUsage::checked_input_sum(
+                usage.input_tokens.unwrap_or(0),
+                usage.cache_read_input_tokens,
+                usage.cache_creation_input_tokens,
+            )
         } else {
             None
         };
@@ -4119,21 +4119,14 @@ impl AnthropicModelProvider {
                             || cached_input_tokens.is_some()
                             || cache_creation_input_tokens.is_some()
                         {
-                            let uncached = input_tokens.unwrap_or(0);
-                            let cache_read = cached_input_tokens.unwrap_or(0);
-                            let cache_create = cache_creation_input_tokens.unwrap_or(0);
-                            let normalized_input = Some(
-                                uncached
-                                    .saturating_add(cache_read)
-                                    .saturating_add(cache_create),
-                            );
-                            Some(TokenUsage {
-                                input_tokens: normalized_input,
+                            // Refusal recovery historically supplies a zero input
+                            // when only output was reported.
+                            Some(Self::normalize_usage_fields(
+                                Some(input_tokens.unwrap_or(0)),
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
-                                ..Default::default()
-                            })
+                            ))
                         } else {
                             None
                         };
@@ -4185,17 +4178,17 @@ impl AnthropicModelProvider {
                             "stream: message_stop"
                         );
                     }
-                    if let Some(mut usage) = Self::incomplete_usage(Some(&incomplete_usage)) {
-                        let lower_bound = Self::normalize_usage(Some(&incomplete_usage));
-                        usage.output_tokens = output_tokens;
+                    if let Some(mut usage) = Self::normalize_usage(Some(&incomplete_usage))
+                        .filter(|u| u.input_tokens.is_some() || u.output_tokens.is_some())
+                    {
                         if (usage_untrusted
-                            || incomplete_usage.input_tokens.is_none()
-                            || usage.input_tokens.is_none()
+                            || incomplete_usage.exact_input().is_none()
                             || output_tokens.is_none())
                             && let Some(observer) = &observation
                         {
-                            observer.record_untrusted_stream_usage(lower_bound);
+                            observer.record_untrusted_stream_usage(Some(usage.clone()));
                         }
+                        usage.output_tokens = output_tokens;
                         let _ = tx.send(Ok(StreamEvent::Usage(usage))).await;
                     }
                     let _ = tx.send(Ok(StreamEvent::Final)).await;
@@ -4874,22 +4867,11 @@ impl ModelProvider for AnthropicModelProvider {
                     .map_err(|refusal| StreamError::ModelRefusal(Box::new(refusal)))?;
                 Self::check_output_limit(&parsed, true)
                     .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
-                if let Some(usage) = parsed.usage.as_ref() {
-                    let complete_input = usage
-                        .input_tokens
-                        .and_then(|input| {
-                            input
-                                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                                .and_then(|sum| {
-                                    sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
-                                })
-                        })
-                        .is_some();
-                    if (!complete_input || usage.output_tokens.is_none())
-                        && let Some(observer) = &observation
-                    {
-                        observer.record_untrusted_stream_usage(Self::normalize_usage(Some(usage)));
-                    }
+                if let Some(usage) = parsed.usage.as_ref()
+                    && (usage.exact_input().is_none() || usage.output_tokens.is_none())
+                    && let Some(observer) = &observation
+                {
+                    observer.record_untrusted_stream_usage(Self::normalize_usage(Some(usage)));
                 }
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
@@ -12947,6 +12929,20 @@ data: {\"type\":\"message_stop\"}\n\n";
                     matches!(events.last(), Some(Ok(StreamEvent::Final))),
                     "{events:?}"
                 );
+                // The consumer sees the same lower bound as the observer,
+                // even when only the observer knows it is incomplete.
+                let mut emitted = events.iter().filter_map(|event| match event {
+                    Ok(StreamEvent::Usage(usage)) => {
+                        Some((usage.input_tokens, usage.output_tokens))
+                    }
+                    _ => None,
+                });
+                assert_eq!(
+                    emitted.next(),
+                    Some((input, Some(output))),
+                    "thinking={thinking}, {usage}"
+                );
+                assert!(emitted.next().is_none());
                 let report = scope.take();
                 let [attempt] = report.attempts() else {
                     panic!("expected one attempt")
