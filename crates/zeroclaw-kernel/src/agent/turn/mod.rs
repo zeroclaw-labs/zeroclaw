@@ -3755,7 +3755,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     .await;
             }
 
-            let mut fallback_outcome = call_provider(
+            let fallback_call = call_provider(
                 &ctx,
                 active_model_provider,
                 active_model_provider_name,
@@ -3776,6 +3776,10 @@ async fn run_tool_call_loop_scoped<'a>(
                 iteration,
                 None,
                 &known_tool_names,
+            );
+            let mut fallback_outcome = zeroclaw_providers::dispatch::scope_profile_effort(
+                bridge_profile_effort,
+                zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(fallback_call)),
             )
             .await?;
             provider_call_outcome
