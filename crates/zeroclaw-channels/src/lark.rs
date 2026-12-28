@@ -5318,17 +5318,22 @@ fn extract_inline_text(el: &serde_json::Value, out: &mut String) {
 /// `key`. Swap each placeholder back to `@name` so the agent sees what the
 /// sender typed. Done in one left-to-right pass, longest key first, so
 /// `@_user_1` never eats the prefix of `@_user_10` and a replaced name is not
-/// rewritten again.
+/// rewritten again. A key whose name is missing or blank is still matched, but
+/// copied through unchanged.
 fn resolve_lark_mention_placeholders(text: &str, mentions: &[serde_json::Value]) -> String {
-    let mut pairs: Vec<(&str, &str)> = mentions
+    let mut pairs: Vec<(&str, Option<&str>)> = mentions
         .iter()
         .filter_map(|mention| {
             let key = mention.get("key")?.as_str()?;
-            let name = mention.get("name")?.as_str()?.trim();
-            (!key.is_empty() && !name.is_empty()).then_some((key, name))
+            let name = mention
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            (!key.is_empty()).then_some((key, name))
         })
         .collect();
-    if pairs.is_empty() {
+    if pairs.iter().all(|(_, name)| name.is_none()) {
         return text.to_string();
     }
     pairs.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
@@ -5338,8 +5343,13 @@ fn resolve_lark_mention_placeholders(text: &str, mentions: &[serde_json::Value])
     'scan: while !rest.is_empty() {
         for (key, name) in &pairs {
             if let Some(after) = rest.strip_prefix(key) {
-                out.push('@');
-                out.push_str(name);
+                match name {
+                    Some(name) => {
+                        out.push('@');
+                        out.push_str(name);
+                    }
+                    None => out.push_str(key),
+                }
                 rest = after;
                 continue 'scan;
             }
@@ -7061,6 +7071,19 @@ mod tests {
             "@@_user_2 @Bob @_user_3 @_all"
         );
         assert_eq!(resolve_lark_mention_placeholders("hi 你好", &[]), "hi 你好");
+    }
+
+    #[test]
+    fn lark_nameless_longer_mention_key_is_kept_intact() {
+        let mentions = vec![
+            serde_json::json!({ "key": "@_user_1", "name": "Bot" }),
+            serde_json::json!({ "key": "@_user_10" }),
+            serde_json::json!({ "key": "@_user_11", "name": "  " }),
+        ];
+        assert_eq!(
+            resolve_lark_mention_placeholders("@_user_1 ask @_user_10 and @_user_11", &mentions),
+            "@Bot ask @_user_10 and @_user_11"
+        );
     }
 
     #[tokio::test]
