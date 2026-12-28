@@ -2609,8 +2609,15 @@ struct VerifierWireResponse {
 struct VerifierWireBlocker {
     kind: VerifierBlockerKind,
     message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_blocker_payload")]
     payload: Option<serde_json::Value>,
+}
+
+// Only omission skips payload validation. An explicit null is not an object.
+fn present_blocker_payload<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -3299,7 +3306,11 @@ mod tests {
 
     #[test]
     fn verifier_protocol_bounds_payload_shape_and_size() {
-        for payload in [serde_json::json!("scalar"), serde_json::json!(["A", "B"])] {
+        for payload in [
+            serde_json::Value::Null,
+            serde_json::json!("scalar"),
+            serde_json::json!(["A", "B"]),
+        ] {
             let packet = serde_json::json!({
                 "decision": "blocked",
                 "reason": "choice required",
