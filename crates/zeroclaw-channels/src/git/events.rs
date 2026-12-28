@@ -577,19 +577,21 @@ pub fn contains_mention(body: &str, handle: &str) -> bool {
     }
     let body_lower = body.to_ascii_lowercase();
     let needle = format!("@{}", handle.to_ascii_lowercase());
-    let mut start = 0;
-    while let Some(pos) = body_lower[start..].find(&needle) {
-        let end = start + pos + needle.len();
-        let boundary = body_lower[end..]
+    body_lower
+        .match_indices(needle.as_str())
+        .any(|(pos, matched)| mention_ends_at_boundary(&body_lower, pos + matched.len()))
+}
+
+/// Whether the mention ending at byte `end` of `body` is a whole handle: no
+/// handle character follows it. `end` comes from a match, so it is a char
+/// boundary; were it not, the mention would not count.
+fn mention_ends_at_boundary(body: &str, end: usize) -> bool {
+    body.get(end..).is_some_and(|after| {
+        after
             .chars()
             .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '-' || c == '_'));
-        if boundary {
-            return true;
-        }
-        start = end;
-    }
-    false
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '-' || c == '_'))
+    })
 }
 
 /// Remove every word-boundary `@handle` mention and tidy whitespace.
@@ -600,21 +602,18 @@ pub fn strip_mention(body: &str, handle: &str) -> String {
     let needle = format!("@{}", handle.to_ascii_lowercase());
     let mut out = String::with_capacity(body.len());
     let body_lower = body.to_ascii_lowercase();
+    // `to_ascii_lowercase` moves no byte, so match offsets in `body_lower`
+    // are char boundaries of `body` as well.
     let mut idx = 0;
-    while let Some(pos) = body_lower[idx..].find(&needle) {
-        let abs = idx + pos;
-        let end = abs + needle.len();
-        let boundary = body_lower[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '-' || c == '_'));
-        out.push_str(&body[idx..abs]);
-        if !boundary {
-            out.push_str(&body[abs..end]);
+    for (abs, matched) in body_lower.match_indices(needle.as_str()) {
+        let end = abs + matched.len();
+        out.push_str(body.get(idx..abs).unwrap_or_default());
+        if !mention_ends_at_boundary(&body_lower, end) {
+            out.push_str(body.get(abs..end).unwrap_or_default());
         }
         idx = end;
     }
-    out.push_str(&body[idx..]);
+    out.push_str(body.get(idx..).unwrap_or_default());
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

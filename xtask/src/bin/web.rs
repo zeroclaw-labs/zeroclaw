@@ -26,7 +26,7 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Run `npm install` in web/.
+    /// Install web/ dependencies from the lockfile (`npm ci --ignore-scripts`).
     Install,
     /// Regenerate the TS client and run `npm run build`.
     Build,
@@ -61,10 +61,26 @@ fn main() -> Result<()> {
     }
 }
 
+/// Installs exactly what `web/package-lock.json` pins, with dependency
+/// lifecycle scripts off. Install scripts are how npm worms spread, and no
+/// package the dashboard needs requires one (the only package in the lockfile
+/// that declares one is `fsevents`, a macOS-only optional dependency used for
+/// dev-server file watching). CI, the release, the container builds and the
+/// gateway's build script install with these same flags; the architecture test
+/// `npm_installs_in_ci_and_containers_run_no_lifecycle_scripts` checks the
+/// workflows and container files.
 fn npm_install(web_dir: &Path) -> Result<()> {
     require_tool("npm", "https://nodejs.org/ or `nvm install --lts`")?;
-    println!("==> npm install ({})", web_dir.display());
-    run_cmd(Command::new(bin("npm")).current_dir(web_dir).arg("install"))
+    println!("==> npm ci --ignore-scripts ({})", web_dir.display());
+    run_cmd(&mut npm_install_command(web_dir))
+}
+
+fn npm_install_command(web_dir: &Path) -> Command {
+    let mut command = Command::new(bin("npm"));
+    command
+        .current_dir(web_dir)
+        .args(["ci", "--ignore-scripts"]);
+    command
 }
 
 fn node_modules_needs_install(web_dir: &Path) -> bool {
@@ -347,7 +363,7 @@ fn collect_property_descriptions(
 
 #[cfg(test)]
 mod tests {
-    use super::node_modules_needs_install;
+    use super::{bin, node_modules_needs_install, npm_install_command};
     use std::fs;
     use std::thread::sleep;
     use std::time::Duration;
@@ -422,5 +438,15 @@ mod tests {
         fs::create_dir(&nm).unwrap();
         fs::write(nm.join(".package-lock.json"), "{}").unwrap();
         assert!(!node_modules_needs_install(dir.path()));
+    }
+
+    #[test]
+    fn npm_install_uses_the_lockfile_without_lifecycle_scripts() {
+        let web_dir = std::path::Path::new("web");
+        let command = npm_install_command(web_dir);
+        assert_eq!(command.get_program(), bin("npm").as_str());
+        assert_eq!(command.get_current_dir(), Some(web_dir));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["ci", "--ignore-scripts"]);
     }
 }

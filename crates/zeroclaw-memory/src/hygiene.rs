@@ -267,6 +267,19 @@ fn is_legacy_session_artifact(filename: &str) -> bool {
         || filename.ends_with(".jsonl.migrated")
 }
 
+fn is_legacy_migrated_archive_name(filename: &str) -> bool {
+    let Some((_, suffix)) = filename
+        .strip_suffix(".migrated")
+        .and_then(|stem| stem.rsplit_once(".jsonl_"))
+    else {
+        return false;
+    };
+    // Older hygiene runs inserted a number from 1 through 9999 before `.migrated`.
+    (1..=4).contains(&suffix.len())
+        && !suffix.starts_with('0')
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn purge_memory_archives(workspace_dir: &Path, purge_after_days: u32) -> Result<u64> {
     if purge_after_days == 0 {
         return Ok(0);
@@ -335,7 +348,7 @@ fn purge_session_archives(workspace_dir: &Path, purge_after_days: u32) -> Result
             continue;
         };
 
-        if !is_legacy_session_artifact(filename) {
+        if !is_legacy_session_artifact(filename) && !is_legacy_migrated_archive_name(filename) {
             continue;
         }
 
@@ -380,7 +393,8 @@ fn prune_category_rows(
         "updated_at"
     };
     let sql = format!(
-        "DELETE FROM memories WHERE category = ?1 AND {timestamp_col} < ?2 AND pinned = 0",
+        "DELETE FROM memories
+         WHERE category = ?1 AND julianday({timestamp_col}) < julianday(?2) AND pinned = 0",
     );
     let affected = conn.execute(&sql, params![category, cutoff])?;
 
@@ -430,8 +444,10 @@ fn prune_audit_entries(workspace_dir: &Path, retention_days: u32) -> Result<()> 
     check_sqlite_storage(&db_path)?;
     let cutoff = (Local::now() - Duration::days(i64::from(retention_days))).to_rfc3339();
 
+    // Timestamps carry the local offset at write time; compare instants,
+    // not RFC 3339 text, so offset changes do not reorder rows.
     let affected = conn.execute(
-        "DELETE FROM memory_audit WHERE timestamp < ?1",
+        "DELETE FROM memory_audit WHERE julianday(timestamp) < julianday(?1)",
         params![cutoff],
     )?;
 
@@ -473,7 +489,8 @@ fn date_prefix(filename: &str) -> Option<NaiveDate> {
         }
         i
     };
-    NaiveDate::parse_from_str(&filename[..boundary], "%Y-%m-%d").ok()
+    let (date, _) = filename.split_at_checked(boundary)?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
 fn is_older_than(path: &Path, cutoff: SystemTime) -> bool {
@@ -515,6 +532,9 @@ fn unique_archive_target(archive_dir: &Path, filename: &str) -> PathBuf {
 }
 
 fn split_name(filename: &str) -> (&str, &str) {
+    if let Some(stem) = filename.strip_suffix(".jsonl.migrated") {
+        return (stem, "jsonl.migrated");
+    }
     match filename.rsplit_once('.') {
         Some((stem, ext)) => (stem, ext),
         None => (filename, ""),
@@ -526,7 +546,6 @@ mod tests {
     use super::*;
     use crate::sqlite::SqliteMemory;
     use crate::traits::{Memory, MemoryCategory, StoreOptions};
-    use filetime::{FileTime, set_file_mtime};
     use tempfile::TempDir;
 
     fn default_cfg() -> MemoryConfig {
@@ -534,11 +553,14 @@ mod tests {
     }
 
     fn set_old_mtime(path: &Path, days_old: i64) {
-        let old = FileTime::from_system_time(
-            (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
-                .max(SystemTime::UNIX_EPOCH),
-        );
-        set_file_mtime(path, old).unwrap();
+        let old = (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
+            .max(SystemTime::UNIX_EPOCH);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
     }
 
     #[test]
@@ -1030,6 +1052,44 @@ mod tests {
         let conn = Connection::open(db_path).unwrap();
         conn.query_row("SELECT COUNT(*) FROM memory_audit", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn audit_pruning_compares_instants_across_utc_offsets() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+        let db_path = seed_audit_db(workspace);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM memory_audit", []).unwrap();
+        let cutoff = chrono::Utc::now() - Duration::days(30);
+        let minus_two = chrono::FixedOffset::west_opt(2 * 3600).unwrap();
+        let plus_two = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let recent = (cutoff + Duration::hours(1))
+            .with_timezone(&minus_two)
+            .to_rfc3339();
+        let expired = (cutoff - Duration::hours(1))
+            .with_timezone(&plus_two)
+            .to_rfc3339();
+        for (op, ts) in [("recent", &recent), ("expired", &expired)] {
+            conn.execute(
+                "INSERT INTO memory_audit (operation, timestamp) VALUES (?1, ?2)",
+                params![op, ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        prune_audit_entries(workspace, 30).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT operation FROM memory_audit ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, vec!["recent".to_string()]);
     }
 
     #[test]

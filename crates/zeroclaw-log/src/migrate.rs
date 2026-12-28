@@ -1,14 +1,16 @@
 //! One-shot, streaming, in-place migration from schema_version 1 rows
 //! to schema_version 2.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
+use memchr::memmem;
 use serde_json::Value;
 
 use crate::event::LogEvent;
+use crate::temp_guard::{TempKind, create_staged_temp};
 
 /// Detect-and-migrate. No-op when the file contains no recognized legacy rows.
 pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
@@ -19,12 +21,10 @@ pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let tmp = path.with_extension(format!(
-        "migrate.{}.{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let (out_file, mut temp_cleanup) = create_migration_temp(&tmp)?;
+    // Staged in the log's staging directory and locked while the guard lives:
+    // that lock is what tells the orphan sweep this file has an owner.
+    let (out_file, tmp, mut temp_cleanup) =
+        create_staged_temp(path, TempKind::Migrate, "migration")?;
     let mut out = BufWriter::new(out_file);
 
     let in_file =
@@ -91,6 +91,8 @@ pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
+    before_migrate_rename_hook();
+    temp_cleanup.before_rename();
     fs::rename(&tmp, path).with_context(|| {
         format!(
             "renaming migration temp {} → {}",
@@ -120,40 +122,52 @@ pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
     Ok(())
 }
 
-struct MigrationTempCleanup {
-    path: PathBuf,
-    armed: bool,
+// Test seam: an action that runs after the temp file is fully written and
+// before the rename, so a test can change the directory (for instance run a
+// sweep) in that window. Thread-local: a test calls the migration from its own
+// thread.
+#[cfg(test)]
+type ActionBeforeMigrateRename = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local! {
+    static RUN_BEFORE_MIGRATE_RENAME: std::cell::RefCell<Option<ActionBeforeMigrateRename>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-fn create_migration_temp(path: &Path) -> Result<(File, MigrationTempCleanup)> {
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+#[cfg(test)]
+fn before_migrate_rename_hook() {
+    // Moved out for the call so the action can itself run code that reaches
+    // this hook without re-entering a live borrow.
+    let mut action = RUN_BEFORE_MIGRATE_RENAME.with(|slot| slot.borrow_mut().take());
+    if let Some(run) = action.as_mut() {
+        run();
     }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("creating migration temp {}", path.display()))?;
-    Ok((file, MigrationTempCleanup::new(path.to_path_buf())))
+    RUN_BEFORE_MIGRATE_RENAME.with(|slot| *slot.borrow_mut() = action);
 }
 
-impl MigrationTempCleanup {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
+#[cfg(not(test))]
+fn before_migrate_rename_hook() {}
 
-    fn disarm(&mut self) {
-        self.armed = false;
+/// Installs an action that runs on this thread inside the migration, after its
+/// temp file is written and before the rename, and removes it on drop. It is not
+/// only for sweeping: the writer's tests use it to fail the migration that
+/// startup runs, and the migration's own tests to sweep during it.
+#[cfg(test)]
+pub(crate) struct BeforeMigrateRenameAction;
+
+#[cfg(test)]
+impl BeforeMigrateRenameAction {
+    pub(crate) fn install(action: impl FnMut() + 'static) -> Self {
+        RUN_BEFORE_MIGRATE_RENAME.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+        Self
     }
 }
 
-impl Drop for MigrationTempCleanup {
+#[cfg(test)]
+impl Drop for BeforeMigrateRenameAction {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
+        RUN_BEFORE_MIGRATE_RENAME.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -161,9 +175,14 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
     // Mixed-schema files are possible after an interrupted rollout. Scan every
     // parseable row and migrate if any row still has legacy shape. Malformed
     // rows are opaque data: migration preserves them but cannot repair them.
+    //
+    // This runs each time the writer is initialized, at process start and on
+    // a config reload, and reads to the end of a file that holds no legacy
+    // row. So a row is parsed only when `LegacyRowProbe` cannot rule it out.
     let file = File::open(path)
         .with_context(|| format!("opening log for schema check: {}", path.display()))?;
     let mut reader = BufReader::new(file);
+    let probe = LegacyRowProbe::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -175,9 +194,11 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
             break;
         }
         let trimmed = trim_ascii_whitespace(&line);
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !probe.may_be_legacy(trimmed) {
             continue;
         }
+        #[cfg(test)]
+        ROWS_PARSED.with(|rows| rows.set(rows.get() + 1));
         if let Ok(v) = serde_json::from_slice::<Value>(trimmed)
             && is_legacy_shape(&v)
         {
@@ -185,6 +206,44 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+// Test seam: how many rows `file_needs_migration` has parsed on this thread.
+// Skipping a row changes nothing the scan returns, so a count is the only way
+// a test can tell that the probe is in use.
+#[cfg(test)]
+thread_local! {
+    static ROWS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Rules a row out of [`is_legacy_shape`] from its raw bytes, without parsing.
+///
+/// A legacy row has a top-level `event_type` key. JSON text can spell that key
+/// in two ways: with its literal bytes, or with a `\u` escape standing in for
+/// one or more of its characters. No other JSON escape decodes to a letter or
+/// an underscore. A row that holds neither byte sequence therefore cannot
+/// parse to a legacy row, whatever else is in it.
+///
+/// The probe only ever says "cannot be legacy". A row it does not rule out
+/// (the key inside a nested payload, an unrelated `\u` escape, an escaped
+/// backslash followed by `u`) still goes through the full parse, so the
+/// schema check's answer is unchanged.
+struct LegacyRowProbe {
+    key: memmem::Finder<'static>,
+    unicode_escape: memmem::Finder<'static>,
+}
+
+impl LegacyRowProbe {
+    fn new() -> Self {
+        Self {
+            key: memmem::Finder::new(b"event_type"),
+            unicode_escape: memmem::Finder::new(b"\\u"),
+        }
+    }
+
+    fn may_be_legacy(&self, row: &[u8]) -> bool {
+        self.key.find(row).is_some() || self.unicode_escape.find(row).is_some()
+    }
 }
 
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
@@ -329,6 +388,8 @@ fn category_for_action(action: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orphan_sweep::ORPHAN_MIN_AGE;
+    use crate::test_support::sweep_ahead_action;
     use std::io::Write;
 
     fn write_jsonl(path: &Path, lines: &[&str]) {
@@ -376,6 +437,237 @@ mod tests {
         assert_eq!(v["trace_id"], "t1");
         assert_eq!(v["attributes"]["tokens"], 10);
         assert_eq!(v["schema_version"], LogEvent::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migration_preserves_unicode_message_and_structured_payload_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let message = "  问题🦀\n\"quoted\" e\u{301}\r\n";
+        let payload = serde_json::json!({
+            "嵌套": { "values": [null, true, "回答\nsecond line"] },
+            "literal": "{\"event_type\":\"quoted\"}"
+        });
+        let legacy = serde_json::json!({
+            "id": "unicode-migration",
+            "timestamp": "2026-05-15T19:00:00Z",
+            "event_type": "llm_response",
+            "success": true,
+            "message": message,
+            "payload": payload
+        });
+        write_jsonl(&path, &[&legacy.to_string()]);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let migrated = fs::read(&path).unwrap();
+        assert_eq!(migrated.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        let row: Value = serde_json::from_slice(&migrated).unwrap();
+        assert_eq!(row["message"], message);
+        assert_eq!(row["attributes"], payload);
+        assert_eq!(row["@timestamp"], "2026-05-15T19:00:00Z");
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+    }
+
+    #[test]
+    fn migration_accepts_a_long_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("trace.{}", "x".repeat(230));
+        let path = tmp.path().join(&name);
+        write_jsonl(&path, &[LEGACY_ROW]);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let lines = read_all_lines(&path);
+        let row: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(row["event"]["action"], "agent_end");
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+        let staged = crate::temp_guard::last_created_temp().unwrap();
+        assert!(
+            crate::temp_guard::parse_staged_temp(
+                &name,
+                staged.file_name().unwrap().to_str().unwrap()
+            )
+            .is_some()
+        );
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn the_migrations_real_temp_name_is_one_the_sweep_recognizes() {
+        // The sweep can only remove what it can name. The name the migration
+        // really creates is what the sweep keys on, so it is checked here.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                r#"{"id":"id-1","timestamp":"2026-05-15T19:00:00Z","event_type":"agent_end","success":true}"#,
+            ],
+        );
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let temp = crate::temp_guard::last_created_temp()
+            .expect("the migration created its temp file through the shared helper");
+        let name = temp.file_name().unwrap().to_str().unwrap();
+        assert!(
+            crate::temp_guard::parse_staged_temp("trace.jsonl", name).is_some(),
+            "the sweep must recognize the name the migration really uses: {name}"
+        );
+        assert!(
+            name.starts_with(&format!("trace.jsonl.migrate.{}.", std::process::id())),
+            "the migration's temp name carries the whole file name of its log: {name}"
+        );
+        assert_eq!(
+            temp.parent(),
+            Some(
+                path.parent()
+                    .unwrap()
+                    .join(crate::temp_guard::STAGING_DIR_NAME)
+                    .as_path()
+            ),
+            "the migration stages its temp file in the staging directory, not next to the log"
+        );
+    }
+
+    const LEGACY_ROW: &str = r#"{"id":"id-1","timestamp":"2026-05-15T19:00:00Z","event_type":"agent_end","success":true}"#;
+
+    /// Names in `dir` other than `keep` and the staging directory, and every
+    /// name inside the staging directory: what a migration must not leave.
+    fn other_names(dir: &Path, keep: &str) -> Vec<String> {
+        let listed = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let staging = crate::temp_guard::STAGING_DIR_NAME;
+        let mut names: Vec<String> = listed(dir)
+            .into_iter()
+            .filter(|name| name != keep && name != staging)
+            .collect();
+        names.extend(listed(&dir.join(staging)));
+        names
+    }
+
+    #[test]
+    fn a_sweep_whose_clock_is_far_ahead_cannot_take_the_temp_file_of_a_live_migration() {
+        // The sweep compares its own clock with the time in the temp file's
+        // name and with the file's modification time. A clock far enough ahead
+        // makes the live temp file look abandoned by both. The migration still
+        // holds the lock on its file, so the sweep keeps it and the migration
+        // completes: before the lock, this made the migration fail.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        write_jsonl(&path, &[LEGACY_ROW]);
+        let (action, swept) = sweep_ahead_action(
+            &path,
+            ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
+            false,
+        );
+        let _during = BeforeMigrateRenameAction::install(action);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let report = swept.take();
+        assert_eq!(report.deleted, 0, "a file with an owner is not an orphan");
+        assert_eq!(report.kept_owned, 1, "the sweep saw the file and its lock");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
+        let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+        assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_migration_whose_temp_file_is_removed_fails_and_keeps_the_log() {
+        // Whatever removes the temp file from under the migration (a person, a
+        // cleaner that ignores the lock), the rename fails and the log it was
+        // replacing is left intact.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        write_jsonl(&path, &[LEGACY_ROW]);
+        let before = fs::read(&path).unwrap();
+        let _during = BeforeMigrateRenameAction::install(|| {
+            let temp = crate::temp_guard::last_created_temp()
+                .expect("the migration created its temp file before this action runs");
+            fs::remove_file(temp).unwrap();
+        });
+
+        let err = migrate_legacy_jsonl_in_place(&path)
+            .expect_err("a migration whose temp file was removed cannot rename it");
+
+        assert!(
+            format!("{err:#}").contains("renaming migration temp"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "the log must be untouched"
+        );
+        assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sweep_at_the_migrations_own_time_leaves_its_temp_file_alone() {
+        // Control for the test above: with the same clock the temp file is
+        // seconds old, below the threshold, so the sweep keeps it and the
+        // migration completes.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        write_jsonl(&path, &[LEGACY_ROW]);
+        let (action, swept) = sweep_ahead_action(&path, std::time::Duration::ZERO, false);
+        let _during = BeforeMigrateRenameAction::install(action);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let report = swept.take();
+        assert_eq!(
+            report.deleted, 0,
+            "a young temp file may belong to a live process"
+        );
+        assert_eq!(report.kept_recent, 1, "the sweep saw the file and its age");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
+        let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+        assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sweep_leaves_the_temp_file_of_a_migration_that_is_still_being_written() {
+        // A migration that has run for over an hour and is still writing: its
+        // name is far older than the threshold, but the file was modified a
+        // minute before the sweep looks, so the sweep keeps it and the
+        // migration completes.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        write_jsonl(&path, &[LEGACY_ROW]);
+        let (action, swept) = sweep_ahead_action(
+            &path,
+            ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
+            true,
+        );
+        let _during = BeforeMigrateRenameAction::install(action);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let report = swept.take();
+        assert_eq!(
+            report.deleted, 0,
+            "a file still being written is not abandoned"
+        );
+        assert_eq!(report.kept_recent, 1, "the sweep saw the file and its age");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
+        let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+        assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
     }
 
     #[test]
@@ -483,31 +775,101 @@ mod tests {
     }
 
     #[test]
-    fn temp_cleanup_removes_only_uncommitted_file() {
+    fn legacy_row_with_an_escaped_key_still_migrates() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("migration.tmp");
-        fs::write(&path, "pending").unwrap();
-        {
-            let _cleanup = MigrationTempCleanup::new(path.clone());
-        }
-        assert!(!path.exists(), "uncommitted temp file must be removed");
+        let path = tmp.path().join("trace.jsonl");
+        let current = r#"{"id":"current","@timestamp":"2026-05-15T19:00:00Z","severity_number":9,"severity_text":"INFO","event":{"category":"agent","action":"x","outcome":"success"},"service":{"name":"zeroclaw","version":"0.8.3"},"zeroclaw":{},"schema_version":2}"#;
+        // `\u005f` is `_`: the key never appears as the literal bytes.
+        let legacy =
+            r#"{"id":"legacy","timestamp":"2026-05-15T19:01:00Z","event\u005ftype":"agent_end"}"#;
+        assert!(!legacy.contains("event_type"));
+        write_jsonl(&path, &[current, legacy]);
 
-        fs::write(&path, "committed").unwrap();
-        {
-            let mut cleanup = MigrationTempCleanup::new(path.clone());
-            cleanup.disarm();
-        }
-        assert_eq!(fs::read_to_string(&path).unwrap(), "committed");
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let lines = read_all_lines(&path);
+        assert_eq!(lines[0], current);
+        let migrated: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(migrated["id"], "legacy");
+        assert_eq!(migrated["@timestamp"], "2026-05-15T19:01:00Z");
+        assert_eq!(migrated["event"]["action"], "agent_end");
+        assert_eq!(migrated["schema_version"], LogEvent::SCHEMA_VERSION);
     }
 
     #[test]
-    fn temp_creation_collision_preserves_existing_file() {
+    fn schema_check_parses_only_rows_the_probe_cannot_rule_out() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("migration.tmp");
-        fs::write(&path, "owned elsewhere").unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let current =
+            r#"{"@timestamp":"2026-01-01T00:00:00Z","schema_version":2,"message":"plain"}"#;
+        // Not legacy, but the key's bytes are in a nested payload.
+        let mentions_key = r#"{"@timestamp":"2026-01-01T00:00:00Z","schema_version":2,"attributes":{"event_type":"nested"}}"#;
+        write_jsonl(&path, &[current, current, mentions_key, current]);
 
-        assert!(create_migration_temp(&path).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "owned elsewhere");
+        ROWS_PARSED.with(|rows| rows.set(0));
+        assert!(!file_needs_migration(&path).unwrap());
+        assert_eq!(
+            ROWS_PARSED.with(std::cell::Cell::get),
+            1,
+            "only the row that mentions the key needs a parse"
+        );
+    }
+
+    #[test]
+    fn probe_never_rules_out_a_row_the_parsed_check_calls_legacy() {
+        // (row, whether the probe may skip parsing it)
+        let rows: &[(&str, bool)] = &[
+            // Legacy rows, with the key literal, partly escaped and fully escaped.
+            (
+                r#"{"id":"a","timestamp":"2026-05-15T19:01:00Z","event_type":"agent_end"}"#,
+                false,
+            ),
+            (
+                r#"{"id":"b","timestamp":"2026-05-15T19:01:00Z","event\u005ftype":"agent_end"}"#,
+                false,
+            ),
+            (
+                r#"{"id":"c","timestamp":"2026-05-15T19:01:00Z","\u0065\u0076\u0065\u006e\u0074\u005f\u0074\u0079\u0070\u0065":"agent_end"}"#,
+                false,
+            ),
+            // Not legacy, but not something the raw bytes can settle.
+            (
+                r#"{"id":"d","@timestamp":"2026-05-15T19:00:00Z","attributes":{"event_type":"nested"},"schema_version":2}"#,
+                false,
+            ),
+            (
+                r#"{"id":"e","@timestamp":"2026-05-15T19:00:00Z","message":"\u001b[31mred\u001b[0m","schema_version":2}"#,
+                false,
+            ),
+            (
+                r#"{"timestamp":"2026-05-15T19:00:00Z","event_type":"#,
+                false,
+            ),
+            // Ruled out without a parse: the common case in a current log.
+            (
+                r#"{"id":"f","@timestamp":"2026-05-15T19:00:00Z","severity_number":9,"severity_text":"INFO","event":{"category":"agent","action":"x","outcome":"success"},"zeroclaw":{},"schema_version":2}"#,
+                true,
+            ),
+            (
+                r#"{"timestamp":"2026-05-15T19:00:00Z","note":"foreign record"}"#,
+                true,
+            ),
+            (
+                r#"{"timestamp":"2026-05-15T19:00:00Z","note":"tab\there \"quoted\" back\\slash\nline"}"#,
+                true,
+            ),
+        ];
+
+        let probe = LegacyRowProbe::new();
+        for (row, skipped) in rows {
+            let legacy = serde_json::from_str::<Value>(row).is_ok_and(|v| is_legacy_shape(&v));
+            let may_be_legacy = probe.may_be_legacy(row.as_bytes());
+            assert!(
+                may_be_legacy || !legacy,
+                "probe ruled out a legacy row: {row}"
+            );
+            assert_eq!(!may_be_legacy, *skipped, "unexpected probe answer: {row}");
+        }
     }
 
     #[test]

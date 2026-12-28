@@ -80,9 +80,29 @@ can see. To scope it down:
 To find an ID, enable **Developer Mode** in Discord (User Settings -> Advanced),
 then right-click a server or channel and **Copy ID**.
 
+These settings only narrow where the bot listens. A peer group's delivery
+routes can post outside them; see
+[Delivery routes](peer-groups.md#delivery-routes). Discord supports peer
+routes: an external peer is a user ID, so sends to one need a route.
+
 ## Threads and context
 
 {{#thread-context channel="Discord"}}
+
+## Slash commands
+
+Set `slash_commands = true` to add the bot to Discord's `/` menu:
+
+- `/ask <prompt>` asks a one-off question.
+- The built-in chat commands (`/model`, `/models`, `/thinking`, `/new`,
+  `/clear`, `/stop` and `/config`) appear with their descriptions. Picking
+  one runs it exactly as if you had typed it in that channel or thread, so it
+  acts on that conversation. Discord confirms it with a message only you see,
+  and the command's answer is posted in the channel as usual. Arguments go in
+  the optional `args` field, for example `/model args: <model-name>`.
+- Each skill tagged `slash` gets its own command.
+
+Typed commands keep working too, with or without the menu.
 
 ## Archive and search
 

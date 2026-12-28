@@ -1,8 +1,7 @@
 // Shared live-overlay polling for a SOP run. One implementation drives the
 // run detail page and any future surface (zerocode web bridge included):
-// poll every 2s, stop on a terminal status, expose a refresh for
-// post-decision updates.
-import { useCallback, useEffect, useRef, useState } from 'react';
+// poll every 2s, stop on a terminal status, and accept updates from run actions.
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   getRunOverlay,
   isTerminalRunStatus,
@@ -15,9 +14,8 @@ const POLL_MS = 2000;
 export interface RunOverlayState {
   overlay: RunOverlay | null;
   error: string | null;
-  /// Replace the overlay from an out-of-band source (e.g. the decide
-  /// endpoint returns the refreshed overlay) without waiting for a poll.
-  setOverlay: (o: RunOverlay) => void;
+  /// Replace or update the latest overlay without waiting for a poll.
+  setOverlay: (update: RunOverlay | ((current: RunOverlay) => RunOverlay)) => void;
 }
 
 export function useRunOverlay(sop: string, runId: string): RunOverlayState {
@@ -34,17 +32,18 @@ export function useRunOverlay(sop: string, runId: string): RunOverlayState {
     }
   }, []);
 
-  const setOverlay = useCallback(
-    (o: RunOverlay) => {
-      writeGateRef.current?.supersedePendingRequests();
-      setOverlayState(o);
-      setError(null);
-      if (isTerminalRunStatus(o.status)) stop();
-    },
-    [stop],
-  );
+  const setOverlay = useCallback<RunOverlayState['setOverlay']>((update) => {
+    writeGateRef.current?.supersedePendingRequests();
+    setOverlayState((current) => {
+      if (typeof update !== 'function') return update;
+      return current && update(current);
+    });
+    setError(null);
+  }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setOverlayState(null);
+    setError(null);
     if (!sop || !runId) return;
     let active = true;
     const poll = () => {
@@ -54,7 +53,6 @@ export function useRunOverlay(sop: string, runId: string): RunOverlayState {
           if (!active || !writeGateRef.current?.isCurrent(requestRevision)) return;
           setOverlayState(o);
           setError(null);
-          if (isTerminalRunStatus(o.status)) stop();
         })
         .catch((e: unknown) => {
           if (active && writeGateRef.current?.isCurrent(requestRevision)) {
@@ -70,6 +68,12 @@ export function useRunOverlay(sop: string, runId: string): RunOverlayState {
       stop();
     };
   }, [sop, runId, stop]);
+
+  useLayoutEffect(() => {
+    if (overlay?.sop_name === sop && overlay.run_id === runId && isTerminalRunStatus(overlay.status)) {
+      stop();
+    }
+  }, [overlay, sop, runId, stop]);
 
   return { overlay, error, setOverlay };
 }

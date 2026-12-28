@@ -43,6 +43,11 @@
 // or full URLs; normalization reduces them all to a canonical lowercase
 // bare host so matching never has to re-parse.
 
+/// The text inside a `[...]` pair that encloses all of `s`, if one does.
+fn strip_brackets(s: &str) -> Option<&str> {
+    s.strip_prefix('[')?.strip_suffix(']')
+}
+
 /// Normalize a single allowlist entry to a canonical bare host.
 ///
 /// Accepts bare hosts, bare IPv4/IPv6 literals (bracketed or not), and full
@@ -56,10 +61,12 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
         return None;
     }
 
-    let bare_ip = match (input.starts_with('['), input.ends_with(']')) {
-        (true, true) => &input[1..input.len() - 1],
-        (false, false) => input,
-        _ => return None,
+    let bare_ip = if let Some(inner) = strip_brackets(input) {
+        inner
+    } else if input.starts_with('[') || input.ends_with(']') {
+        return None;
+    } else {
+        input
     };
     if let Ok(ip) = bare_ip.parse::<std::net::IpAddr>() {
         return Some(ip.to_string().to_lowercase());
@@ -75,10 +82,12 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
 
     let host = parsed.host_str()?;
     let trimmed = host.trim();
-    let host_no_brackets = match (trimmed.starts_with('['), trimmed.ends_with(']')) {
-        (true, true) => &trimmed[1..trimmed.len() - 1],
-        (false, false) => trimmed,
-        _ => return None,
+    let host_no_brackets = if let Some(inner) = strip_brackets(trimmed) {
+        inner
+    } else if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        return None;
+    } else {
+        trimmed
     };
     let normalized = host_no_brackets
         .trim_start_matches('.')
@@ -146,9 +155,10 @@ pub fn host_matches_allowlist(host: &str, allowed: &[String]) -> bool {
     let host_is_ip = host.parse::<std::net::IpAddr>().is_ok();
 
     allowed.iter().any(|pattern| {
-        if pattern.starts_with("*.") {
-            let suffix = &pattern[1..]; // ".example.com"
-            return host.ends_with(suffix) || host == &pattern[2..];
+        if let Some(suffix) = pattern.strip_prefix('*') // ".example.com"
+            && let Some(domain) = suffix.strip_prefix('.')
+        {
+            return host.ends_with(suffix) || host == domain;
         }
 
         if host_is_ip || pattern.parse::<std::net::IpAddr>().is_ok() {
@@ -261,10 +271,7 @@ pub fn normalize_egress_pattern(raw: &str) -> Result<String, String> {
 
     // Port detection has to look past IPv6 colons: strip a matched bracket pair
     // first, then treat a remaining ':' in a non-IPv6 host as a port.
-    let bare = match (host.starts_with('['), host.ends_with(']')) {
-        (true, true) => &host[1..host.len() - 1],
-        _ => host,
-    };
+    let bare = strip_brackets(host).unwrap_or(host);
     if bare.contains(':') && bare.parse::<std::net::Ipv6Addr>().is_err() {
         return Err(format!(
             "entry {input:?} must not carry a port: an egress grant covers every port on the host, so write just the host"

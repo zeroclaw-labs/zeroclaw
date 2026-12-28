@@ -1,0 +1,28 @@
+[package]
+name = "zeroclaw-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tunnel providers for ZeroClaw: Cloudflare, Tailscale, ngrok, Pinggy, OpenVPN, and custom tunnels with raw TCP passthrough publication."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process"] }
+zeroclaw-config.workspace = true
+zeroclaw-log.workspace = true
+zeroclaw-spawn.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

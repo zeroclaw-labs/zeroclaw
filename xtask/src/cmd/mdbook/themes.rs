@@ -92,7 +92,7 @@ fn inject_theme_list(hbs_path: &Path, list: &str) -> Result<()> {
 }
 
 /// Render the dark/light grouped backtick list of snake_case theme names the
-/// TUI exposes. Mirrors `apps/zerocode/build.rs::snake_case`.
+/// TUI exposes. Mirrors `xtask/src/generate/zerocode_themes.rs::snake_case`.
 fn render_doc_theme_names(themes: &[Value]) -> Result<String> {
     let names = |want: &str| -> Result<Vec<String>> {
         themes

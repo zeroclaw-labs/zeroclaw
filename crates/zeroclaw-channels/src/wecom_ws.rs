@@ -2,7 +2,7 @@ use aes::Aes256;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::NoPadding};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use rand::RngExt;
@@ -271,8 +271,9 @@ impl MediaDecryptor {
         let iv = &key[..16];
 
         let mut buf = encrypted.to_vec();
-        let plaintext = cbc::Decryptor::<Aes256>::new(key.into(), iv.into())
-            .decrypt_padded_mut::<NoPadding>(&mut buf)
+        let plaintext = cbc::Decryptor::<Aes256>::new_from_slices(key, iv)
+            .map_err(|error| anyhow::Error::msg(format!("invalid WeCom media key or IV: {error}")))?
+            .decrypt_padded::<NoPadding>(&mut buf)
             .map_err(|e| {
                 anyhow::Error::msg(format!("failed to decrypt WeCom media attachment: {e}"))
             })?;
@@ -2110,12 +2111,15 @@ fn text_mentions_bot_name(text: &str, bot_name: &str) -> bool {
         return false;
     }
 
-    text.match_indices(&needle).any(|(start, _)| {
-        let after = start + needle.len();
-        text[after..]
-            .chars()
-            .next()
-            .is_none_or(|ch| ch.is_whitespace() || !(ch == '_' || ch.is_alphanumeric()))
+    // A match ends on a char boundary, so `get` cannot miss; a miss would
+    // not count as a mention.
+    text.match_indices(&needle).any(|(start, matched)| {
+        text.get(start + matched.len()..).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|ch| ch.is_whitespace() || !(ch == '_' || ch.is_alphanumeric()))
+        })
     })
 }
 
@@ -2302,7 +2306,12 @@ fn strip_edge_mentions(text: &str) -> String {
         }
     }
 
-    s[start..end].trim().to_string()
+    // Both cuts sit next to an ASCII whitespace or `@` byte, so they are char
+    // boundaries; were they not, nothing would be kept.
+    s.get(start..end)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn extract_stop_signal_text(inbound: &ParsedInbound) -> Option<String> {
@@ -2421,11 +2430,11 @@ fn split_stream_content_and_overflow(input: &str) -> (String, Option<String>) {
 fn strip_trailing_provider_sentinels(input: &str) -> String {
     let mut trimmed = input.trim_end();
 
-    while let Some(sentinel) = TERMINAL_MARKERS
+    while let Some(stripped) = TERMINAL_MARKERS
         .iter()
-        .find(|sentinel| trimmed.ends_with(**sentinel))
+        .find_map(|sentinel| trimmed.strip_suffix(*sentinel))
     {
-        trimmed = trimmed[..trimmed.len() - sentinel.len()].trim_end();
+        trimmed = stripped.trim_end();
     }
 
     trimmed.to_string()

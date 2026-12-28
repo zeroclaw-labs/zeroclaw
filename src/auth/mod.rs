@@ -4,6 +4,10 @@ pub mod anthropic_token {
     #[allow(unused_imports)]
     pub use zeroclaw_providers::auth::anthropic_token::*;
 }
+pub mod dpop {
+    #[allow(unused_imports)]
+    pub use zeroclaw_providers::auth::dpop::*;
+}
 pub mod email_oauth2 {
     #[allow(unused_imports)]
     pub use zeroclaw_providers::auth::email_oauth2::*;

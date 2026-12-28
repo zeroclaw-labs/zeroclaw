@@ -4,14 +4,26 @@ Skills are reusable instructions and optional tool definitions that ZeroClaw can
 
 Skills can come from four sources:
 
-- Built-in skills embedded in the current ZeroClaw binary. These are read-only, loaded for every agent, and updated with the binary.
+- Built-in skills embedded in the current ZeroClaw binary. These are read-only, loaded only for agents whose runtime profile turns them on, and updated with the binary.
 - Per-agent workspace skills under `<install>/agents/<alias>/workspace/skills/<name>/`.
 - Shared skill bundles under `<install>/shared/skills/<bundle>/<name>/`. Agents load these when their config lists the bundle in `agents.<alias>.skill_bundles`.
 - The global skill directory under `<install>/data/skills/<name>/`. The CLI can install there as a fallback, but agents do not load global skills automatically.
 
 Built-in skills have the lowest precedence. A workspace, community, or assigned-bundle skill with the same name intentionally overrides the built-in skill for that agent. Plugin skills use qualified names and do not shadow the built-in name. Built-ins are served directly from the running binary; ZeroClaw does not copy them into agent workspaces.
 
-The built-in `zeroclaw-docs` skill uses progressive disclosure: every agent receives its name and description, while `read_skill` loads the full instructions only when they are relevant. This applies even when the effective prompt-injection mode is `full`; when `read_skill` is unavailable, the instructions are inline instead. Other skills keep the configured behavior. An operator-provided skill named `zeroclaw-docs` overrides the built-in and follows the configured mode like any other operator skill.
+The built-in `zeroclaw-docs` skill uses progressive disclosure: an agent that has it receives its name and description, while `read_skill` loads the full instructions only when they are relevant. This applies even when the effective prompt-injection mode is `full`; when `read_skill` is unavailable, the instructions are inline instead. Other skills keep the configured behavior. An operator-provided skill named `zeroclaw-docs` overrides the built-in and follows the configured mode like any other operator skill.
+
+Built-in skills are off by default. To give an agent the `zeroclaw-docs` guide, set `builtin_skills = true` in its runtime profile:
+
+```toml
+[agents.admin]
+runtime_profile = "admin"
+
+[runtime_profiles.admin]
+builtin_skills = true
+```
+
+An agent limited to the shell has no `read_skill`, so with the setting on, the full `zeroclaw-docs` instructions are sent with every model call. Allow `read_skill` as well to load them on demand. Workspace and bundle skills load either way, including one named `zeroclaw-docs`. [Choosing a tool set](choosing-a-tool-set.md) compares the token cost of each setup and what the guide changed in a test on configuration tasks.
 
 Use bundles for skills an agent should load during runtime. A bundle is configured under `[skill_bundles.<alias>]`; when its `directory` is omitted, ZeroClaw resolves it to `<install>/shared/skills/<alias>/`.
 
@@ -262,9 +274,11 @@ For a worked example that turns a built-in tool into a reusable operator workflo
 
 ## Prompt-triggered capability suggestions
 
-ZeroClaw can optionally suggest an installable skill capability when a submitted prompt clearly names something that exists in cached registry metadata but is not installed. The server-side path runs after submission and before the normal LLM turn. It only returns a suggestion; it does not install the skill, enable it, write memory, or treat the skill body as global instructions.
+`skills.install_suggestions.enabled` defaults to `false`. When enabled, an interactive or channel request (including a one-shot CLI message) can receive an install suggestion instead of a model response. Cron, daemon, nested and direct agent turns bypass this shortcut. Mentioning a channel in delivery instructions cannot trigger a suggestion in a scheduled job.
 
-Enable it via the `skills` config (gateway, zerocode, or `zeroclaw config set`). The suggestion matcher uses installed skill names and cached registry metadata such as names, aliases, and frontmatter. It intentionally avoids matching unapproved skill bodies. Plugin/package-level discovery remains follow-up scope until the plugin registry search/install surface is available. Exact composer-time suggestions while the user is still typing require ACP, gateway, or client UI support and are outside this server-only path.
+The matcher uses cached skill metadata first, then cached plugin metadata on builds with `plugins-wasm`. It checks installed skills and the turn's effective tool names. A channel-only plugin is skipped when its name matches a channel type available to this agent. For example, a `discord.work` channel covers `discord`, not `work`. This check does not grant permission to send messages or verify connectivity.
+
+Suggestions do not install or enable anything, write memory, or read unapproved skill bodies as instructions. Matching happens after submission, not while you type.
 
 ## Script safety
 

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[2])
-names = ["zeroclaw", "zeroclaw-channels", "zeroclaw-runtime", "zeroclaw-config", "zeroclaw-spawn"]
+names = ["zeroclaw", "zeroclaw-channels", "zeroclaw-kernel", "zeroclaw-runtime", "zeroclaw-service", "zeroclaw-config", "zeroclaw-spawn"]
 packages = [{"id": name, "name": name, "manifest_path": str(root / ("Cargo.toml" if name == "zeroclaw" else f"crates/{name}/Cargo.toml")), "dependencies": []} for name in names]
 Path(sys.argv[1]).write_text(json.dumps({"packages": packages, "workspace_members": names, "resolve": None}))
 PY
@@ -28,10 +28,12 @@ check() {
 }
 
 check false pull_request docs/README.md crates/zeroclaw-config/src/policy.rs web/src/main.ts
-for path in crates/zeroclaw-runtime/src/control_plane/authority.rs \
-    crates/zeroclaw-runtime/src/control_plane/task_registry.rs \
-    crates/zeroclaw-runtime/src/lib.rs Cargo.lock Cargo.toml \
-    crates/zeroclaw-runtime/Cargo.toml crates/zeroclaw-runtime/build.rs \
+for path in crates/zeroclaw-kernel/src/control_plane/authority.rs \
+    crates/zeroclaw-kernel/src/control_plane/task_registry.rs \
+    crates/zeroclaw-config/src/platform/job_object.rs \
+    crates/zeroclaw-config/src/platform/pipe_server.rs \
+    crates/zeroclaw-kernel/src/lib.rs crates/zeroclaw-runtime/src/lib.rs Cargo.lock Cargo.toml \
+    crates/zeroclaw-kernel/Cargo.toml crates/zeroclaw-runtime/Cargo.toml crates/zeroclaw-runtime/build.rs \
     rust-toolchain.toml .cargo/config.toml .github/actions/rust-cache/action.yml \
     .github/workflows/ci.yml scripts/ci/windows_recovery_change_filter.sh \
     scripts/ci/windows_recovery_change_filter.test.sh; do

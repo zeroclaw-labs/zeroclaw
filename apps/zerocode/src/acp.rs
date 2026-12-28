@@ -17,9 +17,24 @@ impl Acp {
         Self { inner }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(rpc: Arc<RpcClient>) -> Self {
+        Self::new_with_max_tracked_sessions(
+            rpc,
+            crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE,
+        )
+    }
+
+    pub(crate) fn new_with_max_tracked_sessions(
+        rpc: Arc<RpcClient>,
+        max_tracked_sessions_per_pane: usize,
+    ) -> Self {
         Self {
-            inner: chat::Chat::new(rpc, chat::PaneKind::Acp),
+            inner: chat::Chat::new_with_max_tracked_sessions(
+                rpc,
+                chat::PaneKind::Acp,
+                max_tracked_sessions_per_pane,
+            ),
         }
     }
 
@@ -39,6 +54,10 @@ impl Acp {
         self.inner.commit_reconnect_handoff();
     }
 
+    pub(crate) fn cleanup_active_turn_on_disconnect(&mut self) {
+        self.inner.cleanup_active_turn_on_disconnect();
+    }
+
     /// Reclaim only dispatched clipboard temporaries during a normal TUI exit.
     pub(crate) fn cleanup_active_turn_on_shutdown(&mut self) {
         self.inner.cleanup_active_turn_on_shutdown();
@@ -50,6 +69,10 @@ impl Acp {
 
     pub(crate) fn session_summaries(&self) -> Vec<chat::SidebarSessionSummary> {
         self.inner.session_summaries()
+    }
+
+    pub(crate) fn take_session_replacements(&mut self) -> Vec<(String, String)> {
+        self.inner.take_session_replacements()
     }
 
     pub(crate) fn owns_session(&self, session_id: &str) -> bool {
@@ -191,7 +214,7 @@ impl Acp {
         self.inner.wants_quit_chord(key)
     }
 
-    pub(crate) fn copy_composer_selection(&self, key: &KeyEvent) -> bool {
+    pub(crate) fn copy_composer_selection(&mut self, key: &KeyEvent) -> bool {
         self.inner.copy_composer_selection(key)
     }
 

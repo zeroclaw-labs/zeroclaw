@@ -33,6 +33,7 @@ interface Props {
 }
 
 interface EditorBuffer {
+  skill: string;
   loaded: { frontmatter: SkillFrontmatter; body: string };
   draft: { frontmatter: SkillFrontmatter; body: string };
 }
@@ -43,6 +44,7 @@ export default function SkillsBundleEditor({ bundle }: Props) {
   const appliedRequestedSkill = useRef<string | null>(null);
   const shouldFocusRequestedSkill = useRef(false);
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const pendingSave = useRef<{ skill: string; request: Promise<void> } | null>(null);
 
   // Match the SKILL.md editor to the active console scheme — a dark CodeMirror
   // theme inside a light palette is the light-mode bug we're fixing.
@@ -52,7 +54,8 @@ export default function SkillsBundleEditor({ bundle }: Props) {
 
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [active, setActive] = useState<string | null>(null);
-  const [buffer, setBuffer] = useState<EditorBuffer | null>(null);
+  const [loadedBuffer, setBuffer] = useState<EditorBuffer | null>(null);
+  const buffer = loadedBuffer?.skill === active ? loadedBuffer : null;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -93,23 +96,32 @@ export default function SkillsBundleEditor({ bundle }: Props) {
     editorRef.current?.focus();
   }, [buffer]);
 
-  const loadActive = useCallback(async () => {
-    if (!active) return;
-    setError(null);
-    setConfirmDelete(false);
-    try {
-      const doc = await readSkill(bundle, active);
-      const loaded = { frontmatter: doc.frontmatter, body: doc.body };
-      setBuffer({ loaded, draft: structuredClone(loaded) });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBuffer(null);
-    }
-  }, [active, bundle]);
-
   useEffect(() => {
-    void loadActive();
-  }, [loadActive]);
+    setBuffer(null);
+    setConfirmDelete(false);
+    if (!active) return;
+    let cancelled = false;
+    setError(null);
+    const load = async (skill: string) => {
+      const save = pendingSave.current;
+      if (save?.skill === skill) {
+        // Reopening a skill during its save must read the resulting document.
+        // The save handler reports write errors; the read still runs if it failed.
+        await save.request.catch(() => undefined);
+      }
+      if (cancelled) return;
+      const doc = await readSkill(bundle, skill);
+      if (cancelled) return;
+      const loaded = { frontmatter: doc.frontmatter, body: doc.body };
+      setBuffer({ skill, loaded, draft: structuredClone(loaded) });
+    };
+    void load(active).catch((e: unknown) => {
+      if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, bundle]);
 
   const dirty =
     buffer !== null && JSON.stringify(buffer.draft) !== JSON.stringify(buffer.loaded);
@@ -119,12 +131,17 @@ export default function SkillsBundleEditor({ bundle }: Props) {
     setBusy(true);
     setError(null);
     try {
-      await writeSkill(bundle, active, buffer.draft);
-      setBuffer({ loaded: structuredClone(buffer.draft), draft: buffer.draft });
+      const request = writeSkill(bundle, active, buffer.draft);
+      pendingSave.current = { skill: active, request };
+      await request;
+      setBuffer((current) =>
+        current?.loaded === buffer.loaded ? { ...current, loaded: buffer.draft } : current,
+      );
       void loadList();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      pendingSave.current = null;
       setBusy(false);
     }
   };
@@ -170,9 +187,8 @@ export default function SkillsBundleEditor({ bundle }: Props) {
     setError(null);
     try {
       await deleteSkill(bundle, active, false);
-      setBuffer(null);
-      setActive(null);
-      setConfirmDelete(false);
+      setActive((current) => (current === active ? null : current));
+      setBuffer((current) => (current?.skill === active ? null : current));
       await loadList();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -234,7 +250,6 @@ export default function SkillsBundleEditor({ bundle }: Props) {
         {t('skills_bundle.intro_subdirs')}
       </p>
 
-      {/* Skill picker strip */}
       <div className="flex flex-wrap gap-2 items-center">
         {skills.map((s) => (
           <button
@@ -286,7 +301,6 @@ export default function SkillsBundleEditor({ bundle }: Props) {
         </div>
       )}
 
-      {/* Create form */}
       {creating && (
         <div
           className="rounded-xl border p-4 flex flex-col gap-3"
@@ -343,7 +357,6 @@ export default function SkillsBundleEditor({ bundle }: Props) {
         </div>
       )}
 
-      {/* Editor */}
       {active && buffer && (
         <div
           ref={editorRef}
@@ -505,10 +518,10 @@ interface TagsFieldProps {
 
 /**
  * Tags editor + the slash-command opt-in. The `slash` tag is surfaced as a
- * boolean toggle (it makes the skill a Discord slash command — see
- * zeroclaw-labs/zeroclaw#7490); `open-skills` is loader-managed and shown
- * read-only. Everything else is an editable badge. The full tag list (including
- * `slash`/`open-skills`) is preserved on save.
+ * boolean toggle (it makes the skill a Discord slash command); `open-skills`
+ * is loader-managed and shown read-only. Everything else is an editable
+ * badge. The full tag list (including `slash`/`open-skills`) is preserved
+ * on save.
  */
 function TagsField({ tags, onTagsChange }: TagsFieldProps) {
   const [tagInput, setTagInput] = useState('');
@@ -623,10 +636,10 @@ function Field({ label, value, onChange, placeholder }: FieldProps) {
   );
 }
 
-// The typed slash-option model (zeroclaw-labs/zeroclaw#8021), shaped after
-// Discord's application command option types. The kind list and which
-// constraints each kind carries (choices / numeric bounds / length bounds) are
-// NOT restated here: the editor fetches the backend registry
+// The typed slash-option model follows Discord's application command option
+// types. The kind list and which constraints each kind carries (choices /
+// numeric bounds / length bounds) are NOT restated here: the editor fetches
+// the backend registry
 // (`listSlashOptionKinds`, built by walking the backend `SlashOptionKind` enum)
 // and walks it. The Discord layer drops bounds/choices that don't match the
 // type and sorts required options first, so the editor only gates which inputs

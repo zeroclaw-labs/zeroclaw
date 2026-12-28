@@ -61,7 +61,6 @@ pub enum Interaction {
 /// Which install branch or branches the route can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchPolicy {
-    PreferPrebuiltThenSource,
     UserChoice,
     PrebuiltOnly,
     SourceOnly,
@@ -72,7 +71,6 @@ pub enum BranchPolicy {
 pub enum AppPolicy {
     ArchiveOptional(&'static [&'static str]),
     SourceDefaultsSelectable(&'static [&'static str]),
-    ArchiveOptionalOrSourceDefaults(&'static [&'static str]),
     ArchiveOptionalOrSourceDefaultsSelectable(&'static [&'static str]),
     CoreOnly,
 }
@@ -157,11 +155,10 @@ impl InstallVariant {
                 "source-only install route {:?} must use a source app policy",
                 route_id
             ),
-            BranchPolicy::PreferPrebuiltThenSource | BranchPolicy::UserChoice => anyhow::ensure!(
+            BranchPolicy::UserChoice => anyhow::ensure!(
                 matches!(
                     self.apps,
-                    AppPolicy::ArchiveOptionalOrSourceDefaults(_)
-                        | AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(_)
+                    AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(_)
                 ),
                 "mixed-branch install route {:?} must use a mixed app policy",
                 route_id
@@ -258,13 +255,13 @@ const UNIX_FAST_ROUTE: InstallRoute = InstallRoute {
         platform: Platform::Unix,
         invocation: Invocation::PipedScript,
         interaction: Interaction::NonInteractive,
-        branch: BranchPolicy::PreferPrebuiltThenSource,
-        apps: AppPolicy::ArchiveOptionalOrSourceDefaults(ZEROCODE_APPS),
+        branch: BranchPolicy::PrebuiltOnly,
+        apps: AppPolicy::ArchiveOptional(ZEROCODE_APPS),
         features: FeaturePolicy::Fixed,
         path_effect: PathEffect::ProfileUpdateRequiresReload,
         handoff: QuickstartHandoff::PrintCommand,
         quickstart_command: QUICKSTART_COMMAND,
-        rust: RustPolicy::BootstrapIfMissing,
+        rust: RustPolicy::NotRequired,
     }],
 };
 
@@ -1295,31 +1292,18 @@ mod tests {
                 .contains("cannot require a user branch choice")
         );
 
-        for non_interactive_selection in [
-            mutated_variant(
-                route(&routes, RouteId::UnixFast),
-                Platform::Unix,
-                |variant| {
-                    variant.apps =
-                        AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(ZEROCODE_APPS);
-                },
-            ),
-            mutated_variant(
-                route(&routes, RouteId::UnixFast),
-                Platform::Unix,
-                |variant| {
-                    variant.features = FeaturePolicy::Selectable;
-                },
-            ),
-        ] {
-            assert!(
-                non_interactive_selection
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("cannot expose app or feature selection")
-            );
-        }
+        let non_interactive_selection = mutated_variant(
+            route(&routes, RouteId::AdvancedSource),
+            Platform::Unix,
+            |variant| variant.interaction = Interaction::NonInteractive,
+        );
+        assert!(
+            non_interactive_selection
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot expose app or feature selection")
+        );
 
         let prebuilt_with_feature_selection = mutated_variant(
             route(&routes, RouteId::WindowsPrebuilt),
@@ -1357,7 +1341,7 @@ mod tests {
         let routes = install_routes().unwrap();
 
         let incompatible_mixed_branch_policy = mutated_variant(
-            route(&routes, RouteId::UnixFast),
+            route(&routes, RouteId::UnixGuided),
             Platform::Unix,
             |variant| variant.apps = AppPolicy::ArchiveOptional(ZEROCODE_APPS),
         );
@@ -1366,7 +1350,7 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("mixed-branch install route UnixFast must use a mixed app policy")
+                .contains("mixed-branch install route UnixGuided must use a mixed app policy")
         );
 
         let source_with_archive_policy = mutated_variant(
@@ -1882,40 +1866,44 @@ mod tests {
             assert!(caller.contains(&format!("emit_features: '{emit}'")));
             assert!(!caller.contains("run:") && !caller.contains("shell:"));
         }
-        let normal = job_block(&manual, "  build:\n");
+        let dispatcher = job_block(&manual, "  build:\n");
+        let target_workflow =
+            std::fs::read_to_string(root().join(".github/workflows/cross-platform-target.yml"))
+                .unwrap();
+        let normal = job_block(&target_workflow, "  build:\n");
         assert!(normal.contains(
-            "\n    timeout-minutes: ${{ (matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-apple-darwin') && 180 || 90 }}\n"
+            "\n    timeout-minutes: ${{ (inputs.target == 'aarch64-apple-darwin' || inputs.target == 'x86_64-apple-darwin') && 180 || 90 }}\n"
         ));
-        assert!(normal.contains("--selection \"${{ inputs.distribution }}\""));
+        assert!(normal.contains("--selection \"$DISTRIBUTION\""));
         assert!(normal.contains("echo \"- Binary bytes: $bytes\""));
         assert!(normal.contains("echo \"- Resolved features: \\`$FEATURES\\`\""));
         assert!(normal.contains("echo \"- SHA-256: $sha256\""));
         for target in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
-            assert!(normal.contains(&format!(
+            assert!(dispatcher.contains(&format!(
                 "- os: ubuntu-latest\n            target: {target}\n            use_cross: true"
             )));
         }
-        assert!(normal.contains(cross_install));
+        assert!(normal.contains(&cross_install.replace("matrix.", "inputs.")));
         assert!(!normal.contains("cargo install cross"));
         assert!(normal.contains(
-            "if [ \"${{ matrix.use_cross || 'false' }}\" = \"true\" ]; then\n              echo \"BUILD_CMD=cross build${dist_build_jobs}\""
+            "if [ \"$USE_CROSS\" = \"true\" ]; then\n              echo \"BUILD_CMD=cross build${dist_build_jobs}\""
         ));
         assert!(normal.contains("echo \"BUILD_CMD=cargo build${dist_build_jobs}\""));
         assert!(normal.contains(
-            "prefix-key: ${{ matrix.os }}-${{ matrix.target }}\n          cache-targets: false\n          save-if: ${{ github.ref == 'refs/heads/master' }}"
+            "prefix-key: ${{ inputs.os }}-${{ inputs.target }}\n          cache-targets: false\n          save-if: ${{ github.ref == 'refs/heads/master' }}"
         ));
         assert!(normal.contains(
-            "$BUILD_CMD --release --locked --no-default-features --features \"${FEATURES}\" --target ${{ matrix.target }}"
+            "$BUILD_CMD --release --locked --no-default-features --features \"${FEATURES}\" --target \"$TARGET\""
         ));
-        assert!(normal.contains(
-            "run: $BUILD_CMD --release --locked -p zerocode --target ${{ matrix.target }}"
-        ));
-        assert!(normal.contains(
-            "run: $BUILD_CMD --release --locked -p zerorelay --target ${{ matrix.target }}"
-        ));
+        assert!(
+            normal.contains("run: $BUILD_CMD --release --locked -p zerocode --target \"$TARGET\"")
+        );
+        assert!(
+            normal.contains("run: $BUILD_CMD --release --locked -p zerorelay --target \"$TARGET\"")
+        );
         assert_eq!(
             normal
-                .matches("if: matrix.target != 'aarch64-linux-android'")
+                .matches("if: inputs.target != 'aarch64-linux-android'")
                 .count(),
             4,
             "the ZeroCode and ZeroRelay builds and uploads must all skip Android"
@@ -1925,7 +1913,7 @@ mod tests {
         let target_env = normal.find("- name: Configure target environment").unwrap();
         let release_step = normal.find("- name: Build release").unwrap();
         let zeroclaw_upload = normal
-            .find("name: zeroclaw-manual-${{ inputs.distribution }}-${{ matrix.target }}")
+            .find("name: zeroclaw-manual-${{ inputs.distribution }}-${{ inputs.target }}")
             .unwrap();
         let companion = normal.find("- name: Build ZeroCode companion").unwrap();
         assert!(
@@ -1933,12 +1921,9 @@ mod tests {
                 && release_step < zeroclaw_upload
                 && zeroclaw_upload < companion
         );
-        assert!(
-            normal[target_env..release_step]
-                .contains("echo \"${{ matrix.linker_env }}=${{ matrix.linker }}\"")
-        );
+        assert!(normal[target_env..release_step].contains("echo \"$LINKER_ENV=$LINKER\""));
         assert!(normal[target_env..release_step].contains(">> \"$GITHUB_ENV\""));
-        assert!(!normal[release_step..companion].contains("matrix.linker_env"));
+        assert!(!normal[release_step..companion].contains("inputs.linker_env"));
 
         let stable_build = job_block(&release, "  build:\n");
         assert_eq!(
@@ -1949,7 +1934,7 @@ mod tests {
             "both Stable platform steps must consume the one shared archive writer"
         );
         assert!(!stable_build.contains("mkdir -p staging/web"));
-        let manual_build = job_block(&manual, "  build:\n");
+        let manual_build = normal;
         assert!(manual_build.contains("BINARY_SIZE_HARD_LIMIT: \"83886080\""));
         assert!(
             manual_build.contains(
@@ -1965,20 +1950,12 @@ mod tests {
             manual_build.contains("--run \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\"")
         );
         assert!(manual_build.contains("if [ \"$target\" != aarch64-linux-android ]; then"));
-        let native_smoke = job_block(&manual, "  plugin-smoke:\n");
+        let native_smoke = job_block(&target_workflow, "  plugin-smoke:\n");
         assert!(native_smoke.contains("if: inputs.distribution != 'dist'"));
-        assert!(
-            native_smoke
-                .contains("name: zeroclaw-manual-${{ inputs.distribution }}-${{ matrix.target }}")
-        );
-        assert!(native_smoke.contains("name: zeroclaw-manual-archive-dist-${{ matrix.target }}"));
-        assert!(
-            native_smoke
-                .contains("--expected-source \"$GITHUB_SHA\" --expected-target \"$target\"")
-        );
-        assert!(native_smoke.contains(
-            "--expected-run \"$GITHUB_RUN_ID\" --expected-attempt \"$GITHUB_RUN_ATTEMPT\""
-        ));
+        assert!(native_smoke.contains("needs.build.outputs.binary_id"));
+        assert!(native_smoke.contains("needs.build.outputs.archive_id"));
+        assert!(native_smoke.contains("PRODUCER_ATTEMPT: ${{ needs.build.outputs.attempt }}"));
+        assert!(native_smoke.contains("scripts/ci/verify_qualification_download.py"));
         assert!(native_smoke.contains("archive_args=(--archive \"$SMOKE_ARCHIVE\")"));
         assert!(native_smoke.contains("SMOKE_ARCHIVE: ${{ steps.archive.outputs.archive }}"));
         assert!(native_smoke.contains("${archive_args[@]+\"${archive_args[@]}\"}"));
@@ -1992,6 +1969,7 @@ mod tests {
         for feature in exclusions.values().flatten() {
             assert!(!release.contains(feature));
             assert!(!manual.contains(feature));
+            assert!(!target_workflow.contains(feature));
             assert!(!shared.contains(feature));
         }
     }
@@ -2074,9 +2052,20 @@ mod tests {
         let smoke_targets = matrix_targets(job_block(&release, "  plugin-smoke:\n"));
         assert!(!build_targets.is_empty(), "no release build legs parsed");
         assert!(!smoke_targets.is_empty(), "no plugin smoke legs parsed");
+        let caller = job_block(&manual, "  build:\n");
+        let native_targets: Vec<_> = job_block(caller, "      matrix:\n")
+            .split("          - os: ")
+            .skip(1)
+            .filter(|row| row.contains("\n            smoke_os: "))
+            .map(|row| {
+                row.lines()
+                    .find_map(|line| line.trim().strip_prefix("target: "))
+                    .expect("each native rehearsal row must specify a target")
+                    .to_owned()
+            })
+            .collect();
         assert_eq!(
-            matrix_targets(job_block(&manual, "  plugin-smoke:\n")),
-            smoke_targets,
+            native_targets, smoke_targets,
             "the manual workflow must rehearse exactly the release smoke legs"
         );
         assert_eq!(

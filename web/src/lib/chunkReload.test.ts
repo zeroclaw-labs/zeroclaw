@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createElement, Suspense } from "react";
+import { renderToString } from "react-dom/server";
+import { lazyPage } from "../router/lazyPages.tsx";
 import type { PageReloadDeps } from "./chunkReload.ts";
 
 // A page's code that fails to load (a gateway reload refused the request)
@@ -96,6 +99,15 @@ test("without storage to guard it, a failure shows the error and never reloads",
     await assert.rejects(loading, /dynamically imported module/);
     assert.equal(h.calls.reloads, 0);
   }
+});
+
+test("rendering a lazy route schedules recovery when its import fails", async () => {
+  const h = harness();
+  const Page = lazyPage(failed, h.deps);
+  renderToString(createElement(Suspense, { fallback: null }, createElement(Page)));
+  await Promise.resolve();
+  assert.equal(h.calls.reloads, 1);
+  assert.deepEqual(h.calls.delays, [1000]);
 });
 
 test("every lazily loaded page goes through the reload guard", () => {

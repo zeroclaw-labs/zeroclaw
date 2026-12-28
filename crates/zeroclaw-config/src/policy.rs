@@ -1,6 +1,8 @@
 use anyhow::Context as _;
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
@@ -14,6 +16,28 @@ pub enum CommandRiskLevel {
     Low,
     Medium,
     High,
+}
+
+/// Command admission failure. Presentation layers can localize the new
+/// working-directory refusals while older policy diagnostics keep their text.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandExecutionError {
+    #[error("{0}")]
+    Policy(String),
+    #[error(
+        "Command blocked: working directory shadows command '{command}' with '{file}'; \
+         cmd.exe would run that file instead of the PATH command. Invoke it \
+         explicitly as '.\\{file}' with a matching allowlist entry, or remove the file"
+    )]
+    CwdShadow { command: String, file: String },
+    #[error(
+        "Command blocked: could not check the working directory for a file that \
+         shadows command '{command}': {source}"
+    )]
+    CwdShadowProbe {
+        command: String,
+        source: std::io::Error,
+    },
 }
 
 /// Classifies whether a tool operation is read-only or side-effecting.
@@ -346,12 +370,41 @@ pub struct SecurityPolicy {
     /// from cross-agent `AccessMode::Write` grants; read-side tools
     /// ignore this list.
     pub allowed_roots_write_only: Vec<PathBuf>,
+    /// Paths write-side tools must refuse to write to even when they fall inside
+    /// `workspace_dir`, `allowed_roots`, or `allowed_roots_write_only`. Resolved from
+    /// the OPERATOR-supplied `sandbox_policy.deny_write` only — absolute and
+    /// exception-proof (RFC 6996). The always-on
+    /// [`crate::schema::MANDATORY_DENY_WRITE`] guardrail list is enforced
+    /// separately (suffix-matched, per-entry relaxable via `guardrail_exceptions`)
+    /// in [`Self::is_resolved_path_allowed`]; the same resolver
+    /// ([`crate::sandbox_policy::EffectiveSandboxInputs::from_profile`]) feeds both,
+    /// so the app-layer guard and the OS-sandbox view cannot diverge.
+    pub deny_write: Vec<PathBuf>,
+    /// Per-entry exceptions to the [`crate::schema::MANDATORY_DENY_WRITE`]
+    /// guardrail list (`sandbox_policy.guardrail_exceptions`, default `[]`).
+    /// An exception uses the guardrail matching rules and re-permits only the
+    /// named file or subtree; sibling defaults stay denied, and operator
+    /// `deny_write` entries are never relaxable.
+    pub guardrail_exceptions: Vec<String>,
+    /// Post-precedence, pre-path-resolution raw sandbox inputs this policy's
+    /// `forbidden_paths`/`allowed_roots*`/`deny_write` were derived from (see
+    /// [`crate::sandbox_policy::EffectiveSandboxInputs`]). Not a second policy
+    /// cache — it is the same source data `SandboxPolicy::from_risk_profile`
+    /// resolves, kept around purely so [`Self::rebase_workspace`] can
+    /// re-resolve every path-derived field against a new workspace instead of
+    /// lexically rewriting already-resolved `PathBuf`s (which cannot tell an
+    /// operator's absolute denial from one that merely happened to sit inside
+    /// the old workspace).
+    pub sandbox_inputs: crate::sandbox_policy::EffectiveSandboxInputs,
     pub max_actions_per_hour: u32,
     pub max_cost_per_day_cents: u32,
     pub require_approval_for_medium_risk: bool,
     pub block_high_risk_commands: bool,
     pub shell_env_passthrough: Vec<String>,
     pub shell_timeout_secs: u64,
+    /// Native subprocess resident-memory threshold in MiB; zero disables it.
+    /// Carried from the runtime profile alongside the shell timeout.
+    pub shell_max_memory_mb: u64,
     /// Tool name allowlist. `None` is unrestricted (default for agents
     /// without an explicit `risk_profile.allowed_tools` setting).
     /// `Some(vec![])` denies every tool. `Some(list)` admits only the
@@ -376,11 +429,24 @@ pub struct SecurityPolicy {
     /// Extra arguments forwarded to firejail when `sandbox_backend`
     /// resolves to `"firejail"`.
     pub firejail_args: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (against the
+    /// canonicalized absolute path). Empty list disables glob filtering
+    /// (backward-compatible). Patterns are ANDed with the directory-level
+    /// `is_resolved_path_readable` check.
+    pub file_read_allowed_patterns: Vec<String>,
     /// Container image for the docker sandbox backend. `None` inherits the
     /// built-in default; carried here so status surfaces report the image the
     /// sandbox will actually run rather than assuming the default.
     pub sandbox_image: Option<String>,
     pub tracker: PerSenderTracker,
+}
+
+/// Private operator storage, reserved even under an explicit broad root grant.
+pub const IDENTITY_HISTORY_DIR: &str = ".zeroclaw-identity-history-v1";
+
+fn is_identity_history(path: &Path) -> bool {
+    path.iter()
+        .any(|part| part.eq_ignore_ascii_case(IDENTITY_HISTORY_DIR))
 }
 
 impl SecurityPolicy {
@@ -402,10 +468,132 @@ impl SecurityPolicy {
     }
 }
 
+/// Process-wide latch for the RFC 6996 compat-narrowing warning: one WARN
+/// per risk profile per process, so long-running daemons that rebuild
+/// policies per session do not spam the log on every delegation. A
+/// persistent marker under the policy's `data_dir` extends the dedup across
+/// restarts, making the documented "warn once on first start after upgrade"
+/// true for short-lived invocations too.
+static COMPAT_NARROWING_WARNED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+/// Directory under the policy's `data_dir` holding one marker file per
+/// risk profile that has already emitted the compat-narrowing warning.
+const COMPAT_NARROWING_MARKER_DIR: &str = "sandbox-compat-warned";
+
+/// Filesystem-safe form of a risk profile name for the warning marker.
+/// Path separators and other pathname-hostile bytes collapse to `_` so a
+/// profile name can never escape the marker directory.
+fn compat_marker_file_name(profile_name: &str) -> String {
+    let sanitized: String = profile_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches('_');
+    if sanitized.is_empty() {
+        "unnamed_profile".to_string()
+    } else {
+        sanitized.to_string()
+    }
+}
+
+/// Whether `policy`'s profile was intentionally narrowed by the RFC 6996
+/// compatibility conversion — a non-empty legacy `allowed_roots` under
+/// effective `workspace_only = false` (including `Full` autonomy) now derives
+/// a real write allowlist instead of the historical additive-only,
+/// unrestricted-elsewhere behavior.
+fn is_compat_narrowed(policy: &SecurityPolicy) -> bool {
+    policy.sandbox_inputs.allow_write_compat_allowlist
+}
+
+/// Emit the one-time upgrade warning for a compat-narrowed profile. Returns
+/// whether this call was the first for the profile (i.e. the warning fired),
+/// which keeps the latch unit-testable.
+///
+/// Dedup is two-layered: the process-wide latch covers per-session policy
+/// rebuilds, and a marker file under `<data_dir>/sandbox-compat-warned/`
+/// covers process restarts, so the warning fires once per profile per
+/// UPGRADE rather than once per process. A warning must never block startup:
+/// when the marker cannot be written (read-only data dir, absent data_dir)
+/// the warning still fires this start and the failure to persist is logged
+/// at DEBUG — a repeated warning is the safe failure direction.
+fn warn_once_compat_allowlist_narrowing(policy: &SecurityPolicy) -> bool {
+    if !is_compat_narrowed(policy) {
+        return false;
+    }
+    let profile_name = policy.risk_profile_name.clone();
+    let warned = COMPAT_NARROWING_WARNED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = warned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !guard.contains(&profile_name) {
+        // Not warned in this process: consult the persistent marker. A
+        // present marker means a previous start already warned — record it
+        // in the in-process latch too and stay silent.
+        if let Some(data_dir) = &policy.data_dir {
+            let marker = data_dir
+                .join(COMPAT_NARROWING_MARKER_DIR)
+                .join(compat_marker_file_name(&profile_name));
+            if marker.exists() {
+                guard.insert(profile_name);
+                return false;
+            }
+        }
+        guard.insert(profile_name);
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"risk_profile": policy.risk_profile_name})),
+            "sandbox_policy: legacy allowed_roots now derives a WRITE ALLOWLIST (RFC 6996): \
+             writes outside the workspace, /tmp, and the listed allowed_roots are denied \
+             for this profile; previously writes were unrestricted elsewhere. To restore \
+             the old behavior, remove allowed_roots or set an explicit \
+             sandbox_policy.allow_write."
+        );
+        if let Some(data_dir) = &policy.data_dir {
+            let marker_dir = data_dir.join(COMPAT_NARROWING_MARKER_DIR);
+            let marker = marker_dir.join(compat_marker_file_name(&policy.risk_profile_name));
+            if let Err(e) = std::fs::create_dir_all(&marker_dir)
+                .and_then(|()| std::fs::write(&marker, b"warned\n"))
+            {
+                // Never block startup over bookkeeping; the warning will
+                // simply repeat next start, which is the safe direction.
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "marker": marker.display().to_string(),
+                            "error": e.to_string(),
+                        })),
+                    "sandbox_policy: could not persist the compat-narrowing warning marker"
+                );
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Default allowed commands for Unix platforms.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_allowed_commands() -> Vec<String> {
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_mut,
+            reason = "only the Linux build pushes `free` onto the list"
+        )
+    )]
     let mut cmds = vec![
         "git".into(),
         "npm".into(),
@@ -476,6 +664,12 @@ pub(crate) fn default_allowed_commands() -> Vec<String> {
 }
 
 /// Default forbidden paths for Unix platforms.
+///
+/// `/mnt`, `/media` and `/run/media` cover WSL DrvFs mounts (`/mnt/c`, …),
+/// removable volumes and udisks mounts so a Full-autonomy agent cannot roam
+/// Windows homes or other host volumes the Unix defaults would otherwise leave
+/// open. A more-specific workspace or `allowed_roots` entry under those trees
+/// still wins by depth.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_forbidden_paths() -> Vec<String> {
     vec![
@@ -492,28 +686,331 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "/proc".into(),
         "/sys".into(),
         "/var".into(),
+        // Modern Linux distros symlink `/var/run` -> `/run` (systemd compat),
+        // so canonicalizing a probe under the old path resolves away the
+        // `/var` prefix entirely and would otherwise bypass this list.
+        // `/run` holds equally sensitive runtime state (control sockets,
+        // secrets mounts, per-user runtime dirs), so it needs its own entry.
+        "/run".into(),
         "/tmp".into(),
+        "/mnt".into(),
+        "/media".into(),
+        "/run/media".into(),
         "~/.ssh".into(),
         "~/.gnupg".into(),
         "~/.aws".into(),
         "~/.config".into(),
+        "~/Library/Keychains".into(),
+        "~/Library/Cookies".into(),
+        "~/Library/Application Support".into(),
+        "~/Library/Group Containers".into(),
+        "~/Library/Containers".into(),
+        "~/Library/Messages".into(),
+        "~/Library/Safari".into(),
+        "~/Library/Mail".into(),
+        "~/Library/LaunchAgents".into(),
+        "~/.netrc".into(),
+        "~/.git-credentials".into(),
+        "~/.npmrc".into(),
+        "~/.docker".into(),
+        "~/.kube".into(),
+        "~/.cargo/credentials.toml".into(),
+        "~/.cargo/credentials".into(),
+        "~/.pypirc".into(),
+        "~/.gem".into(),
+        "~/.terraform.d".into(),
+        "~/.azure".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
+        "~/.zsh_history".into(),
+        "~/.bash_history".into(),
     ]
+}
+
+/// Whether `entry` (a raw `forbidden_paths`/`deny_read` spelling) is one of
+/// the built-in default safety roots rather than an operator-authored denial.
+///
+/// This is what tells a broad default root that merely COINCIDES with the
+/// workspace root (`workspace_dir` set to exactly `/tmp`, matching the default
+/// entry `"/tmp"`) apart from an operator deliberately denying the workspace
+/// itself. The first is a collision the default list creates and must not
+/// blank out the workspace grant; the second is authoritative, since RFC 6996
+/// makes `deny_read` win over every workspace-scoped grant, the workspace
+/// itself included.
+///
+/// Spelling alone cannot distinguish the two, so every caller combines this
+/// test with provenance (see `SecurityPolicy::entry_is_builtin_default`): a
+/// canonical `sandbox_policy.deny_read = ["/tmp"]` with the workspace at
+/// `/tmp` is an OPERATOR denial — RFC 6996 keeps explicit canonical values
+/// authoritative "including values that happen to resemble legacy defaults" —
+/// while the same spelling arriving via the legacy `forbidden_paths`
+/// fallback (how `RiskProfileConfig::default()` and the presets ship the
+/// default list) is the built-in root.
+fn is_default_forbidden_entry(entry: &str) -> bool {
+    default_forbidden_paths().iter().any(|d| d == entry)
+}
+
+/// Default forbidden paths for Windows platforms.
+///
+/// All drive roots are denied unless a narrower workspace or allowed root wins.
+/// System roots come from the environment (`SYSTEMROOT`, `ProgramFiles`, …)
+/// with English `C:\…` fallbacks so relocated installs stay covered. Secret
+/// trees that Unix defaults protect via `~/.gnupg` / `~/.config` are named
+/// under `%APPDATA%` / `%LOCALAPPDATA%` (or `~/AppData/…` when those vars are
+/// unset). The Unix `~/.gnupg` / `~/.config` spellings are retained as well so
+/// a Windows operator who still keeps credentials there does not lose those
+/// default denies when `workspace_only = false`.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_default_forbidden_paths_with(
+    getenv: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = (b'A'..=b'Z')
+        .map(|letter| format!("{}:\\", letter as char))
+        .collect();
+
+    let push_unique = |paths: &mut Vec<String>, value: String| {
+        if !value.is_empty()
+            && !paths
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            paths.push(value);
+        }
+    };
+
+    let env_or = |key: &str, fallback: &str| -> String {
+        getenv(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    let system_root = env_or("SYSTEMROOT", r"C:\Windows");
+    push_unique(&mut paths, system_root.clone());
+    push_unique(&mut paths, format!(r"{system_root}\System32"));
+
+    for (key, fallback) in [
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ("ProgramW6432", r"C:\Program Files"),
+        ("ProgramData", r"C:\ProgramData"),
+    ] {
+        push_unique(&mut paths, env_or(key, fallback));
+    }
+    // ARM64 native Program Files directory when present.
+    if let Some(arm) = getenv("ProgramFiles(Arm)") {
+        let trimmed = arm.trim();
+        if !trimmed.is_empty() {
+            push_unique(&mut paths, trimmed.to_string());
+        }
+    } else {
+        push_unique(&mut paths, r"C:\Program Files (Arm)".into());
+    }
+
+    // Portable Unix-style homes that also exist under the Windows user profile.
+    // Keep ~/.gnupg and ~/.config: operators may still store credentials there
+    // (WSL/Git Bash layouts, relocated tools) even when AppData roots are set.
+    for homeish in [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.config",
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.zshrc",
+        "~/.zlogin",
+        "~/.bash_profile",
+        "~/.bashrc",
+        "~/.bash_login",
+        "~/.profile",
+    ] {
+        push_unique(&mut paths, homeish.into());
+    }
+
+    let appdata = getenv("APPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let local = getenv("LOCALAPPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let appdata_base = appdata
+        .clone()
+        .unwrap_or_else(|| r"~/AppData/Roaming".into());
+    let local_base = local.clone().unwrap_or_else(|| r"~/AppData/Local".into());
+
+    for sub in [
+        "gnupg",
+        r"GitHub CLI",
+        r"Microsoft\Protect",
+        r"Microsoft\Credentials",
+    ] {
+        push_unique(&mut paths, format!(r"{appdata_base}\{sub}"));
+    }
+    // Broad config root equivalent to Unix `~/.config`.
+    push_unique(&mut paths, appdata_base);
+
+    for sub in [
+        r"Microsoft\Credentials",
+        r"Google\Chrome\User Data",
+        r"Microsoft\Edge\User Data",
+    ] {
+        push_unique(&mut paths, format!(r"{local_base}\{sub}"));
+    }
+    push_unique(&mut paths, local_base);
+
+    paths
 }
 
 /// Default forbidden paths for Windows platforms.
 #[cfg(target_os = "windows")]
 pub(crate) fn default_forbidden_paths() -> Vec<String> {
-    vec![
-        "C:\\Windows".into(),
-        "C:\\Windows\\System32".into(),
-        "C:\\Program Files".into(),
-        "C:\\Program Files (x86)".into(),
-        "C:\\ProgramData".into(),
-        "~/.ssh".into(),
-        "~/.gnupg".into(),
-        "~/.aws".into(),
-        "~/.config".into(),
-    ]
+    windows_default_forbidden_paths_with(&|key| std::env::var(key).ok())
+}
+
+/// True when `text` names a Windows UNC share (`\\server\share` / `//server/share`,
+/// including the `\\?\UNC\` long form).
+///
+/// Local extended paths such as `\\?\D:\data\report.txt` are **not** UNC.
+/// Comparison is byte-oriented so malformed UTF-8 / emoji after `\\?\` cannot panic.
+fn path_text_is_unc(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let unc_style =
+        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    if !unc_style {
+        return false;
+    }
+    let rest = &bytes[2..];
+    // Device namespace `\\.\...` is not a network share.
+    if rest.len() >= 2 && rest[0] == b'.' && (rest[1] == b'\\' || rest[1] == b'/') {
+        return false;
+    }
+    // Extended path `\\?\...`
+    if rest.len() >= 2 && rest[0] == b'?' && (rest[1] == b'\\' || rest[1] == b'/') {
+        let after = &rest[2..];
+        // `\\?\UNC\server\share` (and `\\?\unc\...`)
+        if after.len() >= 3 && after[..3].eq_ignore_ascii_case(b"UNC") {
+            return after.len() == 3 || after.get(3).is_some_and(|b| *b == b'\\' || *b == b'/');
+        }
+        // `\\?\C:\...` and other local extended spellings are not UNC.
+        return false;
+    }
+    // Ordinary UNC: at least `\\server\share` (two non-empty components).
+    let mut components = 0usize;
+    let mut i = 0usize;
+    while i < rest.len() {
+        while i < rest.len() && (rest[i] == b'\\' || rest[i] == b'/') {
+            i += 1;
+        }
+        if i >= rest.len() {
+            break;
+        }
+        while i < rest.len() && rest[i] != b'\\' && rest[i] != b'/' {
+            i += 1;
+        }
+        components += 1;
+        if components >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_is_unc(path: &Path) -> bool {
+    // `cfg!` keeps `path_text_is_unc` referenced on every target so non-Windows
+    // builds do not warn about an unused helper that Windows path checks need.
+    if cfg!(windows) {
+        path_text_is_unc(&path.to_string_lossy())
+    } else {
+        let _ = path;
+        false
+    }
+}
+
+/// Normalize genuine Windows spellings into the same policy namespace on both
+/// sides of a comparison. Native Unix paths retain literal backslashes and case.
+/// Drive paths also occur in string-only checks on non-Windows hosts.
+fn windows_policy_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let mut normalized = text.replace('/', "\\");
+    let mut extended = false;
+    if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        if has_windows_drive_prefix(rest) && !is_windows_drive_relative(rest) {
+            normalized = rest.to_owned();
+            extended = true;
+        } else if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            normalized = format!(r"\\{}", &rest[4..]);
+            extended = true;
+        }
+    }
+    if cfg!(windows)
+        || extended
+        || has_windows_drive_prefix(text)
+        || (text.starts_with(r"\\") && path_text_is_unc(text))
+    {
+        Some(collapse_windows_dot_segments(&normalized).to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// `D:\work\.\private` and `D:\work\\private` name the same file as
+/// `D:\work\private`, but a plain string comparison would not see the nested
+/// forbid they belong to. Drop `.` and empty segments so both sides of a prefix
+/// comparison use the same spelling. `..` is deliberately kept: the callers
+/// that reject traversal still need to see it.
+fn collapse_windows_dot_segments(normalized: &str) -> String {
+    let (unc_prefix, rest) = match normalized.strip_prefix(r"\\") {
+        Some(rest) => (r"\\", rest),
+        None => ("", normalized),
+    };
+    let mut collapsed = String::with_capacity(normalized.len());
+    collapsed.push_str(unc_prefix);
+    let mut has_segment = false;
+    for segment in rest.split('\\') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if has_segment {
+            collapsed.push('\\');
+        }
+        collapsed.push_str(segment);
+        has_segment = true;
+    }
+    collapsed
+}
+
+/// Prefix matching and specificity must use the same path namespace. A single
+/// backslash in a Unix filename is not a separator or a reason to fold case.
+fn path_starts_with_policy_prefix(path: &Path, prefix: &Path) -> bool {
+    if path.starts_with(prefix) {
+        return true;
+    }
+    match (windows_policy_path(path), windows_policy_path(prefix)) {
+        (Some(path), Some(prefix)) => {
+            let prefix = prefix.trim_end_matches('\\');
+            if prefix.is_empty() {
+                return path == prefix;
+            }
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('\\'))
+        }
+        _ => false,
+    }
 }
 
 fn roots_contain(roots: &[PathBuf], expanded: &Path) -> bool {
@@ -539,16 +1036,32 @@ fn path_contains(parent: &Path, child: &Path) -> bool {
 /// broad `allowed_roots` entry denies, while an `allowed_roots` entry nested
 /// under a broad default forbidden root (e.g. `/home`) still allows.
 fn prefix_match_depth(prefix: &Path, target: &Path) -> Option<usize> {
-    if target.starts_with(prefix) {
-        Some(
-            prefix
-                .components()
-                .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                .count(),
-        )
-    } else {
-        None
+    if !path_starts_with_policy_prefix(target, prefix) {
+        return None;
     }
+    if let Some(windows) = windows_policy_path(prefix) {
+        // Drive and UNC prefixes identify a namespace, not a child directory.
+        // Count Windows components even when reviewing lexical paths on Unix.
+        let (rest, skip) = if has_windows_drive_prefix(&windows) {
+            (&windows[2..], 0)
+        } else if let Some(rest) = windows.strip_prefix(r"\\") {
+            (rest, 2) // server and share form the UNC root
+        } else {
+            (windows.as_str(), 0)
+        };
+        return Some(
+            rest.split('\\')
+                .filter(|part| !part.is_empty() && *part != ".")
+                .skip(skip)
+                .count(),
+        );
+    }
+    Some(
+        prefix
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count(),
+    )
 }
 
 /// Namespace in which competing path-policy rules are compared.
@@ -601,22 +1114,61 @@ fn deepest_allow_depth(
     best
 }
 
-/// Deepest (most specific) forbidden match depth for `expanded`. `None` when no
-/// forbidden entry matches. Entries are compared in the same namespace as the
-/// target and any competing allow rules.
-fn deepest_forbidden_depth(
+/// Forbidden-match depths for `expanded`, split by entry provenance: the
+/// returned pair is
+/// `(operator_depth, default_depth)` — the deepest match among
+/// operator-authored entries and among built-in default safety roots
+/// (spelling test [`is_default_forbidden_entry`], suppressed entirely when the
+/// deny list came from an explicit canonical `sandbox_policy.deny_read`
+/// (`deny_read_is_canonical`): a canonical entry with a default-shaped
+/// spelling is operator-authored per RFC 6996 and always lands in the
+/// operator slot).
+///
+/// The two are compared against a grant differently. An operator denial that
+/// TIES the granting root wins: RFC 6996 states write precedence flatly
+/// (`deny_write` overrides `allow_write`, no more-specific-allow exception),
+/// and a tie is not "more specific". A built-in default root that ties LOSES:
+/// [`crate::schema::DEFAULT_ALLOW_WRITE`] and the default safety list both name
+/// `/tmp`, so a tie there is two defaults colliding — or a default root
+/// colliding with an operator grant spelled identically — and resolving it to
+/// deny would silently nullify an explicit `allow_write = ["/tmp"]`, which the
+/// field's own contract says always wins. A default root STRICTLY deeper than
+/// the grant still denies, so `/etc` under a broad grant stays protected.
+fn split_forbidden_depths(
     forbidden_paths: &[String],
     expanded: &Path,
     namespace: PathMatchNamespace,
-) -> Option<usize> {
-    let mut best: Option<usize> = None;
+    deny_read_is_canonical: bool,
+    workspace_dir: &Path,
+) -> (Option<usize>, Option<usize>) {
+    let mut operator: Option<usize> = None;
+    let mut default: Option<usize> = None;
     for forbidden in forbidden_paths {
-        let forbidden_path = expand_user_path(forbidden);
-        if let Some(depth) = namespace_prefix_match_depth(&forbidden_path, expanded, namespace) {
-            best = Some(best.map_or(depth, |b| b.max(depth)));
-        }
+        // Resolution follows the comparison namespace. In the RESOLVED
+        // namespace every entry is resolved like the read-side gate
+        // (`resolve_policy_entry`): a relative entry such as `.secrets` is
+        // joined onto the workspace and best-effort canonicalized, so an
+        // absolute write target under `workspace/.secrets` meets its denial
+        // in the same namespace — expanding only `~` left relative entries
+        // unable to match any absolute target, silently dropping the denial.
+        // In the CONFIGURED (lexical) namespace both sides keep their
+        // spellings as written, so relative operator entries still match
+        // relative arguments.
+        let forbidden_path = match namespace {
+            PathMatchNamespace::Resolved => resolve_policy_entry(forbidden, workspace_dir),
+            PathMatchNamespace::Configured => expand_user_path(forbidden),
+        };
+        let Some(depth) = namespace_prefix_match_depth(&forbidden_path, expanded, namespace) else {
+            continue;
+        };
+        let slot = if !deny_read_is_canonical && is_default_forbidden_entry(forbidden) {
+            &mut default
+        } else {
+            &mut operator
+        };
+        *slot = Some(slot.map_or(depth, |b: usize| b.max(depth)));
     }
-    best
+    (operator, default)
 }
 
 /// Decide whether a `forbidden_paths` entry should deny a path even though an
@@ -667,6 +1219,15 @@ pub enum EscalationViolation {
     /// allowlists: parent ⊆ child, so the child can ADD entries but
     /// never DROP them.
     ForbiddenPathDroppedByChild { path: String },
+    /// Child drops (or narrows) a deny_write entry the parent enforces.
+    /// Same opposite-direction subset semantics as forbidden_paths:
+    /// parent ⊆ child, so the child can ADD write-deny entries but
+    /// never DROP them.
+    DenyWriteDroppedByChild { path: PathBuf },
+    /// Child carries a default-guardrail exception the parent does not
+    /// share. An exception re-permits writes to a path the parent's
+    /// guardrails deny, so an unshared exception is itself an escalation.
+    GuardrailExceptionNotInParent { entry: String },
     /// Child raises `shell_env_passthrough` to leak env vars the
     /// parent declined to forward.
     ShellEnvPassthroughExpanded { variable: String },
@@ -680,6 +1241,8 @@ pub enum EscalationViolation {
     /// ceiling. The shell budget is a runaway-process guard; raising
     /// it on the child side defeats the parent's intent.
     ShellTimeoutExceeded { child: u64, parent: u64 },
+    /// Child raises or disables an enabled subprocess memory threshold.
+    ShellMemoryExceeded { child: u64, parent: u64 },
     /// Child flips `block_high_risk_commands` from `true` (parent) to
     /// `false`, opening the high-risk command surface the parent
     /// closed.
@@ -688,6 +1251,46 @@ pub enum EscalationViolation {
     /// (parent) to `false`, bypassing the human-in-the-loop step the
     /// parent required.
     RequireApprovalDisabledByChild,
+    /// Child's `workspace_dir` is not contained within the parent's writable
+    /// envelope (parent's own `workspace_dir`, or a parent
+    /// `allowed_roots`/`allowed_roots_write_only` entry). Without this check
+    /// a child could keep every other list byte-for-byte identical to the
+    /// parent's and simply repoint `workspace_dir` at an unrelated
+    /// directory — the workspace root is an implicit write grant
+    /// (`is_resolved_path_allowed` always admits it), so an unchecked
+    /// `workspace_dir` change is itself an escalation.
+    WorkspaceEscalation {
+        child_workspace: PathBuf,
+        parent_workspace: PathBuf,
+    },
+    /// The child's effective write grants cover its workspace while the
+    /// parent's do not. The implicit workspace grant never appears in a
+    /// write tier, so the tier-subset walks cannot see it: a parent with an
+    /// explicit `allow_write = []` (writes denied everywhere, per RFC 6996)
+    /// would otherwise accept an otherwise-identical child that merely
+    /// omits the field and regains workspace writes. Comparing EFFECTIVE
+    /// admission on both sides closes that representation gap.
+    WorkspaceWriteNotGrantedByParent {
+        child_workspace: PathBuf,
+        parent_workspace: PathBuf,
+    },
+    /// The child can read its workspace while the parent's effective policy
+    /// cannot, for example a child whose workspace is one of the parent's
+    /// write-only roots. The implicit workspace read grant appears in no
+    /// read tier, so only an effective comparison sees it.
+    WorkspaceReadNotGrantedByParent {
+        child_workspace: PathBuf,
+        parent_workspace: PathBuf,
+    },
+    /// The child's writes are unconfined (`workspace_only = false` with no
+    /// write allowlist) while the parent's are confined. Unconfined writes
+    /// add no listed root, so the per-root comparisons cannot see them.
+    UnconfinedWritesNotGrantedByParent,
+    /// The parent lists a write-only root it cannot read, and the child can
+    /// read it. A write-only root is a read denial for the parent, so a
+    /// child that drops the root (or re-tiers it) must not regain reads
+    /// there.
+    WriteOnlyReadDenialDroppedByChild { path: PathBuf },
 }
 
 impl std::fmt::Display for EscalationViolation {
@@ -720,6 +1323,14 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent drops forbidden_paths entry {path:?} that the parent enforces"
             ),
+            Self::DenyWriteDroppedByChild { path } => write!(
+                f,
+                "subagent drops deny_write entry {path:?} that the parent enforces"
+            ),
+            Self::GuardrailExceptionNotInParent { entry } => write!(
+                f,
+                "subagent guardrail exception {entry:?} is not shared by the parent — it would re-permit a write the parent's guardrails deny"
+            ),
             Self::ShellEnvPassthroughExpanded { variable } => write!(
                 f,
                 "subagent shell_env_passthrough entry {variable:?} is not present on the parent's list"
@@ -736,6 +1347,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent shell_timeout_secs={child} exceeds parent's {parent}"
             ),
+            Self::ShellMemoryExceeded { child, parent } => write!(
+                f,
+                "subagent shell_max_memory_mb={child} raises or disables parent's {parent} MiB threshold"
+            ),
             Self::BlockHighRiskCommandsDisabledByChild => write!(
                 f,
                 "subagent attempts to set block_high_risk_commands=false but the parent enforces it"
@@ -743,6 +1358,35 @@ impl std::fmt::Display for EscalationViolation {
             Self::RequireApprovalDisabledByChild => write!(
                 f,
                 "subagent attempts to set require_approval_for_medium_risk=false but the parent enforces it"
+            ),
+            Self::WorkspaceEscalation {
+                child_workspace,
+                parent_workspace,
+            } => write!(
+                f,
+                "subagent workspace_dir {child_workspace:?} is not contained within the parent's workspace {parent_workspace:?} or any parent allowed_roots/allowed_roots_write_only entry"
+            ),
+            Self::WorkspaceWriteNotGrantedByParent {
+                child_workspace,
+                parent_workspace,
+            } => write!(
+                f,
+                "subagent workspace_dir {child_workspace:?} is writable by the child but denied by the parent's effective policy (parent workspace {parent_workspace:?}); an omitted allow_write cannot restore the implicit workspace grant a parent's explicit allow_write removed"
+            ),
+            Self::WorkspaceReadNotGrantedByParent {
+                child_workspace,
+                parent_workspace,
+            } => write!(
+                f,
+                "subagent workspace_dir {child_workspace:?} is readable by the child but denied by the parent's effective policy (parent workspace {parent_workspace:?})"
+            ),
+            Self::WriteOnlyReadDenialDroppedByChild { path } => write!(
+                f,
+                "subagent can read {path:?}, which the parent lists as write-only and cannot read"
+            ),
+            Self::UnconfinedWritesNotGrantedByParent => write!(
+                f,
+                "subagent writes are unconfined (workspace_only = false without a write allowlist) but the parent's writes are confined"
             ),
         }
     }
@@ -765,12 +1409,31 @@ impl Default for SecurityPolicy {
             allowed_roots: Vec::new(),
             allowed_roots_read_only: Vec::new(),
             allowed_roots_write_only: Vec::new(),
+            deny_write: Vec::new(),
+            guardrail_exceptions: Vec::new(),
+            sandbox_inputs: crate::sandbox_policy::EffectiveSandboxInputs {
+                deny_read: default_forbidden_paths(),
+                // The bare default IS the built-in list — not an operator
+                // canonical value — so the workspace-root carve-out applies.
+                deny_read_is_canonical: false,
+                allow_read: Vec::new(),
+                allow_write: crate::schema::DEFAULT_ALLOW_WRITE
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                allow_write_is_explicit: false,
+                allow_write_compat_allowlist: false,
+                effective_workspace_only: true,
+                deny_write: Vec::new(),
+                guardrail_exceptions: Vec::new(),
+            },
             max_actions_per_hour: 20,
             max_cost_per_day_cents: 500,
             require_approval_for_medium_risk: true,
             block_high_risk_commands: true,
             shell_env_passthrough: vec![],
             shell_timeout_secs: 60,
+            shell_max_memory_mb: 0,
             allowed_tools: None,
             excluded_tools: None,
             auto_approve: vec![],
@@ -778,6 +1441,7 @@ impl Default for SecurityPolicy {
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: vec![],
+            file_read_allowed_patterns: Vec::new(),
             sandbox_image: None,
             tracker: PerSenderTracker::new(),
         }
@@ -797,17 +1461,23 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
+fn expand_user_path_with_home(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        return home.to_path_buf();
     }
 
-    if let Some(stripped) = path.strip_prefix("~/")
+    if let Some(stripped) = path.strip_prefix("~/") {
+        return home.join(stripped);
+    }
+
+    PathBuf::from(path)
+}
+
+fn expand_user_path(path: &str) -> PathBuf {
+    if (path == "~" || path.starts_with("~/"))
         && let Some(home) = home_dir()
     {
-        return home.join(stripped);
+        return expand_user_path_with_home(path, &home);
     }
 
     PathBuf::from(path)
@@ -918,6 +1588,153 @@ fn is_null_device(path: &Path) -> bool {
         let s = path.to_string_lossy();
         let lower = s.to_ascii_lowercase();
         lower == "nul" || lower == r"\\.\nul"
+    }
+}
+
+/// Canonicalize `path`, tolerating the case where `path` itself (or its
+/// tail components) does not exist yet — e.g. a `deny_write` guardrail
+/// target like `.env` being written for the first time, or a write-side
+/// tool's parent directory that has not been created yet. Plain
+/// `Path::canonicalize` fails outright on a missing path, which would
+/// silently fall back to the uncanonicalized form and defeat the
+/// guardrail on any workspace reachable through a symlink (notably
+/// macOS, where `/tmp` is a symlink to `/private/tmp`). Walks up to the
+/// nearest existing ancestor, canonicalizes that, and rejoins the
+/// missing suffix.
+///
+/// `pub` so write-side tools (`file_write`) can admission-check a
+/// prospective parent directory BEFORE creating it — mutating the
+/// filesystem (`create_dir_all`) ahead of the policy check would let a
+/// denied nested target create directories inside a denied tree first and
+/// only reject the final write.
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let mut missing_suffix = PathBuf::new();
+    let mut ancestor = path;
+    loop {
+        if let Ok(canonical_ancestor) = ancestor.canonicalize() {
+            return canonical_ancestor.join(missing_suffix);
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing_suffix = Path::new(name).join(missing_suffix);
+                ancestor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Resolve a raw `forbidden_paths`/`deny_read` entry against `workspace_dir`
+/// for deny matching: expand `~`, join onto `workspace_dir` if still
+/// relative, then best-effort canonicalize. A workspace-relative entry like
+/// `.secrets` must match an absolute resolved path under the workspace —
+/// `expand_user_path` alone leaves it relative and it never matches. Shared
+/// by [`SecurityPolicy::is_resolved_path_readable`] and
+/// [`SecurityPolicy::is_resolved_path_allowed`] so a rebase (workspace_dir
+/// change) does not require rewriting the raw entries themselves.
+fn resolve_policy_entry(entry: &str, workspace_dir: &Path) -> PathBuf {
+    let expanded = expand_user_path(entry);
+    let based = if expanded.is_absolute() {
+        expanded
+    } else {
+        workspace_dir.join(expanded)
+    };
+    canonicalize_best_effort(&based)
+}
+
+/// `allowed_roots`/`allowed_roots_read_only`/`allowed_roots_write_only`/
+/// `deny_write` computed purely from [`crate::sandbox_policy::EffectiveSandboxInputs`]
+/// against a given workspace — i.e. the portion of those fields that
+/// `SecurityPolicy::from_profiles` derives from `sandbox_policy`/legacy compat,
+/// with no cross-agent (`workspace.access`) grants mixed in. Shared by
+/// `SecurityPolicy::from_profiles` (initial construction) and
+/// `SecurityPolicy::rebase_workspace` (re-resolution against a new workspace).
+struct SandboxDerivedTiers {
+    allowed_roots: Vec<PathBuf>,
+    allowed_roots_read_only: Vec<PathBuf>,
+    allowed_roots_write_only: Vec<PathBuf>,
+    deny_write: Vec<PathBuf>,
+}
+
+/// Resolve `effective` against `workspace_dir` and split the read/write grant
+/// sets into the three app-layer tiers.
+///
+/// `allowed_roots` (read+write) is the intersection of the resolved
+/// `allow_read` and `allow_write` sets — an entry only counts as read+write
+/// when it is actually granted on both sides post-precedence (see
+/// [`crate::sandbox_policy::EffectiveSandboxInputs::from_profile`] for how a
+/// mixed legacy/canonical config can grant read via one field and write via
+/// another). `allowed_roots_read_only` is `allow_read` minus that
+/// intersection; `allowed_roots_write_only` is `allow_write` minus the
+/// intersection, minus the workspace root itself, minus the resolved
+/// [`crate::schema::DEFAULT_ALLOW_WRITE`] roots — but ONLY when `allow_write`
+/// carries no app-layer authority (`effective.allow_write_is_explicit ==
+/// false && effective.allow_write_compat_allowlist == false`). The schema
+/// default write roots exist to satisfy OS-sandbox bind-mount needs when the
+/// operator never touched `allow_write`, not as an app-layer grant (see
+/// `SandboxPolicyConfig` docs) — but an operator who explicitly writes
+/// `sandbox_policy.allow_write = ["/tmp"]`, or a profile whose legacy
+/// `allowed_roots` compat-derives a real allowlist (RFC 6996), must get those
+/// grants for real, even when shaped identically to the defaults. See
+/// `explicit_tmp_allow_write_is_honored_by_app_path_guard`.
+fn sandbox_derived_tiers(
+    effective: &crate::sandbox_policy::EffectiveSandboxInputs,
+    workspace_dir: &Path,
+) -> SandboxDerivedTiers {
+    let resolved = crate::sandbox_policy::SandboxPolicy::from_effective(effective, workspace_dir);
+
+    let allowed_roots: Vec<PathBuf> = resolved
+        .allow_read
+        .iter()
+        .filter(|p| resolved.allow_write.contains(p))
+        .cloned()
+        .collect();
+
+    let allowed_roots_read_only: Vec<PathBuf> = resolved
+        .allow_read
+        .iter()
+        .filter(|p| !allowed_roots.contains(p))
+        .cloned()
+        .collect();
+
+    // The write-only tier excludes the implicit-coverage roots (defaults +
+    // workspace) only when NO write allowlist is authoritative — the implicit
+    // workspace blanket grant in `is_resolved_path_allowed` covers them
+    // instead. An EXPLICIT `allow_write` or a compat-derived allowlist
+    // (RFC 6996) withdraws that blanket, so every listed root — workspace and
+    // `/tmp` included — is then the only thing keeping those paths writable
+    // and must survive into a real tier.
+    let write_boundary_authoritative =
+        effective.allow_write_is_explicit || effective.allow_write_compat_allowlist;
+    let mut excluded_from_write_only: Vec<PathBuf> = if write_boundary_authoritative {
+        Vec::new()
+    } else {
+        crate::schema::DEFAULT_ALLOW_WRITE
+            .iter()
+            .map(|s| crate::sandbox_policy::resolve_path(s, workspace_dir))
+            .collect()
+    };
+    if !write_boundary_authoritative {
+        excluded_from_write_only.push(workspace_dir.to_path_buf());
+    }
+
+    let allowed_roots_write_only: Vec<PathBuf> = resolved
+        .allow_write
+        .iter()
+        .filter(|p| !allowed_roots.contains(p) && !excluded_from_write_only.contains(p))
+        .cloned()
+        .collect();
+
+    SandboxDerivedTiers {
+        allowed_roots,
+        allowed_roots_read_only,
+        allowed_roots_write_only,
+        // Operator entries ONLY. `SandboxPolicy::from_effective` (used above
+        // for the allow sets) merges the MANDATORY_DENY_WRITE guardrails into
+        // its `deny_write` for the OS-sandbox view; the app-layer guard
+        // instead enforces guardrails separately with suffix matching and
+        // per-entry exceptions, so it must not consume that merged list.
+        deny_write: crate::sandbox_policy::resolve_paths(&effective.deny_write, workspace_dir),
     }
 }
 
@@ -1043,11 +1860,147 @@ enum QuoteState {
     Double,
 }
 
+/// Which POSIX shell will parse a command, when that is known.
+///
+/// POSIX shells disagree on a few forms that decide where a heredoc body ends
+/// or whether text runs as a command at all: bash expands `<<$'EOF'` and reads
+/// `((x << 1))` as arithmetic, while dash ends that heredoc at a literal
+/// `$EOF` line and runs `((...))` as nested subshells. The splitter refuses
+/// those forms for [`PosixShell::Unknown`] and follows bash for
+/// [`PosixShell::Bash`]. See [`SecurityPolicy::command_shell`] for how a
+/// shell is identified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PosixShell {
+    /// Any POSIX shell. Forms the shells read differently are refused.
+    #[default]
+    Unknown,
+    /// GNU bash, in normal or POSIX mode (invoked as `sh`). The modeled forms
+    /// read the same in bash 3.2 through 5.3, in either mode.
+    Bash,
+}
+
+/// The language a command is checked in: the dialect, plus which POSIX shell
+/// when the dialect is POSIX and the shell is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellGrammar {
+    dialect: ShellDialect,
+    /// Ignored unless `dialect` is [`ShellDialect::Posix`].
+    posix_shell: PosixShell,
+}
+
+/// A dialect alone says nothing about which POSIX shell runs, so it converts
+/// to the portable grammar.
+impl From<ShellDialect> for ShellGrammar {
+    fn from(dialect: ShellDialect) -> Self {
+        Self {
+            dialect,
+            posix_shell: PosixShell::Unknown,
+        }
+    }
+}
+
+/// The shell a runtime will run a command with, as the runtime reports it
+/// before building the command. Pass it to [`SecurityPolicy::command_shell`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShellTarget<'a> {
+    /// The runtime's shell language.
+    pub dialect: ShellDialect,
+    /// The runtime's [`RuntimeAdapter::shell_program`]: the configured
+    /// program before host resolution. `None` when the host cannot inspect
+    /// the program that runs (a container or WASM runtime).
+    ///
+    /// [`RuntimeAdapter::shell_program`]: crate::platform::RuntimeAdapter::shell_program
+    pub program: Option<&'a std::ffi::OsStr>,
+    /// The `PATH` the runtime will resolve a bare `program` on: a connected
+    /// TUI's forwarded `PATH`, or `None` for the daemon's own.
+    pub effective_path: Option<&'a std::ffi::OsStr>,
+}
+
+impl<'a> ShellTarget<'a> {
+    /// What `runtime` reports, for a command built with `effective_path`.
+    pub fn of(
+        runtime: &'a dyn crate::platform::RuntimeAdapter,
+        effective_path: Option<&'a std::ffi::OsStr>,
+    ) -> Self {
+        Self {
+            dialect: runtime.shell_dialect(),
+            program: runtime.shell_program(),
+            effective_path,
+        }
+    }
+}
+
+/// The grammar a command is checked in, chosen once by
+/// [`SecurityPolicy::command_shell`] and carried through the checks to
+/// [`SecurityPolicy::confirm_built_shell`], so every check reads the command
+/// the same way and the program that runs is held to that reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandShell {
+    grammar: ShellGrammar,
+}
+
+/// Identify the POSIX shell a runtime will run, from the program it reports
+/// and the `PATH` it will resolve that program on (see
+/// [`SecurityPolicy::command_shell`]).
+///
+/// The program is resolved as the native runtime resolves it, on the same
+/// `PATH`, to its canonical file; nothing is built. It is bash only when:
+/// - The runtime reports a program. A container or WASM runtime runs a
+///   program the host cannot inspect.
+/// - No container sandbox can run the command. A container runs the
+///   configured name or path inside its image, where it can be any shell.
+///   Host sandboxes run the canonical host file.
+/// - The program resolves to an executable named exactly `bash`. A bare name
+///   counts when it resolves to bash on that `PATH`.
+///
+/// Everything else, including a `bash` link to another shell, is `Unknown`.
+/// The runtime may still build a different program than this predicts, so a
+/// command read as bash is checked again against the built program
+/// ([`SecurityPolicy::confirm_built_shell`]).
+fn resolve_posix_shell(
+    program: Option<&std::ffi::OsStr>,
+    effective_path: Option<&std::ffi::OsStr>,
+    container_sandbox_possible: bool,
+) -> PosixShell {
+    #[cfg(unix)]
+    {
+        let Some(program) = program else {
+            return PosixShell::Unknown;
+        };
+        if container_sandbox_possible {
+            return PosixShell::Unknown;
+        }
+        let resolved = match effective_path {
+            Some(path) => {
+                crate::platform::resolve_executable_with_path(program, std::env::split_paths(path))
+            }
+            None => crate::platform::resolve_executable(program),
+        };
+        match resolved {
+            Ok(canonical) if is_bash(&canonical) => PosixShell::Bash,
+            _ => PosixShell::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (program, effective_path, container_sandbox_possible);
+        PosixShell::Unknown
+    }
+}
+
+/// Whether a canonical executable path names bash.
+#[cfg(unix)]
+fn is_bash(canonical: &Path) -> bool {
+    canonical.file_name() == Some(std::ffi::OsStr::new("bash"))
+}
+
 /// A heredoc queued on a command line, waiting for its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeredocDelimiter {
-    /// The terminator line, or `None` when it cannot be proven.
-    terminator: Option<String>,
+    /// The terminator line as bytes, or `None` when it cannot be proven.
+    /// Bash compares terminator lines bytewise, and `$'\xc3'` can name bytes
+    /// that are not UTF-8 on their own, so the terminator is not a `String`.
+    terminator: Option<Vec<u8>>,
     /// `<<-`: leading tabs are removed from the start of each logical line
     /// before it is compared.
     strip_tabs: bool,
@@ -1095,18 +2048,21 @@ struct SegmentFrame {
     /// real outer terminator as the inner body. `None` for a grouping
     /// subshell, which shares the enclosing queue just as both shells do.
     outer_heredocs: Option<VecDeque<HeredocDelimiter>>,
-    /// For a `$((` frame: text of the expression, held back until the frame
-    /// closes. It runs no command only if the expression is confirmed.
+    /// The outer frame of `$((`, or of a bare `((` when the shell is bash:
+    /// the frame that holds the expression's text until it is confirmed.
+    arithmetic_root: bool,
+    /// For an arithmetic root: text of the expression, held back until the
+    /// frame closes. It runs no command only if the expression is confirmed.
     arithmetic_text: Vec<String>,
-    /// For a `$((` frame: whether its first inner group has closed yet.
+    /// For an arithmetic root: whether its first inner group has closed yet.
     first_group_closed: bool,
-    /// For a `$((` frame: the second `(` closed with `)` right after it.
+    /// For an arithmetic root: the second `(` closed with `)` right after it.
     /// Bash then reads arithmetic, and dash reads `$((` as arithmetic always,
     /// so neither runs the text as commands.
     arithmetic_confirmed: bool,
-    /// A grouping `(` followed at once by `(`. Bash reads `((...))` as an
-    /// arithmetic command and dash as nested subshells, so a `<<` inside is a
-    /// shift to one and a heredoc to the other.
+    /// A bare `((` when the shell is not known to be bash. Bash reads
+    /// `((...))` as an arithmetic command and dash as nested subshells, so a
+    /// `<<` inside is a shift to one and a heredoc to the other.
     double_paren: bool,
 }
 
@@ -1242,6 +2198,7 @@ fn open_segment_frame(
     // Arithmetic carries into the parentheses of an arithmetic expression,
     // but a command substitution or backtick inside it is ordinary shell
     // syntax again (heredocs included).
+    let arithmetic_root = arithmetic;
     let arithmetic = arithmetic
         || (placeholder.is_none() && frames.last().is_some_and(|frame| frame.arithmetic));
     frames.push(SegmentFrame {
@@ -1249,6 +2206,7 @@ fn open_segment_frame(
         resume,
         resume_quote: *quote,
         arithmetic,
+        arithmetic_root,
         nest: SegmentNest::default(),
         outer_heredocs: placeholder
             .is_some()
@@ -1266,10 +2224,7 @@ fn open_segment_frame(
 /// [`SegmentFrame::arithmetic_confirmed`]); everywhere else it is a segment.
 fn emit_segment(frames: &mut [SegmentFrame], segments: &mut Vec<String>, current: &mut String) {
     let root = if frames.last().is_some_and(|frame| frame.arithmetic) {
-        frames
-            .iter_mut()
-            .rev()
-            .find(|frame| frame.arithmetic && frame.resume.is_some())
+        frames.iter_mut().rev().find(|frame| frame.arithmetic_root)
     } else {
         None
     };
@@ -1357,10 +2312,11 @@ fn open_backtick_frame(
 /// ends the delimiter word. The backslash removal done while cutting is not
 /// modeled, so a delimiter with a backslash or backtick there is unproven.
 fn read_heredoc_delimiter(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
     current: &mut String,
     backslash_is_literal: bool,
     in_backtick: bool,
+    posix_shell: PosixShell,
 ) -> Option<Result<HeredocDelimiter, ()>> {
     let strip_tabs = if let Some(dash) = chars.next_if_eq(&'-') {
         current.push(dash);
@@ -1486,7 +2442,7 @@ fn read_heredoc_delimiter(
     if in_backtick && raw.contains(['\\', '`']) {
         return Some(Err(()));
     }
-    let Some(delimiter) = remove_heredoc_delimiter_quotes(&raw) else {
+    let Some(delimiter) = remove_heredoc_delimiter_quotes(&raw, posix_shell) else {
         // `$'...'`, `$"..."`, and any other form whose terminator depends on
         // the shell. The opener is still a heredoc. Skipping its lines against a guessed
         // terminator is the bypass, so the caller scans them instead.
@@ -1495,7 +2451,7 @@ fn read_heredoc_delimiter(
     // A newline in the delimiter is not a one-line terminator. An empty delimiter is the blank line after `<<''`, and a
     // carriage return can end a physical line. Both are matched before the
     // body line is trimmed.
-    if delimiter.contains('\n') {
+    if delimiter.contains(&b'\n') {
         return Some(Err(()));
     }
     // A backslash-newline is removed before the word is read, so it is not
@@ -1513,19 +2469,21 @@ fn read_heredoc_delimiter(
     }))
 }
 
-/// Apply shell quote removal to a heredoc delimiter word. `None` means the
-/// word's terminator depends on the shell or is not modeled, so no body may be
-/// skipped against it.
+/// Apply shell quote removal to a heredoc delimiter word, returning the
+/// terminator line's bytes. `None` means the terminator depends on the shell
+/// or is not modeled, so no body may be skipped against it.
 ///
-/// `$'...'` and `$"..."` are refused. Bash expands `$'...'` (and translates
-/// `$"..."` through the locale catalog) before matching the terminator, but
-/// dash, the usual `sh`, has neither: `<<$'EOF'` ends at a literal `$EOF`
-/// line there, and the commands after that line run while a bash reading
-/// still treats them as body. Modeling either shell hides commands from the
-/// other, and the bash expansion was also byte-oriented (`\0` truncation,
-/// `\xc3`) in ways a `String` cannot represent.
-fn remove_heredoc_delimiter_quotes(raw: &str) -> Option<String> {
-    let mut delimiter = String::new();
+/// `$"..."` is always refused: bash translates it through the locale catalog.
+/// `$'...'` depends on the shell. Bash expands it before matching the
+/// terminator, while dash (the usual `sh`) has no `$'...'` and ends `<<$'EOF'`
+/// at a literal `$EOF` line. Modeling either one hides the commands after the
+/// body from the other, so it is refused unless the shell is known to be
+/// bash, and then expanded as bash does (see [`expand_bash_ansi_c_quote`]).
+fn remove_heredoc_delimiter_quotes(raw: &str, posix_shell: PosixShell) -> Option<Vec<u8>> {
+    let mut delimiter = Vec::new();
+    let push = |delimiter: &mut Vec<u8>, ch: char| {
+        delimiter.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    };
     let mut chars = raw.chars().peekable();
     let mut quote = QuoteState::None;
     while let Some(ch) = chars.next() {
@@ -1533,7 +2491,13 @@ fn remove_heredoc_delimiter_quotes(raw: &str) -> Option<String> {
             (QuoteState::Single, '\'') | (QuoteState::Double, '"') => quote = QuoteState::None,
             (QuoteState::None, '\'') => quote = QuoteState::Single,
             (QuoteState::None, '"') => quote = QuoteState::Double,
-            (QuoteState::None, '$') if matches!(chars.peek(), Some('\'' | '"')) => return None,
+            (QuoteState::None, '$') if chars.next_if_eq(&'\'').is_some() => {
+                if posix_shell != PosixShell::Bash {
+                    return None;
+                }
+                expand_bash_ansi_c_quote(&mut chars, &mut delimiter)?;
+            }
+            (QuoteState::None, '$') if chars.peek() == Some(&'"') => return None,
             // A bare `$` or backtick in a heredoc delimiter is literal. Neither
             // shell expands `<<$EOF`, `<<"$EOF"`, or `<<`echo EOF``. Treating
             // every `$` as an unsupported expansion opened no heredoc, so a
@@ -1543,18 +2507,115 @@ fn remove_heredoc_delimiter_quotes(raw: &str) -> Option<String> {
                 Some(escaped)
                     if quote == QuoteState::None || matches!(escaped, '$' | '`' | '"' | '\\') =>
                 {
-                    delimiter.push(escaped);
+                    push(&mut delimiter, escaped);
                 }
                 Some(escaped) => {
-                    delimiter.push('\\');
-                    delimiter.push(escaped);
+                    push(&mut delimiter, '\\');
+                    push(&mut delimiter, escaped);
                 }
-                None => delimiter.push('\\'),
+                None => push(&mut delimiter, '\\'),
             },
-            _ => delimiter.push(ch),
+            _ => push(&mut delimiter, ch),
         }
     }
     Some(delimiter)
+}
+
+/// Expand the body of a bash `$'...'` quote in a heredoc delimiter, after the
+/// opening `$'`, through its closing `'`. Returns `None` for an escape whose
+/// meaning varies, or an unclosed quote.
+///
+/// Every rule here reads the same in bash 3.2 through 5.3, in normal and
+/// POSIX mode, as a heredoc delimiter:
+/// - `\a \b \e \E \f \n \r \t \v` are control bytes, and `\\ \' \" \?` the
+///   character itself.
+/// - `\xH` and `\xHH` are one byte. `\x` with no hex digit stays `\x`.
+/// - One to three octal digits are one byte, masked to eight bits (`\777` is
+///   `0xff`, `\400` is NUL).
+/// - Any other escape (`\q`, `\8`) keeps its backslash.
+/// - A NUL byte ends the quoted part: the rest of it is dropped, escapes
+///   still apply while finding its end, and text after the quote stays in the
+///   delimiter (`$'E\0F'X` is `EX`).
+///
+/// `\c`, `\u`, and `\U` are refused: `\c?`, `\c\\`, and the Unicode escapes
+/// changed meaning between bash 3.2 and 4.x, and `\cA` in a delimiter does
+/// not match its expansion as a word. A backslash-newline is refused too.
+fn expand_bash_ansi_c_quote(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    delimiter: &mut Vec<u8>,
+) -> Option<()> {
+    let mut truncated = false;
+    loop {
+        let ch = chars.next()?;
+        let byte = match ch {
+            '\'' => return Some(()),
+            '\\' => {
+                let escaped = chars.next()?;
+                match escaped {
+                    'a' => Some(0x07),
+                    'b' => Some(0x08),
+                    'e' | 'E' => Some(0x1b),
+                    'f' => Some(0x0c),
+                    'n' => Some(b'\n'),
+                    'r' => Some(b'\r'),
+                    't' => Some(b'\t'),
+                    'v' => Some(0x0b),
+                    '\\' | '\'' | '"' | '?' => Some(escaped as u8),
+                    'x' => {
+                        let mut value: u32 = 0;
+                        let mut digits = 0;
+                        while digits < 2 {
+                            let Some(digit) = chars.next_if(char::is_ascii_hexdigit) else {
+                                break;
+                            };
+                            value = value * 16 + digit.to_digit(16)?;
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            if !truncated {
+                                delimiter.extend_from_slice(b"\\x");
+                            }
+                            None
+                        } else {
+                            u8::try_from(value).ok()
+                        }
+                    }
+                    '0'..='7' => {
+                        let mut value = escaped.to_digit(8)?;
+                        let mut digits = 1;
+                        while digits < 3 {
+                            let Some(digit) = chars.next_if(|next| matches!(next, '0'..='7'))
+                            else {
+                                break;
+                            };
+                            value = value * 8 + digit.to_digit(8)?;
+                            digits += 1;
+                        }
+                        u8::try_from(value & 0xff).ok()
+                    }
+                    'c' | 'u' | 'U' | '\n' => return None,
+                    other => {
+                        if !truncated {
+                            delimiter.push(b'\\');
+                            delimiter.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
+                        None
+                    }
+                }
+            }
+            other => {
+                if !truncated {
+                    delimiter.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                None
+            }
+        };
+        match byte {
+            Some(0) => truncated = true,
+            Some(byte) if !truncated => delimiter.push(byte),
+            _ => {}
+        }
+    }
 }
 
 /// Split a command into the simple commands a shell would run, so each one
@@ -1588,11 +2649,23 @@ fn remove_heredoc_delimiter_quotes(raw: &str) -> Option<String> {
 /// before the command containing it.
 fn split_unquoted_segments_checked(
     command: &str,
-    dialect: ShellDialect,
+    shell: impl Into<ShellGrammar>,
 ) -> Result<Vec<String>, UnreadableHeredoc> {
-    let (mut segments, balanced) = scan_unquoted_segments(command, dialect, true)?;
+    split_unquoted_segments_with_heredocs(command, shell.into(), None)
+}
+
+fn split_unquoted_segments_with_heredocs(
+    command: &str,
+    shell: ShellGrammar,
+    mut strict_heredocs: Option<&mut StrictHeredocScan>,
+) -> Result<Vec<String>, UnreadableHeredoc> {
+    let (mut segments, balanced) =
+        scan_unquoted_segments(command, shell, true, strict_heredocs.as_deref_mut())?;
     if !balanced {
-        let (flat, _) = scan_unquoted_segments(command, dialect, false)?;
+        if let Some(scan) = strict_heredocs {
+            scan.quoted_bodies.clear();
+        }
+        let (flat, _) = scan_unquoted_segments(command, shell, false, None)?;
         segments.extend(flat);
     }
     Ok(segments)
@@ -1604,8 +2677,200 @@ fn split_unquoted_segments_checked(
 /// command. Either guess is a bypass, so the command is refused.
 struct UnreadableHeredoc;
 
-fn split_unquoted_segments(command: &str, dialect: ShellDialect) -> Vec<String> {
-    split_unquoted_segments_checked(command, dialect).unwrap_or_default()
+/// Remediation hint appended to allowlist refusals for compound commands
+/// (unquoted `&&`, `||`, `;`, or `|` chaining several commands). A lone `&`
+/// is not a splitter separator: it stays inside its segment, and such commands
+/// are refused by the background-chaining guard instead.
+fn compound_command_hint() -> String {
+    "reason: compound command; hint: one command per invocation - run them \
+     separately (e.g. 'git -C <path> <subcmd>' instead of 'cd <path> && git ...')"
+        .to_string()
+}
+
+/// Remediation hint for refusals caused by read-only autonomy: the command
+/// itself may be allowlisted, only the autonomy level forbids execution.
+const READ_ONLY_REFUSAL_HINT: &str =
+    "reason: read-only autonomy; hint: raise autonomy level or use a read tool";
+
+/// Remediation hint for PowerShell refusals of `.bat`/`.cmd` invocations,
+/// which policy blocks even when the file name matches the allowlist.
+const BATCH_FILE_REFUSAL_HINT: &str =
+    "reason: batch files are blocked by policy; hint: invoke the underlying tool directly";
+
+fn split_unquoted_segments(command: &str, shell: impl Into<ShellGrammar>) -> Vec<String> {
+    split_unquoted_segments_checked(command, shell).unwrap_or_default()
+}
+
+#[derive(Default)]
+struct StrictHeredocScan {
+    quoted_openers: Vec<(usize, String)>,
+    quoted_count: usize,
+    quoted_bodies: Vec<Range<usize>>,
+    requires_raw_body_checks: bool,
+}
+
+impl StrictHeredocScan {
+    fn record_body(&mut self, body: Range<usize>, terminator: &[u8]) {
+        // The retained terminator must not change the raw check's quote state.
+        if terminator
+            .iter()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+        {
+            self.quoted_bodies.push(body);
+        }
+    }
+
+    fn command_for_raw_checks(
+        &self,
+        command: &str,
+        segments: &[String],
+    ) -> Result<Option<String>, ()> {
+        let mut data_only = true;
+        for (index, opener) in &self.quoted_openers {
+            let Some(segment) = segments
+                .get(*index)
+                .filter(|segment| segment.starts_with(opener))
+            else {
+                data_only = false;
+                continue;
+            };
+            let normalized = normalized_shell_command(segment, ShellDialect::Posix);
+            let Some((executable, args)) = normalized.words.split_first() else {
+                data_only = false;
+                continue;
+            };
+            if heredoc_interpreter_runs_stdin(executable, args) {
+                return Err(());
+            }
+            // A literal body is still executable input to some programs.
+            // Only omit it for known data consumers, not arbitrary allowlist entries.
+            data_only &= match executable.as_str() {
+                "cat" | "patch" => true,
+                "git" => {
+                    git_effective_subcommand_index(args).is_some_and(|index| args[index] == "apply")
+                        && !args.iter().any(|arg| {
+                            git_arg_is_long_option_or_abbreviation(arg, "--unsafe-paths")
+                        })
+                }
+                _ => false,
+            };
+        }
+        if !data_only
+            || self.requires_raw_body_checks
+            || self.quoted_bodies.is_empty()
+            || self.quoted_bodies.len() != self.quoted_count
+        {
+            return Ok(None);
+        }
+
+        let mut syntax = String::new();
+        let mut start = 0;
+        for body in &self.quoted_bodies {
+            syntax.push_str(&command[start..body.start]);
+            start = body.end;
+        }
+        syntax.push_str(&command[start..]);
+        // A pipeline can forward the body to an executable that treats it as code.
+        Ok((!syntax.contains('|')).then_some(syntax))
+    }
+}
+
+fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
+    let base = command_basename_for_shell(executable, ShellDialect::Posix);
+    if !matches!(
+        base,
+        "python" | "python3" | "node" | "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish"
+    ) {
+        return false;
+    }
+    let shell = matches!(base, "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh");
+    let is_stdin = |operand: &str| matches!(operand, "" | "-" | "/dev/stdin");
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_none_or(is_stdin);
+        }
+        if is_stdin(arg) {
+            return true;
+        }
+        if !arg.starts_with('-') && !(shell && arg.starts_with('+')) {
+            return false;
+        }
+        match interpreter_option_takes_value(base, arg) {
+            Some(false) => {}
+            Some(true) if args.next().is_some() => {}
+            // An option can force stdin, or consume what looks like a script.
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn interpreter_option_takes_value(base: &str, arg: &str) -> Option<bool> {
+    let (option, inline_value) = arg
+        .split_once('=')
+        .map_or((arg, false), |(name, _)| (name, true));
+    match base {
+        "python" | "python3" if option == "--check-hash-based-pycs" => Some(!inline_value),
+        "python" | "python3" => {
+            let mut flags = arg.strip_prefix('-')?.bytes().peekable();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'W' | b'X' | b'Q' => return Some(flags.peek().is_none()),
+                    b'b' | b'B' | b'd' | b'E' | b'I' | b'O' | b'P' | b'q' | b's' | b'S' | b'u'
+                    | b'v' | b'x' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+        "node" => match option {
+            "-r"
+            | "--require"
+            | "--import"
+            | "-C"
+            | "--conditions"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--max-old-space-size" => Some(!inline_value),
+            "--trace-warnings"
+            | "--no-warnings"
+            | "--trace-deprecation"
+            | "--no-deprecation"
+            | "--enable-source-maps"
+            | "--experimental-vm-modules"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--check" => Some(false),
+            _ => None,
+        },
+        "fish" => match option {
+            "--no-config" | "-N" | "--login" | "-l" | "--no-execute" | "-n" => Some(false),
+            "--debug" | "-d" | "--debug-output" | "-o" | "--profile" | "-p" => Some(!inline_value),
+            _ => None,
+        },
+        _ if base == "bash" && matches!(option, "--init-file" | "--rcfile") => Some(!inline_value),
+        _ if base == "bash" && matches!(arg, "--noprofile" | "--norc" | "--posix" | "--login") => {
+            Some(false)
+        }
+        _ => {
+            let mut flags = arg.strip_prefix(['-', '+'])?.bytes().peekable();
+            flags.peek()?;
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'o' if flags.peek().is_none() => return Some(true),
+                    b'O' if base == "bash" && flags.peek().is_none() => return Some(true),
+                    b'a' | b'e' | b'f' | b'h' | b'l' | b'm' | b'n' | b't' | b'u' | b'v' | b'x'
+                    | b'C' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+    }
 }
 
 /// One pass of [`split_unquoted_segments_checked`]. `model_substitutions`
@@ -1613,9 +2878,11 @@ fn split_unquoted_segments(command: &str, dialect: ShellDialect) -> Vec<String> 
 /// returned flag is `false` when that model ended unbalanced.
 fn scan_unquoted_segments(
     command: &str,
-    dialect: ShellDialect,
+    shell: ShellGrammar,
     model_substitutions: bool,
+    mut strict_heredocs: Option<&mut StrictHeredocScan>,
 ) -> Result<(Vec<String>, bool), UnreadableHeredoc> {
+    let dialect = shell.dialect;
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quote = QuoteState::None;
@@ -1667,7 +2934,15 @@ fn scan_unquoted_segments(
     // Backslash state for finding a backtick's closer, which ignores quotes,
     // comments, and heredoc bodies (see the backtick check below).
     let mut backtick_escaped = false;
-    let mut chars = command.chars().peekable();
+    let byte_index = Cell::new(0);
+    let mut quoted_body_start = None;
+    let mut chars = command
+        .char_indices()
+        .map(|(index, ch)| {
+            byte_index.set(index);
+            ch
+        })
+        .peekable();
 
     while let Some(ch) = chars.next() {
         let opener = last_syntax_char.take();
@@ -1816,6 +3091,9 @@ fn scan_unquoted_segments(
                         }
                         continue;
                     }
+                    if strict_heredocs.is_some() && !joins_lines && frames.is_empty() {
+                        quoted_body_start.get_or_insert(byte_index.get());
+                    }
                     if ch == '\n' {
                         // `<<-` removes leading tabs before the comparison, and
                         // nothing else. A tab-only line is therefore the blank
@@ -1862,14 +3140,25 @@ fn scan_unquoted_segments(
                             continue;
                         }
                         let bash_ends =
-                            delim.as_deref() == Some(format!("{prefix}{bash_line}").as_str());
+                            delim.as_deref() == Some(format!("{prefix}{bash_line}").as_bytes());
                         let dash_ends = dash_at_line_start
-                            && delim.as_deref() == Some(strip(&physical).as_str());
-                        if bash_ends != dash_ends {
+                            && delim.as_deref() == Some(strip(&physical).as_bytes());
+                        // Follow bash when it is the shell that runs the command.
+                        if bash_ends != dash_ends && shell.posix_shell != PosixShell::Bash {
                             return Err(UnreadableHeredoc);
                         }
                         let ends = bash_ends;
                         if ends {
+                            if let (Some(scan), Some(start), Some(terminator)) = (
+                                strict_heredocs.as_deref_mut(),
+                                quoted_body_start.take(),
+                                delim,
+                            ) {
+                                scan.record_body(
+                                    start..byte_index.get() - physical.len(),
+                                    terminator,
+                                );
+                            }
                             // Terminator line reached. Start the next queued
                             // heredoc body from the same command line, if any.
                             heredoc_delimiter = pending_heredocs.pop_front();
@@ -2005,10 +3294,45 @@ fn scan_unquoted_segments(
                                     &mut current,
                                     backslash_is_literal,
                                     in_backtick,
+                                    shell.posix_shell,
                                 ) {
                                     // A proven one-line delimiter. Its body is
                                     // data, so it is safe to skip.
-                                    Some(Ok(delimiter)) => pending_heredocs.push_back(delimiter),
+                                    Some(Ok(delimiter)) => {
+                                        if let Some(scan) = strict_heredocs.as_deref_mut() {
+                                            if delimiter.joins_lines || !frames.is_empty() {
+                                                scan.requires_raw_body_checks = true;
+                                            } else {
+                                                // Shell word boundaries are narrower than
+                                                // Rust's Unicode whitespace.
+                                                scan.requires_raw_body_checks |=
+                                                    chars.peek().is_some_and(|ch| {
+                                                        !matches!(
+                                                            ch,
+                                                            ' ' | '\t'
+                                                                | '\n'
+                                                                | ';'
+                                                                | '|'
+                                                                | '&'
+                                                                | '<'
+                                                                | '>'
+                                                        )
+                                                    });
+                                                scan.quoted_count += 1;
+                                                if scan
+                                                    .quoted_openers
+                                                    .last()
+                                                    .is_none_or(|(idx, _)| *idx != segments.len())
+                                                {
+                                                    scan.quoted_openers.push((
+                                                        segments.len(),
+                                                        current.trim_start().into(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        pending_heredocs.push_back(delimiter);
+                                    }
                                     // The opener is a heredoc, but its delimiter
                                     // uses syntax this scanner cannot prove
                                     // (`$"..."`, an unclosed quote, a newline
@@ -2053,10 +3377,14 @@ fn scan_unquoted_segments(
                                 false,
                             ),
                             // A subshell, or other `(` syntax (`f()`, `arr=(...)`)
-                            // that is still a word boundary.
+                            // that is still a word boundary. A bare `((` is an
+                            // arithmetic command to bash (with the same `))`
+                            // test as `$((`) and nested subshells to dash.
                             _ => {
-                                let in_arithmetic_group =
-                                    frames.last().is_some_and(|frame| frame.arithmetic);
+                                let double_paren = chars.peek() == Some(&'(')
+                                    && !frames.last().is_some_and(|frame| frame.arithmetic);
+                                let bash_arithmetic =
+                                    double_paren && shell.posix_shell == PosixShell::Bash;
                                 open_segment_frame(
                                     &mut frames,
                                     &mut segments,
@@ -2065,10 +3393,10 @@ fn scan_unquoted_segments(
                                     &mut pending_heredocs,
                                     SegmentFrameKind::Paren,
                                     None,
-                                    false,
+                                    bash_arithmetic,
                                 );
-                                if !in_arithmetic_group
-                                    && chars.peek() == Some(&'(')
+                                if double_paren
+                                    && !bash_arithmetic
                                     && let Some(frame) = frames.last_mut()
                                 {
                                     frame.double_paren = true;
@@ -2082,16 +3410,15 @@ fn scan_unquoted_segments(
                                 .last()
                                 .is_some_and(|frame| frame.kind == SegmentFrameKind::Paren)
                         {
-                            // Closing the first group of a `$((` frame. If `)`
-                            // follows at once, the expression is arithmetic.
+                            // Closing the first group of an arithmetic root. If
+                            // `)` follows at once, the expression is arithmetic.
                             let group_of_root = frames.len() >= 2
                                 && frames.last().is_some_and(|frame| {
-                                    frame.arithmetic && frame.resume.is_none()
+                                    frame.arithmetic && !frame.arithmetic_root
                                 });
                             if group_of_root
                                 && let Some(root) = frames.iter_mut().rev().nth(1)
-                                && root.arithmetic
-                                && root.resume.is_some()
+                                && root.arithmetic_root
                                 && !root.first_group_closed
                             {
                                 root.first_group_closed = true;
@@ -2169,6 +3496,24 @@ fn scan_unquoted_segments(
     while let Some(frame) = pop_segment_frame(&mut frames, &mut segments) {
         if let Some(mut resume) = frame.resume {
             push_segment(&mut segments, &mut resume);
+        }
+    }
+
+    if let (Some(scan), Some(start), Some(delimiter)) = (
+        strict_heredocs,
+        quoted_body_start,
+        heredoc_delimiter.as_ref(),
+    ) {
+        let final_line = if delimiter.strip_tabs {
+            heredoc_line_buf.trim_start_matches('\t')
+        } else {
+            &heredoc_line_buf
+        };
+        if delimiter.terminator.as_deref() == Some(final_line.as_bytes()) {
+            scan.record_body(
+                start..command.len() - heredoc_line_buf.len(),
+                final_line.as_bytes(),
+            );
         }
     }
 
@@ -3348,6 +4693,32 @@ fn strip_wrapping_quotes(token: &str) -> &str {
     token.trim_matches(|c| c == '"' || c == '\'')
 }
 
+/// One `allowed_commands` entry, parsed.
+///
+/// Entries reach the policy in whatever spelling the operator typed. Editors
+/// that render list values as JSON invite `"*"` or `'git'`, and hand-written
+/// TOML adds stray whitespace. Every consumer of the allowlist goes through
+/// [`parse_allowlist_entry`] and matches on this type instead of trimming,
+/// unquoting and comparing to `"*"` itself, so no two checks can disagree on
+/// what an entry means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowlistEntry<'a> {
+    /// `*`: any command name or path.
+    Wildcard,
+    /// A command name or path, unquoted and trimmed.
+    Command(&'a str),
+}
+
+/// Parse an `allowed_commands` entry. Surrounding whitespace and one layer of
+/// wrapping quotes are removed, in either order. Blank entries yield `None`.
+fn parse_allowlist_entry(raw: &str) -> Option<AllowlistEntry<'_>> {
+    match strip_wrapping_quotes(raw.trim()).trim() {
+        "" => None,
+        "*" => Some(AllowlistEntry::Wildcard),
+        command => Some(AllowlistEntry::Command(command)),
+    }
+}
+
 fn looks_like_path(candidate: &str) -> bool {
     candidate.starts_with('/')
         || candidate.starts_with("./")
@@ -3391,6 +4762,127 @@ fn looks_like_path_for_shell(candidate: &str, dialect: ShellDialect) -> bool {
     looks_like_path(candidate)
         || (shell_uses_windows_path_syntax(dialect)
             && (candidate.contains('\\') || has_windows_drive_prefix(candidate)))
+}
+
+/// Whether a bare command-name allowlist entry may vouch for `executable`.
+/// Under the Windows dialects a path-shaped token (`.\git.bat`, `tools\git`,
+/// `./git.exe`, `C:\x\git.exe`) names a file by location instead of through
+/// the `PATH` lookup a bare entry stands for, and that location can be the
+/// agent's writable workspace. Only `*` or an equal path entry admits it.
+fn bare_allowlist_entry_may_match(executable: &str, dialect: ShellDialect) -> bool {
+    !(shell_uses_windows_path_syntax(dialect) && looks_like_path_for_shell(executable, dialect))
+}
+
+/// `PATHEXT` as documented for a default Windows installation, used when the
+/// daemon environment does not carry the variable.
+const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+
+/// Split a `PATHEXT` value into its extensions, falling back to the documented
+/// default when the variable is unset or blank.
+fn parse_windows_pathext(raw: Option<&str>) -> Vec<String> {
+    raw.filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_WINDOWS_PATHEXT)
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| ext.len() > 1 && ext.starts_with('.'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The file `cmd.exe` would run for the bare command `word` from `cwd` before
+/// it consults `PATH`: the word itself when it already carries an extension,
+/// then the word with each `PATHEXT` extension. Extensions are probed as given
+/// and lowercased, so a case-sensitive host finds the usual lowercase spelling
+/// that Windows' case-insensitive lookup would match. A directory of that name
+/// is never run, so only files count. A candidate that cannot be inspected is
+/// an error, never "absent": the caller refuses instead of guessing.
+fn cmd_cwd_shadowing_executable(
+    cwd: &Path,
+    word: &str,
+    pathext: &[String],
+) -> std::io::Result<Option<String>> {
+    if word.is_empty() || word.contains(['/', '\\', ':']) {
+        return Ok(None);
+    }
+    let literal = word.contains('.').then(|| word.to_owned());
+    let with_extensions = pathext.iter().flat_map(|ext| {
+        let lower = ext.to_ascii_lowercase();
+        let as_given = format!("{word}{ext}");
+        if lower == *ext {
+            vec![as_given]
+        } else {
+            vec![as_given, format!("{word}{lower}")]
+        }
+    });
+    for name in literal.into_iter().chain(with_extensions) {
+        match std::fs::metadata(cwd.join(&name)) {
+            Ok(metadata) if metadata.is_file() => return Ok(Some(name)),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Commands `cmd.exe` implements itself. It runs one of these for a bare name
+/// before it looks for any file, so a same-named file in the working directory
+/// does not shadow it. Only the shadow refusal reads this list; the spawn-time
+/// hardening does not depend on it.
+const CMD_INTERNAL_COMMANDS: &[&str] = &[
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "dpath",
+    "echo", "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "keys", "md", "mkdir",
+    "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename",
+    "rmdir", "set", "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+];
+
+fn is_cmd_internal_command(word: &str) -> bool {
+    CMD_INTERNAL_COMMANDS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(word))
+}
+
+/// Under `cmd.exe`, the refusal for the first bare command in `command` that a
+/// file in `cwd` would run in place of.
+fn cmd_cwd_shadow_refusal(command: &str, cwd: &Path) -> Option<CommandExecutionError> {
+    let dialect = ShellDialect::WindowsCmd;
+    // A command whose segments cannot be read is refused by the allowlist
+    // check that follows this one.
+    let segments = split_unquoted_segments_checked(command, dialect).ok()?;
+    let pathext = parse_windows_pathext(std::env::var("PATHEXT").ok().as_deref());
+    for segment in &segments {
+        let normalized = normalized_shell_command(segment, dialect);
+        let Some(word) = normalized.words.first() else {
+            continue;
+        };
+        let word = strip_wrapping_quotes(word).trim();
+        // A path-shaped executable is decided by the allowlist match instead,
+        // and no file shadows a command `cmd.exe` implements itself.
+        if word.is_empty()
+            || looks_like_path_for_shell(word, dialect)
+            || is_cmd_internal_command(word)
+        {
+            continue;
+        }
+        match cmd_cwd_shadowing_executable(cwd, word, &pathext) {
+            Ok(None) => {}
+            Ok(Some(file)) => {
+                return Some(CommandExecutionError::CwdShadow {
+                    command: word.to_owned(),
+                    file,
+                });
+            }
+            // A probe that could not run is not evidence that nothing shadows
+            // the command.
+            Err(error) => {
+                return Some(CommandExecutionError::CwdShadowProbe {
+                    command: word.to_owned(),
+                    source: error,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn shell_path_tokens_equal(left: &str, right: &str, dialect: ShellDialect) -> bool {
@@ -3566,43 +5058,43 @@ fn command_names_equivalent_for_shell(left: &str, right: &str, dialect: ShellDia
 }
 
 fn command_allowlist_entries_equivalent(left: &str, right: &str) -> bool {
-    let left = strip_wrapping_quotes(left).trim();
-    let right = strip_wrapping_quotes(right).trim();
-    if left.is_empty() || right.is_empty() {
-        return false;
+    match (parse_allowlist_entry(left), parse_allowlist_entry(right)) {
+        (Some(AllowlistEntry::Wildcard), Some(AllowlistEntry::Wildcard)) => true,
+        (Some(AllowlistEntry::Command(left)), Some(AllowlistEntry::Command(right))) => {
+            // Preserve exact equality for paths. Case-folding a path would
+            // widen the policy on case-sensitive filesystems.
+            if looks_like_path(left) || looks_like_path(right) {
+                return left == right;
+            }
+            command_names_equivalent(left, right)
+        }
+        _ => false,
     }
-
-    // Preserve exact equality for paths. Case-folding a path would widen the
-    // policy on case-sensitive filesystems.
-    if looks_like_path(left) || looks_like_path(right) {
-        return left == right;
-    }
-
-    command_names_equivalent(left, right)
 }
 
 fn is_allowlist_entry_match(
-    allowed: &str,
+    entry: AllowlistEntry<'_>,
     executable: &str,
     executable_base: &str,
     dialect: ShellDialect,
 ) -> bool {
-    let allowed = strip_wrapping_quotes(allowed).trim();
-    if allowed.is_empty() {
+    let allowed = match entry {
+        // Explicit wildcard support for "allow any command name/path".
+        AllowlistEntry::Wildcard => return true,
+        AllowlistEntry::Command(allowed) => allowed,
+    };
+
+    // Path-like allowlist entries must match the executable token after "~"
+    // expansion, read in the dialect's path syntax: a Windows dialect accepts
+    // either separator and compares with the host filesystem's case rules.
+    if looks_like_path_for_shell(allowed, dialect) {
+        return shell_path_tokens_equal(allowed, executable, dialect);
+    }
+
+    // A bare name stands for the program `PATH` resolves. Under the Windows
+    // dialects it never vouches for an executable spelled as a path.
+    if !bare_allowlist_entry_may_match(executable, dialect) {
         return false;
-    }
-
-    // Explicit wildcard support for "allow any command name/path".
-    if allowed == "*" {
-        return true;
-    }
-
-    // Path-like allowlist entries must match the executable token exactly
-    // after "~" expansion.
-    if looks_like_path(allowed) {
-        let allowed_path = expand_user_path(allowed);
-        let executable_path = expand_user_path(executable);
-        return executable_path == allowed_path;
     }
 
     // Command-name entries continue to match by basename, case-insensitively.
@@ -3743,6 +5235,29 @@ fn split_powershell_pipeline_syntax(command: &str) -> Option<Vec<String>> {
                     segments.push(segment.to_string());
                     current.clear();
                 }
+                // PowerShell also ends a token at vertical tab, form feed, NEL,
+                // and every Unicode space, line, or paragraph separator, and it
+                // reads U+2018-U+201B as single quotes and U+201C-U+201E as
+                // double quotes. This grammar and the checks after it only know
+                // ASCII spaces, tabs, and quotes, so they would disagree with
+                // PowerShell about where a token starts. Fail closed.
+                ch if ch.is_whitespace() || ('\u{2018}'..='\u{201e}').contains(&ch) => {
+                    return None;
+                }
+                // `@` starts splatting, an array subexpression, a hashtable, or
+                // a here-string only where PowerShell starts a token: at the
+                // start of an argument, after a `-Name:` parameter, after a `,`
+                // array separator, or after a `$name.member` read. Inside a bare
+                // argument it is literal text (`user@example.com`); a following
+                // `(`, `{`, or quote is still rejected by its own arm or the
+                // mixed-token check.
+                '@' if token_has_bare
+                    && !token_body.ends_with([',', ':'])
+                    && !token_body.contains('$') =>
+                {
+                    token_body.push(ch);
+                    current.push(ch);
+                }
                 // These characters introduce expressions, statements,
                 // redirection, splatting, or alternate invocation forms.
                 ';' | '\r' | '\n' | '&' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '@' => {
@@ -3868,15 +5383,14 @@ fn powershell_variables_are_simple(command: &str) -> bool {
 }
 
 fn is_powershell_allowlist_entry_match(
-    allowed: &str,
+    entry: AllowlistEntry<'_>,
     executable: &str,
     executable_base: &str,
 ) -> bool {
-    if allowed.trim() == "*" {
-        return true;
-    }
-
-    let allowed = strip_wrapping_quotes(allowed).trim();
+    let allowed = match entry {
+        AllowlistEntry::Wildcard => return true,
+        AllowlistEntry::Command(allowed) => allowed,
+    };
     if looks_like_path_for_shell(allowed, ShellDialect::PowerShell) {
         // An explicit path is the trust anchor, so it must match with the host
         // filesystem's case semantics: case-insensitive on Windows, exact on
@@ -3884,6 +5398,12 @@ fn is_powershell_allowlist_entry_match(
         // allowlist entry `/tmp/Safe/tool` authorize the distinct executable
         // `/tmp/safe/tool`.
         return shell_path_tokens_equal(allowed, executable, ShellDialect::PowerShell);
+    }
+
+    // A bare name stands for the command PowerShell resolves itself; it never
+    // vouches for an executable spelled as a path (`.\git.exe`).
+    if !bare_allowlist_entry_may_match(executable, ShellDialect::PowerShell) {
+        return false;
     }
 
     let allowed = strip_powershell_executable_suffix(allowed);
@@ -4125,17 +5645,21 @@ impl SecurityPolicy {
 
     /// Classify command risk. Any high-risk segment marks the whole command high.
     pub fn command_risk_level(&self, command: &str) -> CommandRiskLevel {
-        self.command_risk_level_for_posix_like_shell(command, ShellDialect::Posix)
+        self.command_risk_level_for_posix_like_shell(
+            command,
+            ShellGrammar::from(ShellDialect::Posix),
+        )
     }
 
     fn command_risk_level_for_posix_like_shell(
         &self,
         command: &str,
-        dialect: ShellDialect,
+        shell: ShellGrammar,
     ) -> CommandRiskLevel {
+        let dialect = shell.dialect;
         let mut saw_medium = false;
 
-        let Ok(segments) = split_unquoted_segments_checked(command, dialect) else {
+        let Ok(segments) = split_unquoted_segments_checked(command, shell) else {
             // The body boundary cannot be proven, so the risk of the commands
             // after it cannot be proven either.
             return CommandRiskLevel::High;
@@ -4177,9 +5701,17 @@ impl SecurityPolicy {
         command: &str,
         dialect: ShellDialect,
     ) -> CommandRiskLevel {
-        match dialect {
+        self.command_risk_level_for_grammar(command, ShellGrammar::from(dialect))
+    }
+
+    fn command_risk_level_for_grammar(
+        &self,
+        command: &str,
+        shell: ShellGrammar,
+    ) -> CommandRiskLevel {
+        match shell.dialect {
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                return self.command_risk_level_for_posix_like_shell(command, dialect);
+                return self.command_risk_level_for_posix_like_shell(command, shell);
             }
             ShellDialect::None => return CommandRiskLevel::High,
             ShellDialect::PowerShell => {}
@@ -4284,14 +5816,137 @@ impl SecurityPolicy {
     /// The dialect decides platform-specific redirect safety (e.g. the Windows
     /// `nul` null device is discard-only under `cmd.exe` but an ordinary file
     /// under a POSIX shell).
+    ///
+    /// A POSIX command is read in the grammar every POSIX shell shares. A
+    /// caller about to run the command should choose its grammar with
+    /// [`Self::command_shell`] and check it with
+    /// [`Self::validate_command_execution_in`].
     pub fn validate_command_execution_for_shell(
         &self,
         command: &str,
         approved: bool,
         dialect: ShellDialect,
     ) -> Result<CommandRiskLevel, String> {
+        self.validate_command_execution_for_shell_in_dir(
+            command,
+            approved,
+            dialect,
+            &self.workspace_dir,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// [`Self::validate_command_execution_for_shell`] for a command the caller
+    /// starts in `cwd` instead of the workspace; cron shell jobs start in the
+    /// data directory. Only the `cmd.exe` working-directory shadow check reads
+    /// `cwd`. Every other rule is the same.
+    pub fn validate_command_execution_for_shell_in_dir(
+        &self,
+        command: &str,
+        approved: bool,
+        dialect: ShellDialect,
+        cwd: &Path,
+    ) -> Result<CommandRiskLevel, CommandExecutionError> {
+        self.validate_command_execution_in_grammar(
+            command,
+            approved,
+            ShellGrammar::from(dialect),
+            cwd,
+        )
+    }
+
+    /// Choose the grammar to check a command in, for the shell `target`
+    /// describes. A POSIX command is read in bash's grammar only when the
+    /// program the runtime reports resolves, on the `PATH` it will use, to
+    /// bash, and no container sandbox can run it. A bare name counts when it
+    /// resolves to bash on that `PATH`; a link named `bash` to another shell
+    /// does not. Nothing is built: the program is resolved and inspected only.
+    ///
+    /// Pass the result to every check of the command, then to
+    /// [`Self::confirm_built_shell`] once the runtime has built it.
+    pub fn command_shell(&self, target: ShellTarget<'_>) -> CommandShell {
+        let posix_shell = match target.dialect {
+            ShellDialect::Posix => resolve_posix_shell(
+                target.program,
+                target.effective_path,
+                self.container_sandbox_possible(),
+            ),
+            _ => PosixShell::Unknown,
+        };
+        CommandShell {
+            grammar: ShellGrammar {
+                dialect: target.dialect,
+                posix_shell,
+            },
+        }
+    }
+
+    /// [`Self::validate_command_execution_for_shell`], in the grammar
+    /// [`Self::command_shell`] chose.
+    pub fn validate_command_execution_in(
+        &self,
+        command: &str,
+        approved: bool,
+        shell: CommandShell,
+    ) -> Result<CommandRiskLevel, String> {
+        self.validate_command_execution_in_dir(command, approved, shell, &self.workspace_dir)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Check a command in the selected grammar and its actual working directory.
+    pub fn validate_command_execution_in_dir(
+        &self,
+        command: &str,
+        approved: bool,
+        shell: CommandShell,
+        cwd: &Path,
+    ) -> Result<CommandRiskLevel, CommandExecutionError> {
+        self.validate_command_execution_in_grammar(command, approved, shell.grammar, cwd)
+    }
+
+    /// Hold the program the runtime built to the grammar its command was
+    /// checked in. Call it after building the command and before any sandbox
+    /// wraps it: a host sandbox replaces the outer program with its own
+    /// launcher, which is not the shell.
+    ///
+    /// A command checked in bash's grammar is refused unless `built_program`
+    /// canonicalizes to bash. A command checked in the portable grammar reads
+    /// the same in any POSIX shell, so it needs no confirmation.
+    pub fn confirm_built_shell(
+        &self,
+        shell: CommandShell,
+        built_program: &std::ffi::OsStr,
+    ) -> Result<(), String> {
+        if shell.grammar.posix_shell != PosixShell::Bash {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let built = Path::new(built_program);
+            if built.is_absolute()
+                && std::fs::canonicalize(built).is_ok_and(|canonical| is_bash(&canonical))
+            {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "Command blocked: it was checked as a bash command, but the runtime built {} to run it",
+            Path::new(built_program).display()
+        ))
+    }
+
+    fn validate_command_execution_in_grammar(
+        &self,
+        command: &str,
+        approved: bool,
+        shell: ShellGrammar,
+        cwd: &Path,
+    ) -> Result<CommandRiskLevel, CommandExecutionError> {
+        let dialect = shell.dialect;
         if dialect == ShellDialect::None {
-            return Err("Command blocked: configured runtime has no shell access".into());
+            return Err(CommandExecutionError::Policy(
+                "Command blocked: configured runtime has no shell access".into(),
+            ));
         }
 
         // Path confinement here is specific to Windows shell dialects, whose
@@ -4302,28 +5957,49 @@ impl SecurityPolicy {
         // enforced by that wrapper; running it again here would reject legitimate
         // absolute arguments an operator explicitly allowed (e.g. `rm -rf /tmp/x`).
         if shell_uses_windows_path_syntax(dialect)
-            && let Some(path) = self.forbidden_path_argument_for_shell(command, dialect)
+            && let Some(path) = self.forbidden_path_argument_impl(command, shell, false)
         {
-            return Err(format!("Command blocked: forbidden path argument: {path}"));
+            return Err(CommandExecutionError::Policy(format!(
+                "Command blocked: forbidden path argument: {path}"
+            )));
         }
 
-        if !self.is_command_allowed_for_shell(command, dialect) {
-            return Err(format!("Command not allowed by security policy: {command}"));
+        // cmd.exe runs a same-named file from its working directory before it
+        // consults PATH. The runtime's command builder disables that lookup in
+        // the child environment; refusing here as well names the shadowing file
+        // to the operator and holds if a spawner drops the variable. A wildcard
+        // allowlist has opted out of name-level admission and admits the
+        // explicit `.\name.bat` spelling anyway, so it skips the probe.
+        if dialect == ShellDialect::WindowsCmd
+            && !self.allowlist_has_wildcard()
+            && let Some(reason) = cmd_cwd_shadow_refusal(command, cwd)
+        {
+            return Err(reason);
         }
 
-        let risk = self.command_risk_level_for_shell(command, dialect);
+        if !self.is_command_allowed_for_grammar(command, shell) {
+            let hint_suffix = self
+                .refusal_reason_hint(command, shell)
+                .map(|hint| format!(" | {hint}"))
+                .unwrap_or_default();
+            return Err(CommandExecutionError::Policy(format!(
+                "Command not allowed by security policy: {command}{hint_suffix}"
+            )));
+        }
+
+        let risk = self.command_risk_level_for_grammar(command, shell);
 
         if risk == CommandRiskLevel::High {
-            if self.block_high_risk_commands
-                && !self.is_command_explicitly_allowed_for_shell(command, dialect)
-            {
-                return Err("Command blocked: high-risk command is disallowed by policy".into());
+            if self.block_high_risk_commands {
+                return Err(CommandExecutionError::Policy(
+                    "Command blocked: high-risk command is disallowed by policy".into(),
+                ));
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
-                return Err(
-                    "Command requires explicit approval (approved=true): high-risk operation"
+                return Err(CommandExecutionError::Policy(
+                    "Command requires explicit approval from an operator (high-risk operation)"
                         .into(),
-                );
+                ));
             }
         }
 
@@ -4332,91 +6008,170 @@ impl SecurityPolicy {
             && self.require_approval_for_medium_risk
             && !approved
         {
-            return Err(
-                "Command requires explicit approval (approved=true): medium-risk operation".into(),
-            );
+            return Err(CommandExecutionError::Policy(
+                "Command requires explicit approval from an operator (medium-risk operation)"
+                    .into(),
+            ));
         }
 
         Ok(risk)
     }
 
-    fn is_command_explicitly_allowed_for_shell(
-        &self,
-        command: &str,
-        dialect: ShellDialect,
-    ) -> bool {
+    /// `allowed_commands`, each entry parsed by [`parse_allowlist_entry`].
+    /// Blank entries are skipped.
+    fn allowlist_entries(&self) -> impl Iterator<Item = AllowlistEntry<'_>> {
+        self.allowed_commands
+            .iter()
+            .filter_map(|raw| parse_allowlist_entry(raw))
+    }
+
+    fn allowlist_has_wildcard(&self) -> bool {
+        self.allowlist_entries()
+            .any(|entry| entry == AllowlistEntry::Wildcard)
+    }
+
+    /// The named commands and paths in `allowed_commands`, without the
+    /// wildcard. Exemptions that require an operator to have listed a command
+    /// explicitly (such as explicit-path confinement) consult only these.
+    fn explicit_allowlist_commands(&self) -> impl Iterator<Item = &str> {
+        self.allowlist_entries().filter_map(|entry| match entry {
+            AllowlistEntry::Command(command) => Some(command),
+            AllowlistEntry::Wildcard => None,
+        })
+    }
+
+    /// Explain an allowlist refusal with a classification and remediation
+    /// hint so the caller can correct course instead of retrying reworded
+    /// variants of the blocked command.
+    ///
+    /// Returns `None` when no confident classification applies (for example
+    /// when every segment base is allowlisted and the refusal came from
+    /// argument-safety rules instead).
+    fn refusal_reason_hint(&self, command: &str, shell: ShellGrammar) -> Option<String> {
+        let dialect = shell.dialect;
+        if self.autonomy == AutonomyLevel::ReadOnly {
+            return Some(READ_ONLY_REFUSAL_HINT.to_string());
+        }
+
+        let unknown_base_hint = |base: &str| {
+            format!(
+                "reason: '{base}' is not in the allowed command list; \
+                 hint: use an allowed tool (file_read/glob_search/content_search) \
+                 or ask the operator to allowlist '{base}'"
+            )
+        };
+
         match dialect {
-            ShellDialect::PowerShell => {
-                let Some(segments) = split_powershell_pipeline_syntax(command) else {
-                    return false;
-                };
-                segments.iter().all(|segment| {
-                    let raw_executable =
-                        strip_wrapping_quotes(segment.split_whitespace().next().unwrap_or(""))
-                            .trim();
-                    let base_owned =
-                        command_basename_for_shell(raw_executable, dialect).to_ascii_lowercase();
-                    let base = strip_powershell_executable_suffix(&base_owned);
-                    !base.is_empty()
-                        && !is_powershell_batch_file(&base_owned)
-                        && self.allowed_commands.iter().any(|allowed| {
-                            allowed.trim() != "*"
-                                && is_powershell_allowlist_entry_match(
-                                    allowed,
-                                    raw_executable,
-                                    base,
-                                )
-                        })
-                })
-            }
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.is_command_explicitly_allowed(command, dialect)
+                // `tee`, unsafe redirection, and command substitution refuse
+                // segments regardless of the allowlist, so running the parts
+                // separately does not remediate anything.
+                if command.contains('`')
+                    || contains_unquoted_shell_variable_expansion(command)
+                    || contains_unsafe_output_redirect_for_shell(command, dialect)
+                    || contains_unquoted_input_redirect(command, dialect)
+                    || command
+                        .split_whitespace()
+                        .any(|w| w == "tee" || w.ends_with("/tee"))
+                {
+                    return None;
+                }
+                let segments = split_unquoted_segments(command, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = self.first_unknown_segment_base(&segments, shell) {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let base = self.first_unknown_segment_base(&segments, shell)?;
+                Some(unknown_base_hint(&base))
             }
-            ShellDialect::None => false,
+            ShellDialect::PowerShell => {
+                let segments = split_simple_powershell_pipeline(command)?;
+                let unknown_base = self.first_unknown_segment_base(&segments, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = unknown_base {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let segment = segments.first()?;
+                let raw_executable =
+                    strip_wrapping_quotes(segment.split_whitespace().next().unwrap_or("")).trim();
+                let base_owned =
+                    command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                        .to_ascii_lowercase();
+                if is_powershell_batch_file(&base_owned) {
+                    return Some(BATCH_FILE_REFUSAL_HINT.to_string());
+                }
+                Some(unknown_base_hint(&unknown_base?))
+            }
+            ShellDialect::None => None,
         }
     }
 
-    fn is_command_explicitly_allowed(&self, command: &str, dialect: ShellDialect) -> bool {
-        // A split that refuses a heredoc proves no command is listed.
-        let Ok(segments) = split_unquoted_segments_checked(command, dialect) else {
-            return false;
-        };
-        for segment in &segments {
-            let normalized = normalized_shell_command(segment, dialect);
-            if normalized.has_ambiguous_redirection {
-                return false;
-            }
-            let words = normalized.words;
-            let executable = words.first().map(String::as_str).unwrap_or_default();
-            let base_cmd_owned =
-                command_basename_for_shell(executable, dialect).to_ascii_lowercase();
-            let base_cmd = strip_windows_exe_suffix_for_shell(&base_cmd_owned, dialect);
-
-            if base_cmd.is_empty() {
-                continue;
-            }
-
-            let explicitly_listed = self.allowed_commands.iter().any(|allowed| {
-                let allowed = strip_wrapping_quotes(allowed).trim();
-                // Skip wildcard — it does not count as an explicit entry.
-                if allowed.is_empty() || allowed == "*" {
-                    return false;
+    /// Return the base name of the first command segment whose executable is
+    /// not matched by any allowlist entry, reusing the same per-segment
+    /// normalization as the allowlist check.
+    fn first_unknown_segment_base(
+        &self,
+        segments: &[String],
+        shell: ShellGrammar,
+    ) -> Option<String> {
+        let dialect = shell.dialect;
+        for segment in segments {
+            match dialect {
+                ShellDialect::Posix | ShellDialect::WindowsCmd => {
+                    let normalized = normalized_shell_command(segment, dialect);
+                    let executable = normalized
+                        .words
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let base_owned =
+                        command_basename_for_shell(executable, dialect).to_ascii_lowercase();
+                    let base = strip_windows_exe_suffix_for_shell(&base_owned, dialect);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self
+                        .allowlist_entries()
+                        .any(|entry| is_allowlist_entry_match(entry, executable, base, dialect))
+                    {
+                        return Some(base.to_string());
+                    }
                 }
-                is_allowlist_entry_match(allowed, executable, base_cmd, dialect)
-            });
-
-            if !explicitly_listed {
-                return false;
+                ShellDialect::PowerShell => {
+                    let mut words = segment.split_whitespace();
+                    let raw_executable = strip_wrapping_quotes(words.next().unwrap_or("")).trim();
+                    // Variable and quoted-command executables are refused by the
+                    // bounded grammar, not the allowlist, so they must not be
+                    // named as unknown allowlist bases.
+                    if raw_executable.is_empty()
+                        || raw_executable.starts_with('$')
+                        || raw_executable.starts_with(['\'', '"'])
+                    {
+                        continue;
+                    }
+                    let base_owned =
+                        command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                            .to_ascii_lowercase();
+                    let base = strip_powershell_executable_suffix(&base_owned);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self.allowlist_entries().any(|entry| {
+                        is_powershell_allowlist_entry_match(entry, raw_executable, base)
+                    }) {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::None => return None,
             }
         }
-
-        // At least one real command must be present.
-        segments.iter().any(|s| {
-            normalized_shell_command(s.trim(), dialect)
-                .words
-                .first()
-                .is_some_and(|w| !w.is_empty())
-        })
+        None
     }
 
     // ── Layered Command Allowlist ──────────────────────────────────────────
@@ -4435,10 +6190,14 @@ impl SecurityPolicy {
     /// platform-specific redirect safety (the Windows `nul` null device is only
     /// discard-safe under `cmd.exe`).
     pub fn is_command_allowed_for_shell(&self, command: &str, dialect: ShellDialect) -> bool {
-        match dialect {
+        self.is_command_allowed_for_grammar(command, ShellGrammar::from(dialect))
+    }
+
+    fn is_command_allowed_for_grammar(&self, command: &str, shell: ShellGrammar) -> bool {
+        match shell.dialect {
             ShellDialect::PowerShell => self.is_simple_powershell_command_allowed(command),
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.is_posix_like_command_allowed(command, dialect)
+                self.is_posix_like_command_allowed(command, shell)
             }
             ShellDialect::None => false,
         }
@@ -4449,7 +6208,7 @@ impl SecurityPolicy {
             return false;
         }
 
-        let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
+        let has_wildcard = self.allowlist_has_wildcard();
         // Preserve the existing trusted-environment escape hatch shared with
         // POSIX/cmd policy: wildcard plus disabled high-risk blocking opts out
         // of command-level syntax restrictions. In every other configuration,
@@ -4480,9 +6239,8 @@ impl SecurityPolicy {
             }
             let base = strip_powershell_executable_suffix(&base_owned);
             if !self
-                .allowed_commands
-                .iter()
-                .any(|allowed| is_powershell_allowlist_entry_match(allowed, raw_executable, base))
+                .allowlist_entries()
+                .any(|entry| is_powershell_allowlist_entry_match(entry, raw_executable, base))
             {
                 return false;
             }
@@ -4506,7 +6264,8 @@ impl SecurityPolicy {
         true
     }
 
-    fn is_posix_like_command_allowed(&self, command: &str, dialect: ShellDialect) -> bool {
+    fn is_posix_like_command_allowed(&self, command: &str, shell: ShellGrammar) -> bool {
+        let dialect = shell.dialect;
         if self.autonomy == AutonomyLevel::ReadOnly {
             return false;
         }
@@ -4515,13 +6274,27 @@ impl SecurityPolicy {
         // restrictions (wildcard + no high-risk blocking), skip the
         // subshell/expansion guard entirely. This allows backticks,
         // $(), heredocs, etc. in trusted environments.
-        let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
+        let has_wildcard = self.allowlist_has_wildcard();
         if has_wildcard && !self.block_high_risk_commands {
             // The opt-out skips syntax restrictions, but not a heredoc whose
             // body boundary cannot be proven. The path and risk checks refuse
             // that command for the same reason.
-            return split_unquoted_segments_checked(command, dialect).is_ok();
+            return split_unquoted_segments_checked(command, shell).is_ok();
         }
+
+        // A failed split is not proof that every command segment was allowed.
+        let mut heredocs = StrictHeredocScan::default();
+        let Ok(segments) = split_unquoted_segments_with_heredocs(
+            command,
+            shell,
+            (dialect == ShellDialect::Posix).then_some(&mut heredocs),
+        ) else {
+            return false;
+        };
+        let Ok(syntax) = heredocs.command_for_raw_checks(command, &segments) else {
+            return false;
+        };
+        let command = syntax.as_deref().unwrap_or(command);
 
         if command.contains('`')
             || contains_unquoted_shell_variable_expansion(command)
@@ -4575,12 +6348,6 @@ impl SecurityPolicy {
             return false;
         }
 
-        // Split on unquoted command separators and validate each sub-command.
-        // An unreadable heredoc yields no segments, which must not read as
-        // "every segment is allowed".
-        let Ok(segments) = split_unquoted_segments_checked(command, dialect) else {
-            return false;
-        };
         for segment in &segments {
             let normalized = normalized_shell_command(segment, dialect);
             if normalized.has_ambiguous_redirection || normalized.has_leading_env_assignment {
@@ -4597,9 +6364,8 @@ impl SecurityPolicy {
             }
 
             if !self
-                .allowed_commands
-                .iter()
-                .any(|allowed| is_allowlist_entry_match(allowed, executable, base_cmd, dialect))
+                .allowlist_entries()
+                .any(|entry| is_allowlist_entry_match(entry, executable, base_cmd, dialect))
             {
                 return false;
             }
@@ -4700,7 +6466,7 @@ impl SecurityPolicy {
         command: &str,
         dialect: ShellDialect,
     ) -> Option<String> {
-        self.forbidden_path_argument_impl(command, dialect, false)
+        self.forbidden_path_argument_impl(command, ShellGrammar::from(dialect), false)
     }
 
     /// Like [`SecurityPolicy::forbidden_workspace_path_argument`], but against
@@ -4713,23 +6479,64 @@ impl SecurityPolicy {
         command: &str,
         dialect: ShellDialect,
     ) -> Option<String> {
-        self.forbidden_path_argument_impl(command, dialect, true)
+        self.forbidden_path_argument_impl(command, ShellGrammar::from(dialect), true)
+    }
+
+    /// [`Self::forbidden_workspace_path_argument_for_shell`], in the grammar
+    /// [`Self::command_shell`] chose.
+    pub fn forbidden_workspace_path_argument_in(
+        &self,
+        command: &str,
+        shell: CommandShell,
+    ) -> Option<String> {
+        self.forbidden_path_argument_impl(command, shell.grammar, true)
+    }
+
+    /// [`Self::forbidden_path_argument`], reading a POSIX command in the
+    /// grammar [`Self::command_shell`] chose. The path syntax stays the host
+    /// default's, as in [`Self::forbidden_path_argument`]; only which POSIX
+    /// shell parses the command is taken from `shell`.
+    pub fn forbidden_path_argument_in(&self, command: &str, shell: CommandShell) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        let dialect = ShellDialect::WindowsCmd;
+        #[cfg(not(target_os = "windows"))]
+        let dialect = ShellDialect::Posix;
+
+        let posix_shell = if dialect == shell.grammar.dialect {
+            shell.grammar.posix_shell
+        } else {
+            PosixShell::Unknown
+        };
+        self.forbidden_path_argument_impl(
+            command,
+            ShellGrammar {
+                dialect,
+                posix_shell,
+            },
+            false,
+        )
     }
 
     fn forbidden_path_argument_impl(
         &self,
         command: &str,
-        dialect: ShellDialect,
+        shell: ShellGrammar,
         resolve_workspace: bool,
     ) -> Option<String> {
-        if split_unquoted_segments_checked(command, dialect).is_err() {
+        let dialect = shell.dialect;
+        if split_unquoted_segments_checked(command, shell).is_err() {
             // Name the opener rather than a path. The shell wrapper refuses
             // any `Some`, and guessing which later command runs is the bypass.
             return Some("unreadable heredoc delimiter".into());
         }
+        // A token that contains `://` gets no exemption as a URL. It is judged
+        // like every other token: `x://../../outside` is an ordinary relative
+        // path once a directory named `x:` exists, and `C://Windows` is a drive
+        // path. A real URL read as a relative path stays inside the workspace
+        // unless it has a `..` segment.
         let forbidden_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if !looks_like_path_for_shell(candidate, dialect) {
@@ -4772,11 +6579,16 @@ impl SecurityPolicy {
         };
         let forbidden_non_redirect_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if candidate.starts_with('-') {
-                if let Some((_, value)) = candidate.split_once('=')
+                // A `=` that follows `://` belongs to a URL's query string
+                // (`-Lhttps://host/?next=/home`), not to an option assignment.
+                let assignment = candidate
+                    .split_once('=')
+                    .filter(|(name, _)| !name.contains("://"));
+                if let Some((_, value)) = assignment
                     && let Some(blocked) = forbidden_candidate(value)
                 {
                     return Some(blocked);
@@ -4792,15 +6604,13 @@ impl SecurityPolicy {
         };
         let executable_has_explicit_path_allowlist = |raw: &str| {
             let executable = strip_wrapping_quotes(raw).trim();
-            self.allowed_commands.iter().any(|allowed| {
-                let allowed = strip_wrapping_quotes(allowed).trim();
-                allowed != "*"
-                    && looks_like_path_for_shell(allowed, dialect)
+            self.explicit_allowlist_commands().any(|allowed| {
+                looks_like_path_for_shell(allowed, dialect)
                     && shell_path_tokens_equal(allowed, executable, dialect)
             })
         };
 
-        for segment in split_unquoted_segments(command, dialect) {
+        for segment in split_unquoted_segments(command, shell) {
             let words = shell_words_after_env_assignments(&segment, dialect);
             let Some(executable) = words.first() else {
                 continue;
@@ -4853,10 +6663,6 @@ impl SecurityPolicy {
                     if let Some(blocked) = forbidden_candidate(candidate) {
                         return Some(blocked);
                     }
-                    continue;
-                }
-
-                if candidate.contains("://") {
                     continue;
                 }
 
@@ -5033,6 +6839,9 @@ impl SecurityPolicy {
 
     /// Check if a file path is allowed (no path traversal, within workspace)
     pub fn is_path_allowed(&self, path: &str) -> bool {
+        if is_identity_history(Path::new(path)) {
+            return false;
+        }
         // Block null bytes (can truncate paths in C-backed syscalls)
         if path.contains('\0') {
             return false;
@@ -5058,7 +6867,7 @@ impl SecurityPolicy {
             return false;
         }
 
-        // Expand "~" for consistent matching with forbidden paths and allowlists.
+        // Expand "~"; the matcher normalizes Windows targets and roots together.
         let expanded_path = expand_user_path(path);
 
         // The host null device is always permitted regardless of workspace or
@@ -5068,20 +6877,34 @@ impl SecurityPolicy {
             return true;
         }
 
-        if expanded_path.is_absolute() {
-            let in_workspace = expanded_path.starts_with(&self.workspace_dir);
+        let windows_path = windows_policy_path(&expanded_path);
+        // Native Path::components does not split Windows separators on Unix.
+        // Keep the traversal refusal above when a lexical drive/share path is
+        // checked on another host, including its local extended spelling.
+        if windows_path
+            .as_deref()
+            .is_some_and(|path| path.split('\\').any(|part| part == ".."))
+        {
+            return false;
+        }
+        let windows_absolute = windows_path.as_deref().is_some_and(|path| {
+            (has_windows_drive_prefix(path) && !is_windows_drive_relative(path))
+                || path_text_is_unc(path)
+        });
+        if expanded_path.is_absolute() || windows_absolute {
+            let in_workspace = path_starts_with_policy_prefix(&expanded_path, &self.workspace_dir);
             let in_allowed_root = self
                 .allowed_roots
                 .iter()
-                .any(|root| expanded_path.starts_with(root));
+                .any(|root| path_starts_with_policy_prefix(&expanded_path, root));
             let in_read_only_root = self
                 .allowed_roots_read_only
                 .iter()
-                .any(|root| expanded_path.starts_with(root));
+                .any(|root| path_starts_with_policy_prefix(&expanded_path, root));
             let in_write_only_root = self
                 .allowed_roots_write_only
                 .iter()
-                .any(|root| expanded_path.starts_with(root));
+                .any(|root| path_starts_with_policy_prefix(&expanded_path, root));
 
             if in_workspace || in_allowed_root || in_read_only_root || in_write_only_root {
                 // Deny-before-allow when a `forbidden_paths` entry is at least
@@ -5089,6 +6912,14 @@ impl SecurityPolicy {
                 // path nested under an allowed root (or the workspace) still
                 // blocks. A broad default forbidden root (e.g. `/home`) does
                 // not override a more specific operator allowlist entry.
+                //
+                // Provenance splits the tie exactly as the resolved write
+                // decision does (`split_forbidden_depths`): an OPERATOR entry
+                // at equal depth denies, while a BUILT-IN DEFAULT root that
+                // ties an operator grant loses — the default list and
+                // `DEFAULT_ALLOW_WRITE` both name `/tmp`, and denying the tie
+                // here would make the lexical gate reject what the resolved
+                // decision admits for an explicit `allow_write = ["/tmp"]`.
                 let allow_depth = deepest_allow_depth(
                     &self.workspace_dir,
                     &[
@@ -5099,12 +6930,17 @@ impl SecurityPolicy {
                     &expanded_path,
                     PathMatchNamespace::Configured,
                 );
-                let forbidden_depth = deepest_forbidden_depth(
+                let (operator_depth, default_depth) = split_forbidden_depths(
                     &self.forbidden_paths,
                     &expanded_path,
                     PathMatchNamespace::Configured,
+                    self.sandbox_inputs.deny_read_is_canonical,
+                    &self.workspace_dir,
                 );
-                if forbidden_overrides_allow(forbidden_depth, allow_depth) {
+                if forbidden_overrides_allow(operator_depth, allow_depth) {
+                    return false;
+                }
+                if matches!((default_depth, allow_depth), (Some(f), Some(a)) if f > a) {
                     return false;
                 }
                 return true;
@@ -5120,12 +6956,84 @@ impl SecurityPolicy {
         // Block forbidden paths using path-component-aware matching
         for forbidden in &self.forbidden_paths {
             let forbidden_path = expand_user_path(forbidden);
-            if expanded_path.starts_with(forbidden_path) {
+            if path_starts_with_policy_prefix(&expanded_path, &forbidden_path) {
                 return false;
             }
         }
 
-        true
+        // UNC shares stay outside Full autonomy unless an allow entry matched above.
+        !path_is_unc(&expanded_path)
+    }
+
+    /// Deepest (most specific) forbidden match depth for `resolved`, with each
+    /// `forbidden_paths` entry first resolved the same way the read/write gates
+    /// resolve it (`resolve_policy_entry`: `~` expansion, then relative entries
+    /// joined onto `workspace_dir`, best-effort canonicalization). Unlike the
+    /// free [`deepest_forbidden_depth`] — which compares raw config spellings
+    /// and so cannot see workspace-relative deny entries — this derives depths
+    /// in the exact namespace the gates authorize in. `None` when no entry
+    /// matches.
+    ///
+    /// A BUILT-IN DEFAULT entry that resolves to exactly the workspace root is
+    /// skipped: a broad default safety root (e.g. `/tmp`) coinciding with the
+    /// workspace is a collision the default list creates, not an operator deny
+    /// competing with the workspace grant — the same carve-out the
+    /// workspace-internal deny pre-pass documents. It still denies paths
+    /// outside the workspace via the general forbidden gate (which does not
+    /// skip it). An OPERATOR-authored entry naming the workspace root is NOT
+    /// skipped: RFC 6996 makes `deny_read` authoritative over every
+    /// workspace-scoped grant, the workspace itself included.
+    /// Provenance-aware [`is_default_forbidden_entry`]: `entry` counts as a
+    /// built-in default safety root only when the deny list did NOT come from
+    /// an explicit canonical `sandbox_policy.deny_read`. A canonical
+    /// `deny_read = ["/tmp"]` is an operator denial even though the default
+    /// list uses the same spelling (RFC 6996: explicit canonical values stay
+    /// authoritative "including values that happen to resemble legacy
+    /// defaults"); the same string via the legacy `forbidden_paths` fallback —
+    /// the channel `RiskProfileConfig::default()` and the presets use to ship
+    /// the default list — is the built-in root.
+    fn entry_is_builtin_default(&self, entry: &str) -> bool {
+        !self.sandbox_inputs.deny_read_is_canonical && is_default_forbidden_entry(entry)
+    }
+
+    fn deepest_resolved_forbidden_depth_within_allow(&self, resolved: &Path) -> Option<usize> {
+        let workspace_root = self
+            .workspace_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace_dir.clone());
+        let mut best: Option<usize> = None;
+        for forbidden in &self.forbidden_paths {
+            let forbidden_path = resolve_policy_entry(forbidden, &self.workspace_dir);
+            if forbidden_path == workspace_root && self.entry_is_builtin_default(forbidden) {
+                continue;
+            }
+            if let Some(depth) = namespace_prefix_match_depth(
+                &forbidden_path,
+                resolved,
+                PathMatchNamespace::Resolved,
+            ) {
+                best = Some(best.map_or(depth, |b| b.max(depth)));
+            }
+        }
+        best
+    }
+
+    /// Deepest resolved forbidden match depth with no carve-outs — used by the
+    /// general (outside-every-allow) forbidden gate, where every entry
+    /// including a workspace-coinciding default root must still count.
+    fn deepest_resolved_forbidden_depth(&self, resolved: &Path) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for forbidden in &self.forbidden_paths {
+            let forbidden_path = resolve_policy_entry(forbidden, &self.workspace_dir);
+            if let Some(depth) = namespace_prefix_match_depth(
+                &forbidden_path,
+                resolved,
+                PathMatchNamespace::Resolved,
+            ) {
+                best = Some(best.map_or(depth, |b| b.max(depth)));
+            }
+        }
+        best
     }
 
     pub fn is_resolved_path_readable(&self, resolved: &Path) -> bool {
@@ -5140,11 +7048,32 @@ impl SecurityPolicy {
         // prefix, even when a caller supplies an absolute but not yet fully
         // resolved spelling. Failure to resolve (for example, a symlink cycle)
         // must deny rather than fall back to a potentially aliased path.
-        let Some(resolved_path) = resolve_symlinked_path(resolved) else {
+        let Some(followed) = resolve_symlinked_path(resolved) else {
             return false;
         };
-        let resolved = resolved_path.as_path();
+        // The pathname itself, with only its parent resolved. When the final
+        // component is a symlink this differs from the followed target, and
+        // both must be readable: content stored under a denied pathname (for
+        // example a staged blob Git prints) must not become readable because
+        // the working-tree entry now links somewhere allowed.
+        let entry = match (resolved.parent(), resolved.file_name()) {
+            (Some(parent), Some(name)) => match resolve_symlinked_path(parent) {
+                Some(parent) => parent.join(name),
+                None => return false,
+            },
+            _ => followed.clone(),
+        };
+        self.resolved_path_read_decision(&followed)
+            && (entry == followed || self.resolved_path_read_decision(&entry))
+    }
 
+    /// Read admission for an already-resolved namespace path. Callers go
+    /// through [`Self::is_resolved_path_readable`], which resolves the target
+    /// and applies this to both the followed target and the entry.
+    fn resolved_path_read_decision(&self, resolved: &Path) -> bool {
+        if is_identity_history(resolved) {
+            return false;
+        }
         // Universal POSIX device files: any operator running on Linux,
         // macOS, or BSD expects these to be readable. Adding them to
         // the per-agent config would be friction without security
@@ -5166,6 +7095,63 @@ impl SecurityPolicy {
             .canonicalize()
             .unwrap_or_else(|_| self.workspace_dir.clone());
 
+        // Deny gate for entries THAT RESOLVE INSIDE THE WORKSPACE runs
+        // BEFORE the workspace blanket grant, so a workspace-relative
+        // `deny_read`/`forbidden_paths` entry (e.g. `.secrets`) actually
+        // blocks reads inside the workspace instead of being shadowed by
+        // it. `resolve_policy_entry` joins relative entries onto
+        // `workspace_dir`, so every relative entry lands in this pass.
+        //
+        // Broad, workspace-EXTERNAL forbidden entries (the default safety
+        // list's `/tmp`, `/var`, `/home`, etc.) are deliberately excluded
+        // here and re-checked in the general pass below, AFTER the
+        // workspace grant — otherwise a workspace that merely happens to
+        // live under one of those ancestors (common for temp-dir-based
+        // workspaces) would have every read blocked outright. This is the
+        // same "allowlists coexist with broad default forbidden roots"
+        // property the write-side gate documents, extended to cover the
+        // workspace root itself.
+        for forbidden in &self.forbidden_paths {
+            let forbidden_path = resolve_policy_entry(forbidden, &self.workspace_dir);
+            // The equality carve-out excludes the case where a BUILT-IN
+            // DEFAULT forbidden root (e.g. `/tmp`) happens to BE the
+            // workspace root itself (a temp-dir-based workspace) — that is
+            // not a workspace-relative deny entry, just an external root
+            // that coincides with the workspace, and must not shadow the
+            // workspace grant below. An OPERATOR entry naming the workspace
+            // root still denies here: RFC 6996 puts `deny_read` above every
+            // workspace-scoped grant, the workspace itself included.
+            let coincidental_default_root =
+                forbidden_path == workspace_root && self.entry_is_builtin_default(forbidden);
+            if !coincidental_default_root
+                && forbidden_path.starts_with(&workspace_root)
+                && let Some(deny_depth) = namespace_prefix_match_depth(
+                    &forbidden_path,
+                    resolved,
+                    PathMatchNamespace::Resolved,
+                )
+            {
+                // Read specificity (RFC 6996): `allow_read` overrides
+                // `deny_read` for a MORE SPECIFIC allowed path, inside the
+                // workspace exactly as the allow branch below applies it
+                // outside it. Without this comparison the early gate denied
+                // the whole subtree and a deeper `allow_read` entry (e.g.
+                // `.secrets/public` under `deny_read = [".secrets"]`) could
+                // never take effect for workspace reads.
+                let allow_depth = deepest_allow_depth(
+                    &workspace_root,
+                    &[&self.allowed_roots, &self.allowed_roots_read_only],
+                    resolved,
+                    PathMatchNamespace::Resolved,
+                );
+                if forbidden_overrides_allow(Some(deny_depth), allow_depth) {
+                    return false;
+                }
+                // A more-specific allow root covers the target: this entry
+                // does not deny it. Later entries still get their own check.
+            }
+        }
+
         let allow_depth = deepest_allow_depth(
             &workspace_root,
             &[&self.allowed_roots, &self.allowed_roots_read_only],
@@ -5177,12 +7163,11 @@ impl SecurityPolicy {
             // Deny-before-allow: an explicit `forbidden_paths` entry at least as
             // specific as the allowing root denies reads even inside the
             // workspace or a read allowlist. A broad default forbidden root
-            // (e.g. `/home`) does not override a more specific allowlist entry.
-            let forbidden_depth = deepest_forbidden_depth(
-                &self.forbidden_paths,
-                resolved,
-                PathMatchNamespace::Resolved,
-            );
+            // (e.g. `/home`) does not override a more specific allowlist entry,
+            // and a default root that coincides with the workspace root does
+            // not shadow the workspace grant at all (see
+            // `deepest_resolved_forbidden_depth_within_allow`).
+            let forbidden_depth = self.deepest_resolved_forbidden_depth_within_allow(resolved);
             if forbidden_overrides_allow(forbidden_depth, allow_depth) {
                 return false;
             }
@@ -5196,22 +7181,94 @@ impl SecurityPolicy {
             }
         }
 
-        // Forbidden paths gate after the explicit allowlists so the
-        // allowlists can coexist with broad default forbidden roots
-        // such as `/home` and `/tmp`.
-        if deepest_forbidden_depth(
-            &self.forbidden_paths,
-            resolved,
-            PathMatchNamespace::Resolved,
-        )
-        .is_some()
-        {
+        // General forbidden-path gate for paths OUTSIDE the workspace and
+        // outside every explicit allow tier — this is the original
+        // "allowlists coexist with broad default forbidden roots" gate,
+        // unchanged in position, now just resolved via `resolve_policy_entry`.
+        if self.deepest_resolved_forbidden_depth(resolved).is_some() {
             return false;
         }
+        // UNC shares stay outside Full autonomy unless an allow entry matched above.
+        if path_is_unc(resolved) {
+            return false;
+        }
+
         if !self.workspace_only {
             return true;
         }
         false
+    }
+
+    /// Whether any `forbidden_paths`/`deny_read` entry resolves to a location
+    /// AT OR BENEATH `root`. Intended for callers that hand `root` to a
+    /// recursive external process (e.g. `rg`/`grep`) which cannot re-check
+    /// `is_resolved_path_readable` per file it returns: a directory-level
+    /// authorization of `root` says nothing about nested denials further
+    /// down the tree, so those callers must use this to detect when they
+    /// need to fall back to a per-file canonical check instead. Assumes
+    /// `root` has already itself passed [`Self::is_resolved_path_readable`].
+    pub fn has_nested_read_denial(&self, root: &Path) -> bool {
+        // Write-only roots are unreadable too (see
+        // `resolved_path_read_decision`), so one at or beneath `root` is a
+        // nested denial exactly like a `forbidden_paths` entry.
+        self.forbidden_paths
+            .iter()
+            .any(|forbidden| resolve_policy_entry(forbidden, &self.workspace_dir).starts_with(root))
+            || self
+                .allowed_roots_write_only
+                .iter()
+                .any(|write_only| canonicalize_best_effort(write_only).starts_with(root))
+    }
+
+    /// Normalize a path for glob matching. Returns `None` for a non-UTF-8
+    /// pathname, which the caller rejects (fail closed) because the UTF-8
+    /// glob patterns cannot match it without a lossy conversion collapsing
+    /// distinct filenames. Canonical Windows paths use `\`, so on Windows the
+    /// result is rewritten to the `/` the patterns use; on Unix a backslash is
+    /// an ordinary filename character and is preserved so a pattern cannot
+    /// match a file outside its intended directory (e.g. `references\private.md`
+    /// must not satisfy `**/references/*.md`).
+    fn glob_match_path(path: &Path) -> Option<String> {
+        let s = path.to_str()?;
+        Some(if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.to_string()
+        })
+    }
+
+    /// Second-stage glob check for `file_read`: after the directory-level
+    /// [`Self::is_resolved_path_readable`] passes, verify the canonicalized
+    /// path matches at least one pattern in `file_read_allowed_patterns`.
+    /// Returns `true` when the patterns list is empty (no restriction,
+    /// backward-compatible default).
+    ///
+    /// Match semantics: `glob::Pattern::matches_with` with
+    /// `require_literal_separator: true`, so `*` and `?` do not match path
+    /// separators. `**/references/*.md` matches files directly under
+    /// `references/` but not `references/sub/inner.md`; deeper nesting must
+    /// be spelled `**/*.md`. An invalid pattern fails closed (treated as a
+    /// non-match).
+    pub fn is_file_read_pattern_allowed(&self, resolved: &Path) -> bool {
+        if self.file_read_allowed_patterns.is_empty() {
+            return true;
+        }
+        let Some(path_str) = Self::glob_match_path(resolved) else {
+            // A non-UTF-8 pathname cannot match UTF-8 glob patterns; fail
+            // closed rather than matching through a lossy conversion.
+            return false;
+        };
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        self.file_read_allowed_patterns
+            .iter()
+            .any(|pattern| match glob::Pattern::new(pattern) {
+                Ok(pat) => pat.matches_with(&path_str, options),
+                Err(_) => false,
+            })
     }
 
     fn configured_approved_roots(&self, resolved: &Path, include_read_only: bool) -> Vec<PathBuf> {
@@ -5228,6 +7285,21 @@ impl SecurityPolicy {
                 if resolved.starts_with(&canonical) && !approved_roots.contains(&canonical) {
                     approved_roots.push(canonical);
                 }
+            }
+        }
+        // The tiers split `allow_read`/`allow_write` by exact entry, so a
+        // write grant nested in a broader read grant (`allow_read =
+        // ["/data"]`, `allow_write = ["/data/repo"]`) lands in the write-only
+        // tier although the policy reads and writes it. Such a root bounds
+        // read+write access like any read-write root; one the policy cannot
+        // read stays out, since discovery reads under it.
+        for root in &self.allowed_roots_write_only {
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+            if resolved.starts_with(&canonical)
+                && !approved_roots.contains(&canonical)
+                && self.is_resolved_path_readable(&canonical)
+            {
+                approved_roots.push(canonical);
             }
         }
         approved_roots
@@ -5310,7 +7382,91 @@ impl SecurityPolicy {
         self.approved_roots(resolved, false)
     }
 
+    /// Whether `resolved` sits under a root the policy grants writes to:
+    /// the workspace, any write-capable tier root, or — when write access is
+    /// unrestricted (`workspace_only = false`, no explicit and no
+    /// compat-derived allowlist) — everywhere (RFC 6996 closing record:
+    /// "when write access is unrestricted, default write guardrails apply
+    /// everywhere"). Guardrails follow the write grant they protect.
+    fn under_writable_root(&self, resolved: &Path) -> bool {
+        if !self.workspace_only
+            && !self.sandbox_inputs.allow_write_is_explicit
+            && !self.sandbox_inputs.allow_write_compat_allowlist
+        {
+            return true;
+        }
+        let workspace_root = canonicalize_best_effort(&self.workspace_dir);
+        resolved.starts_with(&workspace_root)
+            || self
+                .allowed_roots
+                .iter()
+                .chain(self.allowed_roots_write_only.iter())
+                .any(|root| resolved.starts_with(canonicalize_best_effort(root)))
+    }
+
+    /// RFC 6996 default write-guardrail evaluation for `resolved`. Returns
+    /// `true` when an always-on [`crate::schema::MANDATORY_DENY_WRITE`]
+    /// entry covers the target and no per-entry exception re-permits it.
+    /// Operator `deny_write` entries are checked separately (before this,
+    /// exception-proof). Anchored entries (`~/…`, absolute) carry their own
+    /// location and apply wherever they land; relative entries are gated on
+    /// [`Self::under_writable_root`].
+    fn write_guardrail_denies(&self, resolved: &Path) -> bool {
+        use crate::sandbox_policy::guardrail_entry_matches;
+
+        // A matching exception lifts the DEFAULT guardrail deny effect for
+        // this specific path only: siblings stay denied (the exception entry
+        // must name the exact file or subtree to re-permit).
+        if self
+            .guardrail_exceptions
+            .iter()
+            .any(|e| guardrail_entry_matches(e, resolved, &self.workspace_dir))
+        {
+            return false;
+        }
+
+        let gated_off_covered_roots = !self.under_writable_root(resolved);
+        for entry in crate::schema::MANDATORY_DENY_WRITE {
+            let expanded = shellexpand::tilde(entry);
+            let anchored = expanded.starts_with('/') || expanded.starts_with('~');
+            if gated_off_covered_roots && !anchored {
+                continue;
+            }
+            if guardrail_entry_matches(entry, resolved, &self.workspace_dir) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_resolved_path_allowed(&self, resolved: &Path) -> bool {
+        self.resolved_path_write_decision(resolved, true)
+    }
+
+    /// Write authorization for a store a tool manages itself, where the tool
+    /// has already authorized the operation and the files it writes are
+    /// that store's own contents rather than live configuration. Identical
+    /// to [`Self::is_resolved_path_allowed`] except that the built-in
+    /// [`crate::schema::MANDATORY_DENY_WRITE`] guardrails are not applied.
+    ///
+    /// The guardrails stop a tool from rewriting a live `.git/config`,
+    /// `.git/hooks/`, `config.toml`, and the like. They are not meant to
+    /// stop:
+    /// - Git maintaining its own metadata (index, refs, objects) during an
+    ///   authorized `git_operations` write;
+    /// - `backup` writing or rotating archive copies under its own backups
+    ///   directory (a backed-up `config.toml` is an archive entry, not the
+    ///   install config). Restoring into the live workspace still uses the
+    ///   full check.
+    ///
+    /// Operator `sandbox_policy.deny_write` entries still apply and stay
+    /// absolute. File tools and every live-workspace write keep the full
+    /// guardrails. New callers must be a store the tool owns end to end.
+    pub fn is_resolved_managed_store_writable(&self, resolved: &Path) -> bool {
+        self.resolved_path_write_decision(resolved, false)
+    }
+
+    fn resolved_path_write_decision(&self, resolved: &Path, apply_guardrails: bool) -> bool {
         // Preserve the unconditional null-device exception before attempting
         // filesystem resolution: on Unix `/dev/null` is always writable even if
         // the device node does not resolve; on Windows `nul` / `\\.\nul` are
@@ -5321,13 +7477,57 @@ impl SecurityPolicy {
         // See `is_resolved_path_readable`: authorization compares the target,
         // allow roots, and forbidden entries only after the same resolution
         // step, and fails closed when no trustworthy target can be produced.
+        // The directory entry the write names, with only its parent resolved.
+        // When the final component is a symlink this differs from the
+        // followed target below. Denials apply to both spellings: replacing
+        // or writing through a denied `.env` link changes what software
+        // reading `.env` opens, whatever the link points at.
+        let entry = match (resolved.parent(), resolved.file_name()) {
+            (Some(parent), Some(name)) => match resolve_symlinked_path(parent) {
+                Some(parent) => parent.join(name),
+                None => return false,
+            },
+            _ => resolved.to_path_buf(),
+        };
         let Some(resolved_path) = resolve_symlinked_path(resolved) else {
             return false;
         };
         let resolved = resolved_path.as_path();
+        if is_identity_history(resolved) || is_identity_history(&entry) {
+            return false;
+        }
 
         if is_null_device(resolved) {
             return true;
+        }
+
+        // Operator-supplied `deny_write` entries are ABSOLUTE and
+        // exception-proof (RFC 6996): anchored prefix match, overrides every
+        // other write grant including the workspace root and explicit allowed
+        // roots. Checked first so an operator denial can never be lifted by a
+        // grant, a guardrail exception, or the compat path below.
+        for denied in &self.deny_write {
+            let canonical = canonicalize_best_effort(denied);
+            if resolved.starts_with(&canonical) || entry.starts_with(&canonical) {
+                return false;
+            }
+        }
+
+        // Default write guardrails (shell configs, git hooks, `.env`,
+        // `.mcp.json`, editor/agent control dirs) are always active — there
+        // is no all-or-nothing disable switch. RFC 6996 matching: suffix
+        // match on resolved components (bare name at any depth under a
+        // covered root; directory entries cover the directory and its
+        // descendants; nested repos covered by the same rule). Guardrails
+        // follow the write grant they protect: they apply under the
+        // workspace and every writable root, and EVERYWHERE when write is
+        // unrestricted. A per-entry exception re-permits only the named
+        // file or subtree — siblings stay denied.
+        if apply_guardrails
+            && (self.write_guardrail_denies(resolved)
+                || (entry != resolved && self.write_guardrail_denies(&entry)))
+        {
+            return false;
         }
 
         // Prefer canonical workspace root so `/a/../b` style config paths don't
@@ -5337,28 +7537,84 @@ impl SecurityPolicy {
             .canonicalize()
             .unwrap_or_else(|_| self.workspace_dir.clone());
 
+        // The workspace carries an implicit write grant, but only while no
+        // canonical write allowlist exists. An EXPLICIT `allow_write` (including
+        // an explicit empty list), or a compat-derived allowlist from a
+        // non-empty legacy `allowed_roots` (RFC 6996), is authoritative for
+        // every path, workspace descendants included — the workspace then
+        // stays writable only by being named in that list, which lands it in a
+        // write-capable tier checked below. Without this gate a narrow
+        // allowlist silently kept the whole workspace writable, contradicting
+        // the `SandboxPolicyConfig::allow_write` contract ("All other paths
+        // are denied for writes"). The implicit grant participates in the
+        // depth-specificity comparison below (deny at least as specific as the
+        // workspace still denies) instead of returning early.
+        //
         // Extra allowed roots and write-only cross-agent grants authorize this
         // write path. `is_resolved_path_readable` intentionally does not include
         // write-only roots because `AccessMode::Write` is one-way by design.
-        let allow_depth = deepest_allow_depth(
-            &workspace_root,
-            &[&self.allowed_roots, &self.allowed_roots_write_only],
-            resolved,
-            PathMatchNamespace::Resolved,
-        );
+        let workspace_write_implicit = !self.sandbox_inputs.allow_write_is_explicit
+            && !self.sandbox_inputs.allow_write_compat_allowlist;
+        let mut allow_depth: Option<usize> = None;
+        if workspace_write_implicit
+            && let Some(depth) = namespace_prefix_match_depth(
+                &workspace_root,
+                resolved,
+                PathMatchNamespace::Resolved,
+            )
+        {
+            allow_depth = Some(depth);
+        }
+        for root in self
+            .allowed_roots
+            .iter()
+            .chain(self.allowed_roots_write_only.iter())
+        {
+            // Tier roots are stored as resolved-but-not-canonicalized paths;
+            // the target is fully resolved, so canonicalize the root before
+            // comparing (macOS `/tmp` → `/private/tmp` would otherwise never
+            // match its own writes).
+            let canonical_root = canonicalize_best_effort(root);
+            if let Some(depth) = namespace_prefix_match_depth(
+                &canonical_root,
+                resolved,
+                PathMatchNamespace::Resolved,
+            ) {
+                allow_depth = Some(allow_depth.map_or(depth, |b| b.max(depth)));
+            }
+        }
 
         if allow_depth.is_some() {
-            // Deny-before-allow: an explicit `forbidden_paths` entry at least as
-            // specific as the allowing root denies even inside the workspace or
-            // an allowed root, preventing symlink escapes and sensitive-directory
-            // access. A broad default forbidden root (e.g. `/home`) does not
-            // override a more specific operator allowlist entry.
-            let forbidden_depth = deepest_forbidden_depth(
+            // Deny-before-allow: a `forbidden_paths` entry at least as
+            // specific as the granting root denies even inside the workspace
+            // or an allowed root, so a nested forbidden subtree stays
+            // write-protected (symlink escapes, sensitive directories). A
+            // broad forbidden root (e.g. `/home`) does not override a more
+            // specific allowlist entry.
+            //
+            // A tie denies for an OPERATOR entry — RFC 6996 states write
+            // precedence flatly, so the write side is never looser than the
+            // read side for an operator denial. A tie loses for a BUILT-IN
+            // DEFAULT root, which is a collision between the default safety
+            // list and the default write roots (both name `/tmp`) rather than
+            // a denial competing with the grant; denying there would nullify
+            // an explicit `allow_write = ["/tmp"]` that the field's contract
+            // says always wins. Provenance decides which case applies: a
+            // canonical `sandbox_policy.deny_read` entry is operator-authored
+            // even in default spelling (see `deny_read_is_canonical`); only
+            // the legacy fallback can produce the built-in root. See
+            // `split_forbidden_depths`.
+            let (operator_depth, default_depth) = split_forbidden_depths(
                 &self.forbidden_paths,
                 resolved,
                 PathMatchNamespace::Resolved,
+                self.sandbox_inputs.deny_read_is_canonical,
+                &self.workspace_dir,
             );
-            if forbidden_overrides_allow(forbidden_depth, allow_depth) {
+            if forbidden_overrides_allow(operator_depth, allow_depth) {
+                return false;
+            }
+            if matches!((default_depth, allow_depth), (Some(f), Some(a)) if f > a) {
                 return false;
             }
             return true;
@@ -5366,25 +7622,194 @@ impl SecurityPolicy {
 
         // For paths outside workspace/allowlist, block forbidden roots to
         // prevent symlink escapes and sensitive directory access.
-        if deepest_forbidden_depth(
-            &self.forbidden_paths,
-            resolved,
-            PathMatchNamespace::Resolved,
-        )
-        .is_some()
-        {
+        for forbidden in &self.forbidden_paths {
+            let forbidden_path = resolve_policy_entry(forbidden, &self.workspace_dir);
+            if resolved.starts_with(&forbidden_path) {
+                return false;
+            }
+        }
+
+        // UNC shares stay outside Full autonomy unless an allow entry matched above.
+        if path_is_unc(resolved) {
             return false;
         }
 
-        // When workspace_only is disabled the user explicitly opted out of
-        // workspace confinement after forbidden-path checks are applied.
-        if !self.workspace_only {
-            return true;
-        }
-
-        false
+        // Legacy behavior: workspace_only = false with an OMITTED allow_write
+        // AND no compat-derived allowlist means "no write confinement" (the
+        // pre-sandbox_policy default — the user explicitly opted out of
+        // workspace confinement, and there is no canonical allowlist to be
+        // authoritative over). An EXPLICIT allow_write (including an explicit
+        // empty list) is the canonical write allowlist and must be
+        // authoritative regardless of workspace_only — see
+        // `SandboxPolicyConfig::allow_write` rustdoc ("All other paths are
+        // denied for writes"). A NON-EMPTY legacy `allowed_roots` under
+        // effective `workspace_only = false` (incl. `Full` autonomy)
+        // compat-derives a real allowlist the same way (RFC 6996 intentional
+        // conversion of the historical additive-only behavior); an EMPTY
+        // legacy list derives nothing and must not narrow an unrestricted
+        // profile to the default write roots. Without this check, a narrow
+        // allowlist combined with workspace_only = false silently degraded
+        // into "anything goes" for every unlisted path.
+        self.writes_unconfined()
     }
 
+    /// Whether writes outside every listed root and the workspace are
+    /// admitted: `workspace_only = false` with an omitted `allow_write` and
+    /// no compat-derived write allowlist (see the end of
+    /// [`Self::resolved_path_write_decision`]).
+    fn writes_unconfined(&self) -> bool {
+        !self.workspace_only
+            && !self.sandbox_inputs.allow_write_is_explicit
+            && !self.sandbox_inputs.allow_write_compat_allowlist
+    }
+
+    /// Rebase onto a session working directory while keeping the previous
+    /// workspace reachable with exactly the access the canonical policy gave
+    /// it: read-write when it was readable and writable, read-only when it
+    /// was only readable, and not at all otherwise. Decided before the rebase,
+    /// while the previous workspace is still the policy workspace, so an
+    /// explicit `allow_write` that excludes it cannot be undone by adding it
+    /// back as a read-write root.
+    ///
+    /// Relative entries resolve against the workspace, so the rebase moves
+    /// them to the session directory. Their resolutions under the previous
+    /// workspace are kept too: denials (`deny_read` / `forbidden_paths`,
+    /// `deny_write`) as absolute entries, so the retained grant on the
+    /// previous workspace never reopens a subtree it denied, and the
+    /// resolved grant tiers, so a deeper grant inside such a subtree keeps
+    /// its access.
+    pub fn rebase_to_session_cwd(&mut self, session_cwd: PathBuf) {
+        let previous = self.workspace_dir.clone();
+        let readable = self.is_resolved_path_readable(&previous);
+        let writable = self.is_resolved_path_allowed(&previous);
+        let previous_forbidden: Vec<String> = self
+            .forbidden_paths
+            .iter()
+            .filter(|entry| {
+                resolve_policy_entry(entry, &previous) != resolve_policy_entry(entry, &session_cwd)
+            })
+            .map(|entry| resolve_policy_entry(entry, &previous).display().to_string())
+            .collect();
+        let previous_deny_write = self.deny_write.clone();
+        let previous_rw = self.allowed_roots.clone();
+        let previous_ro = self.allowed_roots_read_only.clone();
+        let previous_wo = self.allowed_roots_write_only.clone();
+        self.rebase_workspace(session_cwd);
+        // The previous workspace's resolved grants stay alongside its
+        // denials, so a deeper grant (`allow_read = ["private/public"]` under
+        // `deny_read = ["private"]`) keeps overriding the retained denial
+        // there instead of moving to the session directory alone.
+        for (tier, previous) in [
+            (&mut self.allowed_roots, previous_rw),
+            (&mut self.allowed_roots_read_only, previous_ro),
+            (&mut self.allowed_roots_write_only, previous_wo),
+        ] {
+            for root in previous {
+                if !tier.contains(&root) {
+                    tier.push(root);
+                }
+            }
+        }
+        for entry in previous_forbidden {
+            if !self.forbidden_paths.contains(&entry) {
+                self.forbidden_paths.push(entry);
+            }
+        }
+        for entry in previous_deny_write {
+            if !self.deny_write.contains(&entry) {
+                self.deny_write.push(entry);
+            }
+        }
+        if readable && writable {
+            self.allowed_roots.push(previous);
+        } else if readable {
+            self.allowed_roots_read_only.push(previous);
+        }
+    }
+
+    /// Repoint this policy at a new workspace, RE-RESOLVING every
+    /// sandbox-derived path field (`allowed_roots`, `allowed_roots_read_only`,
+    /// `allowed_roots_write_only`, `deny_write`) from `self.sandbox_inputs`
+    /// against the new workspace, instead of lexically rewriting the
+    /// already-resolved `PathBuf`s. Re-resolution — not lexical rewriting —
+    /// is what lets an absolute operator-supplied entry (e.g. an absolute
+    /// `deny_write` denial that happens to sit inside the old workspace) stay
+    /// put while a workspace-relative entry (e.g. `.env`) correctly follows
+    /// the new workspace: `resolve_path` returns an absolute raw string
+    /// unchanged and only joins relative ones onto the new workspace.
+    ///
+    /// Cross-agent grants appended by `for_agent` (from `workspace.access` and
+    /// the shared skills directory) are absolute and NOT sandbox-derived —
+    /// re-resolving them against the new workspace would be meaningless.
+    /// They are preserved by diffing the current tier against what
+    /// `self.sandbox_inputs` alone would have produced at the OLD workspace,
+    /// then re-appending that diff onto the newly re-resolved tier.
+    ///
+    /// `forbidden_paths` is intentionally left untouched: it stays raw and is
+    /// resolved lazily at check time via `resolve_policy_entry(entry,
+    /// &self.workspace_dir)`, so updating `workspace_dir` below already
+    /// repoints it — no separate rebase step needed.
+    ///
+    /// Any code that reassigns `workspace_dir` on a constructed policy must
+    /// go through here rather than assigning the field directly, or the
+    /// sandbox-derived tiers stay scoped to the stale workspace.
+    pub fn rebase_workspace(&mut self, new_workspace: PathBuf) {
+        let old_tiers = sandbox_derived_tiers(&self.sandbox_inputs, &self.workspace_dir);
+
+        let cross_agent_rw: Vec<PathBuf> = self
+            .allowed_roots
+            .iter()
+            .filter(|p| !old_tiers.allowed_roots.contains(p))
+            .cloned()
+            .collect();
+        let cross_agent_ro: Vec<PathBuf> = self
+            .allowed_roots_read_only
+            .iter()
+            .filter(|p| !old_tiers.allowed_roots_read_only.contains(p))
+            .cloned()
+            .collect();
+        let cross_agent_wo: Vec<PathBuf> = self
+            .allowed_roots_write_only
+            .iter()
+            .filter(|p| !old_tiers.allowed_roots_write_only.contains(p))
+            .cloned()
+            .collect();
+
+        self.workspace_dir = new_workspace;
+
+        let new_tiers = sandbox_derived_tiers(&self.sandbox_inputs, &self.workspace_dir);
+
+        self.allowed_roots = new_tiers.allowed_roots;
+        for extra in cross_agent_rw {
+            if !self.allowed_roots.contains(&extra) {
+                self.allowed_roots.push(extra);
+            }
+        }
+
+        self.allowed_roots_read_only = new_tiers.allowed_roots_read_only;
+        for extra in cross_agent_ro {
+            if !self.allowed_roots_read_only.contains(&extra) {
+                self.allowed_roots_read_only.push(extra);
+            }
+        }
+
+        self.allowed_roots_write_only = new_tiers.allowed_roots_write_only;
+        for extra in cross_agent_wo {
+            if !self.allowed_roots_write_only.contains(&extra) {
+                self.allowed_roots_write_only.push(extra);
+            }
+        }
+
+        self.deny_write = new_tiers.deny_write;
+    }
+
+    /// Directories whose `config.toml`-family files are protected from
+    /// agent self-modification. Includes the real config directory (the
+    /// parent of `config_path`, i.e. the install root) and, for
+    /// backward compatibility with the legacy flat layout, the parent of
+    /// `workspace_dir`. The two differ once per-agent workspaces nest
+    /// under `<install>/agents/<alias>/workspace/`: the config lives at
+    /// the install root, which is no longer `workspace_dir.parent()`.
     fn runtime_config_dirs(&self) -> Vec<PathBuf> {
         let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -5572,28 +7997,125 @@ impl SecurityPolicy {
             });
         }
 
+        // Workspace containment: the child's workspace root is normally an
+        // implicit write grant (`is_resolved_path_allowed` admits paths under
+        // `workspace_dir` unless an explicit `allow_write` removed that
+        // grant), so a child cannot simply repoint `workspace_dir`
+        // outside everywhere the parent could already write. Contained means
+        // under the parent's own workspace, or under a parent
+        // `allowed_roots`/`allowed_roots_write_only` entry.
+        let child_workspace_contained = path_contains(&parent.workspace_dir, &self.workspace_dir)
+            || parent
+                .allowed_roots
+                .iter()
+                .any(|p| path_contains(p, &self.workspace_dir))
+            || parent
+                .allowed_roots_write_only
+                .iter()
+                .any(|p| path_contains(p, &self.workspace_dir));
+        if !child_workspace_contained {
+            return Err(EscalationViolation::WorkspaceEscalation {
+                child_workspace: self.workspace_dir.clone(),
+                parent_workspace: parent.workspace_dir.clone(),
+            });
+        }
+
+        // Effective write admission over the child's workspace (RFC 6996):
+        // the implicit workspace grant never appears in a write tier, so the
+        // tier-subset walks below cannot see it. A parent with an explicit
+        // `allow_write = []` denies writes everywhere, yet an
+        // otherwise-equivalent child that merely omits the field regains the
+        // implicit workspace grant with empty tier lists — containment above
+        // passes, every walk no-ops, and the child would write where the
+        // parent cannot. Comparing effective admission on both sides closes
+        // the representation gap; explicit grants are already covered by the
+        // `parent_grants_rw` fallbacks in the tier walks.
+        if self.is_resolved_path_allowed(&self.workspace_dir)
+            && !parent.is_resolved_path_allowed(&self.workspace_dir)
+        {
+            return Err(EscalationViolation::WorkspaceWriteNotGrantedByParent {
+                child_workspace: self.workspace_dir.clone(),
+                parent_workspace: parent.workspace_dir.clone(),
+            });
+        }
+        // The read side of the same gap: containment admits a child
+        // workspace inside a parent write-only root, which the parent cannot
+        // read but the child reads through its implicit workspace grant.
+        if self.is_resolved_path_readable(&self.workspace_dir)
+            && !parent.is_resolved_path_readable(&self.workspace_dir)
+        {
+            return Err(EscalationViolation::WorkspaceReadNotGrantedByParent {
+                child_workspace: self.workspace_dir.clone(),
+                parent_workspace: parent.workspace_dir.clone(),
+            });
+        }
+
+        // Allowed roots, checked twice per child root:
+        //
+        // 1. Shape: the root must lie inside a parent root of a tier with at
+        //    least that access, or be admitted by the parent's effective
+        //    policy (which covers grants that appear in no tier, such as the
+        //    implicit workspace grant). Tier roots are forwarded to OS sandbox
+        //    backends as extra roots, where the deny side does not apply, so
+        //    a child may narrow its roots (`/srv/app` under a parent `/srv`)
+        //    but never list one outside the parent's.
+        // 2. Effective access: where the child admits the root (read for read
+        //    tiers, write for write tiers), the parent must admit it too.
+        //    Containment alone would accept a child root inside a subtree the
+        //    parent denies: with parent `allow_read = ["."]` and
+        //    `deny_read = ["private"]`, a child adding
+        //    `allow_read = ["private/public"]` would override the denial it
+        //    retained. A listed root the child does not admit grants nothing
+        //    at the application layer, so an unchanged child whose own denial
+        //    covers a listed root (`allow_read = [".", "public"]` with
+        //    `deny_read = ["."]`) still matches its parent.
+        //
+        // Deeper grants under a root are separate roots checked at their own
+        // paths, and the forbidden-path walk below keeps every parent denial
+        // in the child.
+        let in_parent_rw =
+            |root: &Path| parent.allowed_roots.iter().any(|p| path_contains(p, root));
+        let in_parent_ro = |root: &Path| {
+            in_parent_rw(root)
+                || parent
+                    .allowed_roots_read_only
+                    .iter()
+                    .any(|p| path_contains(p, root))
+        };
+        let in_parent_wo = |root: &Path| {
+            in_parent_rw(root)
+                || parent
+                    .allowed_roots_write_only
+                    .iter()
+                    .any(|p| path_contains(p, root))
+        };
+        let exceeds_read = |root: &Path| {
+            self.is_resolved_path_readable(root) && !parent.is_resolved_path_readable(root)
+        };
+        let exceeds_write = |root: &Path| {
+            self.is_resolved_path_allowed(root) && !parent.is_resolved_path_allowed(root)
+        };
         for root in &self.allowed_roots {
-            if !parent.allowed_roots.iter().any(|p| path_contains(p, root)) {
+            let parent_grants_rw =
+                parent.is_resolved_path_allowed(root) && parent.is_resolved_path_readable(root);
+            if (!in_parent_rw(root) && !parent_grants_rw)
+                || exceeds_read(root)
+                || exceeds_write(root)
+            {
                 return Err(EscalationViolation::ReadWriteRootNotInParent { path: root.clone() });
             }
         }
         for root in &self.allowed_roots_read_only {
-            let in_parent_rw = parent.allowed_roots.iter().any(|p| path_contains(p, root));
-            let in_parent_ro = parent
-                .allowed_roots_read_only
-                .iter()
-                .any(|p| path_contains(p, root));
-            if !in_parent_rw && !in_parent_ro {
+            if (!in_parent_ro(root) && !parent.is_resolved_path_readable(root))
+                || exceeds_read(root)
+            {
                 return Err(EscalationViolation::ReadOnlyRootNotInParent { path: root.clone() });
             }
         }
         for root in &self.allowed_roots_write_only {
-            let in_parent_rw = parent.allowed_roots.iter().any(|p| path_contains(p, root));
-            let in_parent_wo = parent
-                .allowed_roots_write_only
-                .iter()
-                .any(|p| path_contains(p, root));
-            if !in_parent_rw && !in_parent_wo {
+            if (!in_parent_wo(root) && !parent.is_resolved_path_allowed(root))
+                || exceeds_write(root)
+            {
                 return Err(EscalationViolation::WriteOnlyRootNotInParent { path: root.clone() });
             }
         }
@@ -5611,14 +8133,81 @@ impl SecurityPolicy {
         if parent.workspace_only && !self.workspace_only {
             return Err(EscalationViolation::WorkspaceOnlyDisabledByChild);
         }
+        // Unconfined writes add no listed root, so a child that omits
+        // `allow_write` under `workspace_only = false` could write anywhere
+        // while a parent with an explicit allowlist cannot; the per-root
+        // walks above never see the difference.
+        if self.writes_unconfined() && !parent.writes_unconfined() {
+            return Err(EscalationViolation::UnconfinedWritesNotGrantedByParent);
+        }
+
+        // A parent write-only root is a read denial for the parent (the read
+        // guard refuses it before any unrestricted fallback). Like a
+        // forbidden entry it runs parent-to-child: the child may drop the
+        // root as a write grant, but must not be able to read there.
+        for root in &parent.allowed_roots_write_only {
+            if !parent.is_resolved_path_readable(root) && self.is_resolved_path_readable(root) {
+                return Err(EscalationViolation::WriteOnlyReadDenialDroppedByChild {
+                    path: root.clone(),
+                });
+            }
+        }
 
         // Forbidden paths run the OPPOSITE direction from allowlists:
         // the parent's forbidden set must be a subset of the child's,
-        // i.e. the child cannot drop a parent's forbidden entry.
+        // i.e. the child cannot drop a parent's forbidden entry. Entries
+        // are compared RESOLVED against each policy's own workspace: a
+        // relative entry means different absolute paths under parent and
+        // child workspaces, and raw-string equality would let a child
+        // workspace nested under the parent's carry the same list verbatim
+        // while its denials all shift a level deeper — reopening exactly
+        // the subtree the parent denies (e.g. parent workspace `/srv` with
+        // `deny_read = ["sub/.secrets"]` and a child at `/srv/sub`: the
+        // child's copy resolves to `/srv/sub/sub/.secrets`, so its
+        // workspace grant would reopen `/srv/sub/.secrets`).
         for parent_forbidden in &parent.forbidden_paths {
-            if !self.forbidden_paths.iter().any(|c| c == parent_forbidden) {
+            let parent_resolved = resolve_policy_entry(parent_forbidden, &parent.workspace_dir);
+            let covered = self
+                .forbidden_paths
+                .iter()
+                .any(|c| resolve_policy_entry(c, &self.workspace_dir) == parent_resolved);
+            if !covered {
                 return Err(EscalationViolation::ForbiddenPathDroppedByChild {
                     path: parent_forbidden.clone(),
+                });
+            }
+        }
+
+        // deny_write runs the same OPPOSITE direction as forbidden_paths:
+        // every parent write-deny must remain covered by the child. A child
+        // entry covers a parent entry when the parent path sits at or under
+        // the child path (denial is prefix-based), so the child may broaden
+        // a denial but never drop or narrow one.
+        for parent_denied in &parent.deny_write {
+            if !self
+                .deny_write
+                .iter()
+                .any(|c| path_contains(c, parent_denied))
+            {
+                return Err(EscalationViolation::DenyWriteDroppedByChild {
+                    path: parent_denied.clone(),
+                });
+            }
+        }
+
+        // Guardrail exceptions re-permit writes the DEFAULT guardrail list
+        // denies. A child exception the parent does not share would open a
+        // write path the parent keeps denied, so every child exception must
+        // appear verbatim on the parent's list (same matching rules both
+        // sides — string equality on entries).
+        for child_exception in &self.guardrail_exceptions {
+            if !parent
+                .guardrail_exceptions
+                .iter()
+                .any(|p| p == child_exception)
+            {
+                return Err(EscalationViolation::GuardrailExceptionNotInParent {
+                    entry: child_exception.clone(),
                 });
             }
         }
@@ -5651,6 +8240,15 @@ impl SecurityPolicy {
                 parent: parent.shell_timeout_secs,
             });
         }
+        if parent.shell_max_memory_mb > 0
+            && (self.shell_max_memory_mb == 0
+                || self.shell_max_memory_mb > parent.shell_max_memory_mb)
+        {
+            return Err(EscalationViolation::ShellMemoryExceeded {
+                child: self.shell_max_memory_mb,
+                parent: parent.shell_max_memory_mb,
+            });
+        }
         if parent.block_high_risk_commands && !self.block_high_risk_commands {
             return Err(EscalationViolation::BlockHighRiskCommandsDisabledByChild);
         }
@@ -5673,17 +8271,38 @@ impl SecurityPolicy {
         runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
         workspace_dir: &Path,
     ) -> Self {
-        // When autonomy is Full, disable workspace_only so the agent can
-        // access paths outside the workspace. Forbidden-path checks still
-        // apply, preventing access to sensitive system directories.
-        let effective_workspace_only = if risk_profile.level == AutonomyLevel::Full {
-            false
-        } else {
-            risk_profile.workspace_only
-        };
-
         let runtime_default = crate::schema::RuntimeProfileConfig::default();
         let runtime = runtime_profile.unwrap_or(&runtime_default);
+
+        // Canonical-vs-legacy precedence resolved ONCE, shared with
+        // `crate::sandbox_policy::SandboxPolicy::from_risk_profile` (the OS-sandbox
+        // resolver). Without this, `sandbox_policy.deny_read`/`allow_read`/
+        // `allow_write`/`deny_write` would be accepted by the schema but never read
+        // by this app-layer path guard, so an operator could set
+        // `sandbox_policy.deny_read = ["~/.ssh"]` and get no enforcement at all when
+        // no OS sandbox backend was active (NoopSandbox, or platforms without
+        // Bubblewrap/Landlock/Seatbelt) — and, before this function used the shared
+        // resolver, a mixed legacy/canonical config could make the two enforcement
+        // surfaces disagree outright. `sandbox_derived_tiers` further splits the
+        // resolved read/write sets into the three app-layer tiers (see its doc
+        // comment for the intersection logic).
+        //
+        // `effective_workspace_only` (the Full-autonomy ⇒ `false` rule) is
+        // decided INSIDE the resolver, not re-derived here, so both surfaces
+        // consume the same decision (RFC 6996 single-resolver contract).
+        let sandbox_inputs =
+            crate::sandbox_policy::EffectiveSandboxInputs::from_profile(risk_profile);
+        let effective_workspace_only = sandbox_inputs.effective_workspace_only;
+        let tiers = sandbox_derived_tiers(&sandbox_inputs, workspace_dir);
+
+        // `forbidden_paths` stores the SAME raw strings `sandbox_inputs.deny_read`
+        // already picked (canonical `sandbox_policy.deny_read` if `Some`, else legacy
+        // `forbidden_paths` — see `EffectiveSandboxInputs::from_profile`), not a union
+        // of both: `effective` already decided the winner, so there is nothing left to
+        // merge. Kept raw/unexpanded (e.g. the literal `"~/.ssh"`, not an expanded
+        // `/Users/<name>/.ssh`) because `prompt_summary` surfaces it verbatim in the
+        // LLM system prompt; expanding here would leak the local username.
+        let forbidden_paths = sandbox_inputs.deny_read.clone();
 
         Self {
             autonomy: risk_profile.level,
@@ -5698,31 +8317,23 @@ impl SecurityPolicy {
             data_dir: None,
             workspace_only: effective_workspace_only,
             allowed_commands: risk_profile.allowed_commands.clone(),
-            forbidden_paths: risk_profile.forbidden_paths.clone(),
-            allowed_roots: risk_profile
-                .allowed_roots
-                .iter()
-                .filter(|root| {
-                    let t = root.trim();
-                    !t.is_empty() && t != crate::traits::UNSET_DISPLAY && t != "*"
-                })
-                .map(|root| {
-                    let expanded = expand_user_path(root);
-                    if expanded.is_absolute() {
-                        expanded
-                    } else {
-                        workspace_dir.join(expanded)
-                    }
-                })
-                .collect(),
-            allowed_roots_read_only: Vec::new(),
-            allowed_roots_write_only: Vec::new(),
+            forbidden_paths,
+            // Cross-agent tiers (populated below by `for_agent` from the
+            // `workspace.access` map) are appended on top of these
+            // sandbox-derived grants.
+            allowed_roots: tiers.allowed_roots,
+            allowed_roots_read_only: tiers.allowed_roots_read_only,
+            allowed_roots_write_only: tiers.allowed_roots_write_only,
+            deny_write: tiers.deny_write,
+            guardrail_exceptions: sandbox_inputs.guardrail_exceptions.clone(),
+            sandbox_inputs,
             max_actions_per_hour: runtime.max_actions_per_hour,
             max_cost_per_day_cents: runtime.max_cost_per_day_cents,
             require_approval_for_medium_risk: risk_profile.require_approval_for_medium_risk,
             block_high_risk_commands: risk_profile.block_high_risk_commands,
             shell_env_passthrough: risk_profile.shell_env_passthrough.clone(),
             shell_timeout_secs: runtime.shell_timeout_secs,
+            shell_max_memory_mb: runtime.shell_max_memory_mb,
             allowed_tools: risk_profile.effective_allowed_tools(),
             excluded_tools: if risk_profile.excluded_tools.is_empty() {
                 None
@@ -5735,8 +8346,30 @@ impl SecurityPolicy {
             sandbox_backend: risk_profile.sandbox_backend.clone(),
             sandbox_image: risk_profile.sandbox_image.clone(),
             firejail_args: risk_profile.firejail_args.clone(),
+            file_read_allowed_patterns: risk_profile.file_read_allowed_patterns.clone(),
             tracker: PerSenderTracker::new(),
         }
+    }
+
+    /// Whether the sandbox chosen for this profile may be a container, which
+    /// runs its image's shell rather than the host's. `auto` may pick Docker
+    /// when no host sandbox is available, so it counts. A disabled sandbox and
+    /// the host backends, which fall back to no sandbox, do not.
+    fn container_sandbox_possible(&self) -> bool {
+        if self.sandbox_enabled == Some(false) {
+            return false;
+        }
+        let backend = self
+            .sandbox_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|backend| !backend.is_empty())
+            .map(crate::schema::parse_sandbox_backend)
+            .unwrap_or_default();
+        matches!(
+            backend,
+            crate::schema::SandboxBackend::Auto | crate::schema::SandboxBackend::Docker
+        )
     }
 
     pub fn for_agent(config: &crate::schema::Config, agent_alias: &str) -> anyhow::Result<Self> {
@@ -5776,7 +8409,19 @@ impl SecurityPolicy {
         // that the gateway constructs with `&config.data_dir`
         // (`webauthn_credentials.json` for WebAuthnManager) are protected
         // from agent overwrites when `data_dir` overlaps an allowed root.
+        //
+        // Assigned BEFORE the compat-narrowing warning below, which reads it
+        // to find its persistent once-per-upgrade marker; with `data_dir`
+        // still `None` the marker would be neither read nor written and the
+        // warning would silently fall back to once-per-process.
         policy.data_dir = Some(config.data_dir.clone());
+        // RFC 6996 upgrade boundary: a profile with effective
+        // `workspace_only = false` and a non-empty legacy `allowed_roots` went
+        // from unrestricted writes to a compat-derived write allowlist. Warn
+        // once per profile per UPGRADE — deduped in-process by a latch and
+        // across restarts by a marker under `data_dir` — naming the profile
+        // and the restoring edit, so the narrowing is never silent.
+        warn_once_compat_allowlist_narrowing(&policy);
 
         policy
             .allowed_roots_read_only
@@ -5836,13 +8481,16 @@ impl SecurityPolicy {
             let _ = writeln!(out, "**Additional allowed paths**: {}", roots.join(", "));
         }
 
-        // Allowed commands
-        if !self.allowed_commands.is_empty() {
-            let cmds: Vec<String> = self
-                .allowed_commands
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect();
+        // Allowed commands, in their parsed form so the model is told `*`
+        // rather than whatever quoting the operator's editor saved.
+        let cmds: Vec<String> = self
+            .allowlist_entries()
+            .map(|entry| match entry {
+                AllowlistEntry::Wildcard => "`*`".to_string(),
+                AllowlistEntry::Command(command) => format!("`{command}`"),
+            })
+            .collect();
+        if !cmds.is_empty() {
             let _ = writeln!(
                 out,
                 "**Allowed shell commands**: {}. \
@@ -6091,6 +8739,8 @@ mod tests {
             shell_env_passthrough: vec!["EDITOR".into(), "PAGER".into()],
             auto_approve: vec!["memory_recall".into()],
             always_ask: vec!["shell".into()],
+            approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+            session_prompt_approval: None,
             allowed_roots: vec!["/tmp/extra".into()],
             delegation_policy: crate::autonomy::DelegationPolicy::default(),
             approval_route: None,
@@ -6100,6 +8750,8 @@ mod tests {
             sandbox_enabled: Some(true),
             sandbox_backend: Some("firejail".into()),
             firejail_args: vec!["--net=none".into()],
+            sandbox_policy: crate::schema::SandboxPolicyConfig::default(),
+            file_read_allowed_patterns: vec!["**/SKILL.md".into()],
             sandbox_image: None,
         };
 
@@ -6125,9 +8777,22 @@ mod tests {
             vec!["shell".to_string()],
             "always_ask must reach the policy"
         );
+        // With workspace_only = true, write access is forced to the
+        // workspace root (see `EffectiveSandboxInputs::from_profile`'s
+        // `workspace_only` override), so a legacy `allowed_roots` entry
+        // lands in the READ-ONLY tier, not the read+write tier — this is
+        // the Blocker-1 fix: the app layer no longer grants a write root
+        // the OS-sandbox layer would deny under the same workspace_only.
         assert!(
-            policy.allowed_roots.iter().any(|p| p.ends_with("extra")),
-            "allowed_roots expansion must reach the policy"
+            policy
+                .allowed_roots
+                .iter()
+                .chain(policy.allowed_roots_read_only.iter())
+                .any(|p| p.ends_with("extra")),
+            "allowed_roots expansion must reach the policy (via the read-only tier under \
+             workspace_only=true), got allowed_roots={:?} read_only={:?}",
+            policy.allowed_roots,
+            policy.allowed_roots_read_only
         );
         assert_eq!(
             policy.allowed_tools.as_deref(),
@@ -6149,6 +8814,11 @@ mod tests {
             policy.firejail_args,
             vec!["--net=none".to_string()],
             "firejail_args"
+        );
+        assert_eq!(
+            policy.file_read_allowed_patterns,
+            vec!["**/SKILL.md".to_string()],
+            "file_read_allowed_patterns must reach the policy"
         );
     }
 
@@ -6274,18 +8944,17 @@ mod tests {
             level: AutonomyLevel::Supervised,
             ..crate::schema::RiskProfileConfig::default()
         };
-        let runtime = RuntimeProfileConfig {
-            max_actions_per_hour: 99,
-            max_cost_per_day_cents: 1234,
-            shell_timeout_secs: 300,
-            ..RuntimeProfileConfig::default()
-        };
+        let runtime: RuntimeProfileConfig = toml::from_str(
+            "max_actions_per_hour = 99\nmax_cost_per_day_cents = 1234\nshell_timeout_secs = 300\nshell_max_memory_mb = 768",
+        )
+        .unwrap();
 
         let policy = SecurityPolicy::from_profiles(&risk, Some(&runtime), Path::new("/ws"));
 
         assert_eq!(policy.max_actions_per_hour, 99);
         assert_eq!(policy.max_cost_per_day_cents, 1234);
         assert_eq!(policy.shell_timeout_secs, 300);
+        assert_eq!(policy.shell_max_memory_mb, 768);
     }
 
     #[test]
@@ -6302,6 +8971,7 @@ mod tests {
         assert_eq!(policy.max_actions_per_hour, 20);
         assert_eq!(policy.max_cost_per_day_cents, 500);
         assert_eq!(policy.shell_timeout_secs, 60);
+        assert_eq!(policy.shell_max_memory_mb, 0);
     }
 
     fn unix_forbidden_path_policy() -> SecurityPolicy {
@@ -6478,6 +9148,56 @@ mod tests {
         let blocked = p.validate_command_execution("rm -rf /tmp/test", true);
         assert!(blocked.is_err());
         assert!(blocked.unwrap_err().contains("high-risk"));
+    }
+
+    #[test]
+    fn quoted_wildcard_entry_is_the_wildcard() {
+        // Config editors that show list values as JSON invite operators to
+        // type the entry quoted, so `"*"` / `'*'` reach the policy verbatim.
+        // The per-command matcher already treated those as the wildcard; the
+        // syntax opt-out must agree, or `$VAR`, `$(...)` and redirects are
+        // refused under an allowlist that admits every command name.
+        let syntax = [
+            "echo $HOME",
+            "echo $(date)",
+            "ls > out.txt",
+            "echo `date`",
+            "(git status)",
+        ];
+        for entry in ["*", "\"*\"", "'*'", " \"*\" "] {
+            let p = SecurityPolicy {
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: false,
+                ..SecurityPolicy::default()
+            };
+            for cmd in syntax {
+                assert!(
+                    p.is_command_allowed(cmd),
+                    "entry {entry:?} must be the wildcard for {cmd:?}"
+                );
+                assert!(
+                    p.is_command_allowed_for_shell(cmd, ShellDialect::PowerShell),
+                    "entry {entry:?} must be the wildcard for PowerShell {cmd:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_wildcard_entry_keeps_high_risk_gate() {
+        // Normalizing the quotes must not widen anything beyond what `*`
+        // already grants: with high-risk blocking on, the opt-out stays off.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["\"*\"".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+        assert!(p.is_command_allowed("cargo build"));
+        assert!(!p.is_command_allowed("echo $(date)"));
+        assert!(
+            p.validate_command_execution("rm -rf /tmp/test", true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -6704,21 +9424,81 @@ mod tests {
 
     #[test]
     fn validate_command_blocks_powershell_native_command_via_wildcard() {
+        // Every spelling of the wildcard must stay out of the explicit-entry
+        // exemption, or a quoted `"*"` would lift the high-risk block that a
+        // bare `*` respects.
+        for entry in ["*", "\"*\"", "'*'", " \"*\" "] {
+            let p = SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: true,
+                ..SecurityPolicy::default()
+            };
+
+            let error = p
+                .validate_command_execution_for_shell(
+                    "Remove-Item important.txt",
+                    true,
+                    ShellDialect::PowerShell,
+                )
+                .expect_err("PowerShell-native high-risk commands must be blocked");
+            assert!(error.contains("high-risk"), "entry {entry:?}: {error}");
+
+            let error = p
+                .validate_command_execution_for_shell("rm -rf /tmp/test", true, ShellDialect::Posix)
+                .expect_err("POSIX high-risk commands must be blocked");
+            assert!(error.contains("high-risk"), "entry {entry:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn prompt_summary_lists_parsed_allowlist_entries() {
         let p = SecurityPolicy {
-            autonomy: AutonomyLevel::Full,
-            allowed_commands: vec!["*".into()],
-            block_high_risk_commands: true,
+            allowed_commands: vec!["\"*\"".into(), " 'git' ".into(), "  ".into()],
             ..SecurityPolicy::default()
         };
+        let summary = p.prompt_summary();
+        assert!(
+            summary.contains("**Allowed shell commands**: `*`, `git`."),
+            "{summary}"
+        );
+    }
 
-        let error = p
-            .validate_command_execution_for_shell(
-                "Remove-Item important.txt",
-                true,
-                ShellDialect::PowerShell,
-            )
-            .expect_err("PowerShell-native high-risk commands must be blocked");
-        assert!(error.contains("high-risk"));
+    #[test]
+    fn allowlist_entry_parses_once_for_every_spelling() {
+        // One parser: surrounding whitespace and one layer of quotes, in
+        // either order, reduce to the same entry.
+        for raw in ["*", " * ", "\"*\"", "'*'", " \"*\" ", "\" * \""] {
+            assert_eq!(
+                parse_allowlist_entry(raw),
+                Some(AllowlistEntry::Wildcard),
+                "{raw:?}"
+            );
+        }
+        for raw in ["git", " git ", "\"git\"", " 'git' "] {
+            assert_eq!(
+                parse_allowlist_entry(raw),
+                Some(AllowlistEntry::Command("git")),
+                "{raw:?}"
+            );
+        }
+        for raw in ["", "   ", "\"\"", " '' "] {
+            assert_eq!(parse_allowlist_entry(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn subagent_quoted_wildcard_matches_parent_wildcard() {
+        // Containment compares parsed entries, so spelling differences
+        // between a parent and child profile do not read as escalation.
+        for (parent, child) in [("*", "\"*\""), ("\"*\"", "*"), (" 'git' ", "git")] {
+            assert!(
+                command_allowlist_entries_equivalent(parent, child),
+                "parent {parent:?} child {child:?}"
+            );
+        }
+        assert!(!command_allowlist_entries_equivalent("*", "git"));
+        assert!(!command_allowlist_entries_equivalent("git", "*"));
     }
 
     #[test]
@@ -6865,6 +9645,112 @@ mod tests {
     }
 
     #[test]
+    fn powershell_grammar_accepts_at_sign_inside_a_bare_argument() {
+        // PowerShell treats `@` as splatting, an array subexpression, a
+        // hashtable, or a here-string only where a token starts. Inside a bare
+        // argument it is ordinary text, so an email address or a `user@host`
+        // target reaches the native command unchanged.
+        for command in [
+            "himalaya message compose --to user@example.com --body test",
+            "git log --author=dev@example.com",
+            "ssh deploy@build-host uptime",
+            "echo a@b@c",
+            "echo -to=@literal",
+        ] {
+            assert!(
+                split_powershell_pipeline_syntax(command).is_some(),
+                "a mid-argument `@` is literal text: {command}"
+            );
+        }
+
+        // Where PowerShell starts a new token at `@`, the grammar still fails
+        // closed: at the start of an argument or command, after a `-Name:`
+        // parameter, and after the `,` array separator.
+        for command in [
+            "echo @args",
+            "@args",
+            "echo hi | @args",
+            "echo @'",
+            "echo -InputObject:@args",
+            "echo a,@args",
+            "echo @(Get-Item env:path)",
+            "echo @{a=1}",
+            "echo a@(Get-Item env:path)",
+            "echo a@{a=1}",
+            "echo a@\"x\"",
+            // PowerShell ends a token at these whitespace characters and at a
+            // typographic quote, and after a `$name.member` read, so the `@`
+            // that follows starts a splat.
+            "ls\u{a0}@HOME",
+            "ls\u{b}@HOME",
+            "ls\u{c}@HOME",
+            "ls\u{3000}@HOME",
+            "ls \u{2018}x\u{2019}@HOME",
+            "echo $a.b@HOME",
+        ] {
+            assert_eq!(
+                split_powershell_pipeline_syntax(command),
+                None,
+                "`@` that starts a PowerShell token must be rejected: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_treats_powershell_email_argument_like_any_other_argument() {
+        // An allowlisted command that takes an email address must reach the
+        // same gates as the command without it, not fail the allowlist.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["himalaya".into()],
+            require_approval_for_medium_risk: true,
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        let plain = "himalaya message compose --body test";
+        let with_email = "himalaya message compose --to user@example.com --body test";
+
+        for approved in [false, true] {
+            let expected =
+                p.validate_command_execution_for_shell(plain, approved, ShellDialect::PowerShell);
+            let actual = p.validate_command_execution_for_shell(
+                with_email,
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert_eq!(actual, expected, "approved={approved}");
+            if let Err(error) = actual {
+                assert!(
+                    !error.contains("not allowed by security policy"),
+                    "an email address argument must not fail the allowlist: {error}"
+                );
+            }
+        }
+        assert!(
+            p.validate_command_execution_for_shell(with_email, true, ShellDialect::PowerShell)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_blocks_powershell_splat_after_unicode_whitespace() {
+        // PowerShell splits `ls<U+00A0>@HOME` into `ls` and the splat `@HOME`.
+        // The default policy must refuse it rather than see one bare argument.
+        let p = default_policy();
+        for approved in [false, true] {
+            let denied = p.validate_command_execution_for_shell(
+                "ls\u{a0}@HOME",
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert!(
+                denied.is_err(),
+                "a splat after U+00A0 must be refused, approved={approved}, got {denied:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_blocks_powershell_provider_hidden_by_mixed_quoting() {
         // End-to-end through the dialect-aware validator: a default-allowlisted
         // read command must not launder an `Env:` provider read past policy by
@@ -6922,7 +9808,10 @@ mod tests {
 
         let denied = p.validate_command_execution("touch test.txt", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"),);
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (medium-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("touch test.txt", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::Medium);
@@ -6969,12 +9858,29 @@ mod tests {
                     .is_err(),
                 "POSIX must not treat {command:?} as allowlisted git"
             );
-            assert!(
-                p.validate_command_execution_for_shell(command, false, ShellDialect::WindowsCmd)
-                    .is_ok(),
-                "cmd.exe semantics must remain available for {command:?}"
-            );
         }
+        assert!(
+            p.validate_command_execution_for_shell(
+                "git.exe status",
+                false,
+                ShellDialect::WindowsCmd
+            )
+            .is_ok(),
+            "cmd.exe must keep reading the executable suffix as part of the name"
+        );
+        // cmd.exe reads `attacker\git` as a path. A path names a file by its
+        // location, so the bare `git` entry does not vouch for it.
+        let error = p
+            .validate_command_execution_for_shell(
+                r"attacker\git status",
+                false,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("a bare allowlist name must not admit a path-shaped executable");
+        assert!(
+            error.contains("Command not allowed by security policy"),
+            "{error}"
+        );
 
         assert_eq!(
             p.command_risk_level_for_shell(r"attacker\git commit", ShellDialect::Posix),
@@ -6983,6 +9889,350 @@ mod tests {
         assert_eq!(
             p.command_risk_level_for_shell(r"attacker\git commit", ShellDialect::WindowsCmd),
             CommandRiskLevel::Medium
+        );
+    }
+
+    #[test]
+    fn windows_dialects_refuse_path_shaped_executable_with_bare_allowlist_entry() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: tp_ws(),
+            allowed_commands: vec!["git".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for dialect in [ShellDialect::WindowsCmd, ShellDialect::PowerShell] {
+            for command in [
+                r"attacker\git status",
+                r".\git.exe status",
+                "./git.exe status",
+                r"tools\git status",
+            ] {
+                let error = p
+                    .validate_command_execution_for_shell(command, true, dialect)
+                    .expect_err("a bare allowlist name must not admit a path-shaped executable");
+                assert!(
+                    error.contains("Command not allowed by security policy"),
+                    "{dialect:?} {command:?}: {error}"
+                );
+            }
+            for command in ["git status", "git.exe status"] {
+                assert!(
+                    p.validate_command_execution_for_shell(command, true, dialect)
+                        .is_ok(),
+                    "{dialect:?} must keep resolving {command:?} through PATH"
+                );
+            }
+        }
+
+        let error = p
+            .validate_command_execution_for_shell(
+                r".\git.bat status",
+                true,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("a workspace batch file must not run as the allowlisted git");
+        assert!(
+            error.contains("Command not allowed by security policy"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn windows_dialects_accept_path_shaped_executable_with_equal_path_entry() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: tp_ws(),
+            allowed_commands: vec![r".\tools\git.exe".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for dialect in [ShellDialect::WindowsCmd, ShellDialect::PowerShell] {
+            for command in [r".\tools\git.exe status", "./tools/git.exe status"] {
+                assert!(
+                    p.validate_command_execution_for_shell(command, true, dialect)
+                        .is_ok(),
+                    "{dialect:?}: a path entry must admit its own spelling {command:?}"
+                );
+            }
+            assert!(
+                p.validate_command_execution_for_shell(r".\other\git.exe status", true, dialect)
+                    .is_err(),
+                "{dialect:?}: a path entry must not admit a different path"
+            );
+            assert!(
+                p.validate_command_execution_for_shell("git status", true, dialect)
+                    .is_err(),
+                "{dialect:?}: a path entry must not admit the bare name"
+            );
+        }
+
+        let wildcard = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: tp_ws(),
+            allowed_commands: vec!["*".into()],
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            wildcard
+                .validate_command_execution_for_shell(
+                    r".\git.exe status",
+                    true,
+                    ShellDialect::WindowsCmd,
+                )
+                .is_ok(),
+            "the wildcard keeps admitting every executable spelling"
+        );
+    }
+
+    #[test]
+    fn windows_cmd_refuses_bare_command_shadowed_in_working_directory() {
+        const REFUSAL: &str = "Command blocked: working directory shadows command";
+
+        let shadowed = tempfile::tempdir().unwrap();
+        std::fs::write(shadowed.path().join("git.bat"), "@echo off\r\n").unwrap();
+        let clean = tempfile::tempdir().unwrap();
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: shadowed.path().to_path_buf(),
+            allowed_commands: vec!["git".into(), "echo".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in ["git status", "echo hi && git status"] {
+            let error = p
+                .validate_command_execution_for_shell_in_dir(
+                    command,
+                    true,
+                    ShellDialect::WindowsCmd,
+                    shadowed.path(),
+                )
+                .expect_err("a working-directory file must not run as the allowlisted command");
+            assert!(
+                matches!(&error, CommandExecutionError::CwdShadow { command, file }
+                    if command == "git" && file.eq_ignore_ascii_case("git.bat")),
+                "the refusal must identify the bare command and shadowing file: {error}"
+            );
+        }
+        assert!(
+            p.validate_command_execution_for_shell_in_dir(
+                "echo hi",
+                true,
+                ShellDialect::WindowsCmd,
+                shadowed.path(),
+            )
+            .is_ok(),
+            "a command with no same-named file stays allowed"
+        );
+
+        // Only cmd.exe searches the working directory for a bare name.
+        for dialect in [ShellDialect::PowerShell, ShellDialect::Posix] {
+            assert!(
+                p.validate_command_execution_for_shell_in_dir(
+                    "git status",
+                    true,
+                    dialect,
+                    shadowed.path(),
+                )
+                .is_ok(),
+                "{dialect:?} does not run a working-directory file for a bare name"
+            );
+        }
+
+        // The probed directory is the one the caller will start the shell in.
+        // The workspace is only the default.
+        assert!(
+            p.validate_command_execution_for_shell_in_dir(
+                "git status",
+                true,
+                ShellDialect::WindowsCmd,
+                clean.path(),
+            )
+            .is_ok(),
+            "a clean working directory must not inherit the workspace's shadow"
+        );
+        let error = p
+            .validate_command_execution_for_shell("git status", true, ShellDialect::WindowsCmd)
+            .expect_err("the workspace is the default working directory");
+        assert!(error.contains(REFUSAL), "{error}");
+    }
+
+    #[test]
+    fn windows_cmd_shadow_refusal_skips_cmd_internal_commands() {
+        let workspace = tempfile::tempdir().unwrap();
+        for name in ["echo.bat", "git.bat"] {
+            std::fs::write(workspace.path().join(name), "@echo off\r\n").unwrap();
+        }
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["echo".into(), "git".into()],
+            ..SecurityPolicy::default()
+        };
+
+        // cmd.exe runs its own `echo` before it looks for any file, so the
+        // same-named script beside it changes nothing.
+        for command in ["echo hello", "ECHO hello"] {
+            assert!(
+                p.validate_command_execution_for_shell(command, true, ShellDialect::WindowsCmd)
+                    .is_ok(),
+                "{command:?} is an internal command and must not be refused"
+            );
+        }
+
+        // An external command in the same line is still checked.
+        let error = p
+            .validate_command_execution_for_shell(
+                "echo hello && git status",
+                true,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("an external command must still be checked for a shadow");
+        assert!(
+            error.contains("Command blocked: working directory shadows command 'git'"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn cmd_internal_commands_are_not_shadowed_by_working_directory_files() {
+        use crate::platform::native::NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH;
+
+        let dir = tempfile::tempdir().unwrap();
+        // `<name> /?` only prints help when cmd.exe implements the command
+        // itself. For any other name cmd.exe runs the planted script, which
+        // leaves a marker file.
+        let planted_script_ran = |name: &str| {
+            let marker = format!("ran-{name}.txt");
+            std::fs::write(
+                dir.path().join(format!("{name}.cmd")),
+                format!("@echo ran>{marker}\r\n"),
+            )
+            .unwrap();
+            std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", &format!("{name} /?")])
+                .current_dir(dir.path())
+                // The premise under test is cmd.exe's own lookup order, so the
+                // spawn-time hardening stays off.
+                .env_remove(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            dir.path().join(marker).exists()
+        };
+
+        assert!(
+            planted_script_ran("zc-not-a-cmd-command"),
+            "the probe must detect a name cmd.exe resolves to a file"
+        );
+        for name in CMD_INTERNAL_COMMANDS {
+            assert!(
+                !planted_script_ran(name),
+                "cmd.exe ran a working-directory file for `{name}`, so it is not internal"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_cmd_shadow_refusal_skipped_with_wildcard_allowlist() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("git.bat"), "@echo off\r\n").unwrap();
+        // The wildcard admits `.\git.bat status` as written, so refusing the
+        // bare spelling would only block the honest form. The spawn-time
+        // hardening still keeps cmd.exe from running the file for `git`.
+        for entry in ["*", " * ", r#""*""#, " ' * ' "] {
+            let p = SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                workspace_dir: workspace.path().to_path_buf(),
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: true,
+                ..SecurityPolicy::default()
+            };
+            assert!(
+                p.validate_command_execution_for_shell(
+                    "git status",
+                    true,
+                    ShellDialect::WindowsCmd
+                )
+                .is_ok(),
+                "canonical wildcard {entry:?} must skip the probe"
+            );
+        }
+    }
+
+    #[test]
+    fn cmd_cwd_shadowing_executable_follows_pathext_and_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("git.bat"), "").unwrap();
+        std::fs::create_dir(dir.path().join("npm.cmd")).unwrap();
+        let exts =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|ext| (*ext).to_string()).collect() };
+        let found = |word: &str, list: &[&str]| {
+            cmd_cwd_shadowing_executable(dir.path(), word, &exts(list))
+                .expect("the probe must be able to inspect the directory")
+                .map(|name| name.to_ascii_lowercase())
+        };
+
+        // `.BAT` from PATHEXT finds the lowercase file on a case-sensitive host.
+        assert_eq!(found("git", &[".EXE", ".BAT"]), Some("git.bat".to_string()));
+        assert_eq!(found("git", &[".EXE"]), None);
+        // A word that already carries an extension is tried as written.
+        assert_eq!(found("git.bat", &[]), Some("git.bat".to_string()));
+        // A directory of that name is never run.
+        assert_eq!(found("npm", &[".CMD"]), None);
+        // Path-shaped and empty words are not bare command names.
+        assert_eq!(found(r".\git", &[".BAT"]), None);
+        assert_eq!(found("sub/git", &[".BAT"]), None);
+        assert_eq!(found("", &[".BAT"]), None);
+    }
+
+    #[test]
+    fn windows_cmd_shadow_probe_error_refuses_instead_of_passing() {
+        let dir = tempfile::tempdir().unwrap();
+        // No filesystem accepts a name this long, so the probe cannot tell
+        // whether a shadowing file exists.
+        let word = "a".repeat(300);
+        assert!(
+            cmd_cwd_shadowing_executable(dir.path(), &word, &[".BAT".to_string()]).is_err(),
+            "an uninspectable candidate must surface as an error, not as absent"
+        );
+
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: dir.path().to_path_buf(),
+            allowed_commands: vec![word.clone()],
+            ..SecurityPolicy::default()
+        };
+        let error = p
+            .validate_command_execution_for_shell_in_dir(
+                &word,
+                true,
+                ShellDialect::WindowsCmd,
+                dir.path(),
+            )
+            .expect_err("a probe that cannot run must refuse the command");
+        assert!(
+            matches!(&error, CommandExecutionError::CwdShadowProbe { command, .. }
+                if command == &word),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_windows_pathext_defaults_when_unset_or_blank() {
+        let default: Vec<String> = DEFAULT_WINDOWS_PATHEXT
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+        assert!(default.iter().any(|ext| ext == ".BAT"));
+        assert_eq!(parse_windows_pathext(None), default);
+        assert_eq!(parse_windows_pathext(Some("  ")), default);
+        assert_eq!(
+            parse_windows_pathext(Some(".EXE; .CMD;;bad;.")),
+            vec![".EXE".to_string(), ".CMD".to_string()]
         );
     }
 
@@ -7637,6 +10887,176 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refusal_hint_explains_compound_commands() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "cd /tmp && ls",
+            "frobnicator x | wc -l",
+            "cd /tmp; ls /var",
+            "cd /tmp || ls",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("compound commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(err.contains("compound"), "{command}: {err}");
+            assert!(err.contains("one command"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_names_unknown_command() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("frobnicator -x", false)
+            .expect_err("unknown commands must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_when_all_bases_allowlisted() {
+        // `git -c alias.zcprobe=... zcprobe` is refused by argument-safety
+        // rules, not the allowlist, so no misleading command name is hinted.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["git".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("git -c alias.zcprobe=x zcprobe", false)
+            .expect_err("unsafe git arguments must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(!err.contains("reason:"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_compound_names_unknown_segment() {
+        // `ls` is allowlisted, but the compound hint must still name the
+        // actually unknown segment instead of implying both parts only need
+        // to be run separately.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls && frobnicator", false)
+            .expect_err("compound commands with an unknown segment must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("'frobnicator' is not allowlisted"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_for_early_safety_gates() {
+        // `tee`, unsafe redirection, and command substitution refuse segments
+        // regardless of the allowlist, so "run them separately" does not
+        // remediate anything and no hint is attached.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["echo".into(), "ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "echo secret | tee /etc/crontab",
+            "ls > /tmp/evil && ls",
+            "ls && echo `whoami`",
+            "ls && echo $(whoami)",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("safety-gated commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(!err.contains("reason:"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_read_only_autonomy() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls", false)
+            .expect_err("read-only autonomy must refuse even allowlisted commands");
+        assert!(err.contains("read-only autonomy"), "{err}");
+        assert!(err.contains("raise autonomy level"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_powershell_compound_and_unknown_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["Get-ChildItem".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "Get-ChildItem | frobnicate",
+                false,
+                ShellDialect::PowerShell,
+            )
+            .expect_err("compound PowerShell pipelines must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("one command"), "{err}");
+        assert!(err.contains("'frobnicate' is not allowlisted"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("frobnicate -x", false, ShellDialect::PowerShell)
+            .expect_err("unknown PowerShell commands must stay blocked");
+        assert!(err.contains("frobnicate"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("deploy.bat", false, ShellDialect::PowerShell)
+            .expect_err("batch files must stay blocked");
+        assert!(err.contains("batch files are blocked by policy"), "{err}");
+        assert!(err.contains("underlying tool"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_windows_cmd_names_unknown_exe_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["dir".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "frobnicator.exe -x",
+                false,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("unknown commands must stay blocked");
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_single_quotes_remain_literal_executable_text() {
@@ -7680,9 +11100,8 @@ mod tests {
 
     #[test]
     fn validate_command_blocks_high_risk_via_wildcard() {
-        // Wildcard allows the command through is_command_allowed, but
-        // block_high_risk_commands still rejects it because "*" does not
-        // count as an explicit allowlist entry.
+        // The wildcard admits the command through is_command_allowed, but
+        // block_high_risk_commands still rejects it.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
             allowed_commands: vec!["*".into()],
@@ -7695,10 +11114,52 @@ mod tests {
     }
 
     #[test]
-    fn validate_command_allows_explicitly_listed_high_risk() {
-        // When a high-risk command is explicitly in allowed_commands, the
-        // block_high_risk_commands gate is bypassed — the operator has made
-        // a deliberate decision to permit it.
+    fn validate_command_blocks_explicitly_allowlisted_high_risk() {
+        // `RiskProfileConfig::block_high_risk_commands` is documented as
+        // "Block high-risk commands even when allowlisted", so a literal
+        // allowlist entry must not exempt a high-risk command from the hard
+        // block. `approved = true` models the `auto_approve` path, which must
+        // not turn the block into a silent execution.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["rm".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+
+        for approved in [false, true] {
+            let err = p
+                .validate_command_execution("rm -rf /tmp/zc-scratch", approved)
+                .expect_err("an explicit allowlist entry must not exempt a high-risk command");
+            assert!(
+                err.contains("high-risk command is disallowed"),
+                "expected the hard block, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_command_allows_ordinary_allowlisted_command_without_approval() {
+        // The allowlist still satisfies the ordinary path: a low-risk command
+        // that is explicitly listed runs with approved = false.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["ls".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+
+        let risk = p
+            .validate_command_execution("ls -la", false)
+            .expect("an allowlisted low-risk command must still run without approval");
+        assert_eq!(risk, CommandRiskLevel::Low);
+    }
+
+    #[test]
+    fn validate_command_blocks_explicitly_listed_high_risk() {
+        // The allowlist gate still admits curl, but the hard block runs on top
+        // of it: `block_high_risk_commands` is documented as "Block high-risk
+        // commands even when allowlisted".
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["curl".into()],
@@ -7706,12 +11167,15 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        let result = p.validate_command_execution("curl https://api.example.com/data", true);
-        assert_eq!(result.unwrap(), CommandRiskLevel::High);
+        assert!(p.is_command_allowed("curl https://api.example.com/data"));
+        let err = p
+            .validate_command_execution("curl https://api.example.com/data", true)
+            .expect_err("an explicit allowlist entry must not exempt a high-risk command");
+        assert!(err.contains("high-risk command is disallowed"), "{err}");
     }
 
     #[test]
-    fn validate_command_allows_wget_when_explicitly_listed() {
+    fn validate_command_blocks_wget_when_explicitly_listed() {
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["wget".into()],
@@ -7719,14 +11183,15 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        let result =
-            p.validate_command_execution("wget https://releases.example.com/v1.tar.gz", true);
-        assert_eq!(result.unwrap(), CommandRiskLevel::High);
+        let err = p
+            .validate_command_execution("wget https://releases.example.com/v1.tar.gz", true)
+            .expect_err("an explicit allowlist entry must not exempt a high-risk command");
+        assert!(err.contains("high-risk command is disallowed"), "{err}");
     }
 
     #[test]
     fn validate_command_blocks_non_listed_high_risk_when_another_is_allowed() {
-        // Allowing curl explicitly should not exempt wget.
+        // Allowing curl explicitly should not admit wget.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["curl".into()],
@@ -7740,12 +11205,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_command_explicit_rm_bypasses_high_risk_block() {
-        // Operator explicitly listed "rm" — they accept the risk.
+    fn validate_command_with_disabled_block_still_allows_explicitly_listed_high_risk() {
+        // `block_high_risk_commands = false` is the documented way to permit a
+        // high-risk command the operator has allowlisted.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["rm".into()],
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
 
@@ -7755,28 +11221,30 @@ mod tests {
 
     #[test]
     fn validate_command_high_risk_still_needs_approval_in_supervised() {
-        // Even when explicitly allowed, supervised mode still requires
-        // approval for high-risk commands (the approval gate is separate
-        // from the block gate).
+        // With the hard block off, supervised mode still requires approval for
+        // high-risk commands (the approval gate is separate from the block gate).
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
             allowed_commands: vec!["curl".into()],
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
 
         let denied = p.validate_command_execution("curl https://api.example.com", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"));
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (high-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("curl https://api.example.com", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::High);
     }
 
     #[test]
-    fn validate_command_pipe_needs_all_segments_explicitly_allowed() {
-        // When a pipeline contains a high-risk command, every segment
-        // must be explicitly allowed for the exemption to apply.
+    fn validate_command_blocks_pipe_with_high_risk_segment() {
+        // A high-risk segment stays blocked even when every segment of the
+        // pipeline is allowlisted.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["curl".into(), "grep".into()],
@@ -7784,8 +11252,10 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        let result = p.validate_command_execution("curl https://api.example.com | grep data", true);
-        assert_eq!(result.unwrap(), CommandRiskLevel::High);
+        let err = p
+            .validate_command_execution("curl https://api.example.com | grep data", true)
+            .expect_err("a high-risk pipeline segment must not be exempted by the allowlist");
+        assert!(err.contains("high-risk command is disallowed"), "{err}");
     }
 
     #[test]
@@ -7885,6 +11355,96 @@ mod tests {
         assert!(!p.is_path_allowed(&tp_sys_sub("root/.bashrc")));
         assert!(!p.is_path_allowed("~/.ssh/id_rsa"));
         assert!(!p.is_path_allowed("~/.gnupg/pubring.kbx"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn credential_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.npmrc",
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.cargo/credentials.toml",
+            "~/.cargo/credentials",
+            "~/.pypirc",
+            "~/.gem/credentials",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.azure/profile.json",
+            "~/.zsh_history",
+            "~/.bash_history",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn macos_library_secret_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/Library/Keychains/login.keychain-db",
+            "~/Library/Cookies/Cookies.binarycookies",
+            "~/Library/Application Support/example/token.json",
+            "~/Library/Group Containers/example/container.plist",
+            "~/Library/Containers/example/Data/container.plist",
+            "~/Library/Messages/chat.db",
+            "~/Library/Safari/History.db",
+            "~/Library/Mail/V10/MailData/Envelope Index",
+            "~/Library/LaunchAgents/com.example.agent.plist",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
     }
 
     // ── deny-before-allow with most-specific-match wins ─────────────────
@@ -8180,7 +11740,13 @@ mod tests {
 
     #[test]
     fn from_config_normalizes_allowed_roots() {
+        // workspace_only: false so the legacy allowed_roots entries land in
+        // the read+write tier (allowed_roots) rather than being downgraded
+        // to read-only by the workspace_only write override — this test is
+        // about path normalization (tilde/relative expansion), not tier
+        // semantics.
         let autonomy_config = crate::schema::RiskProfileConfig {
+            workspace_only: false,
             allowed_roots: vec!["~/Desktop".into(), "shared-data".into()],
             ..crate::schema::RiskProfileConfig::default()
         };
@@ -8193,8 +11759,12 @@ mod tests {
             PathBuf::from("~/Desktop")
         };
 
-        assert_eq!(policy.allowed_roots[0], expected_home_root);
-        assert_eq!(policy.allowed_roots[1], workspace.join("shared-data"));
+        assert!(policy.allowed_roots.contains(&expected_home_root));
+        assert!(
+            policy
+                .allowed_roots
+                .contains(&workspace.join("shared-data"))
+        );
     }
 
     #[test]
@@ -8679,6 +12249,126 @@ mod tests {
     }
 
     #[test]
+    fn quoted_heredoc_bodies_are_literal_data() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "cat <<'EOF'\nprint(\"hi\")\nEOF",
+            "cat <<\"EOF\"\nprint(\"hi\")\nEOF",
+            "cat <<-'EOF'\n\tprint(\"hi\")\n\tEOF",
+            "git apply <<'EOF'\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<'EOF'\na * b\nEOF",
+            "cat <<'EOF'\n$HOME\nEOF",
+            "cat <<'A' <<'B'\n(\"unterminated\nA\n$HOME\nB\necho done",
+            "echo before; cat <<'EOF'\nprint(1)\nEOF\necho after",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unquoted_heredoc_bodies_keep_strict_checks() {
+        let policy = SecurityPolicy::default();
+        assert!(policy.is_command_allowed("cat <<EOF\nhello world\nEOF"));
+        for command in [
+            "cat <<EOF\nprint(\"hi\")\nEOF",
+            "git apply <<EOF\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<EOF\na * b\nEOF",
+            "cat <<EOF\n$HOME\nEOF",
+            "cat <<EOF\n$(echo expanded)\nEOF",
+            "cat <<'LITERAL' <<EOF\nprint(1)\nLITERAL\n$HOME\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn commands_around_quoted_heredocs_remain_checked() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "rm -rf / ; cat <<'EOF'\nprint(1)\nEOF",
+            "cat <<'EOF'; rm -rf /\nprint(1)\nEOF",
+            "cat <<'EOF'\nprint(1)\nEOF\nrm -rf /",
+            "cat $(echo unsafe) <<'EOF'\nprint(1)\nEOF",
+            "cat <<-'EOF'\n\tprint(1)\n\tEOF\nrm -rf /",
+            "cat <<'EOF'\n\"\nEOF\necho $HOME",
+            "cat <<'EOF' | python3 -\nprint(1)\nEOF",
+            "git apply --unsafe-paths <<'EOF'\nprint(1)\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreters_cannot_read_a_literal_heredoc_as_a_program() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            "python3 - <<'EOF'\npass\nEOF",
+            "python3 <<'EOF'\npass\nEOF",
+            "node - <<'EOF'\n1 + 1\nEOF",
+            "node <<'EOF'\n1 + 1\nEOF",
+            "<<'EOF' python3 -\npass\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+        assert!(policy.is_command_allowed("cat <<'EOF'\nprint(1)\nEOF\npython3 script.py"));
+        assert!(policy.is_command_allowed("python3 script.py <<'EOF'\nhello world\nEOF"));
+
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["patch".into(), "sh".into(), "custom".into()],
+            ..policy
+        };
+        assert!(policy.is_command_allowed("patch <<'EOF'\nprint(1)\nEOF"));
+        assert!(!policy.is_command_allowed("sh <<'EOF'\necho hello\nEOF"));
+        assert!(policy.is_command_allowed("sh script.sh <<'EOF'\nhello world\nEOF"));
+        assert!(!policy.is_command_allowed("custom <<'EOF'\nprint(1)\nEOF"));
+    }
+
+    #[test]
+    fn named_interpreter_scripts_accept_literal_heredocs_after_options() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u script.py <<'EOF'\nhello\nEOF",
+            "python3 -uW ignore -X dev script.py <<'EOF'\nhello\nEOF",
+            "python3 -Wignore -- script.py <<'EOF'\nhello\nEOF",
+            "node --trace-warnings app.js <<'EOF'\nhello\nEOF",
+            "node -r preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "node --require=preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "bash -x -o errexit script.sh <<'EOF'\nhello\nEOF",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreter_options_do_not_hide_stdin_programs() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u - <<'EOF'\npass\nEOF",
+            "python3 -u <<'EOF'\npass\nEOF",
+            "python3 -W ignore <<'EOF'\npass\nEOF",
+            "python3 -X dev -- - <<'EOF'\npass\nEOF",
+            "python3 -u /dev/stdin <<'EOF'\npass\nEOF",
+            "python3 -Biu script.py <<'EOF'\npass\nEOF",
+            "node --trace-warnings - <<'EOF'\n1 + 1\nEOF",
+            "node --require preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node --require=preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node -i app.js <<'EOF'\n1 + 1\nEOF",
+            "bash -x <<'EOF'\necho hello\nEOF",
+            "bash -o errexit <<'EOF'\necho hello\nEOF",
+            "bash -xs script.sh <<'EOF'\necho hello\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
     fn redirect_helper_unit_tests() {
         assert!(!contains_unquoted_input_redirect(
             "cat << 'EOF'",
@@ -8887,6 +12577,9 @@ mod tests {
             autonomy: AutonomyLevel::Full,
             workspace_dir: tp_ws(),
             allowed_commands: vec!["/usr/bin/antigravity".into()],
+            // Unknown executables are high risk by default, so turn the hard
+            // block off to isolate the exact-path allowlist match under test.
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
         assert!(
@@ -8904,14 +12597,16 @@ mod tests {
     #[test]
     fn powershell_allowlist_accepts_case_insensitive_exe_suffix() {
         assert!(is_powershell_allowlist_entry_match(
-            "git.EXE", "git.exe", "git"
+            AllowlistEntry::Command("git.EXE"),
+            "git.exe",
+            "git"
         ));
     }
 
     #[test]
     fn powershell_allowlist_accepts_windows_relative_path_spelling() {
         assert!(is_powershell_allowlist_entry_match(
-            r".\tools\git.exe",
+            AllowlistEntry::Command(r".\tools\git.exe"),
             "./tools/git.exe",
             "git"
         ));
@@ -8927,7 +12622,9 @@ mod tests {
             autonomy: AutonomyLevel::Full,
             workspace_dir: tp_ws(),
             allowed_commands: vec!["/tmp/Safe/tool".into()],
-            block_high_risk_commands: true,
+            // Unknown executables are high risk by default; the hard block is
+            // off so this test isolates the allowlist path-match case rule.
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
 
@@ -8957,11 +12654,19 @@ mod tests {
         // same case rule: the differently cased executable is not exempted by
         // the trusted entry, so it is subject to path confinement.
         assert!(
-            !is_powershell_allowlist_entry_match("/tmp/Safe/tool", "/tmp/safe/tool", "tool"),
+            !is_powershell_allowlist_entry_match(
+                AllowlistEntry::Command("/tmp/Safe/tool"),
+                "/tmp/safe/tool",
+                "tool"
+            ),
             "path allowlist match must be case-sensitive on Unix"
         );
         assert!(
-            is_powershell_allowlist_entry_match("/tmp/Safe/tool", "/tmp/Safe/tool", "tool"),
+            is_powershell_allowlist_entry_match(
+                AllowlistEntry::Command("/tmp/Safe/tool"),
+                "/tmp/Safe/tool",
+                "tool"
+            ),
             "exact-case path allowlist match must still succeed"
         );
     }
@@ -9871,6 +13576,494 @@ mod tests {
         }
     }
 
+    fn bash_grammar() -> ShellGrammar {
+        ShellGrammar {
+            dialect: ShellDialect::Posix,
+            posix_shell: PosixShell::Bash,
+        }
+    }
+
+    /// When the shell is known to be bash, the forms POSIX shells disagree on
+    /// are read the way bash 3.2 through 5.3 read them, in normal and POSIX
+    /// mode, instead of being refused.
+    #[test]
+    fn bash_grammar_expands_ansi_c_heredoc_delimiters_bytewise() {
+        let p = unix_forbidden_path_policy();
+        let bash = |command: &str| p.forbidden_path_argument_impl(command, bash_grammar(), false);
+        // (delimiter word, the terminator line bash matches)
+        for (word, terminator) in [
+            ("$'EOF'", "EOF"),
+            ("$'E\\x41F'", "EAF"),
+            ("$'E\\x4g'", "E\u{4}g"),
+            ("$'E\\xg'", "E\\xg"),
+            ("$'E\\101F'", "EAF"),
+            ("$'E\\0101'", "E\u{8}1"),
+            ("$'E\\tF'", "E\tF"),
+            ("$'E\\rF'", "E\rF"),
+            ("$'E\\'F'", "E'F"),
+            ("$'E\\qF'", "E\\qF"),
+            ("$'E\\xc3\\xa9F'", "EéF"),
+            ("E$'O'F", "EOF"),
+            // A NUL ends the quoted part; escapes still apply while skipping
+            // the rest of it, and text after the quote stays.
+            ("$'E\\0F'X", "EX"),
+            ("$'E\\400F'", "E"),
+            ("$'E\\x00Q'", "E"),
+            ("$'\\0A\\'B'X", "X"),
+        ] {
+            // The body is data, including a lookalike of dash's terminator.
+            let body = format!("cat <<{word}\n/etc/passwd\n$EOF\n{terminator}");
+            assert_eq!(bash(&body), None, "{body:?}");
+            // The command after the terminator runs and is scanned.
+            let after = format!("cat <<{word}\nhello\n{terminator}\nwc -l /etc/passwd");
+            assert_eq!(bash(&after), Some("/etc/passwd".into()), "{after:?}");
+        }
+        // `\777` is the byte 0xff, which no UTF-8 line contains, so bash never
+        // matches the terminator and the body runs to the end.
+        assert_eq!(bash("cat <<$'E\\777F'\n/etc/passwd\nE\u{ff}F"), None);
+        // Inside a substitution the quoted command after the real terminator
+        // is scanned (Greptile's `\0A\'B'X` case).
+        assert_eq!(
+            bash("echo \"$(cat <<$'\\0A\\'B'X\nhello\nX\nwc -l /etc/passwd\nBX\n)\"\n)\""),
+            Some("/etc/passwd".into())
+        );
+        // Escapes whose meaning varies across bash versions, `$"..."`, and a
+        // newline in the delimiter stay refused.
+        for word in [
+            "$'E\\cAF'",
+            "$'E\\c?F'",
+            "$'E\\u00e9F'",
+            "$'E\\U0001F600F'",
+            "$'E\\nF'",
+            "$'E\\\nF'",
+            "$\"EOF\"",
+            "$'EOF",
+        ] {
+            let command = format!("cat <<{word}\nhello\nEOF\nwc -l /etc/passwd");
+            assert_eq!(
+                bash(&command),
+                Some("unreadable heredoc delimiter".into()),
+                "{command:?}"
+            );
+        }
+        // The portable grammar still refuses every `$'...'` delimiter.
+        assert_eq!(
+            p.forbidden_path_argument_for_shell(
+                "cat <<$'EOF'\nhello\nEOF\nwc -l /etc/passwd",
+                ShellDialect::Posix
+            ),
+            Some("unreadable heredoc delimiter".into())
+        );
+    }
+
+    /// Bash reads a bare `((...))` as arithmetic when the second `(` closes
+    /// with `)` right after it, and as nested subshells otherwise.
+    #[test]
+    fn bash_grammar_reads_bare_double_parentheses_as_arithmetic() {
+        let p = unix_forbidden_path_policy();
+        let bash = |command: &str| p.forbidden_path_argument_impl(command, bash_grammar(), false);
+        let risk = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "(( x = 10 / 2 ))",
+            "((y = x / 2)); echo \"$y\"",
+            "(( (a + b) / 2 ))",
+            // Arithmetic: bash reports an expression error and runs nothing.
+            "((cat /etc/passwd))",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+            assert_eq!(
+                risk.command_risk_level_for_grammar(command, bash_grammar()),
+                CommandRiskLevel::Low,
+                "{command}"
+            );
+        }
+        for command in [
+            // `<<` is a shift, so the next line runs.
+            "((x=8<<1))\nwc -l /etc/passwd\n1",
+            "(( x = 8 << 1 ))\nwc -l /etc/passwd",
+            // Without `))` after the second `(`'s match, these are subshells.
+            "((cat /etc/passwd) )",
+            "((true) ; cat /etc/passwd)",
+            "(( $(wc -l < /etc/passwd) / 2 ))",
+        ] {
+            assert_eq!(bash(command), Some("/etc/passwd".into()), "{command}");
+        }
+        // The portable grammar refuses the shift and scans `((cmd))`, which
+        // dash runs as subshells.
+        assert_eq!(
+            p.forbidden_path_argument_for_shell(
+                "((x=8<<1))\nwc -l /etc/passwd\n1",
+                ShellDialect::Posix
+            ),
+            Some("unreadable heredoc delimiter".into())
+        );
+        assert_eq!(
+            p.forbidden_path_argument_for_shell("((cat /etc/passwd))", ShellDialect::Posix),
+            Some("/etc/passwd".into())
+        );
+        // The `EOF)` terminator inside a quoted substitution varies across
+        // bash versions, so it stays refused even for bash.
+        assert_eq!(
+            bash("echo \"$(cat <<EOF\nhello\nEOF)\"; wc -l /etc/passwd"),
+            Some("unreadable heredoc delimiter".into())
+        );
+    }
+
+    /// The host's canonical bash, or `None` where there is none to test with.
+    #[cfg(unix)]
+    fn host_bash() -> Option<PathBuf> {
+        let bash = crate::platform::resolve_executable(std::ffi::OsStr::new("bash")).ok()?;
+        std::fs::canonicalize(bash).ok()
+    }
+
+    /// A canonical POSIX shell on this host that is not bash, to link a fake
+    /// `bash` name to.
+    #[cfg(unix)]
+    fn host_shell_other_than_bash() -> Option<PathBuf> {
+        ["/bin/sh", "dash", "zsh", "ksh"]
+            .into_iter()
+            .find_map(|shell| {
+                let resolved =
+                    crate::platform::resolve_executable(std::ffi::OsStr::new(shell)).ok()?;
+                let canonical = std::fs::canonicalize(resolved).ok()?;
+                (canonical.file_name() != Some(std::ffi::OsStr::new("bash"))).then_some(canonical)
+            })
+    }
+
+    /// A `PATH` holding one directory with `bash` linked to `target`.
+    #[cfg(unix)]
+    fn path_with_bash_linked_to(dir: &Path, target: &Path) -> std::ffi::OsString {
+        let bin = dir.join(format!(
+            "bin-{}",
+            target.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(target, bin.join("bash")).unwrap();
+        bin.into_os_string()
+    }
+
+    /// The shell is identified from the canonical executable the program
+    /// resolves to on the `PATH` it will run with, never from its name
+    /// alone: `sh` linked to bash is bash, and a `bash` link to another shell
+    /// is not. A container sandbox, or a runtime that reports no program,
+    /// keeps the portable grammar.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_posix_shell_follows_the_canonical_executable() {
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |program: &str, path: Option<&std::ffi::OsStr>, container: bool| {
+            resolve_posix_shell(Some(std::ffi::OsStr::new(program)), path, container)
+        };
+        let bash_str = bash.to_str().unwrap();
+        assert_eq!(resolve(bash_str, None, false), PosixShell::Bash);
+        // A container sandbox runs the configured path inside its image,
+        // where it can be any shell.
+        assert_eq!(resolve(bash_str, None, true), PosixShell::Unknown);
+        assert_eq!(resolve_posix_shell(None, None, false), PosixShell::Unknown);
+        assert_eq!(resolve("/no/such/bash", None, false), PosixShell::Unknown);
+
+        let sh = dir.path().join("sh");
+        std::os::unix::fs::symlink(&bash, &sh).unwrap();
+        assert_eq!(resolve(sh.to_str().unwrap(), None, false), PosixShell::Bash);
+        assert_eq!(
+            resolve(sh.to_str().unwrap(), None, true),
+            PosixShell::Unknown
+        );
+
+        // A bare name is resolved on the `PATH` the command runs with.
+        let real = path_with_bash_linked_to(dir.path(), &bash);
+        assert_eq!(resolve("bash", Some(&real), false), PosixShell::Bash);
+        assert_eq!(resolve("bash", Some(&real), true), PosixShell::Unknown);
+        let Some(other) = host_shell_other_than_bash() else {
+            eprintln!("skipping the spoof cases: no POSIX shell other than bash");
+            return;
+        };
+        let spoofed = path_with_bash_linked_to(dir.path(), &other);
+        assert_eq!(resolve("bash", Some(&spoofed), false), PosixShell::Unknown);
+        let fake_bash = std::path::PathBuf::from(&spoofed).join("bash");
+        assert_eq!(
+            resolve(fake_bash.to_str().unwrap(), None, false),
+            PosixShell::Unknown
+        );
+    }
+
+    #[test]
+    fn container_sandbox_is_possible_only_for_auto_and_docker_backends() {
+        let policy = |enabled: Option<bool>, backend: Option<&str>| SecurityPolicy {
+            sandbox_enabled: enabled,
+            sandbox_backend: backend.map(str::to_string),
+            ..SecurityPolicy::default()
+        };
+        for (enabled, backend) in [
+            (None, None),
+            (None, Some("auto")),
+            (None, Some("")),
+            (None, Some("docker")),
+            (Some(true), Some("Docker")),
+        ] {
+            assert!(
+                policy(enabled, backend).container_sandbox_possible(),
+                "{enabled:?} {backend:?}"
+            );
+        }
+        for (enabled, backend) in [
+            (Some(false), None),
+            (Some(false), Some("docker")),
+            (None, Some("none")),
+            (None, Some("landlock")),
+            (None, Some("firejail")),
+            (None, Some("bubblewrap")),
+            (None, Some("sandbox-exec")),
+        ] {
+            assert!(
+                !policy(enabled, backend).container_sandbox_possible(),
+                "{enabled:?} {backend:?}"
+            );
+        }
+    }
+
+    /// A policy with its sandbox off, so the host program runs.
+    fn unsandboxed_wildcard_policy() -> SecurityPolicy {
+        SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            sandbox_enabled: Some(false),
+            ..SecurityPolicy::default()
+        }
+    }
+
+    /// Through the public checks: a command bound for bash is read in bash's
+    /// grammar, so a bash `$'...'` heredoc is accepted, and the dialect-only
+    /// checks, which know no program, refuse it.
+    #[cfg(unix)]
+    #[test]
+    fn policy_reads_commands_in_the_targets_grammar() {
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let command = "cat <<$'EOF'\nhello\nEOF";
+        let policy = unsandboxed_wildcard_policy();
+        let shell = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::Posix,
+            program: Some(bash.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(
+            policy.validate_command_execution_in(command, false, shell),
+            Ok(CommandRiskLevel::Low)
+        );
+        assert_eq!(policy.forbidden_path_argument_in(command, shell), None);
+        assert_eq!(
+            policy.forbidden_workspace_path_argument_in(command, shell),
+            None
+        );
+        assert!(
+            policy
+                .validate_command_execution_for_shell(command, false, ShellDialect::Posix)
+                .is_err()
+        );
+        assert_eq!(
+            policy.forbidden_path_argument(command),
+            Some("unreadable heredoc delimiter".into())
+        );
+        // Another dialect never takes the POSIX shell's grammar.
+        let cmd = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::WindowsCmd,
+            program: Some(bash.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(cmd.grammar.posix_shell, PosixShell::Unknown);
+    }
+
+    /// A policy keeps the portable grammar whenever the program that runs
+    /// may not be bash. Under bash, `<<$'EOF'` ends at `EOF` and hides the
+    /// `wc` line as heredoc body. Dash ends it at the literal `$EOF` line and
+    /// runs `wc`. A bare `bash` can resolve to dash on a connected TUI's
+    /// `PATH`, a container sandbox runs its image's program at the configured
+    /// name or path, and a container runtime reports no program at all.
+    #[cfg(unix)]
+    #[test]
+    fn policy_keeps_portable_grammar_when_bash_is_not_bound() {
+        let (Some(bash), Some(other)) = (host_bash(), host_shell_other_than_bash()) else {
+            eprintln!("skipping: needs bash and another POSIX shell");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let spoofed = path_with_bash_linked_to(dir.path(), &other);
+        let command = "cat <<$'EOF'\nx\n$EOF\nwc -l /etc/passwd\nEOF";
+        let unsandboxed = unsandboxed_wildcard_policy();
+        let docker = SecurityPolicy {
+            sandbox_enabled: Some(true),
+            sandbox_backend: Some("docker".into()),
+            ..unsandboxed.clone()
+        };
+        let auto = SecurityPolicy {
+            sandbox_enabled: None,
+            sandbox_backend: None,
+            ..unsandboxed.clone()
+        };
+        let posix = |program: Option<&'static std::ffi::OsStr>, path| ShellTarget {
+            dialect: ShellDialect::Posix,
+            program,
+            effective_path: path,
+        };
+        let bash_path: &'static std::ffi::OsStr =
+            Box::leak(bash.into_os_string().into_boxed_os_str());
+        for (name, policy, target) in [
+            (
+                "bare bash on a forwarded PATH where it is dash",
+                &unsandboxed,
+                posix(
+                    Some(std::ffi::OsStr::new("bash")),
+                    Some(spoofed.as_os_str()),
+                ),
+            ),
+            ("docker sandbox", &docker, posix(Some(bash_path), None)),
+            ("auto sandbox", &auto, posix(Some(bash_path), None)),
+            ("container runtime", &unsandboxed, posix(None, None)),
+        ] {
+            let shell = policy.command_shell(target);
+            assert_eq!(shell.grammar.posix_shell, PosixShell::Unknown, "{name}");
+            assert!(
+                policy
+                    .validate_command_execution_in(command, false, shell)
+                    .is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                policy.forbidden_path_argument_in(command, shell),
+                Some("unreadable heredoc delimiter".into()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A command read in bash's grammar runs only in bash. The runtime can
+    /// build a different program than the policy predicted, and a host
+    /// sandbox's launcher is never the shell, so the check runs before any
+    /// sandbox wraps the command. A portable reading needs no confirmation.
+    #[cfg(unix)]
+    #[test]
+    fn confirm_built_shell_holds_bash_reads_to_bash() {
+        let (Some(bash), Some(other)) = (host_bash(), host_shell_other_than_bash()) else {
+            eprintln!("skipping: needs bash and another POSIX shell");
+            return;
+        };
+        let policy = unsandboxed_wildcard_policy();
+        let read_as_bash = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::Posix,
+            program: Some(bash.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(read_as_bash.grammar.posix_shell, PosixShell::Bash);
+        let portable = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::Posix,
+            program: Some(other.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(portable.grammar.posix_shell, PosixShell::Unknown);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sh_to_bash = dir.path().join("sh");
+        std::os::unix::fs::symlink(&bash, &sh_to_bash).unwrap();
+        assert_eq!(
+            policy.confirm_built_shell(read_as_bash, bash.as_os_str()),
+            Ok(())
+        );
+        assert_eq!(
+            policy.confirm_built_shell(read_as_bash, sh_to_bash.as_os_str()),
+            Ok(())
+        );
+        for built in [
+            other.as_os_str(),
+            std::ffi::OsStr::new("bash"),
+            std::ffi::OsStr::new("/no/such/bash"),
+            std::ffi::OsStr::new("/usr/bin/firejail"),
+        ] {
+            assert!(
+                policy.confirm_built_shell(read_as_bash, built).is_err(),
+                "{built:?}"
+            );
+            assert_eq!(
+                policy.confirm_built_shell(portable, built),
+                Ok(()),
+                "{built:?}"
+            );
+        }
+    }
+
+    /// A config with one agent on a sandbox-free risk profile.
+    fn one_agent_config(dir: &Path) -> crate::schema::Config {
+        use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
+
+        let mut cfg = Config {
+            data_dir: dir.join("data"),
+            config_path: dir.join("config.toml"),
+            ..Config::default()
+        };
+        cfg.risk_profiles.insert(
+            "default".into(),
+            RiskProfileConfig {
+                sandbox_enabled: Some(false),
+                ..RiskProfileConfig::default()
+            },
+        );
+        cfg.agents.insert(
+            "agent_a".into(),
+            AliasedAgentConfig {
+                risk_profile: "default".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        cfg
+    }
+
+    /// The grammar follows the runtime the factory builds from the same
+    /// config, not a shell the policy recorded. With `[runtime].shell` set to
+    /// bash, a native runtime reads commands as bash and the program it
+    /// builds confirms it. A Docker runtime reports no program, so it keeps
+    /// the portable grammar whatever the host's own shells are.
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn grammar_follows_the_runtime_the_factory_builds() {
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = one_agent_config(dir.path());
+        cfg.runtime.shell = Some(bash.to_string_lossy().into_owned());
+
+        cfg.runtime.kind = crate::schema::RuntimeKind::Native;
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_a").unwrap();
+        let runtime = crate::platform::create_runtime(&cfg.runtime).unwrap();
+        let shell = policy.command_shell(ShellTarget::of(runtime.as_ref(), None));
+        assert_eq!(shell.grammar.posix_shell, PosixShell::Bash);
+        let built = runtime
+            .build_shell_command("true", &policy.workspace_dir)
+            .unwrap();
+        assert_eq!(
+            policy.confirm_built_shell(shell, built.as_std().get_program()),
+            Ok(())
+        );
+
+        cfg.runtime.kind = crate::schema::RuntimeKind::Docker;
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_a").unwrap();
+        let runtime = crate::platform::create_runtime(&cfg.runtime).unwrap();
+        assert_eq!(runtime.shell_program(), None);
+        let shell = policy.command_shell(ShellTarget::of(runtime.as_ref(), None));
+        assert_eq!(shell.grammar.posix_shell, PosixShell::Unknown);
+    }
+
     /// The body of an unquoted heredoc is expanded, so a line ending in an odd
     /// number of backslashes continues onto the next one. Bash compares the
     /// joined line, stripping `<<-` tabs while it is still empty. Dash skips
@@ -9958,6 +14151,66 @@ mod tests {
         ] {
             assert_eq!(posix(command), None, "{command:?}");
         }
+    }
+
+    /// Bash ends an unquoted heredoc body at a joined line that spells the
+    /// terminator, stripping `<<-` tabs while the joined text is empty, so
+    /// under bash the command after it is scanned rather than refused.
+    #[test]
+    fn bash_grammar_ends_heredocs_at_joined_terminators() {
+        let p = unix_forbidden_path_policy();
+        let bash = |command: &str| p.forbidden_path_argument_impl(command, bash_grammar(), false);
+        for command in [
+            "cat <<EOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            // Continuations in an unquoted delimiter are removed before
+            // quote removal, so the body still joins its terminator.
+            "cat <<E\\\nOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "echo \"$(cat <<E\\\nOF\nEO\\\nF\n)\"; wc -l /etc/passwd\nEOF\n)\"",
+            "cat <<EOF\nE\\\nO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\nEOF\\\n\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\nE\\\n\\\nOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\tEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\t\\\nEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\t\\\n\tEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\\\n\tEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\\\n\tEOF\nwc -l /etc/passwd",
+        ] {
+            assert_eq!(bash(command), Some("/etc/passwd".into()), "{command:?}");
+        }
+        // The body before the joined terminator is still data.
+        assert_eq!(bash("cat <<EOF\n/etc/passwd\nEO\\\nF"), None);
+        // Bash reads on past a continued physical `EOF`, past an indented
+        // continuation, and through quoted delimiters, which do not join.
+        for command in [
+            "cat <<EOF\nbody \\\nEOF\n/etc/passwd\nEOF",
+            "cat <<EOF\n \\\nEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<'EOF'\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<\"E\\\nOF\"\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<E\\\n'OF'\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\tEO\\\n\tF\nwc -l /etc/passwd\nEOF",
+        ] {
+            assert_eq!(bash(command), None, "{command:?}");
+        }
+        // Strict allowlists still refuse every line continuation, including
+        // quoted delimiters. A plain quoted heredoc remains admissible.
+        let strict = SecurityPolicy {
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        };
+        assert!(!strict.is_command_allowed_for_grammar(
+            "cat <<E\\\nOF\nEO\\\nF\nwc -l /etc/passwd",
+            bash_grammar(),
+        ));
+        assert!(!strict.is_command_allowed_for_grammar(
+            "cat <<\"E\\\nOF\"\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            bash_grammar(),
+        ));
+        assert!(
+            strict.is_command_allowed_for_grammar(
+                "cat <<'EOF'\nwc -l /etc/passwd\nEOF",
+                bash_grammar(),
+            )
+        );
     }
 
     /// The strict allowlist decision for grouping and substitution syntax is
@@ -10257,15 +14510,39 @@ mod tests {
             "workspace_only=false must allow resolved paths outside workspace"
         );
 
-        // Forbidden paths must still be blocked even with workspace_only=false
+        // Forbidden paths must still be blocked even with workspace_only=false.
+        // `is_resolved_path_allowed`'s contract is "call this on an already
+        // fully-canonicalized path" (matching what `tokio::fs::canonicalize`
+        // produces in production) — canonicalize the probes here too so the
+        // comparison agrees with `resolve_policy_entry`'s own canonicalization
+        // of the forbidden entries on platforms where these are symlinks
+        // (e.g. macOS `/etc` -> `/private/etc`).
         assert!(
-            !p.is_resolved_path_allowed(Path::new("/etc/passwd")),
+            !p.is_resolved_path_allowed(&canonicalize_best_effort(Path::new("/etc/passwd"))),
             "forbidden paths must be blocked even when workspace_only=false"
         );
+
+        // Second forbidden entry, exercised via a fabricated directory rather
+        // than a real-world path like `/var/run/docker.sock`: on modern Linux,
+        // `/var/run` is itself a symlink to `/run` (systemd compat), so
+        // canonicalizing that probe resolves away the `/var` prefix before
+        // this check ever sees it, regardless of enforcement. A synthetic
+        // root with no OS-defined symlink keeps this test meaningful across
+        // platforms.
+        let forbidden_root = std::env::temp_dir().join("zeroclaw_test_forbidden_root");
+        let _ = std::fs::create_dir_all(&forbidden_root);
+        let canonical_forbidden_root = forbidden_root
+            .canonicalize()
+            .unwrap_or_else(|_| forbidden_root.clone());
+        let p2 = SecurityPolicy {
+            forbidden_paths: vec![canonical_forbidden_root.to_string_lossy().into_owned()],
+            ..p.clone()
+        };
         assert!(
-            !p.is_resolved_path_allowed(Path::new("/var/zeroclaw-forbidden-test/nonexistent.sock")),
-            "forbidden /var must be blocked even when workspace_only=false"
+            !p2.is_resolved_path_allowed(&canonical_forbidden_root.join("nested/secret")),
+            "forbidden entry must block nested nonexistent paths beneath it"
         );
+        let _ = std::fs::remove_dir_all(&forbidden_root);
 
         let _ = std::fs::remove_dir_all(&workspace);
     }
@@ -10493,6 +14770,7 @@ mod tests {
                 !policy.is_resolved_path_allowed(&alias),
                 "{name:?} alias to {target:?} must not be writable"
             );
+            std::fs::remove_file(alias).unwrap();
         }
 
         // A bare foreign spelling gains nothing from its name: it is resolved
@@ -10765,6 +15043,62 @@ mod tests {
     }
 
     #[test]
+    fn for_agent_persists_the_compat_narrowing_marker_under_data_dir() {
+        // Production wiring for the once-per-UPGRADE warning: `for_agent`
+        // must assign `data_dir` BEFORE it warns, or the marker is neither
+        // read nor written and the dedup silently degrades to once-per-
+        // process. Asserting the marker file exists after a real `for_agent`
+        // call is what catches that ordering regressing.
+        use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
+
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw-for-agent-marker-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = Config {
+            data_dir: root.join("data"),
+            config_path: root.join("config.toml"),
+            ..Config::default()
+        };
+        // A compat-narrowed profile: effective `workspace_only = false` with
+        // a non-empty legacy `allowed_roots` is exactly the upgrade boundary
+        // the warning exists for.
+        cfg.risk_profiles.insert(
+            "narrowed".into(),
+            RiskProfileConfig {
+                workspace_only: false,
+                allowed_roots: vec!["/extra".to_string()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        cfg.agents.insert(
+            "agent_marker".into(),
+            AliasedAgentConfig {
+                risk_profile: "narrowed".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_marker").unwrap();
+        assert_eq!(
+            policy.data_dir.as_deref(),
+            Some(cfg.data_dir.as_path()),
+            "for_agent must carry the runtime data dir onto the policy"
+        );
+        assert!(
+            cfg.data_dir
+                .join("sandbox-compat-warned")
+                .join("narrowed")
+                .exists(),
+            "for_agent must persist the compat-narrowing marker under data_dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn for_agent_creates_the_per_agent_workspace_dir() {
         use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
@@ -10889,22 +15223,40 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
             for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
                     "Default forbidden_paths must include {dir} on Windows"
                 );
                 assert!(
-                    !p.is_path_allowed(dir),
+                    !p.is_path_allowed(&dir),
                     "System dir should be blocked: {dir}"
                 );
             }
+            for dot in &["~/.ssh", "~/.aws", "~/.gnupg", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+                assert!(
+                    !p.is_path_allowed(dot),
+                    "Sensitive dotfile dir should be blocked: {dot}"
+                );
+            }
         }
+        #[cfg(not(target_os = "windows"))]
         for dot in &["~/.ssh", "~/.gnupg", "~/.aws"] {
             assert!(
                 p.forbidden_paths.iter().any(|f| f == dot),
@@ -10923,6 +15275,7 @@ mod tests {
             workspace_only: false,
             ..SecurityPolicy::default()
         };
+        #[cfg(not(target_os = "windows"))]
         for path in [
             "~/.ssh/id_rsa",
             "~/.gnupg/secring.gpg",
@@ -10933,6 +15286,32 @@ mod tests {
                 !p.is_path_allowed(path),
                 "Sensitive dotfile should be blocked: {path}"
             );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for path in [
+                "~/.ssh/id_rsa",
+                "~/.aws/credentials",
+                "~/.gnupg/secring.gpg",
+                "~/.config/secrets",
+            ] {
+                assert!(
+                    !p.is_path_allowed(path),
+                    "Sensitive dotfile should be blocked: {path}"
+                );
+            }
+            let appdata = std::env::var("APPDATA").unwrap_or_else(|_| r"~/AppData/Roaming".into());
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"~/AppData/Local".into());
+            for path in [
+                format!(r"{appdata}\gnupg\secring.gpg"),
+                format!(r"{appdata}\secrets.toml"),
+                format!(r"{local}\Microsoft\Credentials\cred"),
+            ] {
+                assert!(
+                    !p.is_path_allowed(&path),
+                    "Sensitive profile path should be blocked: {path}"
+                );
+            }
         }
     }
 
@@ -10983,31 +15362,141 @@ mod tests {
         let p = SecurityPolicy::default();
         #[cfg(not(target_os = "windows"))]
         {
-            for dir in ["/etc", "/root", "/proc", "/sys", "/dev", "/var", "/tmp"] {
+            for dir in [
+                "/etc",
+                "/root",
+                "/proc",
+                "/sys",
+                "/dev",
+                "/var",
+                "/tmp",
+                "/mnt",
+                "/media",
+                "/run/media",
+            ] {
                 assert!(
                     p.forbidden_paths.iter().any(|f| f == dir),
                     "Default forbidden_paths must include {dir} on Unix"
                 );
             }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+            for path in [
+                "~/Library/Keychains",
+                "~/Library/Cookies",
+                "~/Library/Application Support",
+                "~/Library/Group Containers",
+                "~/Library/Containers",
+                "~/Library/Messages",
+                "~/Library/Safari",
+                "~/Library/Mail",
+                "~/Library/LaunchAgents",
+                "~/.netrc",
+                "~/.git-credentials",
+                "~/.npmrc",
+                "~/.docker",
+                "~/.kube",
+                "~/.cargo/credentials.toml",
+                "~/.cargo/credentials",
+                "~/.pypirc",
+                "~/.gem",
+                "~/.terraform.d",
+                "~/.azure",
+                "~/.zsh_history",
+                "~/.bash_history",
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
-                    "Default forbidden_paths must include {dir} on Windows"
+                    p.forbidden_paths.iter().any(|f| f == path),
+                    "Default forbidden_paths must include {path} on Unix"
                 );
             }
         }
-        for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+        #[cfg(target_os = "windows")]
+        {
+            // Prefer env-derived roots (relocated installs); English C:\… fallbacks
+            // still appear when the corresponding variable is unset.
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+            for dir in [
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
+            ] {
+                assert!(
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
+                    "Default forbidden_paths must include {dir} on Windows"
+                );
+            }
+            // The %APPDATA% / %LOCALAPPDATA% trees are added alongside the Unix
+            // spellings; ~/.gnupg and ~/.config stay protected on Windows too.
+            for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+            }
             assert!(
-                p.forbidden_paths.iter().any(|f| f == dot),
-                "Default forbidden_paths must include {dot}"
+                p.forbidden_paths.iter().any(|f| {
+                    f.ends_with(r"\gnupg")
+                        || f.ends_with("/gnupg")
+                        || f.ends_with(r"\Roaming\gnupg")
+                }),
+                "Windows defaults must forbid a gnupg profile tree, got {:?}",
+                p.forbidden_paths
+            );
+        }
+    }
+
+    #[test]
+    fn default_forbidden_paths_include_shell_startup_files() {
+        let paths = default_forbidden_paths();
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == startup_file),
+                "default forbidden_paths must include {startup_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_startup_files_stay_forbidden_when_home_is_allowed() {
+        let Some(home) = home_dir() else {
+            eprintln!("skipped: no home directory in the test environment");
+            return;
+        };
+        let policy = SecurityPolicy {
+            workspace_only: false,
+            workspace_dir: home,
+            ..SecurityPolicy::default()
+        };
+
+        assert!(policy.is_path_allowed("~/ordinary-file"));
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                !policy.is_path_allowed(startup_file),
+                "{startup_file} must remain forbidden inside an allowed home workspace"
             );
         }
     }
@@ -11096,6 +15585,139 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A token that contains `://` gets the same path checks as any other
+    /// token. With a directory named `x:` in the workspace, `x://../../outside`
+    /// is an ordinary relative path that leaves it, and `x://link/o.txt` leaves
+    /// it through a symlink. A URL read as a relative path stays inside the
+    /// workspace, so ordinary URL arguments still pass.
+    #[cfg(unix)]
+    #[test]
+    fn forbidden_path_argument_judges_url_like_tokens_as_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw_test_shell_url_like_token_{}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(workspace.join("x:")).unwrap();
+        std::fs::create_dir_all(workspace.join("secret")).unwrap();
+        std::fs::create_dir_all(outside.join("y:")).unwrap();
+        // `x:/link` and `s:` are symlinks that leave the workspace.
+        symlink(&outside, workspace.join("x:").join("link")).unwrap();
+        symlink(&outside, workspace.join("s:")).unwrap();
+
+        let policy = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        };
+
+        // Traversal: refused by both scans.
+        let through_workspace = format!("cat {}/x://../../outside/o.txt", workspace.display());
+        let outside_absolute = format!("cat {}/y://o.txt", outside.display());
+        for command in [
+            "cat x://../../outside/o.txt",
+            "echo hi > x://../../outside/new.txt",
+            "echo hi >x://../../outside/new.txt",
+            "grep --file=x://../../outside/o.txt needle ok.txt",
+            "grep -fx://../../outside/o.txt needle ok.txt",
+            through_workspace.as_str(),
+            outside_absolute.as_str(),
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a path outside the workspace must be blocked behind `://`: {command}"
+            );
+            assert!(
+                policy.forbidden_path_argument(command).is_some(),
+                "the scan that does not resolve symlinks must block it too: {command}"
+            );
+        }
+
+        // Symlinks: refused by the scan that resolves them.
+        for command in [
+            "cat x://link/o.txt",
+            "cat s://o.txt",
+            "grep --file=x://link/o.txt needle ok.txt",
+            "grep -fx://link/o.txt needle ok.txt",
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a symlink that leaves the workspace must be followed behind `://`: {command}"
+            );
+        }
+
+        let forbidding = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            forbidden_paths: vec![workspace.join("secret").display().to_string()],
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            forbidding
+                .forbidden_workspace_path_argument("cat x://../secret/s.txt")
+                .is_some(),
+            "a forbidden directory reached behind `://` must be blocked"
+        );
+
+        // Ordinary URL arguments still pass both scans.
+        for command in [
+            "git clone https://example.invalid/owner/repo.git dst",
+            "git clone https://example.invalid/~user/repo dst",
+            "git fetch ssh://git@example.invalid/owner/repo.git",
+            "curl --url=https://example.invalid/a/b -o out.txt",
+            "curl -Lhttps://example.invalid/login?next=/home",
+            "pip install git+https://example.invalid/owner/repo.git@main",
+            "scp host://etc/motd .",
+        ] {
+            assert_eq!(
+                policy.forbidden_workspace_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+            assert_eq!(
+                policy.forbidden_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+        }
+        assert_eq!(
+            policy
+                .forbidden_workspace_path_argument("curl https://example.invalid/a/../b")
+                .as_deref(),
+            Some("https://example.invalid/a/../b"),
+            "a URL with a `..` segment is refused like any path with one"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under the Windows dialects `C://Windows/win.ini` is a drive path
+    /// spelled with two slashes, not a URL.
+    #[test]
+    fn windows_dialect_path_guard_blocks_drive_path_with_two_slashes() {
+        let policy = SecurityPolicy {
+            workspace_dir: tp_ws(),
+            workspace_only: true,
+            ..SecurityPolicy::default()
+        };
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "cat C://Windows/win.ini",
+                ShellDialect::PowerShell,
+            ),
+            Some("C://Windows/win.ini".to_string())
+        );
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "curl https://example.invalid/a/b",
+                ShellDialect::PowerShell,
+            ),
+            None
+        );
     }
 
     /// Regression for the shell workspace-boundary bypass: a direct path-shaped
@@ -11540,6 +16162,423 @@ mod tests {
     }
 
     #[test]
+    fn ensure_no_escalation_accepts_child_whose_explicit_allow_write_names_its_workspace() {
+        // An explicit `allow_write` naming the workspace puts the workspace
+        // into the child's write-capable tier, while a parent that omitted the
+        // field holds the same workspace as an untiered implicit grant. Tier
+        // membership alone therefore reads that as an escalation; asking the
+        // parent's own guard shows it grants exactly that path. Without this,
+        // every subagent whose profile adopts the canonical `allow_write`
+        // field fails to spawn under a legacy-configured parent.
+        let workspace = Path::new("/workspace");
+        let parent_profile = crate::schema::RiskProfileConfig::default();
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, workspace);
+
+        let mut child_profile = crate::schema::RiskProfileConfig::default();
+        child_profile.sandbox_policy.allow_write = Some(vec![".".to_string()]);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, workspace);
+
+        assert!(
+            child
+                .allowed_roots_write_only
+                .contains(&workspace.to_path_buf()),
+            "precondition: an explicit allow_write naming the workspace tiers it, got {:?}",
+            child.allowed_roots_write_only
+        );
+        assert!(
+            child.ensure_no_escalation_beyond(&parent).is_ok(),
+            "a child confined to its parent's own workspace is not an escalation: {:?}",
+            child.ensure_no_escalation_beyond(&parent)
+        );
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_child_read_root_inside_a_parent_denial() {
+        // The child keeps the parent's denial but adds a deeper allow inside
+        // it. The new root is contained in the parent's listed read root, so
+        // containment alone would accept it, and the deeper allow would then
+        // override the denial for the child.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("private/public")).unwrap();
+        let mut parent_profile = crate::schema::RiskProfileConfig::default();
+        parent_profile.sandbox_policy.allow_read = Some(vec![".".into()]);
+        parent_profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, &root);
+
+        let mut child_profile = parent_profile.clone();
+        child_profile.sandbox_policy.allow_read = Some(vec![".".into(), "private/public".into()]);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, &root);
+
+        assert!(
+            child.is_resolved_path_readable(&root.join("private/public/file.txt")),
+            "precondition: the child's deeper allow overrides its retained denial"
+        );
+        assert!(!parent.is_resolved_path_readable(&root.join("private/public/file.txt")));
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a child must not reopen a subtree the parent denies");
+        assert!(
+            matches!(
+                err,
+                EscalationViolation::ReadOnlyRootNotInParent { .. }
+                    | EscalationViolation::ReadWriteRootNotInParent { .. }
+            ),
+            "unexpected violation: {err:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_no_escalation_accepts_an_unchanged_child_whose_listed_root_is_denied() {
+        // Parent and child both list `.` but deny it, keeping only the deeper
+        // `public` subtree readable. The child adds nothing, so it must be
+        // accepted even though the parent does not admit the listed `.` root.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("public")).unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec![".".into(), "public".into()]);
+        profile.sandbox_policy.deny_read = Some(vec![".".into()]);
+        let parent = SecurityPolicy::from_risk_profile(&profile, &root);
+        let child = SecurityPolicy::from_risk_profile(&profile, &root);
+
+        assert!(!parent.is_resolved_path_readable(&root.join("other.txt")));
+        assert!(parent.is_resolved_path_readable(&root.join("public/file.txt")));
+        child
+            .ensure_no_escalation_beyond(&parent)
+            .expect("an unchanged child must be accepted");
+    }
+
+    #[test]
+    fn rebase_to_session_cwd_keeps_the_previous_workspace_denials() {
+        let agent = tempfile::TempDir::new().unwrap();
+        let session = tempfile::TempDir::new().unwrap();
+        let agent_root = agent.path().canonicalize().unwrap();
+        let session_root = session.path().canonicalize().unwrap();
+        std::fs::create_dir(agent_root.join("private")).unwrap();
+        std::fs::create_dir(agent_root.join("locked")).unwrap();
+        std::fs::create_dir(session_root.join("private")).unwrap();
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        profile.sandbox_policy.deny_write = Some(vec!["locked".into()]);
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, &agent_root);
+        policy.rebase_to_session_cwd(session_root.clone());
+
+        assert!(policy.is_resolved_path_readable(&agent_root.join("notes.txt")));
+        assert!(
+            !policy.is_resolved_path_readable(&agent_root.join("private/secret.txt")),
+            "the previous workspace's relative deny_read must still apply there"
+        );
+        assert!(
+            !policy.is_resolved_path_readable(&session_root.join("private/secret.txt")),
+            "the relative deny_read must also apply under the session directory"
+        );
+        assert!(policy.is_resolved_path_allowed(&agent_root.join("notes.txt")));
+        assert!(
+            !policy.is_resolved_path_allowed(&agent_root.join("locked/file.txt")),
+            "the previous workspace's relative deny_write must still apply there"
+        );
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_unconfined_writes_under_a_confined_parent() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let mut parent_profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..Default::default()
+        };
+        parent_profile.sandbox_policy.deny_read = Some(vec![]);
+        parent_profile.sandbox_policy.allow_write = Some(vec![".".into()]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, &root);
+        let mut child_profile = parent_profile.clone();
+        child_profile.sandbox_policy.allow_write = None;
+        let child = SecurityPolicy::from_risk_profile(&child_profile, &root);
+
+        let outside = std::env::temp_dir().join("zeroclaw-unconfined-probe.txt");
+        assert!(
+            child.is_resolved_path_allowed(&outside),
+            "precondition: child unconfined"
+        );
+        assert!(
+            !parent.is_resolved_path_allowed(&outside),
+            "precondition: parent confined"
+        );
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("unconfined child writes must be refused under a confined parent");
+        assert!(
+            matches!(err, EscalationViolation::UnconfinedWritesNotGrantedByParent),
+            "unexpected violation: {err:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_a_child_workspace_inside_a_parent_write_only_root() {
+        // The parent may write `drop` but not read it. A child whose
+        // workspace is `drop` reads it through the implicit workspace grant,
+        // which appears in no read tier.
+        let base = tempfile::TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("ws")).unwrap();
+        std::fs::create_dir(root.join("drop")).unwrap();
+        let mut parent_profile = crate::schema::RiskProfileConfig::default();
+        parent_profile.sandbox_policy.deny_read = Some(vec![]);
+        parent_profile.sandbox_policy.allow_write =
+            Some(vec![".".into(), root.join("drop").display().to_string()]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, &root.join("ws"));
+        let child = SecurityPolicy::from_risk_profile(&parent_profile, &root.join("drop"));
+
+        assert!(!parent.is_resolved_path_readable(&root.join("drop/file.txt")));
+        assert!(parent.is_resolved_path_allowed(&root.join("drop/file.txt")));
+        assert!(child.is_resolved_path_readable(&root.join("drop/file.txt")));
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a child must not read a workspace the parent cannot read");
+        assert!(
+            matches!(
+                err,
+                EscalationViolation::WorkspaceReadNotGrantedByParent { .. }
+            ),
+            "unexpected violation: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rebase_to_session_cwd_keeps_deeper_grants_under_previous_denials() {
+        let agent = tempfile::TempDir::new().unwrap();
+        let session = tempfile::TempDir::new().unwrap();
+        let agent_root = agent.path().canonicalize().unwrap();
+        let session_root = session.path().canonicalize().unwrap();
+        std::fs::create_dir_all(agent_root.join("private/public")).unwrap();
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec![".".into(), "private/public".into()]);
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, &agent_root);
+        assert!(policy.is_resolved_path_readable(&agent_root.join("private/public/x.txt")));
+        policy.rebase_to_session_cwd(session_root);
+
+        assert!(
+            policy.is_resolved_path_readable(&agent_root.join("private/public/x.txt")),
+            "a deeper grant under the previous workspace must keep its access"
+        );
+        assert!(!policy.is_resolved_path_readable(&agent_root.join("private/secret.txt")));
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_a_child_that_drops_a_parent_write_only_read_denial() {
+        let base = tempfile::TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("ws")).unwrap();
+        std::fs::create_dir(root.join("drop")).unwrap();
+        let drop_dir = root.join("drop").display().to_string();
+        let mut parent_profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..Default::default()
+        };
+        parent_profile.sandbox_policy.deny_read = Some(vec![]);
+        parent_profile.sandbox_policy.allow_write = Some(vec![".".into(), drop_dir]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, &root.join("ws"));
+        let mut child_profile = parent_profile.clone();
+        child_profile.sandbox_policy.allow_write = Some(vec![".".into()]);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, &root.join("ws"));
+
+        assert!(!parent.is_resolved_path_readable(&root.join("drop/file.txt")));
+        assert!(child.is_resolved_path_readable(&root.join("drop/file.txt")));
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a child must not regain reads the parent's write-only root denies");
+        assert!(
+            matches!(
+                err,
+                EscalationViolation::WriteOnlyReadDenialDroppedByChild { .. }
+            ),
+            "unexpected violation: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rebase_to_session_cwd_keeps_the_previous_workspace_at_its_canonical_access() {
+        let agent = tempfile::TempDir::new().unwrap();
+        let session = tempfile::TempDir::new().unwrap();
+        let agent_root = agent.path().canonicalize().unwrap();
+        let session_root = session.path().canonicalize().unwrap();
+
+        // An explicit `allow_write` that excludes the agent workspace keeps
+        // it readable but not writable after the rebase.
+        let mut narrow = crate::schema::RiskProfileConfig::default();
+        narrow.sandbox_policy.allow_write = Some(vec![]);
+        let mut policy = SecurityPolicy::from_risk_profile(&narrow, &agent_root);
+        policy.rebase_to_session_cwd(session_root.clone());
+        assert_eq!(policy.workspace_dir, session_root);
+        assert!(policy.is_resolved_path_readable(&agent_root.join("notes.txt")));
+        assert!(!policy.is_resolved_path_allowed(&agent_root.join("notes.txt")));
+        assert!(!policy.allowed_roots.contains(&agent_root));
+
+        // The default profile grants the workspace read-write, and the
+        // previous workspace stays read-write.
+        let default = crate::schema::RiskProfileConfig::default();
+        let mut policy = SecurityPolicy::from_risk_profile(&default, &agent_root);
+        policy.rebase_to_session_cwd(session_root.clone());
+        assert!(policy.is_resolved_path_allowed(&agent_root.join("notes.txt")));
+        assert!(policy.is_resolved_path_readable(&agent_root.join("notes.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_denial_covers_a_symlink_entry_as_well_as_its_target() {
+        // Content stored under a denied pathname must stay unreadable when the
+        // working-tree entry is replaced by a link to an allowed file.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        std::os::unix::fs::symlink(root.join("notes.txt"), root.join("private/secret.txt"))
+            .unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &root);
+
+        assert!(!policy.is_resolved_path_readable(&root.join("private/secret.txt")));
+        assert!(policy.is_resolved_path_readable(&root.join("notes.txt")));
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_omitted_allow_write_under_explicit_empty_parent() {
+        // Effective-grant comparison (RFC 6996 narrowing): a parent's
+        // explicit `allow_write = []` denies writes everywhere. A child that
+        // merely omits the field regains the implicit workspace grant —
+        // whether that grant is tiered (the `"."` spelling) or carried
+        // implicitly, the child would write where the parent cannot, so the
+        // containment check must refuse the override regardless of which
+        // representation the resolver materialized.
+        let workspace = Path::new("/workspace");
+        let mut parent_profile = crate::schema::RiskProfileConfig::default();
+        parent_profile.sandbox_policy.allow_write = Some(vec![]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, workspace);
+
+        let child_profile = crate::schema::RiskProfileConfig::default();
+        let child = SecurityPolicy::from_risk_profile(&child_profile, workspace);
+
+        assert!(
+            child.is_resolved_path_allowed(workspace),
+            "precondition: the omitted field restores the child's workspace write"
+        );
+        assert!(
+            !parent.is_resolved_path_allowed(workspace),
+            "precondition: the parent's explicit empty allow_write denies the workspace"
+        );
+        let err = child.ensure_no_escalation_beyond(&parent).expect_err(
+            "an omitted allow_write must not restore writes a parent's explicit [] removed",
+        );
+        assert!(
+            matches!(
+                err,
+                EscalationViolation::WorkspaceWriteNotGrantedByParent { .. }
+                    | EscalationViolation::WriteOnlyRootNotInParent { .. }
+            ),
+            "expected a workspace-write escalation violation, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_no_escalation_accepts_explicit_empty_child_under_explicit_empty_parent() {
+        // Both sides explicit `[]`: the child narrows exactly like the
+        // parent, writes nothing the parent denies, and must be accepted.
+        let workspace = Path::new("/workspace");
+        let mut parent_profile = crate::schema::RiskProfileConfig::default();
+        parent_profile.sandbox_policy.allow_write = Some(vec![]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, workspace);
+
+        let mut child_profile = crate::schema::RiskProfileConfig::default();
+        child_profile.sandbox_policy.allow_write = Some(vec![]);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, workspace);
+
+        assert!(
+            child.ensure_no_escalation_beyond(&parent).is_ok(),
+            "matching explicit empty allow_write on both sides is not an escalation: {:?}",
+            child.ensure_no_escalation_beyond(&parent)
+        );
+    }
+
+    #[test]
+    fn escalation_rejects_relative_denial_shifted_by_child_workspace() {
+        // A relative denial means different absolute paths under parent and
+        // child workspaces. A child at `/srv/sub` carrying the parent's
+        // `deny_read = ["sub/.secrets"]` verbatim resolves it to
+        // `/srv/sub/sub/.secrets`, so its workspace grant would reopen
+        // `/srv/sub/.secrets`, which the parent denies. The dropped-entry
+        // check compares RESOLVED denials, so the shift is a refusal; a
+        // child entry that genuinely resolves onto the parent's denial
+        // still covers it.
+        let parent_tmp = tempfile::TempDir::new().unwrap();
+        let parent_ws = parent_tmp.path().to_path_buf();
+        std::fs::create_dir_all(parent_ws.join("sub")).unwrap();
+        let child_ws = parent_ws.join("sub");
+
+        let profile = crate::schema::RiskProfileConfig {
+            forbidden_paths: vec!["sub/.secrets".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let parent = SecurityPolicy::from_risk_profile(&profile, &parent_ws);
+        let child = SecurityPolicy::from_risk_profile(&profile, &child_ws);
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a verbatim relative list shifts meaning under the child workspace");
+        assert!(
+            matches!(err, EscalationViolation::ForbiddenPathDroppedByChild { .. }),
+            "expected a dropped-denial violation, got {err:?}"
+        );
+
+        // Control: a child entry that resolves onto the parent's denial
+        // (the same absolute location) covers it, and the override stands.
+        let covering = crate::schema::RiskProfileConfig {
+            forbidden_paths: vec![
+                "sub/.secrets".to_string(),
+                child_ws.join(".secrets").to_string_lossy().into_owned(),
+            ],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let covering_child = SecurityPolicy::from_risk_profile(&covering, &child_ws);
+        assert!(
+            covering_child.ensure_no_escalation_beyond(&parent).is_ok(),
+            "a child entry resolving onto the parent's denial covers it: {:?}",
+            covering_child.ensure_no_escalation_beyond(&parent)
+        );
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_write_only_root_the_parent_cannot_write() {
+        // The canonical-guard fallback must only accept paths the parent
+        // genuinely holds. Here the parent's own explicit allow_write covers
+        // /granted alone, so a child claiming /elsewhere is still an
+        // escalation even though neither policy tiers the workspace.
+        let workspace = Path::new("/workspace");
+        let mut parent_profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        parent_profile.sandbox_policy.allow_write = Some(vec!["/granted".to_string()]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, workspace);
+
+        let child = SecurityPolicy {
+            allowed_roots_write_only: vec![PathBuf::from("/elsewhere")],
+            ..parent.clone()
+        };
+
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a write root outside the parent's envelope must be rejected");
+        assert!(matches!(
+            err,
+            EscalationViolation::WriteOnlyRootNotInParent { ref path }
+            if path == &PathBuf::from("/elsewhere")
+        ));
+    }
+
+    #[test]
     fn ensure_no_escalation_accepts_identical_policy() {
         let parent = parent_policy_for_escalation_tests();
         let child = parent.clone();
@@ -11758,6 +16797,68 @@ mod tests {
     }
 
     #[test]
+    fn ensure_no_escalation_rejects_dropped_deny_write_entry() {
+        let parent = SecurityPolicy {
+            deny_write: vec![
+                PathBuf::from("/workspace/.env"),
+                PathBuf::from("/workspace/.git/hooks"),
+            ],
+            ..parent_policy_for_escalation_tests()
+        };
+        let child = SecurityPolicy {
+            deny_write: vec![PathBuf::from("/workspace/.git/hooks")],
+            ..parent.clone()
+        };
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("child dropping a parent's deny_write entry must be rejected");
+        assert!(matches!(
+            err,
+            EscalationViolation::DenyWriteDroppedByChild { ref path }
+            if path == &PathBuf::from("/workspace/.env")
+        ));
+    }
+
+    #[test]
+    fn ensure_no_escalation_accepts_broadened_deny_write_entry() {
+        // Child replaces the parent's narrower .git/hooks denial with a
+        // broader .git denial — this covers the parent's entry, so it must
+        // be accepted as a legitimate broadening, not a drop.
+        let parent = SecurityPolicy {
+            deny_write: vec![PathBuf::from("/workspace/.git/hooks")],
+            ..parent_policy_for_escalation_tests()
+        };
+        let child = SecurityPolicy {
+            deny_write: vec![PathBuf::from("/workspace/.git")],
+            ..parent.clone()
+        };
+        assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_narrowed_deny_write_entry() {
+        // Child narrows the parent's broad .git denial down to only
+        // .git/hooks — the parent's .git/config is no longer covered, so
+        // this must be rejected as a drop.
+        let parent = SecurityPolicy {
+            deny_write: vec![PathBuf::from("/workspace/.git")],
+            ..parent_policy_for_escalation_tests()
+        };
+        let child = SecurityPolicy {
+            deny_write: vec![PathBuf::from("/workspace/.git/hooks")],
+            ..parent.clone()
+        };
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("child narrowing a parent's deny_write entry must be rejected");
+        assert!(matches!(
+            err,
+            EscalationViolation::DenyWriteDroppedByChild { ref path }
+            if path == &PathBuf::from("/workspace/.git")
+        ));
+    }
+
+    #[test]
     fn ensure_no_escalation_rejects_expanded_shell_env_passthrough() {
         let parent = SecurityPolicy {
             shell_env_passthrough: vec!["PATH".into()],
@@ -11798,6 +16899,41 @@ mod tests {
     }
 
     #[test]
+    fn ensure_no_escalation_enforces_shell_memory_threshold() {
+        let parent = SecurityPolicy {
+            shell_max_memory_mb: 512,
+            ..parent_policy_for_escalation_tests()
+        };
+        for threshold in [0, 513] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(matches!(
+                child.ensure_no_escalation_beyond(&parent),
+                Err(EscalationViolation::ShellMemoryExceeded { child, parent })
+                    if child == threshold && parent == 512
+            ));
+        }
+        for threshold in [256, 512] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+        }
+        let unbounded_parent = SecurityPolicy {
+            shell_max_memory_mb: 0,
+            ..parent.clone()
+        };
+        assert!(
+            parent
+                .ensure_no_escalation_beyond(&unbounded_parent)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn ensure_no_escalation_rejects_disabled_block_high_risk_commands() {
         let parent = SecurityPolicy {
             block_high_risk_commands: true,
@@ -11833,11 +16969,79 @@ mod tests {
     }
 
     #[test]
-    fn from_risk_profile_leaves_allowed_roots_read_only_empty() {
-        // RiskProfileConfig has no read-only-roots concept; it's
-        // populated by the multi-agent runtime when it builds the
-        // per-agent policy from workspace.access.
+    fn child_changing_only_workspace_dir_is_rejected() {
+        // Identical policy in every other respect, only workspace_dir moved
+        // to a directory the parent has no write access to. The workspace
+        // root is an implicit write grant, so this is itself an escalation
+        // even though every list is byte-for-byte identical to the parent's.
+        let parent = parent_policy_for_escalation_tests();
+        let child = SecurityPolicy {
+            workspace_dir: PathBuf::from("/elsewhere"),
+            ..parent.clone()
+        };
+        let err = child.ensure_no_escalation_beyond(&parent).expect_err(
+            "child repointing workspace_dir outside the parent's envelope must be rejected",
+        );
+        assert_eq!(
+            err,
+            EscalationViolation::WorkspaceEscalation {
+                child_workspace: PathBuf::from("/elsewhere"),
+                parent_workspace: parent.workspace_dir.clone(),
+            }
+        );
+    }
+
+    #[test]
+    fn child_workspace_inside_parent_envelope_is_accepted() {
+        let parent = parent_policy_for_escalation_tests();
+        // Subdirectory of the parent's own workspace_dir.
+        let child = SecurityPolicy {
+            workspace_dir: parent.workspace_dir.join("subdir"),
+            ..parent.clone()
+        };
+        assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+    }
+
+    #[test]
+    fn child_workspace_inside_parent_allowed_root_is_accepted() {
+        let parent = parent_policy_for_escalation_tests();
+        // parent_policy_for_escalation_tests grants /projects and /data as
+        // allowed_roots (read+write) — a child workspace under either is a
+        // legitimate narrowing, not an escalation.
+        let child = SecurityPolicy {
+            workspace_dir: PathBuf::from("/projects/subagent-1"),
+            ..parent.clone()
+        };
+        assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_guardrail_covers_a_symlink_entry_as_well_as_its_target() {
+        // A `.env` symlink points at an unguarded file. Writing or replacing
+        // the `.env` entry changes what software reading `.env` opens, so the
+        // guardrail applies to the entry spelling, not only to the target.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join(".env")).unwrap();
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, &root);
+
+        assert!(!policy.is_resolved_path_allowed(&root.join(".env")));
+        assert!(policy.is_resolved_path_allowed(&root.join("notes.txt")));
+    }
+
+    #[test]
+    fn from_risk_profile_leaves_allowed_roots_read_only_empty_with_no_sandbox_policy() {
+        // workspace_only: false so the legacy allowed_roots entry feeds BOTH
+        // allow_read and allow_write (compat), landing fully in the read+write
+        // tier — with workspace_only: true (the schema default), write access
+        // is forced to the workspace root regardless of allowed_roots, so the
+        // entry would land in the read-only tier instead (see
+        // `from_profiles_propagates_every_risk_profile_field` for that case).
         let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
             allowed_roots: vec!["/projects".to_string()],
             ..crate::schema::RiskProfileConfig::default()
         };
@@ -11845,7 +17049,1527 @@ mod tests {
         assert_eq!(policy.allowed_roots, vec![PathBuf::from("/projects")]);
         assert!(
             policy.allowed_roots_read_only.is_empty(),
-            "read-only roots come from workspace.access, not RiskProfileConfig"
+            "old-style allowed_roots resolves via sandbox_policy.allow_read compat to the \
+             same /projects entry already covered by the read+write allowed_roots tier, so \
+             from_profiles skips the redundant duplicate rather than pushing it in twice"
+        );
+    }
+
+    #[test]
+    fn default_profile_forbidden_paths_are_not_duplicated_by_sandbox_policy_compat() {
+        // Regression: forbidden_paths must not gain expanded duplicates of its own raw
+        // entries (e.g. both "~/.ssh" and an expanded "/Users/<name>/.ssh") for a
+        // profile that never touches sandbox_policy — that would bloat prompt_summary
+        // and leak the local username into the LLM system prompt for every agent.
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, Path::new("/workspace"));
+        assert_eq!(
+            policy.forbidden_paths,
+            crate::policy::default_forbidden_paths(),
+            "default profile's forbidden_paths must stay exactly the raw default list"
+        );
+    }
+
+    #[test]
+    fn sandbox_policy_deny_read_only_blocks_resolved_path_without_old_style_fields() {
+        // An operator sets ONLY sandbox_policy.deny_read, with no old-style
+        // forbidden_paths/allowed_roots. Before the from_profiles migration this
+        // was accepted by the schema but
+        // silently unenforced by the app-layer path guard (PathGuardedTool), since
+        // is_resolved_path_readable only ever consulted forbidden_paths.
+        let mut profile = crate::schema::RiskProfileConfig {
+            forbidden_paths: vec![],
+            allowed_roots: vec![],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.deny_read = Some(vec!["~/.ssh".to_string()]);
+        let workspace = Path::new("/workspace");
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        let ssh_key = expand_user_path("~/.ssh").join("id_rsa");
+        assert!(
+            !policy.is_resolved_path_readable(&ssh_key),
+            "sandbox_policy.deny_read must be enforced by the app-layer path guard even with \
+             no old-style forbidden_paths set"
+        );
+    }
+
+    #[test]
+    fn workspace_relative_deny_read_blocks_read_inside_workspace() {
+        // Regression (Blocker 2a): the workspace blanket-grant used to be
+        // checked BEFORE forbidden_paths, so `deny_read = [".secrets"]`
+        // never actually blocked `workspace/.secrets` even though it's
+        // clearly inside the denied region. A workspace-relative entry must
+        // resolve against workspace_dir (`resolve_policy_entry`) and be
+        // checked before the workspace grant.
+        let dir = std::env::temp_dir().join("zeroclaw_test_workspace_relative_deny_read");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".secrets")).unwrap();
+        std::fs::write(dir.join(".secrets/key"), "s3cr3t").unwrap();
+        std::fs::write(dir.join("sibling.txt"), "fine").unwrap();
+        // `is_resolved_path_readable`'s contract is "call this on an
+        // already fully-canonicalized path" — canonicalize the workspace
+        // (and the probes below) so the comparison agrees with
+        // `resolve_policy_entry`'s own canonicalization on platforms where
+        // the temp dir sits behind a symlink (e.g. macOS `/var` ->
+        // `/private/var`).
+        let dir = dir.canonicalize().unwrap_or(dir);
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![".secrets".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &dir);
+
+        assert!(
+            !policy.is_resolved_path_readable(&dir.join(".secrets/key")),
+            "workspace-relative deny_read entry must block reads inside the workspace"
+        );
+        assert!(
+            policy.is_resolved_path_readable(&dir.join("sibling.txt")),
+            "sibling file outside the denied region must remain readable"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_rooted_at_default_forbidden_root_stays_readable() {
+        // Regression: when `workspace_dir` IS EXACTLY a broad default
+        // forbidden root (e.g. `std::env::temp_dir()` resolving to `/tmp`
+        // on Linux runners), `resolve_policy_entry("/tmp", workspace_dir)`
+        // returns a path equal to `workspace_root`. The workspace-relative
+        // deny gate above used `forbidden_path.starts_with(&workspace_root)`
+        // to detect "this forbidden entry is inside the workspace" — but
+        // `starts_with` also matches when the two paths are EQUAL, so a
+        // workspace that merely happens to sit at a default forbidden root
+        // had every read rejected before ever reaching the workspace grant.
+        // Broad external forbidden roots must not shadow the workspace
+        // grant just because they coincide with it (see the write-side
+        // equivalent, which grants the workspace before ever consulting
+        // `forbidden_paths`).
+        // Use the literal `/tmp` entry from `default_forbidden_paths` as the
+        // workspace root directly, rather than relying on
+        // `std::env::temp_dir()` happening to equal it (true on Linux CI
+        // runners, but NOT on macOS, where it resolves under
+        // `/var/folders/...`) — this keeps the regression reproducible on
+        // every platform this crate targets.
+        #[cfg(not(target_os = "windows"))]
+        let literal_forbidden_root = std::path::PathBuf::from("/tmp");
+        #[cfg(target_os = "windows")]
+        let literal_forbidden_root = std::path::PathBuf::from(r"C:\Windows");
+
+        let workspace_root = literal_forbidden_root
+            .canonicalize()
+            .unwrap_or(literal_forbidden_root);
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, &workspace_root);
+
+        assert!(
+            policy.is_resolved_path_readable(&workspace_root.join("some_file.txt")),
+            "a workspace rooted at a default forbidden root must still grant reads inside it"
+        );
+    }
+
+    #[test]
+    fn allow_read_reallows_within_denied_region() {
+        // RFC precedence: explicit allow_read > deny_read > default allow.
+        // A path under BOTH a broad deny_read entry and a narrower
+        // allow_read entry must be readable — the allow tier is checked
+        // before the deny gate.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["/denied".to_string()]);
+        profile.sandbox_policy.allow_read = Some(vec!["/denied/reallowed".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_readable(Path::new("/denied/reallowed/file.txt")),
+            "allow_read must re-allow reads within an otherwise denied region"
+        );
+        assert!(
+            !policy.is_resolved_path_readable(Path::new("/denied/other/file.txt")),
+            "sibling path still under the denied region (not the re-allowed subpath) stays denied"
+        );
+    }
+
+    #[test]
+    fn deny_read_more_specific_than_allow_read_blocks() {
+        // RFC precedence, the other direction: `allow_read` overrides
+        // `deny_read` only for a MORE SPECIFIC allowed path. A broad
+        // allow_read around a narrower deny_read must NOT re-open the
+        // denied subtree — the pre-RFC code returned early from the allow
+        // tier and never reached the deny gate, admitting /secret/private.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec!["/secret".to_string()]);
+        profile.sandbox_policy.deny_read = Some(vec!["/secret/private".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_readable(Path::new("/secret/private/file.txt")),
+            "a deny_read entry at least as deep as the allowing allow_read root must block"
+        );
+        assert!(
+            policy.is_resolved_path_readable(Path::new("/secret/public/file.txt")),
+            "paths under the allow root but outside the denied subtree stay readable"
+        );
+    }
+
+    #[test]
+    fn allow_read_more_specific_than_workspace_relative_deny_read_allows() {
+        // RFC read specificity INSIDE the workspace: a canonical
+        // `allow_read = [".secrets/public"]` must override the broader
+        // workspace-relative `deny_read = [".secrets"]`. The early
+        // workspace-denial gate used to return before ever comparing the
+        // allow depth, so the more-specific allow could never take effect
+        // for workspace reads even though direct admission honors it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".secrets/public")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".secrets/private")).unwrap();
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![".secrets".to_string()]);
+        profile.sandbox_policy.allow_read = Some(vec![".secrets/public".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, tmp.path());
+
+        assert!(
+            policy.is_resolved_path_readable(&tmp.path().join(".secrets/public/data.json")),
+            "a more-specific allow_read overrides the broader workspace-relative deny_read"
+        );
+        assert!(
+            !policy.is_resolved_path_readable(&tmp.path().join(".secrets/private/key.pem")),
+            "the denied subtree outside the more-specific allow stays denied"
+        );
+        assert!(
+            policy.is_resolved_path_readable(&tmp.path().join("readme.md")),
+            "the workspace grant outside the denied subtree is unchanged"
+        );
+    }
+
+    #[test]
+    fn is_path_allowed_default_root_tie_loses_to_explicit_allow_write() {
+        // The lexical preflight must apply the same provenance split as the
+        // resolved write decision: a BUILT-IN default forbidden root (`/tmp`)
+        // that ties an operator's explicit `allow_write = ["/tmp"]` loses.
+        // Denying the tie here made file_write reject what the resolved
+        // decision admits, so the least-privilege configuration never worked.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_write = Some(vec!["/tmp".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace.path());
+
+        assert!(
+            policy.is_path_allowed("/tmp/zeroclaw-probe.txt"),
+            "an explicit allow_write root must survive the default-list tie in the lexical gate"
+        );
+    }
+
+    #[test]
+    fn operator_deny_read_naming_the_workspace_root_blocks() {
+        // RFC 6996: `deny_read` wins over EVERY workspace-scoped grant, the
+        // workspace itself included. An operator entry that resolves to
+        // exactly the workspace root must therefore blank the workspace read
+        // grant, not be waved through as a coincidental default safety root
+        // (the carve-out `is_default_forbidden_entry` guards).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let target = workspace.join("file.txt");
+        std::fs::write(&target, b"x").unwrap();
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![workspace.display().to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &workspace);
+
+        assert!(
+            !policy.is_resolved_path_readable(&target),
+            "an operator deny_read naming the workspace root must block reads inside it"
+        );
+    }
+
+    #[test]
+    fn canonical_deny_read_with_default_spelling_blocks_workspace_root() {
+        // Round-6 regression: provenance, not spelling, decides the
+        // workspace-root carve-out. `sandbox_policy.deny_read = ["/tmp"]` with
+        // the workspace at exactly `/tmp` is an explicit canonical value that
+        // "happens to resemble a legacy default" — RFC 6996 keeps it
+        // authoritative, so the coincidental-default-root carve-out must NOT
+        // fire and reads under the workspace root stay denied. Mirrors
+        // `operator_deny_read_naming_the_workspace_root_blocks`, which uses a
+        // non-default spelling and could not catch this.
+        #[cfg(not(target_os = "windows"))]
+        let literal_forbidden_root = std::path::PathBuf::from("/tmp");
+        #[cfg(target_os = "windows")]
+        let literal_forbidden_root = std::path::PathBuf::from(r"C:\Windows");
+
+        let deny_spelling = literal_forbidden_root.display().to_string();
+        let workspace_root = literal_forbidden_root
+            .canonicalize()
+            .unwrap_or(literal_forbidden_root);
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![deny_spelling]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &workspace_root);
+
+        assert!(
+            !policy.is_resolved_path_readable(&workspace_root.join("some_file.txt")),
+            "a canonical deny_read using the default spelling must still deny the workspace root"
+        );
+    }
+
+    #[test]
+    fn canonical_deny_read_default_spelling_ties_to_deny_against_allow_read() {
+        // The same provenance fix through the allow-tier deny pass
+        // (`deepest_resolved_forbidden_depth_within_allow`): a canonical
+        // deny_read at the same depth as an allow_read root denies (tie goes
+        // to the deny) instead of being skipped as a default root.
+        let workspace = Path::new("/tmp");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["/tmp".to_string()]);
+        profile.sandbox_policy.allow_read = Some(vec!["/tmp".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_readable(Path::new("/tmp/file.txt")),
+            "canonical deny_read tying the allow_read root must deny"
+        );
+    }
+
+    #[test]
+    fn legacy_forbidden_paths_with_default_spelling_keeps_workspace_grant() {
+        // The compat side of the same rule: the identical "/tmp" string
+        // arriving through the legacy top-level `forbidden_paths` field — the
+        // way `RiskProfileConfig::default()` and the presets ship the default
+        // safety list — remains the built-in default root, and a workspace
+        // rooted exactly there keeps its read grant.
+        let workspace = PathBuf::from("/tmp");
+        if !workspace.exists() {
+            return;
+        }
+        let profile = crate::schema::RiskProfileConfig {
+            forbidden_paths: vec!["/tmp".to_string()],
+            ..Default::default()
+        };
+        let policy = SecurityPolicy::from_risk_profile(&profile, &workspace);
+
+        assert!(
+            policy.is_resolved_path_readable(&workspace.join("some_file.txt")),
+            "a legacy default-shaped forbidden entry must keep coexisting with a workspace at that root"
+        );
+    }
+
+    #[test]
+    fn canonical_deny_read_default_spelling_counts_as_operator_on_write_ties() {
+        // Write-side `split_forbidden_depths` uses the same provenance: a
+        // canonical deny_read entry — even in default spelling — is
+        // operator-authored, so it ties-to-deny against an allow_write grant
+        // of the same root instead of losing like a built-in default root
+        // colliding with `DEFAULT_ALLOW_WRITE`.
+        let workspace = Path::new("/tmp");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["/tmp".to_string()]);
+        profile.sandbox_policy.allow_write = Some(vec!["/tmp".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/tmp/file.txt")),
+            "canonical deny_read tie against an allow_write grant must deny (operator provenance)"
+        );
+    }
+
+    #[test]
+    fn canonical_relative_deny_read_blocks_absolute_write_target() {
+        // A workspace-relative canonical denial (`deny_read = [".secrets"]`)
+        // must reach an ABSOLUTE write target under `workspace/.secrets`:
+        // `split_forbidden_depths` resolves the entry against the workspace
+        // exactly like the read-side gate, instead of expanding only `~` and
+        // missing every absolute target. Both the lexical spelling and the
+        // fully resolved path (a real directory, so canonicalization applies)
+        // must be denied.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace = tmp.path().to_path_buf();
+        std::fs::create_dir_all(workspace.join(".secrets")).unwrap();
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![".secrets".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(&workspace.join(".secrets/credentials.txt")),
+            "a workspace-relative canonical deny_read entry must block the write-side target it names"
+        );
+        let resolved = crate::policy::canonicalize_best_effort(&workspace.join(".secrets"));
+        assert!(
+            !policy.is_resolved_path_allowed(&resolved.join("credentials.txt")),
+            "the denial must hold against the fully resolved spelling too"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(&workspace.join("notes.txt")),
+            "targets outside the denied subtree keep the workspace's write grant"
+        );
+    }
+
+    #[test]
+    fn default_forbidden_root_coinciding_with_the_workspace_still_reads() {
+        // The other side of the same carve-out: a workspace rooted AT a
+        // built-in default safety root (`workspace_dir` = `/tmp`, default
+        // entry `"/tmp"`) is a collision the default list creates, not an
+        // operator denial — every read under the workspace stays allowed.
+        let workspace = PathBuf::from("/tmp");
+        if !workspace.exists() {
+            return;
+        }
+        let profile = crate::schema::RiskProfileConfig::default();
+        assert!(
+            profile.forbidden_paths.iter().any(|p| p == "/tmp"),
+            "precondition: the default safety list owns the /tmp spelling"
+        );
+        let policy = SecurityPolicy::from_risk_profile(&profile, &workspace);
+
+        let resolved = workspace.canonicalize().unwrap().join("coincident.txt");
+        assert!(
+            policy.is_resolved_path_readable(&resolved),
+            "a default forbidden root that merely IS the workspace must not shadow the grant"
+        );
+    }
+
+    #[test]
+    fn deny_read_tied_with_allow_read_blocks() {
+        // Equal depth is NOT "more specific": an allow_read entry identical
+        // to a deny_read entry does not override it — the tie resolves to
+        // deny, an explicit "no" at the same boundary holds.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec!["/tied".to_string()]);
+        profile.sandbox_policy.deny_read = Some(vec!["/tied".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_readable(Path::new("/tied/file.txt")),
+            "an allow_read entry identical to a deny_read entry must not re-open it"
+        );
+    }
+
+    #[test]
+    fn sandbox_policy_old_style_and_new_style_produce_equivalent_path_guard_decisions() {
+        // Round-trip parity: an old-style config and its sandbox_policy.* equivalent
+        // must reach the same app-layer path-guard verdicts, not just the same
+        // resolved SandboxPolicy (already covered by sandbox_policy::tests).
+        let workspace = Path::new("/workspace");
+
+        let old_style = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            forbidden_paths: vec!["/secret".to_string()],
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+
+        let mut new_style = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            forbidden_paths: vec![],
+            allowed_roots: vec![],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        new_style.sandbox_policy.deny_read = Some(vec!["/secret".to_string()]);
+        new_style.sandbox_policy.allow_read = Some(vec!["/extra".to_string()]);
+        // The canonical equivalent of a non-empty legacy `allowed_roots` is an
+        // explicit allow_write naming the same set the compat path derives:
+        // DEFAULT_ALLOW_WRITE ("." + /tmp) ∪ the legacy roots.
+        new_style.sandbox_policy.allow_write = Some(vec![
+            ".".to_string(),
+            "/tmp".to_string(),
+            "/extra".to_string(),
+        ]);
+
+        let old_policy = SecurityPolicy::from_risk_profile(&old_style, workspace);
+        let new_policy = SecurityPolicy::from_risk_profile(&new_style, workspace);
+
+        let probes = [
+            Path::new("/secret/data.txt"),
+            Path::new("/extra/file.txt"),
+            Path::new("/other/file.txt"),
+        ];
+        for probe in probes {
+            assert_eq!(
+                old_policy.is_resolved_path_readable(probe),
+                new_policy.is_resolved_path_readable(probe),
+                "old-style and new-style configs must produce identical READ decisions for {probe:?}"
+            );
+        }
+
+        // RFC 6996 compat conversion: a non-empty legacy `allowed_roots` under
+        // `workspace_only = false` compat-derives a REAL write allowlist
+        // (default write roots ∪ the legacy roots), intentionally replacing
+        // the historical additive-only, permissive-elsewhere behavior. That
+        // means write parity now holds for EVERY probe, including the
+        // unlisted /other path — old-style and new-style must agree that it
+        // is denied. Before the RFC was accepted, old-style kept a permissive
+        // fallthrough here; that divergence was the compat gap this test
+        // originally pinned.
+        for probe in [
+            Path::new("/secret/data.txt"),
+            Path::new("/extra/file.txt"),
+            Path::new("/other/file.txt"),
+            Path::new("/workspace/file.txt"),
+        ] {
+            assert_eq!(
+                old_policy.is_resolved_path_allowed(probe),
+                new_policy.is_resolved_path_allowed(probe),
+                "old-style and new-style configs must produce identical WRITE decisions for {probe:?}"
+            );
+        }
+        assert!(
+            !old_policy.is_resolved_path_allowed(Path::new("/other/file.txt")),
+            "old-style legacy allowed_roots + workspace_only=false is now a compat-derived \
+             write allowlist (RFC 6996): unlisted paths are denied"
+        );
+        assert!(
+            !new_policy.is_resolved_path_allowed(Path::new("/other/file.txt")),
+            "new-style explicit allow_write must deny an unlisted path even with \
+             workspace_only=false — the canonical allowlist is authoritative"
+        );
+    }
+
+    /// A path counts as "structurally write-granted" only when it shows up
+    /// in one of the two write-capable app-layer tiers (`allowed_roots` is
+    /// read+write; `allowed_roots_write_only` is write-only —
+    /// `allowed_roots_read_only` deliberately does NOT count, since a path
+    /// can legitimately gain read access via the legacy `allowed_roots`
+    /// compat fallback into `allow_read` while its WRITE access is
+    /// independently superseded by an explicit `allow_write`). Asserting on
+    /// tier membership directly (rather than the end-to-end
+    /// `is_resolved_path_allowed` verdict) is deliberate: with
+    /// `workspace_only = false` AND an omitted `allow_write`, that method
+    /// falls through to "allowed unless explicitly denied" for ANY path (see
+    /// the `!self.workspace_only && !self.sandbox_inputs.allow_write_is_explicit`
+    /// branch) — a path can look "granted" there whether or not it is
+    /// actually present in a write tier, so tier membership is the precise
+    /// check for whether a canonical field truly superseded a legacy one.
+    /// (When `allow_write` is explicit, that fallthrough no longer applies —
+    /// see `explicit_allow_write_denies_unlisted_path_when_workspace_only_false`
+    /// — so the end-to-end verdict and tier membership agree in that case.)
+    fn is_write_granted(policy: &SecurityPolicy, root: &str) -> bool {
+        let root = PathBuf::from(root);
+        policy.allowed_roots.contains(&root) || policy.allowed_roots_write_only.contains(&root)
+    }
+
+    #[test]
+    fn mixed_legacy_and_canonical_fields_agree_across_both_surfaces() {
+        // Legacy top-level allowed_roots grants /legacy; canonical
+        // sandbox_policy.allow_write explicitly grants /new instead. Both
+        // enforcement surfaces (the app-layer SecurityPolicy path guard here,
+        // and SandboxPolicy in sandbox_policy::tests) must grant /new and
+        // NOT /legacy for writes — the canonical field replaces, not unions
+        // with, the legacy fallback.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/legacy".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/new".to_string()]);
+
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        let sandbox = crate::sandbox_policy::SandboxPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/new/file.txt")),
+            "SecurityPolicy must grant write access to the canonical allow_write entry"
+        );
+        assert!(
+            is_write_granted(&policy, "/new"),
+            "canonical allow_write entry must be present in an app-layer write-capable tier, \
+             got allowed_roots={:?} write_only={:?}",
+            policy.allowed_roots,
+            policy.allowed_roots_write_only
+        );
+        assert!(
+            !is_write_granted(&policy, "/legacy"),
+            "superseded legacy allowed_roots entry must NOT leak into any app-layer WRITE \
+             grant tier (read access via the allow_read compat fallback is fine — only write \
+             was overridden), got allowed_roots={:?} write_only={:?}",
+            policy.allowed_roots,
+            policy.allowed_roots_write_only
+        );
+        assert!(sandbox.allow_write.contains(&PathBuf::from("/new")));
+        assert!(!sandbox.allow_write.contains(&PathBuf::from("/legacy")));
+    }
+
+    #[test]
+    fn explicit_empty_deny_read_clears_legacy_forbidden_paths_via_path_guard() {
+        // workspace_only = false so a path that clears every deny falls
+        // through to the "allowed unless denied" default — if the legacy
+        // forbidden_paths fallback were still (incorrectly) unioned in
+        // despite the explicit `Some(vec![])`, the forbidden-paths check
+        // would still fire and this path would stay unreadable.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            forbidden_paths: vec!["~/.ssh".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.deny_read = Some(vec![]);
+
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        let ssh_key = expand_user_path("~/.ssh").join("id_rsa");
+        assert!(
+            policy.is_resolved_path_readable(&ssh_key),
+            "explicit empty sandbox_policy.deny_read must clear the legacy forbidden_paths \
+             fallback outright, not merge with it"
+        );
+        assert!(policy.forbidden_paths.is_empty());
+    }
+
+    #[test]
+    fn explicit_default_shaped_allow_write_blocks_legacy_merge_via_path_guard() {
+        // allow_write explicitly set to a value shaped like the OLD schema
+        // default ([".", "/tmp"]) must still be treated as an explicit,
+        // presence-based override — NOT as "still at default", which would
+        // wrongly re-trigger the allowed_roots legacy merge.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/legacy".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec![".".to_string(), "/tmp".to_string()]);
+
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        assert!(
+            !is_write_granted(&policy, "/legacy"),
+            "explicit allow_write (even default-shaped) must block the allowed_roots legacy \
+             merge, got allowed_roots={:?} write_only={:?}",
+            policy.allowed_roots,
+            policy.allowed_roots_write_only
+        );
+    }
+
+    #[test]
+    fn operator_deny_tied_with_allow_write_blocks_the_write() {
+        // RFC 6996 states write precedence flatly: `deny_write` overrides
+        // `allow_write`, with no more-specific-allow exception. An
+        // OPERATOR-authored denial spelled exactly like the granting root is
+        // therefore not overridden — a tie denies, matching the read side.
+        // Only a BUILT-IN DEFAULT root loses a tie (see
+        // `explicit_tmp_allow_write_is_honored_by_app_path_guard`, where the
+        // default safety list and the default write roots both name `/tmp`).
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/granted".to_string()]);
+        profile.sandbox_policy.deny_read = Some(vec!["/granted".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/granted/file.txt")),
+            "an operator denial tying the granting root must block the write"
+        );
+    }
+
+    #[test]
+    fn default_forbidden_root_deeper_than_the_grant_still_blocks_the_write() {
+        // The default safety list loses only a TIE. A default root that is
+        // strictly more specific than the grant keeps denying, so a broad
+        // operator `allow_write` cannot open `/etc`.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/etc/shadow")),
+            "a default forbidden root deeper than the grant must still deny"
+        );
+    }
+
+    #[test]
+    fn explicit_tmp_allow_write_is_honored_by_app_path_guard() {
+        // Regression: an operator-explicit `sandbox_policy.allow_write = ["/tmp"]`
+        // was being silently stripped from `allowed_roots_write_only` by
+        // `sandbox_derived_tiers`'s unconditional `DEFAULT_ALLOW_WRITE`
+        // exclusion, even though the field's own contract says an explicit
+        // `Some(v)` always wins, even when shaped like the prior default.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/tmp".to_string()]);
+
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        assert!(
+            is_write_granted(&policy, "/tmp"),
+            "explicit allow_write=[\"/tmp\"] must be honored, got allowed_roots={:?} \
+             write_only={:?}",
+            policy.allowed_roots,
+            policy.allowed_roots_write_only
+        );
+
+        // Exercise the actual admission check too, not just tier membership —
+        // handles the macOS /tmp -> /private/tmp canonicalization case.
+        let probe = canonicalize_best_effort(Path::new("/tmp")).join("zeroclaw_test_probe");
+        assert!(
+            policy.is_resolved_path_allowed(&probe),
+            "explicit /tmp write grant must admit a resolved path under /tmp"
+        );
+    }
+
+    #[test]
+    fn decision_parity_matrix_across_mixed_configs() {
+        // For a matrix of mixed legacy/canonical configs, SecurityPolicy's
+        // path-guard decisions and the resolved SandboxPolicy's grant sets
+        // must never disagree on the same probe path.
+        let workspace = Path::new("/workspace");
+        let probes = [
+            Path::new("/legacy"),
+            Path::new("/legacy/nested"),
+            Path::new("/new"),
+            Path::new("/new/nested"),
+            Path::new("/secret"),
+            Path::new("/other"),
+        ];
+
+        let configs: Vec<crate::schema::RiskProfileConfig> = vec![
+            // Pure legacy.
+            crate::schema::RiskProfileConfig {
+                workspace_only: false,
+                forbidden_paths: vec!["/secret".to_string()],
+                allowed_roots: vec!["/legacy".to_string()],
+                ..crate::schema::RiskProfileConfig::default()
+            },
+            // Pure canonical.
+            {
+                let mut p = crate::schema::RiskProfileConfig {
+                    workspace_only: false,
+                    ..crate::schema::RiskProfileConfig::default()
+                };
+                p.sandbox_policy.deny_read = Some(vec!["/secret".to_string()]);
+                p.sandbox_policy.allow_write = Some(vec!["/new".to_string()]);
+                p
+            },
+            // Mixed: legacy allowed_roots + canonical allow_write override.
+            {
+                let mut p = crate::schema::RiskProfileConfig {
+                    workspace_only: false,
+                    allowed_roots: vec!["/legacy".to_string()],
+                    ..crate::schema::RiskProfileConfig::default()
+                };
+                p.sandbox_policy.allow_write = Some(vec!["/new".to_string()]);
+                p
+            },
+            // Mixed: legacy forbidden_paths + canonical deny_read explicit empty.
+            {
+                let mut p = crate::schema::RiskProfileConfig {
+                    workspace_only: false,
+                    forbidden_paths: vec!["/secret".to_string()],
+                    ..crate::schema::RiskProfileConfig::default()
+                };
+                p.sandbox_policy.deny_read = Some(vec![]);
+                p
+            },
+        ];
+
+        // The schema-default write roots ([".", "/tmp"]) exist to satisfy
+        // OS-sandbox bind-mount needs and must NOT become an app-layer grant
+        // (see `SandboxPolicyConfig` docs) — excluded from the one-directional
+        // write-grant implication below so the test doesn't assert a property
+        // that's deliberately false for those two entries.
+        let default_write_resolved: Vec<PathBuf> = crate::schema::DEFAULT_ALLOW_WRITE
+            .iter()
+            .map(|s| crate::sandbox_policy::resolve_path(s, workspace))
+            .collect();
+
+        for profile in &configs {
+            let policy = SecurityPolicy::from_risk_profile(profile, workspace);
+            let sandbox =
+                crate::sandbox_policy::SandboxPolicy::from_risk_profile(profile, workspace);
+            for probe in probes {
+                // deny_write is unconditional on both layers (checked before any
+                // allow-grant and before the `!workspace_only` fallback), so a
+                // sandbox-layer denial must be an app-layer denial too.
+                if sandbox
+                    .deny_write
+                    .iter()
+                    .any(|root| probe.starts_with(root))
+                {
+                    assert!(
+                        !policy.is_resolved_path_allowed(probe),
+                        "app layer must deny a path the OS-sandbox layer's deny_write blocks \
+                         ({probe:?}) under config {profile:?}"
+                    );
+                }
+                // An explicit sandbox-layer write grant must also be an
+                // app-layer write grant. One-directional: the app layer's
+                // `workspace_only = false` fallback can grant MORE than the
+                // strict OS-sandbox allow-list (a known, accepted divergence
+                // unrelated to legacy/canonical precedence), so the reverse
+                // implication does not hold in general.
+                if sandbox
+                    .allow_write
+                    .iter()
+                    .filter(|root| !default_write_resolved.contains(root))
+                    .any(|root| probe.starts_with(root))
+                {
+                    assert!(
+                        policy.is_resolved_path_allowed(probe),
+                        "app layer must not deny a path the OS-sandbox layer explicitly allows \
+                         for write ({probe:?}) under config {profile:?}"
+                    );
+                }
+
+                // Same one-directional shape for reads: an explicit sandbox
+                // allow_read grant must also be an app-layer read grant.
+                if sandbox
+                    .allow_read
+                    .iter()
+                    .any(|root| probe.starts_with(root))
+                    && !sandbox.deny_read.iter().any(|root| probe.starts_with(root))
+                {
+                    assert!(
+                        policy.is_resolved_path_readable(probe),
+                        "app layer must not deny a path the OS-sandbox layer explicitly allows \
+                         for read ({probe:?}) under config {profile:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sandbox_policy_allow_write_grants_write_tier_access_via_path_guard() {
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/data".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/data/output.txt")),
+            "sandbox_policy.allow_write must grant write access through the app-layer path guard"
+        );
+    }
+
+    #[test]
+    fn explicit_allow_write_denies_unlisted_path_when_workspace_only_false() {
+        // Regression: workspace_only = false used to make is_resolved_path_allowed's
+        // final fallthrough grant EVERY unlisted path, even when an operator had
+        // set an explicit, narrow sandbox_policy.allow_write. That turned an
+        // allow-only canonical field into an allow-additional-roots field
+        // whenever workspace_only was also false. An explicit allow_write must be
+        // authoritative regardless of workspace_only.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/granted".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/unlisted/output.txt")),
+            "explicit allow_write must deny a path not in the allowlist even with \
+             workspace_only=false"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/granted/file.txt")),
+            "the explicitly granted root must still be writable"
+        );
+    }
+
+    #[test]
+    fn explicit_empty_allow_write_denies_every_external_path() {
+        // The "authoritative including []" case: an explicit empty allow_write
+        // must deny every path outside the workspace, not silently fall back to
+        // permissive legacy behavior just because the list happens to be empty.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec![]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/anything/output.txt")),
+            "explicit empty allow_write must deny every external path"
+        );
+    }
+
+    #[test]
+    fn omitted_allow_write_with_workspace_only_false_preserves_legacy_open_behavior() {
+        // Compatibility guarantee: a profile that never touches sandbox_policy at
+        // all must keep the pre-existing "workspace_only=false means no write
+        // confinement" behavior. Only an EXPLICIT allow_write should become
+        // authoritative — the omitted-field case must not regress.
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/anywhere/output.txt")),
+            "omitted allow_write with workspace_only=false must preserve the legacy \
+             unrestricted-write compatibility behavior"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/workspace/unlisted.txt")),
+            "omitted allow_write must keep the implicit workspace write grant"
+        );
+    }
+
+    #[test]
+    fn explicit_allow_write_denies_unlisted_workspace_path() {
+        // The workspace blanket write grant is an IMPLICIT grant that only holds
+        // while no canonical allowlist exists. With a narrow explicit allow_write,
+        // an unlisted path inside the workspace must be denied exactly like an
+        // unlisted path outside it — otherwise the canonical allowlist governs
+        // only external paths and the far more common in-workspace write stays
+        // wide open.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/workspace/granted".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/unlisted.txt")),
+            "explicit allow_write must deny an unlisted path INSIDE the workspace"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/workspace/granted/file.txt")),
+            "the explicitly granted in-workspace root must stay writable"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/unlisted/output.txt")),
+            "explicit allow_write must still deny unlisted external paths"
+        );
+    }
+
+    #[test]
+    fn explicit_empty_allow_write_denies_workspace_paths() {
+        // An explicit empty list denies everything, workspace included — the
+        // workspace is not a privileged exception to an authoritative allowlist.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec![]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/output.txt")),
+            "explicit empty allow_write must deny in-workspace paths too"
+        );
+    }
+
+    #[test]
+    fn explicit_allow_write_naming_workspace_grants_workspace_descendants() {
+        // The other half of the contract: an explicit list that DOES name the
+        // workspace (here via the relative "." entry, which resolves onto the
+        // workspace root) keeps workspace writes working. This is what operators
+        // migrating to the canonical field will write, so it must not require
+        // spelling out an absolute workspace path.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec![".".to_string(), "/data".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/workspace/nested/file.txt")),
+            "an explicit allow_write naming the workspace must grant its descendants"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/data/file.txt")),
+            "the other explicit entry must remain writable"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/elsewhere/file.txt")),
+            "paths outside the explicit list stay denied"
+        );
+    }
+
+    #[test]
+    fn workspace_only_explicit_allow_write_replaces_implicit_grant() {
+        // RFC 6996: workspace_only = true scopes only the IMPLICIT workspace
+        // grant. An explicit canonical allow_write is authoritative for every
+        // path — the workspace stays writable only by being named in the list
+        // (see `explicit_allow_write_naming_workspace_grants_workspace_descendants`
+        // for the "." migration spelling), and an entry the operator DID list
+        // gains write access even though it sits outside the workspace.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: true,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/granted".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/granted/file.txt")),
+            "an explicit allow_write entry must stay authoritative over workspace_only"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/file.txt")),
+            "an explicit allow_write that does not name the workspace withdraws its implicit grant"
+        );
+    }
+
+    #[test]
+    fn nonempty_legacy_allowed_roots_derive_real_write_allowlist() {
+        // RFC 6996 intentional conversion: `workspace_only = false` + a
+        // NON-EMPTY legacy `allowed_roots` historically meant additive-only
+        // (extra roots, writes still unrestricted elsewhere). The canonical
+        // resolver now enforces the merged set (default write roots ∪
+        // allowed_roots) as a real allowlist: paths outside it are denied.
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/extra/file.txt")),
+            "the legacy root must stay writable"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/workspace/file.txt")),
+            "the default workspace root is part of the derived allowlist and stays writable"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/tmp/scratch.txt"))
+                || policy.is_resolved_path_allowed(Path::new("/private/tmp/scratch.txt")),
+            "/tmp is part of the derived allowlist and stays writable (probe tolerates the \
+             macOS /tmp → /private/tmp canonicalization)"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/elsewhere/file.txt")),
+            "paths outside the derived allowlist are no longer writable (RFC 6996 conversion)"
+        );
+    }
+
+    #[test]
+    fn compat_narrowing_warning_fires_once_per_profile() {
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        policy.risk_profile_name = "supervised".to_string();
+        assert!(is_compat_narrowed(&policy));
+
+        // First call for this profile warns; the second is silent.
+        assert!(warn_once_compat_allowlist_narrowing(&policy));
+        assert!(!warn_once_compat_allowlist_narrowing(&policy));
+
+        // An unnarrowed profile never warns.
+        let plain = SecurityPolicy::from_risk_profile(
+            &crate::schema::RiskProfileConfig::default(),
+            workspace,
+        );
+        assert!(!is_compat_narrowed(&plain));
+        assert!(!warn_once_compat_allowlist_narrowing(&plain));
+    }
+
+    #[test]
+    fn compat_narrowing_warning_persists_across_restart() {
+        // The documented contract is "warn once on FIRST START after
+        // upgrade" — not once per process. Two halves, each with a profile
+        // name unique to this test so the process-wide latch (shared by
+        // every test in the binary) cannot mask the marker behavior:
+        //  1. a first start warns AND leaves the marker under data_dir;
+        //  2. a profile whose marker already exists (as a previous start
+        //     would have written it) stays silent on its FIRST call in this
+        //     process — proving the marker, not the latch, suppressed it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+
+        let mut first_start = SecurityPolicy::from_risk_profile(&profile, workspace);
+        first_start.risk_profile_name = "restart-persist-first".to_string();
+        first_start.data_dir = Some(tmp.path().to_path_buf());
+        assert!(
+            warn_once_compat_allowlist_narrowing(&first_start),
+            "first start must warn"
+        );
+        assert!(
+            tmp.path()
+                .join("sandbox-compat-warned")
+                .join("restart-persist-first")
+                .exists(),
+            "first start must persist the marker"
+        );
+
+        // Pre-existing marker, fresh latch entry: silent on first call.
+        let marker_dir = tmp.path().join("sandbox-compat-warned");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::write(marker_dir.join("restart-persist-premarked"), b"warned\n").unwrap();
+        let mut restart = SecurityPolicy::from_risk_profile(&profile, workspace);
+        restart.risk_profile_name = "restart-persist-premarked".to_string();
+        restart.data_dir = Some(tmp.path().to_path_buf());
+        assert!(
+            !warn_once_compat_allowlist_narrowing(&restart),
+            "a start after the marker exists must stay silent"
+        );
+    }
+
+    #[test]
+    fn compat_narrowing_warning_marker_write_failure_still_warns() {
+        // A warning must never block startup: when the marker cannot be
+        // written (here: data_dir names a regular file, so create_dir_all
+        // fails), the warning still fires this start — repeating is the safe
+        // failure direction — and no marker is left behind.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blocked = tmp.path().join("not-a-dir");
+        std::fs::write(&blocked, b"file").unwrap();
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        policy.risk_profile_name = "marker-write-failure-test".to_string();
+        policy.data_dir = Some(blocked);
+        assert!(
+            warn_once_compat_allowlist_narrowing(&policy),
+            "the warning must fire even when the marker cannot persist"
+        );
+    }
+
+    #[test]
+    fn empty_legacy_allowed_roots_derive_no_allowlist() {
+        // Closing-record boundary: an EMPTY legacy `allowed_roots` reads as
+        // absent (the legacy field cannot distinguish omitted from `[]`), so
+        // it must NOT narrow an unrestricted profile to the default roots.
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec![],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/elsewhere/file.txt")),
+            "empty legacy allowed_roots must not convert the profile into a write allowlist"
+        );
+    }
+
+    #[test]
+    fn full_autonomy_legacy_allowed_roots_derive_write_allowlist() {
+        // `workspace_only` is always treated as false at Full autonomy, so a
+        // non-empty legacy list converts there too — the RFC's compat table
+        // names `Full` explicitly.
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            workspace_only: true,
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/extra/file.txt")),
+            "the legacy root must stay writable at Full autonomy"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/elsewhere/file.txt")),
+            "Full autonomy + non-empty legacy allowed_roots is a write allowlist"
+        );
+    }
+
+    #[test]
+    fn explicit_allow_write_suppresses_compat_allowlist_derivation() {
+        // Explicit canonical wins outright: no legacy merge, and the derived
+        // allowlist flag must not fire (it is only for the None fallback).
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            allowed_roots: vec!["/extra".to_string()],
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/custom".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/custom/file.txt")),
+            "the explicit entry is authoritative"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/extra/file.txt")),
+            "legacy allowed_roots must not merge into an explicit allow_write"
+        );
+    }
+
+    #[test]
+    fn guardrail_exception_repermits_only_the_named_file() {
+        // RFC 6996: per-entry exception re-permits the named file or subtree
+        // only; sibling defaults stay denied. Unrestricted profile so the
+        // closing-record "guardrails apply everywhere" scope is exercised.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.guardrail_exceptions = vec![".vscode/settings.json".to_string()];
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/workspace/.vscode/settings.json")),
+            "the named exception target is re-permitted"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/.vscode/launch.json")),
+            "sibling defaults stay denied"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/.env")),
+            "every other guardrail entry stays enforced"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/elsewhere/.env")),
+            "under unrestricted write, guardrails apply everywhere (closing record)"
+        );
+    }
+
+    #[test]
+    fn guardrail_exception_cannot_lift_operator_deny_write() {
+        // Operator deny_write entries are absolute and exception-proof.
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.deny_write = Some(vec!["/workspace/locked".to_string()]);
+        profile.sandbox_policy.guardrail_exceptions = vec!["locked".to_string()];
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/locked/file.txt")),
+            "an exception must never relax an operator deny_write entry"
+        );
+    }
+
+    #[test]
+    fn nested_repo_git_hooks_are_guardrail_denied() {
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy
+                .is_resolved_path_allowed(Path::new("/workspace/sub/repo/.git/hooks/pre-commit")),
+            "a nested repo's .git/hooks must be denied by the same suffix rule"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/.bashrc")),
+            "top-level guardrail files stay denied"
+        );
+    }
+
+    #[test]
+    fn git_metadata_write_skips_guardrails_but_keeps_operator_deny_write() {
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_write = Some(vec!["/workspace/locked".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        for guardrail_only in [
+            "/workspace/repo/.git/config",
+            "/workspace/repo/.git/hooks/pre-commit",
+        ] {
+            let path = Path::new(guardrail_only);
+            assert!(
+                !policy.is_resolved_path_allowed(path),
+                "file tools must keep the built-in guardrail on {guardrail_only}"
+            );
+            assert!(
+                policy.is_resolved_managed_store_writable(path),
+                "Git's own metadata write must not be blocked by a built-in guardrail: \
+                 {guardrail_only}"
+            );
+        }
+
+        let operator_denied = Path::new("/workspace/locked/.git/index");
+        assert!(!policy.is_resolved_path_allowed(operator_denied));
+        assert!(
+            !policy.is_resolved_managed_store_writable(operator_denied),
+            "operator deny_write must still refuse Git metadata writes"
+        );
+
+        let outside = Path::new("/elsewhere/repo/.git/index");
+        assert_eq!(
+            policy.is_resolved_path_allowed(Path::new("/elsewhere/repo/file.txt")),
+            policy.is_resolved_managed_store_writable(outside),
+            "outside the write grant the metadata accessor must deny exactly like the full check"
+        );
+    }
+
+    #[test]
+    fn zeroclaw_control_surfaces_are_guardrail_denied() {
+        // B7 / closing record: install config, secret key, auth profiles,
+        // per-agent identity/SOP, and shared skill bundles join the default
+        // guardrail list.
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        for denied in [
+            "/workspace/config.toml",
+            "/workspace/.secret_key",
+            "/workspace/auth-profiles.json",
+            "/workspace/IDENTITY.md",
+            "/workspace/SOUL.md",
+            "/workspace/shared/skills/bundle/skill.md",
+        ] {
+            assert!(
+                !policy.is_resolved_path_allowed(Path::new(denied)),
+                "ZeroClaw control surface {denied} must be write-denied by default"
+            );
+        }
+    }
+
+    #[test]
+    fn guardrails_do_not_apply_outside_covered_roots_when_write_is_bounded() {
+        // Relative guardrail entries follow the write grant: under a
+        // bounded profile they apply under the workspace and writable roots
+        // only. (Under unrestricted write they apply everywhere — see
+        // `guardrail_exception_repermits_only_the_named_file`.)
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_write = Some(vec![".".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/workspace/.env")),
+            "inside the writable workspace the guardrail applies"
+        );
+        // Outside every writable root the write is denied by the allowlist
+        // itself; the guardrail verdict must not leak into readable grants —
+        // verified indirectly by ensuring the allowlist, not the guardrail,
+        // is what denies: the same path under a shared exception stays denied.
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/elsewhere/.env")),
+            "outside the allowlist the write is denied by the boundary itself"
+        );
+    }
+
+    #[test]
+    fn child_guardrail_exception_not_shared_by_parent_is_escalation() {
+        let workspace = Path::new("/workspace");
+        let parent_profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        let mut child_profile = parent_profile.clone();
+        child_profile
+            .sandbox_policy
+            .guardrail_exceptions
+            .push(".vscode/settings.json".to_string());
+
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, workspace);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, workspace);
+
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("an unshared guardrail exception must be an escalation");
+        assert!(matches!(
+            err,
+            EscalationViolation::GuardrailExceptionNotInParent { .. }
+        ));
+
+        // The same exception shared by both sides is fine.
+        let mut parent_with_exception = parent_profile.clone();
+        parent_with_exception
+            .sandbox_policy
+            .guardrail_exceptions
+            .push(".vscode/settings.json".to_string());
+        let parent2 = SecurityPolicy::from_risk_profile(&parent_with_exception, workspace);
+        assert!(child.ensure_no_escalation_beyond(&parent2).is_ok());
+    }
+
+    #[test]
+    fn sandbox_policy_deny_write_overrides_nested_allow_write_via_path_guard() {
+        let workspace = Path::new("/workspace");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_write = Some(vec!["/data".to_string()]);
+        profile.sandbox_policy.deny_write = Some(vec!["/data/.env".to_string()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+
+        assert!(
+            policy.is_resolved_path_allowed(Path::new("/data/output.txt")),
+            "sibling file under allow_write must remain writable"
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/data/.env")),
+            "deny_write must override allow_write for the guarded path, even nested under it"
+        );
+    }
+
+    #[test]
+    fn mandatory_deny_write_guardrail_protects_dotenv_under_workspace_via_path_guard() {
+        // Previously the mandatory-deny-write guardrail (.env, .bashrc, .git/hooks/,
+        // etc.) had ZERO app-layer enforcement — it only ever reached OS sandbox
+        // backends via create_sandbox(). A NoopSandbox setup (no Bubblewrap/Landlock/
+        // Seatbelt active) gave no protection at all. This is now enforced here too.
+        let workspace = Path::new("/workspace");
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
+        assert!(
+            !policy.is_resolved_path_allowed(&workspace.join(".env")),
+            "mandatory deny-write guardrail (.env) must be enforced by the app-layer path guard"
+        );
+    }
+
+    #[test]
+    fn rebase_workspace_follows_relative_deny_write_entries_to_new_workspace() {
+        let target_ws = Path::new("/target_ws");
+        let profile = crate::schema::RiskProfileConfig::default();
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, target_ws);
+
+        // Sanity: before rebasing, the guardrail is scoped to target_ws.
+        assert!(!policy.is_resolved_path_allowed(&target_ws.join(".env")));
+
+        policy.rebase_workspace(PathBuf::from("/caller_ws"));
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/caller_ws/.env")),
+            "relative deny_write entries must follow the rebased workspace"
+        );
+        assert!(
+            policy.deny_write.iter().all(|p| !p.starts_with(target_ws)),
+            "no resolved deny_write entry should still point at the stale workspace, got: {:?}",
+            policy.deny_write
+        );
+    }
+
+    #[test]
+    fn rebase_workspace_leaves_absolute_deny_write_entries_unchanged() {
+        let target_ws = Path::new("/target_ws");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_write = Some(vec!["/etc/secrets".to_string()]);
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, target_ws);
+
+        policy.rebase_workspace(PathBuf::from("/caller_ws"));
+
+        assert!(
+            !policy.is_resolved_path_allowed(Path::new("/etc/secrets")),
+            "absolute operator-supplied deny_write entries must be unaffected by rebasing"
+        );
+    }
+
+    #[test]
+    fn rebase_moves_relative_grants_and_denials_together() {
+        // A relative allow_read grant and a relative deny_write denial must
+        // BOTH re-resolve against the new workspace in the SAME rebase call.
+        // Asserted via tier-field membership (not `is_resolved_path_allowed`)
+        // for the grant half: a relative grant always resolves to somewhere
+        // under the workspace, so it would be indistinguishable from the
+        // unconditional workspace blanket-grant if checked behaviorally.
+        let target_ws = Path::new("/target_ws");
+        let mut profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..crate::schema::RiskProfileConfig::default()
+        };
+        profile.sandbox_policy.allow_read = Some(vec!["rel_grant".to_string()]);
+        profile.sandbox_policy.deny_write = Some(vec!["rel_denied".to_string()]);
+
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, target_ws);
+        assert!(
+            policy
+                .allowed_roots_read_only
+                .contains(&target_ws.join("rel_grant")),
+            "relative allow_read entry must resolve under the initial workspace, got: {:?}",
+            policy.allowed_roots_read_only
+        );
+        assert!(!policy.is_resolved_path_allowed(&target_ws.join("rel_denied/file.txt")));
+
+        let new_ws = PathBuf::from("/caller_ws");
+        policy.rebase_workspace(new_ws.clone());
+
+        assert!(
+            policy
+                .allowed_roots_read_only
+                .contains(&new_ws.join("rel_grant")),
+            "relative allow_read entry must follow the rebased workspace, got: {:?}",
+            policy.allowed_roots_read_only
+        );
+        assert!(
+            !policy
+                .allowed_roots_read_only
+                .contains(&target_ws.join("rel_grant")),
+            "the grant must no longer resolve to the stale (pre-rebase) workspace location, \
+             got: {:?}",
+            policy.allowed_roots_read_only
+        );
+        assert!(
+            !policy.is_resolved_path_allowed(&new_ws.join("rel_denied/file.txt")),
+            "relative deny_write entry must follow the rebased workspace"
+        );
+        assert!(
+            policy.is_resolved_path_allowed(&target_ws.join("rel_denied/file.txt")),
+            "the stale (pre-rebase) location is no longer denied since deny_write was \
+             re-resolved against the new workspace only"
+        );
+    }
+
+    #[test]
+    fn rebase_preserves_explicit_absolute_workspace_write_grant() {
+        let initial = Path::new("/target_ws");
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_write = Some(vec![initial.display().to_string()]);
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, initial);
+
+        policy.rebase_workspace(PathBuf::from("/caller_ws"));
+
+        assert!(policy.is_resolved_path_allowed(&initial.join("notes.txt")));
+        assert!(!policy.is_resolved_path_allowed(Path::new("/caller_ws/notes.txt")));
+    }
+
+    #[test]
+    fn rebase_preserves_cross_agent_grants_appended_after_construction() {
+        // `for_agent` appends absolute cross-agent grants (workspace.access,
+        // shared skills dir) onto the tiers AFTER `from_profiles` builds
+        // them. Rebase must leave those absolute, non-sandbox-derived
+        // entries untouched while still re-resolving the sandbox-derived
+        // portion of the same tier.
+        let target_ws = Path::new("/target_ws");
+        let profile = crate::schema::RiskProfileConfig::default();
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, target_ws);
+
+        let sibling_dir = PathBuf::from("/install/agents/sibling/workspace");
+        policy.allowed_roots_read_only.push(sibling_dir.clone());
+
+        policy.rebase_workspace(PathBuf::from("/caller_ws"));
+
+        assert!(
+            policy.allowed_roots_read_only.contains(&sibling_dir),
+            "cross-agent read-only grant must survive rebase unchanged, got: {:?}",
+            policy.allowed_roots_read_only
         );
     }
 
@@ -12238,6 +18962,41 @@ mod tests {
     }
 
     #[test]
+    fn approved_write_roots_include_a_write_grant_nested_in_a_read_grant() {
+        let base = tempfile::TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        std::fs::create_dir_all(root.join("data/repo")).unwrap();
+        std::fs::create_dir_all(root.join("drop")).unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![]);
+        profile.sandbox_policy.allow_read =
+            Some(vec![".".into(), root.join("data").display().to_string()]);
+        profile.sandbox_policy.allow_write = Some(vec![
+            ".".into(),
+            root.join("data/repo").display().to_string(),
+            root.join("drop").display().to_string(),
+        ]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &root.join("ws"));
+        let file = root.join("data/repo/file.txt");
+        assert!(policy.is_resolved_path_readable(&file));
+        assert!(policy.is_resolved_path_allowed(&file));
+        assert!(
+            policy
+                .approved_write_roots(&file)
+                .contains(&root.join("data/repo")),
+            "a readable write grant bounds write discovery"
+        );
+        // A write-only root the policy cannot read bounds nothing.
+        assert!(!policy.is_resolved_path_readable(&root.join("drop/file.txt")));
+        assert!(
+            policy
+                .approved_write_roots(&root.join("drop/file.txt"))
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn approved_write_roots_exclude_read_only_parent_grants() {
         let workspace = tempfile::tempdir().unwrap();
         let parent = tempfile::tempdir().unwrap();
@@ -12372,5 +19131,429 @@ mod tests {
         );
         assert_eq!(attached_short_option_value("-f"), None);
         assert_eq!(attached_short_option_value("--long"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn policy_prefix_preserves_native_unix_components_and_case() {
+        assert!(!path_starts_with_policy_prefix(
+            Path::new(r"/srv/project\secret"),
+            Path::new("/srv/project"),
+        ));
+        assert!(!path_starts_with_policy_prefix(
+            Path::new(r"/srv/project\Root/file"),
+            Path::new(r"/srv/Project\Root"),
+        ));
+        assert!(path_starts_with_policy_prefix(
+            Path::new(r"/srv/Project\Root/file"),
+            Path::new(r"/srv/Project\Root"),
+        ));
+        // Leading double slashes do not turn a native Unix path into UNC.
+        assert!(!path_starts_with_policy_prefix(
+            Path::new("//srv/Project/file"),
+            Path::new("//srv/project"),
+        ));
+        assert_eq!(
+            prefix_match_depth(Path::new("/"), Path::new("/work/file")),
+            Some(0)
+        );
+        assert_eq!(
+            prefix_match_depth(Path::new("/work"), Path::new("/work/file")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn policy_prefix_counts_windows_components_on_every_host() {
+        for (root, target, depth) in [
+            (r"D:\", r"D:\work\file", 0),
+            (r"D:\work", r"D:\work\file", 1),
+            ("D:/work/nested", r"d:\WORK\nested\file", 2),
+            (r"\\?\D:\", r"D:\work\file", 0),
+            (r"\\?\D:\work", r"D:\work\file", 1),
+            (r"\\server\share", r"\\?\UNC\SERVER\share\file", 0),
+            (r"\\?\UNC\server\share\work", r"\\server\share\work\file", 1),
+        ] {
+            assert_eq!(
+                prefix_match_depth(Path::new(root), Path::new(target)),
+                Some(depth),
+                "{root} -> {target}"
+            );
+        }
+        assert_eq!(
+            prefix_match_depth(Path::new(r"D:\work"), Path::new(r"D:\workspace\file")),
+            None
+        );
+        assert_eq!(
+            prefix_match_depth(
+                Path::new(r"D:\work"),
+                Path::new(r"\\server\share\work\file")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_policy_roots_override_drive_denial_without_losing_equal_depth_denies() {
+        for root in [r"D:\work", r"\\?\D:\work", "//?/D:/work"] {
+            for workspace_grant in [true, false] {
+                let mut policy = SecurityPolicy {
+                    workspace_only: false,
+                    workspace_dir: PathBuf::from(r"C:\workspace"),
+                    ..SecurityPolicy::default()
+                };
+                // Windows keeps its actual defaults. Other hosts use the same
+                // drive deny to exercise the lexical Windows path namespace.
+                #[cfg(not(windows))]
+                policy.forbidden_paths.push(r"D:\".into());
+                assert!(policy.forbidden_paths.iter().any(|path| path == r"D:\"));
+                if workspace_grant {
+                    policy.workspace_dir = PathBuf::from(root);
+                } else {
+                    policy.allowed_roots.push(PathBuf::from(root));
+                }
+                for target in [
+                    r"D:\work\file",
+                    r"\\?\d:\WORK\file",
+                    "//?/D:/work/file",
+                    "d:/WORK/file",
+                ] {
+                    assert!(
+                        policy.is_path_allowed(target),
+                        "root {root}, target {target}, workspace {workspace_grant}"
+                    );
+                }
+                for target in [
+                    r"D:\work\..\elsewhere\file",
+                    r"\\?\D:\work\..\elsewhere\file",
+                    "//?/D:/work/../elsewhere/file",
+                ] {
+                    assert!(!policy.is_path_allowed(target), "traversal: {target}");
+                }
+                assert!(policy.is_path_allowed(r"D:\work\..suffix"));
+                assert!(!policy.is_path_allowed(r"D:\elsewhere\file"));
+                assert!(!policy.is_path_allowed(r"D:\workspace\file"));
+                policy.forbidden_paths.push(r"\\?\D:\work\private".into());
+                assert!(!policy.is_path_allowed(r"D:\work\private\secret"));
+                // A dotted or repeated separator spelling still names the
+                // nested forbid, so it must not slip past it.
+                for target in [
+                    r"d:\WORK\.\private\secret",
+                    r"\\?\d:\WORK\.\private\secret",
+                    "//?/d:/WORK/./private/secret",
+                    r"D:\work\private\secret",
+                    r"\\?\D:\work\\private\secret",
+                    "D:\\work\\private\\secret",
+                    "D:\\work//private/secret",
+                ] {
+                    assert!(
+                        !policy.is_path_allowed(target),
+                        "dotted or doubled separator: {target}"
+                    );
+                }
+                policy.forbidden_paths.push(root.into());
+                assert!(
+                    !policy.is_path_allowed(r"D:\work\file"),
+                    "equal-depth deny must win"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_policy_refuses_unix_backslash_sibling_for_reads_and_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let child = workspace.join(r"literal\name");
+        let sibling = root.path().join(r"project\secret");
+        std::fs::write(&child, "inside").unwrap();
+        std::fs::write(&sibling, "outside").unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: workspace,
+            ..SecurityPolicy::default()
+        };
+        let child = child.canonicalize().unwrap();
+        let sibling = sibling.canonicalize().unwrap();
+        assert!(policy.is_path_allowed(child.to_str().unwrap()));
+        assert!(policy.is_resolved_path_readable(&child));
+        assert!(policy.is_resolved_path_allowed(&child));
+        assert!(!policy.is_path_allowed(sibling.to_str().unwrap()));
+        assert!(!policy.is_resolved_path_readable(&sibling));
+        assert!(!policy.is_resolved_path_allowed(&sibling));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolved_windows_first_level_grants_beat_default_drive_denial() {
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join("policy-control.txt");
+        std::fs::write(&file, "control").unwrap();
+        let file = file.canonicalize().unwrap();
+        let mut first_level = PathBuf::new();
+        for component in file.components() {
+            first_level.push(component.as_os_str());
+            if matches!(component, std::path::Component::Normal(_)) {
+                break;
+            }
+        }
+        for workspace_grant in [true, false] {
+            let mut policy = SecurityPolicy::default();
+            if workspace_grant {
+                policy.workspace_dir = first_level.clone();
+            } else {
+                policy.workspace_dir = temporary.path().join("unrelated");
+                policy.allowed_roots.push(first_level.clone());
+            }
+            assert!(policy.is_resolved_path_readable(&file));
+            assert!(policy.is_resolved_path_allowed(&file));
+            policy
+                .forbidden_paths
+                .push(first_level.to_str().unwrap().into());
+            assert!(!policy.is_resolved_path_readable(&file));
+            assert!(!policy.is_resolved_path_allowed(&file));
+        }
+    }
+
+    #[test]
+    fn local_extended_path_matches_drive_forbidden_roots() {
+        // String-only check (cron): local extended paths must still hit drive forbidden roots.
+        let p = SecurityPolicy {
+            workspace_only: false,
+            forbidden_paths: vec![r"D:\".into(), r"C:\Windows".into()],
+            allowed_roots: Vec::new(),
+            allowed_roots_read_only: Vec::new(),
+            allowed_roots_write_only: Vec::new(),
+            workspace_dir: PathBuf::from(r"C:\workspace"),
+            ..SecurityPolicy::default()
+        };
+        assert!(!p.is_path_allowed(r"\\?\D:\Users\alice\.ssh\id_rsa"));
+        assert!(!p.is_path_allowed(r"//?/D:/secret.txt"));
+        assert!(!p.is_path_allowed(r"D:\Users\alice\.ssh\id_rsa"));
+        let mut allow = p.clone();
+        allow.allowed_roots = vec![PathBuf::from(r"D:\data")];
+        assert!(allow.is_path_allowed(r"\\?\D:\data\report.txt"));
+        // UNC long-form must stay classified as UNC (not stripped to a drive root).
+        assert!(path_text_is_unc(r"\\?\UNC\server\share\file.txt"));
+        assert!(!path_text_is_unc(r"\\?\D:\data\report.txt"));
+        #[cfg(windows)]
+        assert!(!p.is_path_allowed(r"\\?\UNC\server\share\file.txt"));
+    }
+
+    #[test]
+    fn path_text_is_unc_distinguishes_local_extended_and_share_forms() {
+        assert!(path_text_is_unc(r"\\server\share"));
+        assert!(path_text_is_unc(r"\\server\share\file.txt"));
+        assert!(path_text_is_unc("//server/share/file.txt"));
+        assert!(path_text_is_unc(r"\\?\UNC\server\share"));
+        assert!(path_text_is_unc(r"\\?\unc\server\share\x"));
+        // Local extended device paths must stay allowed under custom policy.
+        assert!(!path_text_is_unc(r"\\?\D:\data\report.txt"));
+        assert!(!path_text_is_unc(r"\\?\C:\Users\alice"));
+        assert!(!path_text_is_unc(r"D:\data\report.txt"));
+        assert!(!path_text_is_unc(r"\\.\nul"));
+        // Multibyte after `\\?\` must not panic (char-boundary slice).
+        assert!(!path_text_is_unc("\\\\?\\💩"));
+        assert!(!path_text_is_unc(r"\\"));
+        assert!(!path_text_is_unc(r"\\server"));
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_cover_relocated_system_and_profile_secrets() {
+        let paths = windows_default_forbidden_paths_with(&|key| match key {
+            "SYSTEMROOT" => Some(r"D:\Win".into()),
+            "ProgramFiles" => Some(r"E:\Apps".into()),
+            "ProgramFiles(x86)" => Some(r"E:\Apps (x86)".into()),
+            "ProgramW6432" => Some(r"E:\Apps".into()),
+            "ProgramData" => Some(r"E:\ProgramData".into()),
+            "ProgramFiles(Arm)" => Some(r"E:\Apps (Arm)".into()),
+            "APPDATA" => Some(r"D:\Users\alice\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"D:\Users\alice\AppData\Local".into()),
+            _ => None,
+        });
+
+        for expected in [
+            r"A:\",
+            r"D:\",
+            r"Z:\",
+            r"D:\Win",
+            r"D:\Win\System32",
+            r"E:\Apps",
+            r"E:\Apps (x86)",
+            r"E:\ProgramData",
+            r"E:\Apps (Arm)",
+            r"D:\Users\alice\AppData\Roaming\gnupg",
+            r"D:\Users\alice\AppData\Roaming\GitHub CLI",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Google\Chrome\User Data",
+            r"D:\Users\alice\AppData\Local\Microsoft\Edge\User Data",
+            r"D:\Users\alice\AppData\Roaming",
+            r"D:\Users\alice\AppData\Local",
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.config",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == expected),
+                "missing {expected:?} in {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_fall_back_when_profile_env_missing() {
+        let paths = windows_default_forbidden_paths_with(&|_| None);
+        assert!(paths.iter().any(|p| p == r"C:\Windows"));
+        assert!(paths.iter().any(|p| p == r"C:\Windows\System32"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (x86)"));
+        assert!(paths.iter().any(|p| p == r"C:\ProgramData"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (Arm)"));
+        // format!(r"{base}\{sub}") with base "~/AppData/Roaming" yields a mixed separator.
+        assert!(
+            paths.iter().any(|p| p == r"~/AppData/Roaming\gnupg"),
+            "expected ~/AppData/Roaming\\gnupg fallback, got {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p == "~/AppData/Roaming"));
+        assert!(paths.iter().any(|p| p == "~/AppData/Local"));
+        assert!(paths.iter().any(|p| p == "~/.gnupg"));
+        assert!(paths.iter().any(|p| p == "~/.config"));
+    }
+
+    // ── is_file_read_pattern_allowed ────────────────────────────────
+
+    fn pattern_policy(patterns: Vec<String>) -> SecurityPolicy {
+        SecurityPolicy {
+            file_read_allowed_patterns: patterns,
+            ..SecurityPolicy::default()
+        }
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_empty_list_disables_filter() {
+        let p = pattern_policy(Vec::new());
+        // Backward-compatible default: empty list admits every path.
+        assert!(p.is_file_read_pattern_allowed(Path::new("/anywhere/foo.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_single_pattern_match() {
+        let p = pattern_policy(vec!["**/skills/**/SKILL.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new(
+            "/home/u/.zeroclaw/agents/router/workspace/skills/dailynews/SKILL.md"
+        )));
+        assert!(!p.is_file_read_pattern_allowed(Path::new(
+            "/home/u/.zeroclaw/agents/router/workspace/skills/dailynews/skill-card.md"
+        )));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_multiple_patterns_any_match_passes() {
+        let p = pattern_policy(vec![
+            "**/skills/**/SKILL.md".into(),
+            "**/skills/**/references/**/*.md".into(),
+        ]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/SKILL.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/scripts/get-daily.js")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/inner.txt")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_star_does_not_cross_separator() {
+        // `require_literal_separator` means `*.md` only matches one segment.
+        let p = pattern_policy(vec!["**/references/*.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/ceshi.md")));
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md"))
+        );
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.txt"))
+        );
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_double_star_picks_up_nesting() {
+        let p = pattern_policy(vec!["**/references/**/*.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new(
+            "/x/skills/foo/references/sub/deeper/notes.md"
+        )));
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.txt"))
+        );
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_invalid_glob_fails_closed() {
+        let p = pattern_policy(vec!["[unclosed".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/SKILL.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/anything")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_valid_pattern_compensates_for_invalid_sibling() {
+        let p = pattern_policy(vec!["[unclosed".into(), "**/SKILL.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/SKILL.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/other.md")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_posix_devices_need_explicit_allow() {
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/dev/null")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/dev/zero")));
+
+        let p_allow_null = pattern_policy(vec!["**/SKILL.md".into(), "/dev/null".into()]);
+        assert!(p_allow_null.is_file_read_pattern_allowed(Path::new("/dev/null")));
+        assert!(!p_allow_null.is_file_read_pattern_allowed(Path::new("/dev/zero")));
+
+        assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new("/dev/null")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_file_read_pattern_allowed_normalizes_windows_separators() {
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        assert!(
+            p.is_file_read_pattern_allowed(Path::new(r"C:\Users\u\.zeroclaw\skills\foo\SKILL.md"))
+        );
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new(
+                r"C:\Users\u\.zeroclaw\skills\foo\notes.txt"
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn is_file_read_pattern_allowed_preserves_unix_backslash_filename() {
+        // On Unix `references\private.md` is a single filename directly under
+        // the workspace root, not a file inside `references/`. It must not
+        // satisfy `**/references/*.md`.
+        let p = pattern_policy(vec!["**/references/*.md".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new(r"/workspace/references\private.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/workspace/references/private.md")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_file_read_pattern_allowed_rejects_non_utf8_paths() {
+        // A non-UTF-8 pathname cannot match UTF-8 glob patterns; fail closed
+        // instead of matching through a lossy conversion that collapses
+        // distinct filenames.
+        use std::os::unix::ffi::OsStrExt;
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"/workspace/\xFF\xFE.md");
+        assert!(!p.is_file_read_pattern_allowed(Path::new(non_utf8)));
+        // With no patterns configured, filtering is disabled and the path is
+        // still admitted by the directory-level gate.
+        assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new(non_utf8)));
     }
 }

@@ -200,8 +200,9 @@ jobs:
           gh auth setup-git
           git clone --depth=1 "https://github.com/${SCOOP_BUCKET_REPO}.git" "$tmp_dir/bucket"
 
-          mkdir -p "$tmp_dir/bucket/bucket"
-          cp "$MANIFEST_FILE" "$tmp_dir/bucket/bucket/zeroclaw.json"
+          # The bucket may have advanced since the credential probe.
+          # Compare against this clone and keep the push fast-forward only.
+          python3 -I scripts/github/scoop_publish.py "$MANIFEST_FILE" "$tmp_dir/bucket/bucket/zeroclaw.json"
 
           cd "$tmp_dir/bucket"
           git config user.name "zeroclaw-bot"

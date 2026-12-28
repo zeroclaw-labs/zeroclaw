@@ -10,6 +10,7 @@ use zeroclaw_config::schema::{LinkedInContentConfig, LinkedInImageConfig};
 pub struct LinkedInTool {
     security: Arc<SecurityPolicy>,
     workspace_dir: PathBuf,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     api_version: String,
     content_config: LinkedInContentConfig,
     image_config: LinkedInImageConfig,
@@ -26,10 +27,16 @@ impl LinkedInTool {
         Self {
             security,
             workspace_dir,
+            live_config: None,
             api_version,
             content_config,
             image_config,
         }
+    }
+
+    pub fn with_live_config(mut self, config: zeroclaw_config::live::LiveConfigHandle) -> Self {
+        self.live_config = Some(config);
+        self
     }
 
     fn is_write_action(action: &str) -> bool {
@@ -223,7 +230,25 @@ impl Tool for LinkedInTool {
 
                 let article_url = args.get("article_url").and_then(|v| v.as_str());
                 let article_title = args.get("article_title").and_then(|v| v.as_str());
-                let scheduled_at = args.get("scheduled_at").and_then(|v| v.as_str());
+                // Anything other than an RFC 3339 string used to be dropped or
+                // half-applied: a number published the post right away, and an
+                // unparseable string created an unscheduled draft that was still
+                // reported as "scheduled".
+                let scheduled_at = match args.get("scheduled_at") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => match value.as_str() {
+                        Some(ts) if chrono::DateTime::parse_from_rfc3339(ts).is_ok() => Some(ts),
+                        _ => {
+                            return Ok(ToolResult {
+                                success: false,
+                                output: ToolOutput::default(),
+                                error: Some(crate::i18n::get_required_tool_string(
+                                    "tool-linkedin-scheduled-at-argument",
+                                )),
+                            });
+                        }
+                    },
+                };
 
                 if article_title.is_some() && article_url.is_none() {
                     return Ok(ToolResult {
@@ -258,7 +283,12 @@ impl Tool for LinkedInTool {
                             let image_bytes = tokio::fs::read(&image_path).await?;
                             let creds = client.get_credentials().await?;
                             let image_urn = client
-                                .upload_image(&image_bytes, &creds.access_token, &creds.person_id)
+                                .upload_image_with_policy(
+                                    &image_bytes,
+                                    &creds.access_token,
+                                    &creds.person_id,
+                                    self.live_config.as_ref(),
+                                )
                                 .await?;
 
                             let post_id = client
@@ -671,6 +701,38 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("article_url"));
+    }
+
+    #[tokio::test]
+    async fn create_post_rejects_scheduled_at_that_is_not_rfc3339() {
+        let tool = make_tool(AutonomyLevel::Full, 100);
+        let expected = crate::i18n::get_required_tool_string("tool-linkedin-scheduled-at-argument");
+
+        for scheduled_at in [
+            json!(1_773_734_400),
+            json!("2026-03-17T08:00:00"),
+            json!("2026-03-17 08:00"),
+            json!("next Monday 9am"),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "create_post",
+                    "text": "Hello world",
+                    "scheduled_at": scheduled_at
+                }))
+                .await;
+            match result {
+                Ok(r) => {
+                    assert!(!r.success, "scheduled_at {scheduled_at} should be rejected");
+                    assert_eq!(
+                        r.error.as_deref(),
+                        Some(expected.as_str()),
+                        "unexpected error for scheduled_at {scheduled_at}"
+                    );
+                }
+                Err(e) => panic!("scheduled_at {scheduled_at} reached the LinkedIn client: {e}"),
+            }
+        }
     }
 
     #[tokio::test]

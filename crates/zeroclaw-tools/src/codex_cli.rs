@@ -8,7 +8,7 @@ use zeroclaw_config::schema::CodexCliConfig;
 
 use crate::coding_cli::{
     CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, DirectCodingCliExecutor,
-    add_coding_cli_env,
+    add_coding_cli_env, resolve_working_directory,
 };
 
 pub struct CodexCliTool {
@@ -115,58 +115,9 @@ impl Tool for CodexCliTool {
             anyhow::Error::msg("Missing 'prompt' parameter")
         })?;
 
-        // Validate working directory — require both paths to exist (reject
-        // non-existent paths instead of falling back to the raw value, which
-        // could bypass the workspace containment check via symlinks or
-        // specially-crafted path components).
-        let work_dir = if let Some(wd) = args.get("working_directory").and_then(|v| v.as_str()) {
-            let wd_path = std::path::PathBuf::from(wd);
-            let wd_path = if wd_path.is_relative() {
-                self.security.workspace_dir.join(&wd_path)
-            } else {
-                wd_path
-            };
-            let workspace = &self.security.workspace_dir;
-            let canonical_wd = match wd_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "working_directory '{}' does not exist or is not accessible",
-                            wd
-                        )),
-                    });
-                }
-            };
-            let canonical_ws = match workspace.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "workspace directory '{}' does not exist or is not accessible",
-                            workspace.display()
-                        )),
-                    });
-                }
-            };
-            if !canonical_wd.starts_with(&canonical_ws) {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "working_directory '{}' is outside the workspace '{}'",
-                        wd,
-                        workspace.display()
-                    )),
-                });
-            }
-            canonical_wd
-        } else {
-            self.security.workspace_dir.clone()
+        let work_dir = match resolve_working_directory(&self.security.workspace_dir, &args) {
+            Ok(dir) => dir,
+            Err(refusal) => return Ok(refusal),
         };
 
         // Build CLI command: `codex exec [extra_args...] <prompt>`
@@ -355,26 +306,33 @@ mod tests {
 
     #[tokio::test]
     async fn codex_cli_resolves_relative_working_directory_under_workspace() {
+        const CHILD: &str = "ZEROCLAW_TEST_CODEX_WORKDIR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let empty_path = tempfile::TempDir::new().expect("empty PATH dir");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "codex_cli::tests::codex_cli_resolves_relative_working_directory_under_workspace",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", empty_path.path())
+                .output()
+                .expect("isolated working-directory test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
         let workspace = tempfile::TempDir::new().expect("temp workspace");
-        let empty_path = tempfile::TempDir::new().expect("empty PATH dir");
         let relative_working_directory = "relative-workdir";
         std::fs::create_dir(workspace.path().join(relative_working_directory))
             .expect("relative working directory");
-
-        let previous_path = std::env::var_os("PATH");
-        // SAFETY: this test is intended to run with `--test-threads=1` and
-        // restores PATH before returning.
-        unsafe { std::env::set_var("PATH", empty_path.path()) };
-        let _path_guard = scopeguard::guard(previous_path, |previous_path| match previous_path {
-            Some(previous_path) => {
-                // SAFETY: restoring the process PATH captured before this test.
-                unsafe { std::env::set_var("PATH", previous_path) }
-            }
-            None => {
-                // SAFETY: restoring the process PATH captured before this test.
-                unsafe { std::env::remove_var("PATH") }
-            }
-        });
 
         let tool = CodexCliTool::new(
             test_security_with_workspace(AutonomyLevel::Full, workspace.path().to_path_buf()),

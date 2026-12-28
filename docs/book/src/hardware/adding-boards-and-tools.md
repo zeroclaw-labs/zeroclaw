@@ -38,6 +38,8 @@ Boards are configured under `peripherals` and `peripherals.boards`. See the [Con
 
 Place `.md` or `.txt` files in `docs/datasheets/` (or your `datasheet_dir`). Name files by board: `nucleo-f401re.md`, `arduino-uno.md`. Files are extracted, chunked, and retrieved into the agent's context for board-specific questions. PDF datasheet parsing is no longer supported as of #8519; convert PDFs to `.md` or `.txt` before indexing.
 
+Give each section a descriptive heading. When a long section is split, the index keeps its heading with the text so that a matching heading brings back the relevant lines.
+
 ### Pin Aliases (Recommended)
 
 Add a `## Pin Aliases` section so the agent can map "red led" → pin 13:
