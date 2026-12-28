@@ -3723,14 +3723,27 @@ impl GoalOperationAccounting for SummaryFaultAccounting {
 }
 
 async fn check_verifier_total(tokens: Option<u64>, cost: Option<f64>, overflow: bool, pause: bool) {
+    for ingress in [matrix_ingress(), zerocode_ingress("main")] {
+        check_verifier_total_for_ingress(ingress, tokens, cost, overflow, pause).await;
+    }
+}
+
+async fn check_verifier_total_for_ingress(
+    ingress: GoalIngressContext,
+    tokens: Option<u64>,
+    cost: Option<f64>,
+    overflow: bool,
+    pause: bool,
+) {
     let verifier_input = u64::MAX - 5 + u64::from(overflow);
-    let mut fixture = EngineFixture::new(
+    let mut fixture = EngineFixture::with_ingress(
         &["candidate"],
         &[SCRIPTED_COMPLETE],
         Some(ScriptedFault::ConversationAttribution {
             verifier_input,
             pause,
         }),
+        ingress,
     )
     .await;
     let scope = &fixture.scope;
