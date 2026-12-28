@@ -4013,6 +4013,53 @@ async fn engine_empty_candidate_keeps_its_error_when_pause_wins() {
 }
 
 #[tokio::test]
+async fn engine_rejects_malformed_verifier_shapes_after_one_append() {
+    for raw in [
+        r#"["complete","done",[]]"#,
+        r#"["continue","again",[]]"#,
+        r#"{"decision":"blocked","reason":"wait","blockers":[["needs_user_input","choose",{}]]}"#,
+        r#"{"decision":{"complete":null},"reason":"done","blockers":[]}"#,
+        r#"{"decision":"complete","reason":"done"}"#,
+    ] {
+        for ingress in [matrix_ingress(), zerocode_ingress("main")] {
+            let mut fixture = EngineFixture::with_ingress(
+                &["answer", "extra"],
+                &[raw, SCRIPTED_COMPLETE],
+                None,
+                ingress,
+            )
+            .await;
+            let error = fixture.run().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Goal verifier response is invalid"),
+                "{raw}"
+            );
+            assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("verifier_protocol_invalid")
+            );
+            assert_eq!(
+                fixture.steps(),
+                vec![
+                    ScriptedStep::Parent(Vec::new()),
+                    ScriptedStep::Append(
+                        "answer".into(),
+                        TaskStatus::Running,
+                        fixture.scope.execution_epoch()
+                    ),
+                    ScriptedStep::Verifier("answer".into()),
+                ]
+            );
+            assert_eq!(
+                fixture.history(),
+                vec![("assistant".into(), "answer".into())]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn engine_invalid_verifier_keeps_its_error_when_pause_wins() {
     let mut fixture = EngineFixture::new(
         &["answer"],

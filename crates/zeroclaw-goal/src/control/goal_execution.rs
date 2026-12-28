@@ -722,8 +722,37 @@ fn pause_reason_for_verifier_blockers(blockers: &[GoalBlocker]) -> GoalPauseReas
     }
 }
 
+/// Accept only JSON objects. Derived structs also accept positional arrays,
+/// while decoding via a JSON value would silently collapse duplicate keys.
+#[derive(Debug)]
+struct VerifierObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for VerifierObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = VerifierObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a verifier JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(VerifierObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum VerifierDecisionKind {
     Complete,
     Continue,
@@ -735,8 +764,7 @@ enum VerifierDecisionKind {
 struct VerifierWireResponse {
     decision: VerifierDecisionKind,
     reason: String,
-    #[serde(default)]
-    blockers: Vec<VerifierWireBlocker>,
+    blockers: Vec<VerifierObject<VerifierWireBlocker>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -749,7 +777,7 @@ struct VerifierWireBlocker {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum VerifierBlockerKind {
     NeedsUserInput,
     HumanEscalation,
@@ -779,7 +807,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
         raw.len() <= MAX_VERIFIER_RESPONSE_BYTES,
         "verifier response is too large"
     );
-    let response: VerifierWireResponse =
+    let VerifierObject(response): VerifierObject<VerifierWireResponse> =
         serde_json::from_str(raw).context("verifier response is not strict JSON")?;
     let reason = response.reason.trim().to_owned();
     ensure!(!reason.is_empty(), "verifier reason is empty");
@@ -791,7 +819,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
         response.blockers.len() <= MAX_VERIFIER_BLOCKERS,
         "verifier has too many blockers"
     );
-    for blocker in &response.blockers {
+    for VerifierObject(blocker) in &response.blockers {
         ensure!(
             !blocker.message.trim().is_empty()
                 && blocker.message.chars().count() <= MAX_VERIFIER_BLOCKER_MESSAGE_CHARS,
@@ -831,7 +859,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
                 blockers: response
                     .blockers
                     .into_iter()
-                    .map(|blocker| GoalBlocker {
+                    .map(|VerifierObject(blocker)| GoalBlocker {
                         kind: blocker.kind.into(),
                         message: blocker.message,
                         payload: blocker.payload,
@@ -966,28 +994,75 @@ mod tests {
     }
 
     #[test]
-    fn verifier_protocol_rejects_unknown_fields_and_nonblocked_blockers() {
+    fn verifier_protocol_requires_named_fields_and_string_labels() {
+        let invalid = [
+            r#"{"reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","blockers":[]}"#,
+            r#"["complete","done",[]]"#,
+            r#"["continue","again",[]]"#,
+            r#"{"decision":{"complete":null},"reason":"done","blockers":[]}"#,
+            r#"{"decision":0,"reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","reason":"done"}"#,
+            r#"{"decision":"continue","reason":"work remains"}"#,
+            r#"{"decision":"complete","reason":"done","blockers":[],"extra":true}"#,
+            r#"{"decision":"complete","reason":"done","blockers":[]} {}"#,
+            r#"{"decision":"continue","dec\u0069sion":"complete","reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","reason":"done","reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","reason":"done","blockers":[],"blockers":[]}"#,
+            r#"{"decision":"continue","reason":"again","blockers":[{"kind":"needs_user_input","message":"x"}]}"#,
+        ];
+        let accepted: Vec<_> = invalid
+            .into_iter()
+            .filter(|raw| parse_verifier_response(raw).is_ok())
+            .collect();
         assert!(
-            parse_verifier_response(r#"{"decision":"complete","reason":"done","extra":true}"#)
-                .is_err()
+            accepted.is_empty(),
+            "accepted malformed replies: {accepted:?}"
         );
-        assert!(parse_verifier_response(
-            r#"{"decision":"continue","reason":"try again","blockers":[{"kind":"budget","message":"x"}]}"#
-        )
-        .is_err());
-        assert!(parse_verifier_response(
-            r#"{"decision":"blocked","reason":"wait","blockers":[{"kind":"budget","message":"x"}]}"#
-        )
-        .is_err());
+        assert!(matches!(
+            parse_verifier_response(r#"{"blockers":[],"reason":"ok","decision":"compl\u0065te"}"#),
+            Ok(VerifierDecision::Complete)
+        ));
+    }
+
+    #[test]
+    fn verifier_protocol_requires_named_blocker_fields() {
+        for item in [
+            r#"{"message":"choose"}"#,
+            r#"{"kind":"needs_user_input"}"#,
+            r#"["needs_user_input","choose",{}]"#,
+            r#"{"kind":{"needs_user_input":null},"message":"choose"}"#,
+            r#"{"kind":0,"message":"choose"}"#,
+            r#"{"kind":"budget","message":"choose"}"#,
+            r#"{"kind":"needs_user_input","message":"choose","extra":true}"#,
+            r#"{"kind":"needs_user_input","message":"choose","kind":"human_escalation"}"#,
+            r#"{"kind":"needs_user_input","message":"choose","message":"again"}"#,
+            r#"{"kind":"needs_user_input","message":"choose","payload":{},"payload":{}}"#,
+        ] {
+            let raw = format!(r#"{{"decision":"blocked","reason":"wait","blockers":[{item}]}}"#);
+            assert!(parse_verifier_response(&raw).is_err(), "{item}");
+        }
     }
 
     #[test]
     fn verifier_protocol_accepts_a_bounded_blocked_packet() {
-        let parsed = parse_verifier_response(
-            r#"{"decision":"blocked","reason":"dependency unavailable","blockers":[{"kind":"external_dependency","message":"wait for service"}]}"#,
-        )
-        .unwrap();
-        assert!(matches!(parsed, VerifierDecision::Blocked { .. }));
+        let raw = r#"{"decision":"blocked","reason":"wait","blockers":[
+            {"message":"wait for service","kind":"external_dependency"},
+            {"kind":"human_escalation","message":"review"},
+            {"kind":"needs_user_input","message":"choose","payload":{"choices":[1,null]}}
+        ]}"#;
+        let VerifierDecision::Blocked { blockers } = parse_verifier_response(raw).unwrap() else {
+            panic!("expected a blocked decision");
+        };
+        assert_eq!(blockers.len(), 3);
+        assert_eq!(blockers[0].kind, GoalBlockerKind::ExternalDependency);
+        assert!(blockers[0].payload.is_none());
+        assert_eq!(blockers[1].kind, GoalBlockerKind::HumanEscalation);
+        assert_eq!(blockers[2].kind, GoalBlockerKind::NeedsUserInput);
+        assert_eq!(
+            blockers[2].payload,
+            Some(serde_json::json!({"choices":[1,null]}))
+        );
     }
 
     #[test]
