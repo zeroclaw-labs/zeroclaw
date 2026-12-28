@@ -12,7 +12,8 @@ use zeroclaw_infra::acp_session_store::{
     AcpSessionAccess, AcpSessionData, AcpSessionStore, AcpSessionSummary,
 };
 use zeroclaw_infra::session_backend::{
-    SESSION_SEARCH_DEFAULT_LIMIT, SESSION_SEARCH_MAX_LIMIT, SessionBackend, SessionMessageQuery,
+    SESSION_SEARCH_DEFAULT_LIMIT, SESSION_SEARCH_MAX_LIMIT, SESSION_SEARCH_MIN_LIMIT,
+    SessionBackend, SessionMessageQuery,
 };
 use zeroclaw_infra::session_prompts::{SessionPromptSetOutcome, validate_prompt};
 
@@ -448,6 +449,8 @@ struct SessionListEntry {
 
 // ── SessionsSearchTool ─────────────────────────────────────────────
 
+static SESSIONS_SEARCH_DESCRIPTION: OnceLock<String> = OnceLock::new();
+
 /// Searches message content across the calling agent's own sessions.
 pub struct SessionsSearchTool {
     backend: Arc<dyn SessionBackend>,
@@ -475,24 +478,30 @@ impl Tool for SessionsSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the calling agent's past session messages by keyword. Returns a JSON array of hits, newest first, with session key, message id, role, creation time, and a short content snippet."
+        SESSIONS_SEARCH_DESCRIPTION.get_or_init(|| tool_msg("tool-sessions-search"))
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let min = SESSION_SEARCH_MIN_LIMIT.to_string();
+        let max = SESSION_SEARCH_MAX_LIMIT.to_string();
+        let default = SESSION_SEARCH_DEFAULT_LIMIT.to_string();
         json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search terms to match against message content"
+                    "description": tool_msg("tool-sessions-search-param-query")
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max hits to return, from 1 to 50 (default: 10)"
+                    "description": tool_msg_with_args(
+                        "tool-sessions-search-param-limit",
+                        &[("min", &min), ("max", &max), ("default", &default)],
+                    )
                 },
                 "session_key": {
                     "type": "string",
-                    "description": "Restrict the search to one session key"
+                    "description": tool_msg("tool-sessions-search-param-session-key")
                 },
                 "roles": {
                     "type": "array",
@@ -500,7 +509,7 @@ impl Tool for SessionsSearchTool {
                         "type": "string",
                         "enum": ["user", "assistant", "tool"]
                     },
-                    "description": "Restrict hits to these message roles"
+                    "description": tool_msg("tool-sessions-search-param-roles")
                 }
             },
             "required": ["query"]
@@ -516,7 +525,7 @@ impl Tool for SessionsSearchTool {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some("query must not be empty".into()),
+                error: Some(tool_msg("tool-sessions-search-error-empty-query")),
             });
         }
 
@@ -524,7 +533,10 @@ impl Tool for SessionsSearchTool {
             Some(value) => value
                 .as_i64()
                 .unwrap_or(SESSION_SEARCH_DEFAULT_LIMIT as i64)
-                .clamp(1, SESSION_SEARCH_MAX_LIMIT as i64) as usize,
+                .clamp(
+                    SESSION_SEARCH_MIN_LIMIT as i64,
+                    SESSION_SEARCH_MAX_LIMIT as i64,
+                ) as usize,
             None => SESSION_SEARCH_DEFAULT_LIMIT,
         };
 
@@ -549,13 +561,25 @@ impl Tool for SessionsSearchTool {
             })
             .unwrap_or_default();
 
-        let hits = self.backend.search_messages(&SessionMessageQuery {
+        let hits = match self.backend.search_messages(&SessionMessageQuery {
             query: query.to_string(),
             limit,
             session_key,
             roles,
             agent_alias: Some(self.agent_alias.clone()),
-        });
+        }) {
+            Ok(hits) => hits,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(tool_msg_with_args(
+                        "tool-sessions-search-error-search",
+                        &[("err", &error.to_string())],
+                    )),
+                });
+            }
+        };
 
         Ok(ToolResult {
             success: true,
@@ -1695,6 +1719,55 @@ mod tests {
         }
     }
 
+    struct FailingSearchBackend {
+        inner: Arc<dyn SessionBackend>,
+    }
+
+    impl SessionBackend for FailingSearchBackend {
+        fn load(&self, key: &str) -> Vec<ChatMessage> {
+            self.inner.load(key)
+        }
+
+        fn append(&self, key: &str, msg: &ChatMessage) -> std::io::Result<()> {
+            self.inner.append(key, msg)
+        }
+
+        fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+            self.inner.remove_last(key)
+        }
+
+        fn list_sessions(&self) -> Vec<String> {
+            self.inner.list_sessions()
+        }
+
+        fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
+            self.inner.list_sessions_with_metadata()
+        }
+
+        fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
+            self.inner.clear_messages(session_key)
+        }
+
+        fn delete_session(&self, session_key: &str) -> std::io::Result<bool> {
+            self.inner.delete_session(session_key)
+        }
+
+        fn get_session_metadata(&self, session_key: &str) -> Option<SessionMetadata> {
+            self.inner.get_session_metadata(session_key)
+        }
+
+        fn session_exists(&self, session_key: &str) -> bool {
+            self.inner.session_exists(session_key)
+        }
+
+        fn search_messages(
+            &self,
+            _query: &SessionMessageQuery,
+        ) -> std::io::Result<Vec<zeroclaw_infra::session_backend::SessionMessageHit>> {
+            Err(std::io::Error::other("index unavailable"))
+        }
+    }
+
     fn session_metadata(
         key: &str,
         agent_alias: Option<&str>,
@@ -1819,10 +1892,12 @@ mod tests {
     async fn search_rejects_empty_query() {
         let (_tmp, backend) = sqlite_backend();
         let tool = SessionsSearchTool::new(backend, "rowan");
+        let expected =
+            crate::i18n::get_required_tool_string("tool-sessions-search-error-empty-query");
         for args in [json!({}), json!({"query": ""}), json!({"query": "   "})] {
             let result = tool.execute(args).await.unwrap();
             assert!(!result.success);
-            assert_eq!(result.error.as_deref(), Some("query must not be empty"));
+            assert_eq!(result.error.as_deref(), Some(expected.as_str()));
         }
     }
 
@@ -1831,8 +1906,23 @@ mod tests {
         let (_tmp, backend) = sqlite_backend();
         let tool = SessionsSearchTool::new(backend, "rowan");
         assert_eq!(tool.name(), "sessions_search");
+        assert!(!tool.description().is_empty());
         assert!(tool.parameters_schema()["properties"]["query"].is_object());
         assert!(tool.requires_unrestricted_principal());
+    }
+
+    #[tokio::test]
+    async fn search_reports_backend_errors_instead_of_empty_results() {
+        let (_tmp, inner) = sqlite_backend();
+        let backend: Arc<dyn SessionBackend> = Arc::new(FailingSearchBackend { inner });
+        let tool = SessionsSearchTool::new(backend, "rowan");
+        let result = tool.execute(json!({"query": "needle"})).await.unwrap();
+        assert!(!result.success);
+        let expected = crate::i18n::get_required_tool_string_with_args(
+            "tool-sessions-search-error-search",
+            &[("err", "index unavailable")],
+        );
+        assert_eq!(result.error.as_deref(), Some(expected.as_str()));
     }
 
     #[tokio::test]

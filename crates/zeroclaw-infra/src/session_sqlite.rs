@@ -1,10 +1,10 @@
 //! SQLite-backed session persistence with FTS5 search.
 
 use crate::session_backend::{
-    SESSION_SEARCH_MAX_LIMIT, SessionBackend, SessionContext, SessionDeletionAdmission,
-    SessionDeletionAuthorization, SessionDeletionCandidate, SessionMessageHit, SessionMessageQuery,
-    SessionMetadata, SessionPromptBudget, SessionPromptOwner, SessionQuery, SessionState,
-    StaleSettlement,
+    SESSION_SEARCH_MAX_LIMIT, SESSION_SEARCH_MIN_LIMIT, SessionBackend, SessionContext,
+    SessionDeletionAdmission, SessionDeletionAuthorization, SessionDeletionCandidate,
+    SessionMessageHit, SessionMessageQuery, SessionMetadata, SessionPromptBudget,
+    SessionPromptOwner, SessionQuery, SessionState, StaleSettlement,
 };
 use crate::session_prompts::{
     MAX_SESSION_PROMPTS, MAX_SESSION_PROMPTS_BYTES, SessionPrompt, SessionPromptSetOutcome,
@@ -680,6 +680,11 @@ impl SqliteSessionBackend {
                 "idx_session_metadata_principal_id",
                 "CREATE INDEX IF NOT EXISTS idx_session_metadata_principal_id \
                  ON session_metadata(principal_id)",
+            ),
+            (
+                "idx_sessions_created_at_id",
+                "CREATE INDEX IF NOT EXISTS idx_sessions_created_at_id \
+                 ON sessions(created_at DESC, id DESC)",
             ),
         ] {
             tx.execute(ddl, [])
@@ -2969,16 +2974,25 @@ impl SessionBackend for SqliteSessionBackend {
             .collect()
     }
 
-    fn search_messages(&self, query: &SessionMessageQuery) -> Vec<SessionMessageHit> {
+    fn search_messages(
+        &self,
+        query: &SessionMessageQuery,
+    ) -> std::io::Result<Vec<SessionMessageHit>> {
         let terms = session_search_terms(&query.query);
         if terms.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let limit = query.limit.clamp(1, SESSION_SEARCH_MAX_LIMIT) as i64;
+        let limit = query
+            .limit
+            .clamp(SESSION_SEARCH_MIN_LIMIT, SESSION_SEARCH_MAX_LIMIT) as i64;
         let conn = self.conn.lock();
-        sqlite_fts_search_messages(&conn, query, &terms, limit)
-            .or_else(|_| sqlite_like_search_messages(&conn, query, &terms, limit))
-            .unwrap_or_default()
+        sqlite_fts_search_messages(&conn, query, &terms, limit).or_else(|fts_error| {
+            sqlite_like_search_messages(&conn, query, &terms, limit).map_err(|like_error| {
+                std::io::Error::other(format!(
+                    "session message search failed (FTS: {fts_error}; LIKE fallback: {like_error})"
+                ))
+            })
+        })
     }
 
     fn set_session_agent_alias(&self, session_key: &str, agent_alias: &str) -> std::io::Result<()> {
@@ -3401,7 +3415,7 @@ fn session_search_terms(query: &str) -> Vec<String> {
 fn session_search_fts_expression(terms: &[String]) -> String {
     terms
         .iter()
-        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .map(|term| format!("content:\"{}\"", term.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ")
 }
@@ -3440,6 +3454,18 @@ fn session_search_snippet_around(content: &str, terms: &[String]) -> String {
         .skip(start_char)
         .take(SESSION_SEARCH_SNIPPET_CHARS)
         .collect()
+}
+
+fn parse_search_created_at(index: usize, created_at: &str) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(created_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
 }
 
 fn push_search_filter(sql: &mut String, values: &mut Vec<Value>, clause: &str, value: &str) {
@@ -3495,9 +3521,7 @@ fn sqlite_fts_search_messages(
             session_key: row.get(0)?,
             message_id: row.get(1)?,
             role: row.get(2)?,
-            created_at: DateTime::parse_from_rfc3339(&created_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now()),
+            created_at: parse_search_created_at(3, &created_at)?,
             snippet: session_search_truncate(snippet.as_deref().unwrap_or_default()),
         })
     })?;
@@ -3551,9 +3575,7 @@ fn sqlite_like_search_messages(
             session_key: row.get(0)?,
             message_id: row.get(1)?,
             role: row.get(2)?,
-            created_at: DateTime::parse_from_rfc3339(&created_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now()),
+            created_at: parse_search_created_at(3, &created_at)?,
             snippet: session_search_snippet_around(&content, terms),
         })
     })?;
@@ -5191,10 +5213,12 @@ mod tests {
             .append("other", &ChatMessage::user("unrelated chatter"))
             .unwrap();
 
-        let hits = backend.search_messages(&SessionMessageQuery {
-            agent_alias: Some("scout".into()),
-            ..message_search("parse JSON")
-        });
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("parse JSON")
+            })
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_key, "s1");
         assert_eq!(hits[0].role, "user");
@@ -5243,10 +5267,12 @@ mod tests {
             }
         }
 
-        let hits = backend.search_messages(&SessionMessageQuery {
-            agent_alias: Some("scout".into()),
-            ..message_search("needle")
-        });
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].session_key, "s2");
         assert_eq!(hits[1].session_key, "s1");
@@ -5265,16 +5291,20 @@ mod tests {
                 .unwrap();
         }
 
-        let capped = backend.search_messages(&SessionMessageQuery {
-            limit: 999,
-            ..message_search("needle")
-        });
+        let capped = backend
+            .search_messages(&SessionMessageQuery {
+                limit: 999,
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(capped.len(), SESSION_SEARCH_MAX_LIMIT);
 
-        let floored = backend.search_messages(&SessionMessageQuery {
-            limit: 0,
-            ..message_search("needle")
-        });
+        let floored = backend
+            .search_messages(&SessionMessageQuery {
+                limit: 0,
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(floored.len(), 1);
     }
 
@@ -5292,19 +5322,23 @@ mod tests {
             .append("s1", &ChatMessage::tool("needle from tool"))
             .unwrap();
 
-        let both = backend.search_messages(&SessionMessageQuery {
-            roles: vec!["assistant".into(), "tool".into()],
-            ..message_search("needle")
-        });
+        let both = backend
+            .search_messages(&SessionMessageQuery {
+                roles: vec!["assistant".into(), "tool".into()],
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(both.len(), 2);
         assert!(both.iter().all(|hit| hit.role != "user"));
         assert!(both.iter().any(|hit| hit.role == "assistant"));
         assert!(both.iter().any(|hit| hit.role == "tool"));
 
-        let assistant_only = backend.search_messages(&SessionMessageQuery {
-            roles: vec!["assistant".into()],
-            ..message_search("needle")
-        });
+        let assistant_only = backend
+            .search_messages(&SessionMessageQuery {
+                roles: vec!["assistant".into()],
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(assistant_only.len(), 1);
         assert_eq!(assistant_only[0].role, "assistant");
     }
@@ -5329,14 +5363,16 @@ mod tests {
             .append("unowned", &ChatMessage::user("shared needle unowned"))
             .unwrap();
 
-        let scoped = backend.search_messages(&SessionMessageQuery {
-            agent_alias: Some("alice".into()),
-            ..message_search("needle")
-        });
+        let scoped = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("alice".into()),
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].session_key, "alice-session");
 
-        let unscoped = backend.search_messages(&message_search("needle"));
+        let unscoped = backend.search_messages(&message_search("needle")).unwrap();
         assert_eq!(unscoped.len(), 3);
     }
 
@@ -5351,10 +5387,12 @@ mod tests {
             .append("second", &ChatMessage::user("needle in second"))
             .unwrap();
 
-        let hits = backend.search_messages(&SessionMessageQuery {
-            session_key: Some("second".into()),
-            ..message_search("needle")
-        });
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                session_key: Some("second".into()),
+                ..message_search("needle")
+            })
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_key, "second");
     }
@@ -5373,14 +5411,87 @@ mod tests {
             .execute_batch("DROP TABLE sessions_fts;")
             .unwrap();
 
-        let hits = backend.search_messages(&SessionMessageQuery {
-            agent_alias: Some("scout".into()),
-            ..message_search("fallback needle")
-        });
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("fallback needle")
+            })
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_key, "s1");
         assert!(hits[0].snippet.contains("fallback needle"));
         assert!(hits[0].snippet.chars().count() <= 300);
+    }
+
+    #[test]
+    fn search_messages_matches_message_content_not_session_key() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .set_session_agent_alias("deployment", "scout")
+            .unwrap();
+        backend.set_session_agent_alias("notes", "scout").unwrap();
+        backend
+            .append("deployment", &ChatMessage::user("nothing about that word"))
+            .unwrap();
+        backend
+            .append("notes", &ChatMessage::user("the deployment finished"))
+            .unwrap();
+
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("deployment")
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_key, "notes");
+        assert!(hits[0].snippet.contains("deployment"));
+    }
+
+    #[test]
+    fn search_messages_propagates_errors_instead_of_returning_empty_hits() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("s1", &ChatMessage::user("needle in text"))
+            .unwrap();
+        {
+            let conn = backend.conn.lock();
+            conn.execute("UPDATE sessions SET created_at = 'not-a-timestamp'", [])
+                .unwrap();
+            conn.execute_batch("DROP TABLE sessions_fts;").unwrap();
+        }
+
+        let result = backend.search_messages(&message_search("needle"));
+        assert!(
+            result.is_err(),
+            "a fallback timestamp parse failure must surface as an error"
+        );
+    }
+
+    #[test]
+    fn search_fallback_scan_uses_created_at_index() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let conn = backend.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id, session_key, role, content, created_at \
+                 FROM sessions ORDER BY created_at DESC, id DESC LIMIT 10000",
+            )
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|result| result.unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("idx_sessions_created_at_id")),
+            "fallback ordering must be index-backed: {details:?}"
+        );
     }
 
     #[test]

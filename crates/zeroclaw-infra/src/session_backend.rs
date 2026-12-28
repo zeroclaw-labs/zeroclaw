@@ -153,7 +153,9 @@ pub struct SessionQuery {
     pub limit: Option<usize>,
 }
 
-/// Default maximum number of message hits returned by a session search.
+/// Minimum number of message hits returned by a session search.
+pub const SESSION_SEARCH_MIN_LIMIT: usize = 1;
+/// Default number of message hits returned by a session search.
 pub const SESSION_SEARCH_DEFAULT_LIMIT: usize = 10;
 /// Upper bound on message hits returned by a session search.
 pub const SESSION_SEARCH_MAX_LIMIT: usize = 50;
@@ -163,7 +165,8 @@ pub const SESSION_SEARCH_MAX_LIMIT: usize = 50;
 pub struct SessionMessageQuery {
     /// Search terms. Whitespace separates terms, and any term may match.
     pub query: String,
-    /// Maximum number of hits to return, clamped to 1..=[`SESSION_SEARCH_MAX_LIMIT`].
+    /// Maximum number of hits to return, clamped to
+    /// [`SESSION_SEARCH_MIN_LIMIT`]..=[`SESSION_SEARCH_MAX_LIMIT`].
     pub limit: usize,
     /// Restrict hits to one session key.
     pub session_key: Option<String>,
@@ -662,12 +665,18 @@ pub trait SessionBackend: Send + Sync {
 
     /// Search message content across sessions, newest first.
     ///
-    /// Implementations must clamp `limit` to 1..=[`SESSION_SEARCH_MAX_LIMIT`],
-    /// honour the optional session-key and role filters, and return hits only
-    /// from sessions owned by `query.agent_alias` when it is set. The default
+    /// Implementations must clamp `limit` to
+    /// [`SESSION_SEARCH_MIN_LIMIT`]..=[`SESSION_SEARCH_MAX_LIMIT`], honour the
+    /// optional session-key and role filters, and return hits only from
+    /// sessions owned by `query.agent_alias` when it is set. The default
     /// returns no hits for backends without a searchable transcript index.
-    fn search_messages(&self, _query: &SessionMessageQuery) -> Vec<SessionMessageHit> {
-        Vec::new()
+    /// Search or storage failures must be returned as an error instead of an
+    /// empty hit list.
+    fn search_messages(
+        &self,
+        _query: &SessionMessageQuery,
+    ) -> std::io::Result<Vec<SessionMessageHit>> {
+        Ok(Vec::new())
     }
 
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {

@@ -283,6 +283,13 @@ tool-sessions-send-output-appended-alias = Legacy content appended to session '{
 tool-sessions-send-error-append = Failed to append content to session history: { $error }
 tool-sessions-send-error-acp-unsupported = { $tool } does not support { $channel } sessions because durable transcript writes do not deliver messages to the live { $product } session.
 tool-sessions-current-channel = Channel: { $channel }
+tool-sessions-search = Search the calling agent's past session messages by keyword. Returns a JSON array of hits, newest first, with session key, message id, role, creation time, and a short content snippet.
+tool-sessions-search-param-query = Search terms to match against message content
+tool-sessions-search-param-limit = Max hits to return, from { $min } to { $max } (default: { $default })
+tool-sessions-search-param-session-key = Restrict the search to one session key
+tool-sessions-search-param-roles = Restrict hits to these message roles
+tool-sessions-search-error-empty-query = query must not be empty
+tool-sessions-search-error-search = Session search failed: { $err }
 
 tool-screenshot = Capture a screenshot of the current screen. Returns the saved file path.
 tool-browser-screenshot-error-path-not-allowed = Screenshot path '{ $path }' is not in the workspace allowlist
