@@ -2536,9 +2536,8 @@ impl GitOperationsTool {
                     lines = Vec::new();
                     current_hunk = serde_json::Map::new();
                 }
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    current_file = parts[3].trim_start_matches("b/").to_string();
+                if let Some(path) = Self::diff_git_header_path(line) {
+                    current_file = path.to_string();
                     current_hunk.insert("file".to_string(), json!(current_file));
                 }
             } else if line.starts_with("@@ ") {
@@ -2579,6 +2578,23 @@ impl GitOperationsTool {
                 .into(),
             error: None,
         })
+    }
+
+    /// Destination path from a `diff --git a/<old> b/<new>` header line.
+    ///
+    /// Paths may contain spaces, so the line cannot be split on whitespace.
+    /// When both sides name the same path (everything but renames and
+    /// copies) the two halves are identical; otherwise fall back to the
+    /// last ` b/` separator.
+    fn diff_git_header_path(line: &str) -> Option<&str> {
+        let rest = line.strip_prefix("diff --git ")?;
+        if let Some((old, new)) = rest.split_at_checked(rest.len() / 2)
+            && let (Some(old), Some(new)) = (old.strip_prefix("a/"), new.strip_prefix(" b/"))
+            && old == new
+        {
+            return Some(new);
+        }
+        rest.rsplit_once(" b/").map(|(_, new)| new)
     }
 
     async fn git_log(
@@ -8736,6 +8752,24 @@ mod tests {
             "a permitted pathspec must still diff normally: {:?}",
             result.error
         );
+    }
+
+    #[tokio::test]
+    async fn git_diff_reports_full_path_for_files_with_spaces() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["release notes.txt"]).await;
+        std::fs::write(tmp.path().join("release notes.txt"), "changed").unwrap();
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let hunks = parsed["hunks"].as_array().unwrap();
+        assert!(!hunks.is_empty(), "{parsed}");
+        for hunk in hunks {
+            assert_eq!(hunk["file"], "release notes.txt", "{parsed}");
+        }
     }
 
     #[tokio::test]
