@@ -1745,21 +1745,19 @@ impl GoalExecutionEngine {
             .flatten()
             .context("Goal operation accountant is not scoped")?;
         let mut working_history = lease.canonical_history()?;
+        // Before the first parent attempt, the caller owns error settlement.
+        // Later lifecycle read failures must settle the attempted epoch here.
+        if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
+        let mut parent_operation = match checkpoint.admit_operation().await {
+            Ok(operation) => operation,
+            Err(_) => return Ok(GoalExecutionOutcome::Fenced),
+        };
+        if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
         loop {
-            // The driver may return from a previously admitted parent call
-            // after a pause, cancellation, or replacement fenced this epoch.
-            // That call is allowed to settle its already-incurred usage, but
-            // its result must never admit a new parent or verifier operation.
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                return Ok(GoalExecutionOutcome::Fenced);
-            }
-            let parent_operation = match checkpoint.admit_operation().await {
-                Ok(operation) => operation,
-                Err(_) => return Ok(GoalExecutionOutcome::Fenced),
-            };
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                return Ok(GoalExecutionOutcome::Fenced);
-            }
             let candidate = match lease
                 .run_parent_turn(
                     scope,
@@ -2029,7 +2027,7 @@ impl GoalExecutionEngine {
             // while the verifier operation was in flight. A pause/cancel
             // fence must win before a completion transition or a successor
             // operation can be admitted.
-            let _decision_operation = match checkpoint.admit_operation().await {
+            let decision_operation = match checkpoint.admit_operation().await {
                 Ok(operation) => operation,
                 Err(_) => {
                     log_verifier_diagnostic(
@@ -2131,6 +2129,13 @@ impl GoalExecutionEngine {
                         "continuation_prepared",
                         "after_controller_action",
                     );
+                    // Release the decision permit so queued controls can run.
+                    // Recheck the epoch under the next parent permit.
+                    drop(decision_operation);
+                    parent_operation = match checkpoint.admit_operation().await {
+                        Ok(operation) => operation,
+                        Err(_) => return Ok(GoalExecutionOutcome::Fenced),
+                    };
                     if self
                         .running_after_operation_or_fenced(scope)
                         .await?

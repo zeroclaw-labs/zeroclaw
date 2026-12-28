@@ -2150,6 +2150,25 @@ struct ScriptedLease {
     partial_input_len: usize,
 }
 
+async fn pause_scripted_goal(store: &SqliteTaskStore, scope: &GoalExecutionScope) {
+    assert_eq!(
+        store
+            .pause_session_goal(
+                scope.task_id(),
+                scope.session_id(),
+                scope.execution_epoch(),
+                GoalPauseState {
+                    reason: GoalPauseReason::OperatorPaused,
+                    description: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+}
+
 impl ScriptedLease {
     async fn settle_conversation_fixture(
         &self,
@@ -2656,22 +2675,7 @@ impl ScriptedLease {
     }
 
     async fn pause(&self, scope: &GoalExecutionScope) {
-        assert_eq!(
-            self.store
-                .pause_session_goal(
-                    scope.task_id(),
-                    scope.session_id(),
-                    scope.execution_epoch(),
-                    GoalPauseState {
-                        reason: GoalPauseReason::OperatorPaused,
-                        description: None,
-                        blockers: Vec::new(),
-                    },
-                )
-                .await
-                .unwrap(),
-            GoalTransitionResult::Applied
-        );
+        pause_scripted_goal(&self.store, scope).await;
     }
 
     fn accounting_error() -> anyhow::Error {
@@ -3697,16 +3701,21 @@ impl EngineFixture {
         &mut self,
         factory: Arc<dyn GoalOperationAccountingFactory>,
     ) -> anyhow::Result<zeroclaw_goal::GoalExecutionOutcome> {
+        self.run_at_checkpoint(factory, GoalParentTurnCheckpoint::new())
+            .await
+    }
+
+    async fn run_at_checkpoint(
+        &mut self,
+        factory: Arc<dyn GoalOperationAccountingFactory>,
+        checkpoint: GoalParentTurnCheckpoint,
+    ) -> anyhow::Result<zeroclaw_goal::GoalExecutionOutcome> {
         // The engine resolves settings from a live handle at acquisition.
         let live = LiveConfig::new(self.config.clone());
         let source = GoalHostSettingsSource::new(live.handle(), 42, "test-boot")?;
         self.runtime
             .execution_engine(factory)
-            .run(
-                &source,
-                self.request.take().unwrap(),
-                GoalParentTurnCheckpoint::new(),
-            )
+            .run(&source, self.request.take().unwrap(), checkpoint)
             .await
     }
 
@@ -3978,6 +3987,7 @@ mod supervisor_error_contract {
     // test can commit a competing transition before the worker rechecks.
     #[derive(Default)]
     struct WorkerFailure {
+        gap_read: Mutex<Option<GapRead>>,
         fail_objective: AtomicBool,
         entered: Notify,
         release: Notify,
@@ -3985,6 +3995,37 @@ mod supervisor_error_contract {
         fail_write: AtomicBool,
         writes: AtomicUsize,
         write_finished: Notify,
+    }
+
+    struct GapRead {
+        script: Arc<StdMutex<ExecutionScript>>,
+        steps: usize,
+        remaining: usize,
+        hold: bool,
+    }
+
+    impl WorkerFailure {
+        fn take_gap_read(&self) -> Option<bool> {
+            let mut armed = self.gap_read.lock().unwrap();
+            let gap = armed.as_mut()?;
+            if gap.script.lock().unwrap().steps.len() != gap.steps {
+                return None;
+            }
+            gap.remaining -= 1;
+            if gap.remaining > 0 {
+                return None;
+            }
+            armed.take().map(|gap| gap.hold)
+        }
+
+        fn registry(self: &Arc<Self>, store: Arc<SqliteTaskStore>) -> Arc<ProjectionRaceRegistry> {
+            Arc::new(ProjectionRaceRegistry {
+                store,
+                resume: Arc::new(ResumeAtProjection::default()),
+                admission_cleanup: None,
+                worker_failure: Some(self.clone()),
+            })
+        }
     }
 
     struct ProjectionRaceRegistry {
@@ -4090,6 +4131,15 @@ mod supervisor_error_contract {
                 && fault.fail_recheck.swap(false, Ordering::SeqCst)
             {
                 anyhow::bail!("fixture lifecycle read failed");
+            }
+            if let Some(fault) = &self.worker_failure
+                && let Some(hold) = fault.take_gap_read()
+            {
+                if !hold {
+                    anyhow::bail!("fixture lifecycle read failed");
+                }
+                fault.entered.notify_one();
+                fault.release.notified().await;
             }
             if let Ok(entered) = RESTART_READ_FAILURE.try_with(Arc::clone) {
                 entered.notify_one();
@@ -6359,15 +6409,92 @@ mod supervisor_error_contract {
         }
     }
 
+    async fn gap_fixture(
+        steps: usize,
+        remaining: usize,
+        hold: bool,
+    ) -> (EngineFixture, Arc<WorkerFailure>) {
+        let feedback = r#"{"decision":"continue","reason":"work remains","blockers":[]}"#;
+        let mut fixture =
+            EngineFixture::new(&["draft", "final"], &[feedback, SCRIPTED_COMPLETE], None).await;
+        let fault = Arc::new(WorkerFailure::default());
+        *fault.gap_read.lock().unwrap() = Some(GapRead {
+            script: fixture.driver.script.clone(),
+            steps,
+            remaining,
+            hold,
+        });
+        fixture.runtime = GoalRuntime::new(fault.registry(fixture.store.clone()));
+        (fixture, fault)
+    }
+
+    #[tokio::test]
+    async fn engine_lifecycle_read_failures_settle_only_after_a_parent_attempt() {
+        let mut unsettled = Vec::new();
+        // Probe every read in each gap without fixing the number of checks.
+        for steps in [0, 3] {
+            for read in 1.. {
+                let (mut fixture, fault) = gap_fixture(steps, read, false).await;
+                let result = timeout(Duration::from_secs(3), fixture.run())
+                    .await
+                    .unwrap();
+                if fault.gap_read.lock().unwrap().is_some() {
+                    assert_eq!(
+                        result.unwrap(),
+                        zeroclaw_goal::GoalExecutionOutcome::Completed
+                    );
+                    assert!(read > 1);
+                    break;
+                }
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("fixture lifecycle read failed"));
+                assert_eq!(fixture.steps().len(), steps);
+                let state = fixture.raw_status_and_reason();
+                let writes = fault.writes.load(Ordering::SeqCst);
+                if steps == 0 {
+                    assert_eq!(state, ("running".into(), None));
+                    assert_eq!(writes, 0);
+                } else if state != ("failed".into(), Some("lifecycle_persistence_failed".into()))
+                    || writes != 1
+                {
+                    unsettled.push(read);
+                }
+            }
+        }
+        assert!(unsettled.is_empty(), "unsettled reads: {unsettled:?}");
+    }
+
+    #[tokio::test]
+    async fn engine_control_queued_after_continue_fences_the_next_parent() {
+        let (mut fixture, fault) = gap_fixture(3, 1, true).await;
+        let checkpoint = GoalParentTurnCheckpoint::new();
+        let store = fixture.store.clone();
+        let scope = fixture.scope.clone();
+        let run =
+            fixture.run_at_checkpoint(Arc::new(ScriptedAccountingFactory), checkpoint.clone());
+        let control = async {
+            fault.entered.notified().await;
+            let mut ticket = checkpoint.register_control().unwrap();
+            fault.release.notify_one();
+            ticket.wait_until_turn().await.unwrap();
+            pause_scripted_goal(&store, &scope).await;
+            ticket.complete();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(run, control) })
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap(), zeroclaw_goal::GoalExecutionOutcome::Fenced);
+        assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::OperatorPaused));
+        assert_eq!(fixture.steps().len(), 3);
+        assert_eq!(fault.writes.load(Ordering::SeqCst), 0);
+    }
+
     async fn launch_fixture() -> (Fixture, Arc<WorkerFailure>) {
         let fault = Arc::new(WorkerFailure::default());
         let fixture = Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
-            Arc::new(ProjectionRaceRegistry {
-                store,
-                resume: Arc::new(ResumeAtProjection::default()),
-                admission_cleanup: None,
-                worker_failure: Some(fault.clone()),
-            })
+            fault.registry(store)
         })
         .await;
         (fixture, fault)
