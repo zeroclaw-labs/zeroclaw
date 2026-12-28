@@ -1,4 +1,4 @@
-//! Self-checks for the VT86 registry fixture; these do not prove SQLite behavior.
+//! Self-checks for the in-memory registry do not establish SQLite behavior.
 
 mod support;
 

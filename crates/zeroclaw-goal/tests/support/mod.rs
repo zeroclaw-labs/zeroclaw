@@ -1,4 +1,4 @@
-//! In-memory protocol fixtures. SQLite semantics are tested by VT85 in runtime.
+//! In-memory protocol fixtures. Runtime host tests cover SQLite semantics.
 
 use std::sync::{Arc, Mutex};
 

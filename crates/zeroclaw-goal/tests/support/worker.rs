@@ -1,4 +1,4 @@
-//! VT86 exercises the real executor checkpoint with scripted, non-provider work.
+//! Exercise the executor checkpoint with scripted work and no provider calls.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -1,4 +1,4 @@
-//! R8 / BR62: ordinary controls are deferred; immediate controls are not.
+//! Ordinary controls are deferred while immediate controls take effect at once.
 //! These component tests do not substitute for the real surface-driver gates.
 
 use std::{sync::Arc, time::Duration};
