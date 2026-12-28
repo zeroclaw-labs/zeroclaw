@@ -30,6 +30,8 @@ check() {
 check false pull_request docs/README.md crates/zeroclaw-config/src/policy.rs web/src/main.ts
 for path in crates/zeroclaw-kernel/src/control_plane/authority.rs \
     crates/zeroclaw-kernel/src/control_plane/task_registry.rs \
+    crates/zeroclaw-config/src/platform/job_object.rs \
+    crates/zeroclaw-config/src/platform/pipe_server.rs \
     crates/zeroclaw-kernel/src/lib.rs crates/zeroclaw-runtime/src/lib.rs Cargo.lock Cargo.toml \
     crates/zeroclaw-kernel/Cargo.toml crates/zeroclaw-runtime/Cargo.toml crates/zeroclaw-runtime/build.rs \
     rust-toolchain.toml .cargo/config.toml .github/actions/rust-cache/action.yml \

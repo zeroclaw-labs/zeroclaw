@@ -43,6 +43,7 @@ async fn assert_prompt_delivery<M: Memory + 'static>(backend: M) {
     let cfg = MemoryInjectConfig::from_memory_config(
         &zeroclaw_config::schema::MemoryConfig::default(),
         5,
+        &[],
     );
     assert_eq!(cfg.min_relevance_score, 0.4);
     assert!(!cfg.rerank_enabled);

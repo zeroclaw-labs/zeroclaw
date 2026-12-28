@@ -35,6 +35,48 @@ canonical reference for peer-group fields, matching, and multi-agent behavior.
 Telegram also supports opt-in channel-level grants, `trusted_groups` and
 `trusted_dm_users`, described below.
 
+## Streaming voice preparation
+
+When Telegram draft streaming and voice replies are enabled, speech synthesis
+can start while the model is still generating text. The opening chunk is a
+sentence grown to at least 60 characters when possible, capped at 280; later
+chunks follow paragraphs with a 1,200-character ceiling. Smaller configured
+TTS limits cap these boundaries as well, including unbroken Unicode text.
+Incomplete paragraphs remain buffered until their boundary or finalization.
+
+Each draft owns one synthesis worker. Token updates replace a bounded latest
+text snapshot rather than creating an unbounded work queue. Only sanitized,
+leak-checked assistant text enters preparation; reasoning and tool-status text
+do not. A new assistant phase or rewritten final response discards incompatible
+speculative audio. Cancellation drops the draft's worker. Installed outbound
+hook handlers make synthesis wait for final approval so a hook can reject or
+rewrite the text before it reaches the TTS provider. An enabled hook runner
+with no installed handlers does not defer synthesis. Preparation reads the
+current per-turn route on every text update; text-only or redirected replies
+cancel preparation for the original destination. Segments sent before a route
+change cannot be retracted from the configured provider.
+
+Finalization waits for the worker, reuses matching completed clips and encodes
+one OGG/Opus file for one Telegram voice upload. There is no quiet-period timer
+and no shared audio buffer between replies. Text delivery still follows
+the existing peer modality and per-turn voice routing. Non-streaming sends
+synthesize after the response is complete. Rejected or empty speech and
+synthesis/upload failures retain the existing voice-error logging behavior.
+Explicit voice finalization transfers the prepared job before cancelling the
+draft placeholder. A failed preview deletion is logged and cannot veto the
+final reply; cleanup waits at most two seconds. If pacing drops a final
+operation, it also cancels the owned draft and prepared speech. If speculative
+synthesis failed, final delivery makes one fresh synthesis attempt using only
+the approved final text; it never uploads
+partially prepared audio. A failed final attempt is logged without further retries.
+
+This reduces the remaining synthesis work after generation, rather than
+removing it: a slower TTS backend can build a backlog, and the final encode and
+upload still take time. ffmpeg with libopus remains required. Audio staging uses
+private temporary files and, on Unix, a directory created with mode `0700`;
+owned temporary paths are removed on success, error or task cancellation.
+No separate live-call transport is introduced.
+
 ## 1. Create a Telegram bot
 
 1. Open [@BotFather](https://t.me/BotFather) in Telegram.
@@ -119,6 +161,41 @@ assistant messages: headings, lists, quotes, tables, and fenced code. A
 Telegram client that does not implement Bot API 10.1 still shows its own
 "message is not supported" placeholder for the native rich bubble; that
 placeholder is client-side and is not the text ZeroClaw stores.
+
+### Captioned media
+
+When an outbound message contains both text and an `[IMAGE:...]`,
+`[VIDEO:...]`, or `[DOCUMENT:...]` marker, the first such marker carries the
+text as its caption instead of the text going out as its own message; further
+media in the same message is sent without a caption. Captions are rendered
+from markdown as Telegram HTML, matching the text-message path. If Telegram
+rejects the caption, the attachment is retried without it and the text is sent
+as a separate message.
+
+The Bot API also accepts captions on audio and voice messages, but ZeroClaw
+keeps the text next to `[AUDIO:...]` and `[VOICE:...]` markers in its own
+message so the marker grammar behaves the same on every channel. A message
+whose text is longer than the Bot API's 1024-character caption limit also
+keeps the text in its own message.
+
+### Voice-note transcripts
+
+When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.
+
+Set `send_transcript = true` on the channel alias to have ZeroClaw send the transcript back to the sender first, as a plain text message in the same chat or topic, for recordings that start an active turn.
+
+```toml
+[channels.telegram.home]
+send_transcript = true
+```
+
+The echo is off by default. It is a direct text message and is not part of the message the agent receives, so it is never read by the model or spoken in a voice reply. If the echo cannot be sent, a warning is logged and the recording is still processed. Each successfully transcribed active recording can produce one extra message, so enable it only where that is acceptable.
+
+### Passive group recordings
+
+`passive_group_context = true` is a separate, default-off group listening setting. In groups with `mention_only = true`, setting it alongside enabled `[transcription]` also admits eligible unaddressed voice notes and ordinary Telegram audio file messages. ZeroClaw checks sender and chat authorization before downloading the recording and sending its audio to the configured transcription service. The normal duration and audio size limits still apply. If that service is remote, the audio leaves the local runtime and can incur additional provider charges. Successful transcripts and any nonempty captions become passive shared group or topic history that can inform later addressed model turns.
+
+There is no separate Telegram passive-audio switch. If both listening and transcription are already enabled in a mention-only group, upgrading begins this audio processing without another configuration change. With `passive_group_context = false`, unaddressed recordings in mention-only groups are skipped. Disable transcription to retain passive text listening without transcribing recordings, which also disables transcription for addressed recordings. Photos, documents, and media groups are still skipped when unaddressed. Passive recordings do not start an agent turn, change voice-reply mode, send a transcript echo even with `send_transcript = true`, or send a failure notice.
 
 ## 3. Choose how the first users are authorized
 
@@ -410,6 +487,41 @@ Telegram.
 - The text alternatives remain available: `/model <hint>` for a session-scoped
   route, `/model --user <hint>` / `/model --agent <hint>` for the broader
   scopes (if permitted), and `/models <provider>` to list models of a provider.
+
+## Voice and audio failures
+
+If a recording is permanently rejected, for example because it is too large or uses an unsupported format, ZeroClaw discards the pending update. For active recordings it also attempts to notify the sender. Temporary download or transcription failures are retried up to ten consecutive failed attempts for the same voice or audio update.
+
+After those ten failures, ZeroClaw logs an error and acknowledges and discards the update without delivering it to the agent. This allows later messages to proceed. For active recordings, it also attempts to send a notice asking the sender to resend. The notice is best effort, and passive group recordings never produce a notice. **A voice or audio message can therefore be lost without the sender receiving a notice.**
+
+Service recovery does not automatically replay a discarded update. The sender
+must resend the recording after service recovers, or send its contents as
+text. Discarding an update does not delete the recording from the Telegram
+chat. Operators can look for `Transient failure budget exhausted` in the logs
+when investigating a missing voice or audio message.
+
+The ten-attempt limit is not an elapsed-time deadline: a download or
+transcription request that remains pending can still delay processing. This
+retry limit applies only to voice and audio, not photo, document, or
+media-group downloads.
+
+## Streaming and reasoning
+
+Telegram streams replies via the `stream_mode` setting: `off` (default) posts the
+whole reply once the agent finishes, `partial` posts a draft and edits it in place,
+and `multi_message` posts each paragraph as its own message. `draft_update_interval_ms`
+paces the edits; raise it if Telegram rate-limits them.
+
+`stream_reasoning` controls what that draft shows while the model is generating:
+
+- **`off`** (default): the draft is unchanged.
+- **`status`**: the draft shows a liveness-only thinking line, with no reasoning text.
+- **`full`**: the draft shows the model's raw reasoning as a collapsed blockquote above
+  the in-progress answer.
+
+It is only effective with `stream_mode = "partial"`: the other modes have no editable
+draft to carry it, so the setting is inert. Reasoning is draft-only chrome: the
+finalized reply is rewritten from the answer alone and never contains it.
 
 ## Logs and troubleshooting
 

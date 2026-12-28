@@ -194,9 +194,14 @@ impl ModelProvider for FanOutProvider {
     async fn chat(
         &self,
         request: zeroclaw_providers::ChatRequest<'_>,
-        _model: &str,
-        _temperature: Option<f64>,
+        model: &str,
+        temperature: Option<f64>,
     ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+        if let Some(verdict) =
+            answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+        {
+            return verdict;
+        }
         let reply = |text: &str| zeroclaw_providers::ChatResponse {
             text: Some(text.to_string()),
             tool_calls: Vec::new(),

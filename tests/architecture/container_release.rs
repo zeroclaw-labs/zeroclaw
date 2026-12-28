@@ -252,6 +252,124 @@ fn manual_stable_release_calls_container_matrix_at_release_tag() {
 }
 
 #[test]
+fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
+    let publisher = workflow("docker-publish.yml");
+    let copy_call = top_level_job(&publisher, "docker-hub");
+    for required in [
+        "\n    needs: [publish, publish-relay]\n",
+        // The copy script refuses a prerelease tag, which Docker Publish builds.
+        "\n    if: ${{ !cancelled() && github.repository == 'zeroclaw-labs/zeroclaw' && (inputs.push || github.event_name == 'push') && startsWith(inputs.release_ref || github.ref_name, 'v') && !contains(inputs.release_ref || github.ref_name, '-') }}\n",
+        "uses: ./.github/workflows/docker-hub-mirror.yml",
+        "release_ref: ${{ inputs.release_ref || github.ref_name }}",
+        "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
+    ] {
+        assert!(
+            copy_call.contains(required),
+            "Docker Publish's Docker Hub call is missing invariant: {required}"
+        );
+    }
+
+    // The release passes Docker Publish exactly one secret, by name.
+    let release = workflow("release-stable-manual.yml");
+    let matrix_job = top_level_job(&release, "docker-matrix");
+    assert!(
+        matrix_job.contains("secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}\n"),
+        "the release must pass the Docker Hub token on to Docker Publish by name"
+    );
+    assert_eq!(
+        matrix_job.matches("secrets.").count(),
+        1,
+        "the release must pass Docker Publish no secret but the Docker Hub token"
+    );
+
+    // A pushed tag runs Docker Publish beside the release, so that copy can
+    // miss the default and Debian images. The release copies once they exist.
+    let tag_push_copy = top_level_job(&release, "docker-hub");
+    for required in [
+        "\n    needs: [validate, docker]\n",
+        "\n    if: ${{ !cancelled() && github.event_name == 'push' && needs.docker.result == 'success' }}\n",
+        "uses: ./.github/workflows/docker-hub-mirror.yml",
+        "release_ref: ${{ needs.validate.outputs.tag }}",
+        "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
+    ] {
+        assert!(
+            tag_push_copy.contains(required),
+            "the tag-push release's Docker Hub call is missing invariant: {required}"
+        );
+    }
+
+    for (caller, job) in [
+        ("Docker Publish", &copy_call),
+        ("the release", &tag_push_copy),
+    ] {
+        assert_eq!(
+            job.matches("secrets.").count(),
+            1,
+            "{caller} must pass the Docker Hub copy no secret but its token"
+        );
+    }
+
+    let mirror = workflow("docker-hub-mirror.yml");
+    let copy_job = top_level_job(&mirror, "mirror");
+    for required in [
+        "environment:\n      name: docker-hub",
+        "if: github.repository == 'zeroclaw-labs/zeroclaw'",
+        "bash scripts/ci/mirror_release_to_dockerhub.sh \"${RELEASE_REF}\" --push",
+    ] {
+        assert!(
+            copy_job.contains(required),
+            "Docker Hub copy job is missing invariant: {required}"
+        );
+    }
+    assert!(
+        mirror.contains("permissions:\n  contents: read\n\njobs:"),
+        "Docker Hub copy needs read access to the repository only"
+    );
+    // The script reads GHCR's floating tags and then writes what it read. Two
+    // overlapping copies could therefore move a Docker Hub tag back, so every
+    // copy shares one group that is not keyed by release or by caller.
+    assert!(
+        copy_job.contains(
+            "\n    concurrency:\n      group: ${{ inputs.push && 'docker-hub-mirror' || format('docker-hub-mirror-dry-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
+        ),
+        "every Docker Hub copy must share one group that neither cancels nor drops a waiting copy"
+    );
+    assert_eq!(
+        mirror.matches("concurrency:").count(),
+        1,
+        "a second concurrency group could let Docker Hub copies overlap"
+    );
+    assert!(
+        !copy_job.contains("\n    needs:"),
+        "the copy plan must be read inside the shared group, not passed in from an earlier job"
+    );
+    let dispatch = mirror
+        .split_once("\n  workflow_dispatch:\n")
+        .expect("Docker Hub copy must be dispatchable")
+        .1;
+    assert!(
+        dispatch.contains(
+            "      push:\n        description: \"Copy to Docker Hub; leave off to print the plan\"\n        required: false\n        type: boolean\n        default: false\n"
+        ),
+        "a manual Docker Hub copy must default to printing the plan"
+    );
+    for forbidden in ["docker/build-push-action", "cosign sign", "packages: write"] {
+        assert!(
+            !mirror.contains(forbidden),
+            "Docker Hub copy must not build, sign or publish to GHCR: found {forbidden}"
+        );
+    }
+
+    let script = repository_file("scripts/ci/mirror_release_to_dockerhub.sh");
+    assert!(
+        script.contains(
+            "cosign copy --force \"${source_registry}/${source}@${digest}\" \"${dest_registry}/${dest}:${tag}\""
+        ),
+        "Docker Hub must receive each image by digest, with its signatures"
+    );
+}
+
+#[test]
 fn scheduled_trivy_verifies_published_tag_before_scan() {
     let scheduled = workflow("trivy-scheduled.yml");
     let scan_job = top_level_job(&scheduled, "scan");
@@ -367,6 +485,178 @@ fn compose_smoke_proves_override_precedence_through_the_published_port() {
         smoke.contains(r#"published_address="${published%:*}""#)
             && smoke.contains(r#"if [[ "$published_address" != "127.0.0.1" ]]"#),
         "Compose smoke must assert the resolved publication address, not only the port"
+    );
+}
+
+#[test]
+fn shell_free_release_image_smoke_stays_wired_and_selected() {
+    let workflow = workflow("docker-image-pr.yml");
+    let dockerfile = repository_file("Dockerfile");
+    let smoke = repository_file("scripts/ci/smoke_release_image_no_shell.sh");
+
+    // The smoke only means something against the shell-free stage: the last
+    // stage of the root Dockerfile must stay the distroless release image.
+    let last_stage = dockerfile
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("FROM "))
+        .expect("Dockerfile must define stages");
+    assert!(
+        last_stage.contains("ZEROCLAW_BASE_DISTROLESS") && last_stage.ends_with(" AS release"),
+        "the root Dockerfile's last stage must stay the distroless release image: {last_stage}"
+    );
+
+    // Every shell-capability source and the smoke itself must trigger the
+    // workflow and count as a source-image input; otherwise a change to them
+    // skips the one check that exercises them.
+    let source_inputs = workflow
+        .lines()
+        .find(|line| line.trim_start().starts_with("source_inputs='"))
+        .expect("Docker workflow must define source_inputs");
+    let capability_inputs = workflow
+        .lines()
+        .find(|line| line.trim_start().starts_with("shell_capability_inputs='"))
+        .expect("Docker workflow must define shell_capability_inputs");
+    for (path_filter, regex_fragment) in [
+        (
+            "- scripts/ci/smoke_release_image_no_shell.sh",
+            r"scripts/ci/smoke_release_image_no_shell\.sh",
+        ),
+        (
+            "- scripts/ci/mock_chat_server.py",
+            r"scripts/ci/mock_chat_server\.py",
+        ),
+        (
+            "- crates/zeroclaw-config/src/platform/**",
+            "crates/zeroclaw-config/src/platform/.*",
+        ),
+        (
+            "- crates/zeroclaw-runtime/src/tools/mod.rs",
+            r"crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs",
+        ),
+        (
+            "- crates/zeroclaw-runtime/src/skills/mod.rs",
+            r"crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs",
+        ),
+        (
+            "- crates/zeroclaw-kernel/src/tools/mod.rs",
+            r"crates/zeroclaw-kernel/src/tools/mod\.rs",
+        ),
+        (
+            "- crates/zeroclaw-runtime/src/cron/port.rs",
+            r"crates/zeroclaw-runtime/src/cron/port\.rs",
+        ),
+        (
+            "- crates/zeroclaw-api/src/runtime_traits.rs",
+            r"crates/zeroclaw-api/src/runtime_traits\.rs",
+        ),
+    ] {
+        assert!(
+            workflow.contains(&format!("      {path_filter}\n")),
+            "Docker image PR workflow must trigger on {path_filter}"
+        );
+        assert!(
+            source_inputs.contains(regex_fragment),
+            "source_inputs must include {regex_fragment}"
+        );
+        assert!(
+            capability_inputs.contains(regex_fragment),
+            "shell_capability_inputs must include {regex_fragment}"
+        );
+    }
+
+    // The subset must be exactly the shell-capability sources and the smoke:
+    // an extra alternative (a Dockerfile, say) would make a PR that changes it
+    // build only the distroless image and skip the rest of the matrix.
+    assert_eq!(
+        capability_inputs.trim(),
+        r"shell_capability_inputs='^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'",
+        "shell_capability_inputs must list exactly the shell-capability inputs"
+    );
+
+    // The diff also lists what master changed since the PR branched, and the
+    // shell-capability files change often there. They must not take a PR
+    // that only touches the release workflow off the prebuilt-only path.
+    assert!(
+        workflow.contains(r#"grep -Ev "$shell_capability_inputs""#)
+            && workflow.contains(r#"[ -z "$non_capability_source" ]; then"#),
+        "the release-workflow shortcut must ignore the shell-capability inputs"
+    );
+
+    // A diff limited to those inputs builds only the distroless image with
+    // its smoke; any other source-image input in the diff widens it.
+    let narrow = workflow
+        .split_once("elif [ -n \"$source_changed\" ]")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split_once("\n          elif ").or(Some((rest, ""))))
+        .map(|(branch, _)| branch)
+        .expect("Docker workflow must define the shell-capability branch");
+    assert!(
+        narrow.contains(r#"grep -Eqv "$shell_capability_inputs""#)
+            && narrow.contains(
+                r#""dockerfile":"Dockerfile","platform":"linux/amd64","tag":"zeroclaw-pr-source-default:build","cache-scope":"docker-source-default-amd64","gateway_smoke":true"#
+            ),
+        "the shell-capability branch must build the default amd64 image with its smoke"
+    );
+    assert_eq!(
+        narrow.matches("\"dockerfile\"").count(),
+        1,
+        "the shell-capability branch must build exactly one image"
+    );
+
+    // The full matrix must still contain exactly one distroless smoke lane.
+    let smoke_rows: Vec<_> = source_matrix_rows(&workflow)
+        .into_iter()
+        .filter(|row| row["dockerfile"] == "Dockerfile" && row["gateway_smoke"] == true)
+        .collect();
+    assert_eq!(
+        smoke_rows.len(),
+        1,
+        "the full matrix must keep exactly one Dockerfile row with gateway_smoke"
+    );
+    assert_eq!(smoke_rows[0]["platform"], "linux/amd64");
+
+    let step = workflow_step(
+        &workflow,
+        "Smoke shell-free release image serves a webhook turn",
+    );
+    for required in [
+        "if: matrix.dockerfile == 'Dockerfile' && matrix.gateway_smoke",
+        "ZEROCLAW_NO_SHELL_SMOKE_IMAGE: ${{ matrix.tag }}",
+        "run: bash scripts/ci/smoke_release_image_no_shell.sh",
+    ] {
+        assert!(
+            step.contains(required),
+            "shell-free smoke step is missing: {required}"
+        );
+    }
+
+    // The smoke must keep proving what it claims: the image runs but has no
+    // shell, the fixture leaves `runtime.shell` unset, the turn succeeds with
+    // the provider's reply, and the offered tools are checked.
+    for required in [
+        r#"docker run --rm --entrypoint zeroclaw "$image" --version"#,
+        "for shell_path in /bin/sh /usr/bin/sh /bin/bash /usr/bin/bash /busybox/sh",
+        ":/zeroclaw-data/.zeroclaw/config.toml:ro",
+        "require_pairing = false",
+        "/webhook",
+        r#"grep -q "$reply_text""#,
+        r#""file_read" not in names"#,
+        r#"{"shell", "schedule"}"#,
+    ] {
+        assert!(
+            smoke.contains(required),
+            "shell-free smoke is missing invariant: {required}"
+        );
+    }
+    let fixture = smoke
+        .split_once("<<CONFIG\n")
+        .and_then(|(_, rest)| rest.split_once("\nCONFIG\n"))
+        .map(|(fixture, _)| fixture)
+        .expect("the smoke must write its config as a CONFIG heredoc");
+    assert!(
+        !fixture.contains("shell"),
+        "the smoke fixture must leave the shell setting unset"
     );
 }
 
@@ -748,8 +1038,8 @@ fn published_relay_image_pins_its_base_images_by_digest() {
 #[test]
 fn base_image_pin_guard_reads_args_flags_and_stage_references() {
     let unpinned = unpinned_base_images(
-        "ARG PINNED=rust:1.98-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27\n\
-         ARG LOOSE=rust:1.98-slim\n\
+        "ARG PINNED=rust:1.99-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27\n\
+         ARG LOOSE=rust:1.99-slim\n\
          FROM --platform=$BUILDPLATFORM ${PINNED} AS builder\n\
          FROM ${LOOSE} AS loose\n\
          FROM ${UNDECLARED} AS undeclared\n\

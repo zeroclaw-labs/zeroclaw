@@ -1,15 +1,157 @@
 //! Regression coverage for direct `zeroclaw agent` terminal-failure delivery.
 //!
-//! This launches the production binary against a local OpenAI-compatible mock.
-//! It proves the single-shot CLI boundary renders the Fluent message instead of
-//! returning the stable provider diagnostic after Reliable exhausts an empty
-//! completion.
+//! These tests launch the production binary against loopback provider fixtures
+//! and check terminal delivery, request counts, and interactive recovery.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn anthropic_output_limit_is_incomplete_at_both_cli_boundaries() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    const MARKER: &str = "Amber ledger 617 ends here.";
+    const DIAGNOSTIC: &str = "The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.";
+
+    for streaming in [false, true] {
+        for reason in ["end_turn", "max_tokens"] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(move |request: &wiremock::Request| {
+                    use serde_json::json;
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let follow_up = body["messages"].as_array().unwrap().last().unwrap()
+                        .to_string().contains("second fixture turn");
+                    let text = if follow_up { "Next turn completed." } else { MARKER };
+                    let stop = if follow_up { "end_turn" } else { reason };
+                    if body["stream"] != true {
+                        return ResponseTemplate::new(200).set_body_json(json!({
+                            "type": "message", "id": "msg_fixture", "role": "assistant",
+                            "model": "test-model", "stop_reason": stop,
+                            "content": [{"type": "text", "text": text}],
+                            "usage": {"input_tokens": 10, "output_tokens": 7},
+                        }));
+                    }
+                    let mut sse = String::new();
+                    for frame in [
+                        json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":7}}),
+                        json!({"type":"message_delta","delta":{},"usage":{"output_tokens":8}}),
+                        json!({"type":"message_stop"}),
+                    ] {
+                        sse.push_str(&format!("event: {}\ndata: {frame}\n\n", frame["type"].as_str().unwrap()));
+                    }
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse)
+                })
+                .mount(&server)
+                .await;
+            let config = tempfile::tempdir().unwrap();
+            std::fs::write(
+                config.path().join("config.toml"),
+                format!(
+                    r#"schema_version = 4
+locale = "en"
+[reliability]
+provider_retries = 0
+provider_backoff_ms = 0
+[risk_profiles.default]
+[runtime_profiles.default]
+[providers.models.anthropic.mock]
+api_key = "fixture-only"
+uri = "{}"
+model = "test-model"
+[agents.default]
+model_provider = "anthropic.mock"
+risk_profile = "default"
+runtime_profile = "default"
+"#,
+                    server.uri()
+                ),
+            )
+            .unwrap();
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+            command
+                .env("RUST_LOG", "off")
+                .current_dir(config.path())
+                .arg("--config-dir")
+                .arg(config.path())
+                .args(["agent", "--agent", "default"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if !streaming {
+                command.args(["--message", "first fixture turn"]);
+            }
+            let mut child = command.spawn().unwrap();
+            if streaming {
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(b"first fixture turn\nsecond fixture turn\n/quit\n")
+                    .await
+                    .unwrap();
+            }
+            let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
+                .await
+                .expect("CLI finished")
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let limited = reason == "max_tokens";
+            assert_eq!(
+                output.status.success(),
+                streaming || !limited,
+                "{stdout}\n{stderr}"
+            );
+            assert_eq!(
+                stderr.matches(DIAGNOSTIC).count(),
+                usize::from(limited),
+                "{stderr}"
+            );
+            assert_eq!(
+                stdout.matches(MARKER).count(),
+                usize::from(streaming || !limited),
+                "{stdout}"
+            );
+            assert_eq!(
+                stderr.matches(MARKER).count(),
+                usize::from(!streaming && limited),
+                "{stderr}"
+            );
+            if !streaming && limited {
+                assert!(stderr.contains("Partial response:"), "{stderr}");
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests.len(),
+                if streaming { 2 } else { 1 },
+                "no hidden replay"
+            );
+            if streaming {
+                assert!(stdout.contains("Next turn completed."), "{stdout}");
+                let second = String::from_utf8_lossy(&requests[1].body);
+                assert!(second.contains("second fixture turn"));
+                assert_eq!(
+                    second.contains(MARKER),
+                    !limited,
+                    "drafts are not committed history"
+                );
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn interactive_agent_renders_image_recovery_and_next_text_turn() {

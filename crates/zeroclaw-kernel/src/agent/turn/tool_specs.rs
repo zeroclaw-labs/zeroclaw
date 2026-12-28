@@ -75,12 +75,21 @@ pub(crate) fn build_iteration_tool_specs(
     activated_tools: Option<&Arc<Mutex<ActivatedToolSet>>>,
 ) -> Result<IterationToolSpecs> {
     // Rebuild tool_specs each iteration so newly activated deferred tools appear.
-    // Advertisement uses the SAME exclusion predicate as execution and
-    // elicitation (trimmed, case-insensitive): a name the executor would
-    // refuse must never be advertised to the provider either.
+    // Advertisement shares execution and elicitation's normalized exclusions.
+    // Native session-prompt tools are meaningful only in a daemon-owned
+    // primary chat turn. Generic/one-shot construction keeps the concrete
+    // implementations available to supported callers but must not advertise
+    // an unusable capability to the model.
+    let session_prompt_tools_allowed = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+        .try_with(|allowed| *allowed)
+        .unwrap_or(false);
     let mut tool_specs: Vec<crate::tools::ToolSpec> = tools_registry
         .iter()
-        .filter(|tool| !crate::agent::tool_execution::is_excluded_tool(tool.name(), excluded_tools))
+        .filter(|tool| {
+            !crate::agent::tool_execution::is_excluded_tool(tool.name(), excluded_tools)
+                && (session_prompt_tools_allowed
+                    || !crate::tools::SESSION_PROMPT_TOOL_NAMES.contains(&tool.name()))
+        })
         .map(|tool| tool.spec())
         .collect();
     let mut hidden_builtin_names = HashSet::new();
@@ -435,6 +444,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn activation_adds_request_specs_without_changing_discovery_prompt() {
+        use zeroclaw_tools::mcp_deferred::DeferredMcpToolStub;
+        use zeroclaw_tools::mcp_protocol::McpToolDef;
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let calendar = Box::new(CountingTool::new("calendar", Arc::clone(&invocations)));
+        let mut activated = ActivatedToolSet::new();
+        activated.set_deferred_builtin_specs(vec![calendar.spec()]);
+        let activated = Arc::new(Mutex::new(activated));
+        let deferred = crate::tools::DeferredMcpToolSet {
+            stubs: vec![DeferredMcpToolStub::new(
+                "remote__notes".to_string(),
+                McpToolDef {
+                    name: "notes".to_string(),
+                    description: Some("Remote notes".to_string()),
+                    input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                },
+            )],
+            registry: Arc::new(crate::tools::McpRegistry::connect_all(&[]).await.unwrap()),
+            security: Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+        };
+        let search = crate::tools::ToolSearchTool::new(deferred, Arc::clone(&activated));
+        let registry: Vec<Box<dyn Tool>> = vec![
+            calendar,
+            Box::new(CountingTool::new("tool_search", invocations)),
+        ];
+        let request_names = || {
+            build_iteration_tool_specs(
+                &NativeToolsProvider,
+                "test-model",
+                &registry,
+                &[],
+                Some(&activated),
+            )
+            .unwrap()
+            .request_tool_specs()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect::<Vec<_>>()
+        };
+
+        let prompt = search.deferred_prompt_section();
+        assert_eq!(request_names(), vec!["tool_search"]);
+
+        search
+            .execute(serde_json::json!({"query": "select:calendar,remote__notes"}))
+            .await
+            .unwrap();
+
+        assert_eq!(search.deferred_prompt_section(), prompt);
+        assert_eq!(
+            request_names(),
+            vec!["calendar", "remote__notes", "tool_search"]
+        );
+    }
+
     #[test]
     fn build_iteration_tool_specs_recovers_poisoned_activated_tool_lock() {
         let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
@@ -469,6 +535,33 @@ mod tests {
                 .any(|spec| spec.name == "docker-mcp__extract_text"),
             "recovered poisoned lock should still expose activated tool specs"
         );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_advertisement_preserves_both_gates() {
+        let name = crate::tools::SESSION_PROMPT_TOOL_NAMES[0];
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool::new(
+            name,
+            Arc::new(AtomicUsize::new(0)),
+        ))];
+        let specs = |excluded: &[String]| {
+            build_iteration_tool_specs(
+                &NativeToolsProvider,
+                "test-model",
+                &registry,
+                excluded,
+                None,
+            )
+            .unwrap()
+            .tool_specs
+        };
+        assert!(specs(&[]).is_empty());
+        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .scope(true, async {
+                assert_eq!(specs(&[]).len(), 1);
+                assert!(specs(&[format!(" {} ", name.to_uppercase())]).is_empty());
+            })
+            .await;
     }
 
     #[test]

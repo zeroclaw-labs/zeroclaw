@@ -43,6 +43,9 @@ pub fn parse_counts(runner: &str, stdout: &str, stderr: &str) -> Option<TestCoun
 
 fn parse_stream(runner: &str, stream: &str) -> Option<Option<TestCounts>> {
     let text = strip_ansi(stream);
+    if runner == "unittest" {
+        return parse_unittest(&text);
+    }
     let mut counts = TestCounts::default();
     let mut found = false;
     for line in text.lines().rev().map(str::trim) {
@@ -63,6 +66,9 @@ fn parse_stream(runner: &str, stream: &str) -> Option<Option<TestCounts>> {
             _ => return None,
         };
         let Some(body) = body else { continue };
+        if runner == "pytest" && matches!(body, "no tests ran" | "no tests collected") {
+            return Some(Some(TestCounts::default()));
+        }
         let mut passed = false;
         let mut failed = false;
         for part in body.split([',', '|', ';']) {
@@ -97,6 +103,56 @@ fn parse_stream(runner: &str, stream: &str) -> Option<Option<TestCounts>> {
         }
     }
     Some(found.then_some(counts))
+}
+
+/// Adapted from Throng 0.6.0's engine detect::parse_unittest_counts.
+/// Require one complete summary and consistent checked counts.
+fn parse_unittest(text: &str) -> Option<Option<TestCounts>> {
+    let mut lines = text.lines().map(str::trim);
+    let mut found = None;
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("Ran ") else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        let total = words.next()?.parse::<u32>().ok()?;
+        if !matches!(words.next(), Some("test" | "tests")) || words.next() != Some("in") {
+            continue;
+        }
+        let verdict = lines.by_ref().find(|line| !line.is_empty())?;
+        let (word, detail) = if let Some((word, detail)) = verdict.split_once(" (") {
+            (word, detail.strip_suffix(')')?)
+        } else {
+            (verdict, "")
+        };
+        if !matches!(word, "OK" | "FAILED" | "NO TESTS RAN") || found.is_some() {
+            return None;
+        }
+        let mut counts = TestCounts::default();
+        let mut labels = std::collections::HashSet::new();
+        for item in detail.split(',').filter(|item| !item.is_empty()) {
+            let (label, value) = item.trim().split_once('=')?;
+            if !labels.insert(label) {
+                return None;
+            }
+            let count = value.parse::<u32>().ok()?;
+            let slot = match label {
+                "failures" | "errors" | "unexpected successes" => &mut counts.failed,
+                "skipped" | "expected failures" => &mut counts.ignored,
+                _ => return None,
+            };
+            *slot = slot.checked_add(count)?;
+        }
+        if (word == "OK" && counts.failed != 0)
+            || (word == "FAILED" && counts.failed == 0)
+            || (word == "NO TESTS RAN" && total != 0)
+        {
+            return None;
+        }
+        counts.passed = total.checked_sub(counts.failed.checked_add(counts.ignored)?)?;
+        found = Some(counts);
+    }
+    Some(found)
 }
 
 fn strip_ansi(s: &str) -> String {

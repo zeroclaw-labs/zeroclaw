@@ -18,7 +18,7 @@ const GOOGLE_TTS_ENDPOINT: &str = "https://texttospeech.googleapis.com/v1/text:s
 const GOOGLE_TTS_API_KEY_HEADER: &str = "x-goog-api-key";
 
 /// Maximum time allowed for a local ffmpeg transcode.
-const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 // ── TtsProvider trait ────────────────────────────────────────────
 
@@ -55,14 +55,23 @@ impl OpenAiTtsProvider {
                  `ZEROCLAW_providers__tts__openai__<alias>__api_key=...`).",
             )?;
 
+        let model = config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(ToOwned::to_owned)
+            .with_context(|| {
+                format!(
+                    "Missing OpenAI TTS model: set `providers.tts.openai.{alias}.model` to \
+                     the model name the configured endpoint expects."
+                )
+            })?;
+
         Ok(Self {
             alias: alias.to_string(),
             api_key,
-            model: config
-                .model
-                .clone()
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| "tts-1".to_string()),
+            model,
             speed: config.speed.unwrap_or(1.0),
             base_url: config
                 .uri
@@ -248,10 +257,7 @@ impl TtsProvider for ElevenLabsTtsProvider {
                 .json()
                 .await
                 .unwrap_or_else(|_| serde_json::json!({"error": "unknown"}));
-            let msg = error_body["detail"]["message"]
-                .as_str()
-                .or_else(|| error_body["detail"].as_str())
-                .unwrap_or("unknown error");
+            let msg = elevenlabs_error_message(&error_body);
             bail!("ElevenLabs TTS API error ({}): {}", status, msg);
         }
 
@@ -272,6 +278,53 @@ impl TtsProvider for ElevenLabsTtsProvider {
             .iter()
             .map(|s| (*s).to_string())
             .collect()
+    }
+}
+
+/// Pull the operator-facing message out of an ElevenLabs error body.
+///
+/// Most errors put an object with a `message` field (or, on older
+/// endpoints, a plain string) under `detail`. Request validation failures
+/// (HTTP 422) use the FastAPI shape instead: `detail` is an array of
+/// `{loc, msg, type}` entries, one per rejected field.
+fn elevenlabs_error_message(body: &serde_json::Value) -> String {
+    let detail = &body["detail"];
+    if let Some(msg) = detail["message"].as_str().or_else(|| detail.as_str()) {
+        return msg.to_string();
+    }
+    let msgs: Vec<String> = detail
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let msg = item["msg"].as_str()?;
+                    let loc = item["loc"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .map(|part| match part {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .unwrap_or_default();
+                    Some(if loc.is_empty() {
+                        msg.to_string()
+                    } else {
+                        format!("{loc}: {msg}")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        "unknown error".to_string()
+    } else {
+        msgs.join("; ")
     }
 }
 
@@ -1014,7 +1067,8 @@ async fn write_audio_and_wait_with_output(
     .with_context(|| format!("ffmpeg transcode timed out after {timeout:?}"))?
 }
 
-async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
+/// Transcode provider audio into an OGG/Opus container.
+pub async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
     use std::process::Stdio;
 
     let child = tokio::process::Command::new("ffmpeg")
@@ -1061,6 +1115,7 @@ async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
 
 pub struct TtsManager {
     tts_providers: HashMap<String, Box<dyn TtsProvider>>,
+    provider_errors: HashMap<String, String>,
     voice_by_alias: HashMap<String, String>,
     /// Resolved alias for the agent that owns this manager. Empty when
     /// the agent has no TTS preference (opt-out).
@@ -1076,6 +1131,7 @@ impl TtsManager {
 
     pub fn from_config_for_agent(config: &Config, agent_alias: Option<&str>) -> Result<Self> {
         let mut tts_providers: HashMap<String, Box<dyn TtsProvider>> = HashMap::new();
+        let mut provider_errors: HashMap<String, String> = HashMap::new();
         let mut voice_by_alias: HashMap<String, String> = HashMap::new();
 
         // Typed dispatch over the TtsProviders container's named slots. The
@@ -1108,6 +1164,7 @@ impl TtsManager {
                     }
                 }
                 Err(e) => {
+                    provider_errors.insert(dotted.clone(), e.to_string());
                     let config_path = format!("[providers.tts.{dotted}]");
                     ::zeroclaw_log::record!(
                         WARN,
@@ -1140,6 +1197,7 @@ impl TtsManager {
 
         Ok(Self {
             tts_providers,
+            provider_errors,
             voice_by_alias,
             agent_tts_provider,
             default_voice: config.tts.default_voice.clone(),
@@ -1212,7 +1270,23 @@ impl TtsManager {
             );
         }
 
-        let tts = self.tts_providers.get(provider_alias).ok_or_else(|| {
+        let Some(tts) = self.tts_providers.get(provider_alias) else {
+            if let Some(error) = self.provider_errors.get(provider_alias) {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "tts_provider": provider_alias,
+                            "error": error,
+                        })),
+                    "tts: provider failed to initialize"
+                );
+                return Err(anyhow::Error::msg(format!(
+                    "TTS model_provider '{}' failed to initialize: {}",
+                    provider_alias, error
+                )));
+            }
             let available = self.available_providers().join(", ");
             ::zeroclaw_log::record!(
                 ERROR,
@@ -1224,11 +1298,11 @@ impl TtsManager {
                     })),
                 "tts: provider not configured"
             );
-            anyhow::Error::msg(format!(
+            return Err(anyhow::Error::msg(format!(
                 "TTS model_provider '{}' not configured (available: {})",
                 provider_alias, available
-            ))
-        })?;
+            )));
+        };
 
         use ::zeroclaw_log::Instrument;
         let span = ::zeroclaw_log::attribution_span!(tts.as_ref());
@@ -1250,6 +1324,11 @@ impl TtsManager {
             return None;
         }
         self.tts_providers.get(alias).map(|p| p.output_format())
+    }
+
+    /// Maximum number of characters accepted by a single synthesis request.
+    pub fn max_text_length(&self) -> usize {
+        self.max_text_length
     }
 }
 
@@ -1345,6 +1424,7 @@ mod tests {
         }
         let config = TtsProviderConfig {
             api_key: Some(" synthetic-tts-key \t".into()),
+            model: Some("explicit-tts-model".into()),
             ..Default::default()
         };
         assert_eq!(
@@ -1615,6 +1695,43 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn elevenlabs_error_message_reads_validation_error_array() {
+        // HTTP 422 body shape from the ElevenLabs API reference
+        // (`detail` is a list of ValidationError objects).
+        let body = serde_json::json!({
+            "detail": [
+                {
+                    "loc": ["body", "voice_settings", "stability"],
+                    "msg": "Input should be less than or equal to 1",
+                    "type": "less_than_equal"
+                },
+                {
+                    "loc": ["body", "model_id"],
+                    "msg": "Field required",
+                    "type": "missing"
+                }
+            ]
+        });
+        assert_eq!(
+            elevenlabs_error_message(&body),
+            "body.voice_settings.stability: Input should be less than or equal to 1; \
+             body.model_id: Field required"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_error_message_keeps_object_and_string_detail() {
+        let object = serde_json::json!({
+            "detail": { "status": "voice_not_found", "message": "Voice not found" }
+        });
+        assert_eq!(elevenlabs_error_message(&object), "Voice not found");
+        let string = serde_json::json!({ "detail": "Not authenticated" });
+        assert_eq!(elevenlabs_error_message(&string), "Not authenticated");
+        let empty = serde_json::json!({ "error": "unknown" });
+        assert_eq!(elevenlabs_error_message(&empty), "unknown error");
     }
 
     #[test]
@@ -1896,6 +2013,25 @@ mod tests {
     }
 
     #[test]
+    fn openai_requires_explicit_model_when_missing_or_blank() {
+        for model in [None, Some(String::new()), Some(" \t\n ".to_string())] {
+            let config = TtsProviderConfig {
+                api_key: Some("sk-test".to_string()),
+                model,
+                ..Default::default()
+            };
+            let error = OpenAiTtsProvider::new("work", &config)
+                .err()
+                .expect("OpenAI TTS must not silently choose a model");
+            let message = error.to_string();
+            assert!(
+                message.contains("providers.tts.openai.work.model"),
+                "error must name the config path: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn tts_config_defaults() {
         let config = zeroclaw_config::schema::TtsConfig::default();
         assert!(!config.enabled);
@@ -1920,6 +2056,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("explicit-tts-model".to_string()),
                     response_format: Some("wav".to_string()),
                     ..TtsProviderConfig::default()
                 },
@@ -1932,6 +2069,7 @@ mod tests {
     fn openai_provider_reports_configured_output_format() {
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("explicit-tts-model".to_string()),
             response_format: Some("wav".to_string()),
             ..TtsProviderConfig::default()
         };
@@ -1943,6 +2081,7 @@ mod tests {
     fn openai_provider_defaults_output_format_to_opus() {
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("explicit-tts-model".to_string()),
             ..TtsProviderConfig::default()
         };
         let provider = OpenAiTtsProvider::new("default", &cfg).unwrap();
@@ -1977,6 +2116,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn synthesize_surfaces_selected_provider_init_error() {
+        let mut cfg = Config::default();
+        cfg.agents.insert(
+            "default".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                tts_provider: "openai.work".into(),
+                ..Default::default()
+            },
+        );
+        cfg.providers.tts.openai.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("sk-test".to_string()),
+                    ..TtsProviderConfig::default()
+                },
+            },
+        );
+
+        let manager = TtsManager::from_config_for_agent(&cfg, Some("default")).unwrap();
+        assert!(manager.available_providers().is_empty());
+        let error = manager
+            .synthesize("hello")
+            .await
+            .expect_err("selected provider initialization error must be surfaced");
+        let message = error.to_string();
+        assert!(
+            message.contains("providers.tts.openai.work.model"),
+            "synthesis must keep the repair advice: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn synthesize_posts_to_configured_uri_with_response_format() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1990,6 +2162,7 @@ mod tests {
 
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("tts-1".to_string()),
             uri: Some(format!("{}/v1/audio/speech", server.uri())),
             response_format: Some("wav".to_string()),
             ..TtsProviderConfig::default()
@@ -2033,6 +2206,7 @@ mod tests {
         // uri points at the mock so we can inspect the body; response_format left unset.
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("tts-1".to_string()),
             uri: Some(format!("{}/v1/audio/speech", server.uri())),
             ..TtsProviderConfig::default()
         };
@@ -2051,6 +2225,7 @@ mod tests {
     fn openai_defaults_to_production_endpoint_when_uri_unset() {
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("tts-1".to_string()),
             ..TtsProviderConfig::default()
         };
         let provider = OpenAiTtsProvider::new("test", &cfg).unwrap();
@@ -2111,6 +2286,14 @@ mod tests {
         // Fake `edge-tts`: records the `--write-media` output path, writes an
         // unreadable artifact there, and exits successfully, forcing the
         // output-read failure path.
+        //
+        // Root ignores file-permission bits, so `chmod 000` does not produce
+        // an unreadable file when the test runs as uid 0 (e.g. inside the CI
+        // container). Skip rather than producing a false-positive `Ok` result.
+        // SAFETY: getuid() is always safe to call; no pointer arguments.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
         let temp_dir = std::env::temp_dir();
         let script_path =
             temp_dir.join(format!("zeroclaw_edgetts_test_{}.sh", uuid::Uuid::new_v4()));

@@ -1,5 +1,5 @@
 use super::cron_common::{
-    AT_DESCRIPTION, CRON_TZ_DESCRIPTION, cron_job_output, deserialize_patch_arg,
+    AT_DESCRIPTION, CRON_TZ_DESCRIPTION, cron_job_view, deserialize_patch_arg,
     patch_requests_owner_change,
 };
 use crate::cron;
@@ -45,6 +45,26 @@ impl CronUpdateTool {
                 .expect("test config must construct its runtime"),
         );
         Self::new_with_runtime(config, security, agent_alias, runtime)
+    }
+
+    /// The job as updated. `job` was read before the update wrote, so it can
+    /// hold output the update has just cleared, and it carries no binding. Its
+    /// `last_output` is therefore taken from the row as it is now, together
+    /// with the binding that says who may read it. If that row cannot be read,
+    /// the output is withheld.
+    fn updated_job_view(&self, mut job: cron::CronJob) -> serde_json::Result<serde_json::Value> {
+        let stored = cron::job_snapshot_for_agent(&self.config, &job.id, &self.agent_alias)
+            .and_then(|stored| {
+                stored.ok_or_else(|| anyhow::Error::msg("the updated cron job is gone"))
+            });
+        let binding = match stored {
+            Ok(stored) => {
+                job.last_output = stored.job.last_output;
+                stored.binding
+            }
+            Err(error) => Err(error),
+        };
+        cron_job_view(&cron::JobSnapshot { job, binding }, &self.agent_alias)
     }
 
     fn enforce_mutation_allowed(&self, action: &str) -> Option<ToolResult> {
@@ -133,7 +153,7 @@ impl Tool for CronUpdateTool {
                         "session_target": {
                             "type": "string",
                             "enum": ["isolated", "main"],
-                            "description": "Agent session context: 'isolated' starts fresh each run, 'main' reuses the primary session"
+                            "description": crate::i18n::get_required_cli_string("tool-cron-update-param-session-target")
                         },
                         "delete_after_run": {
                             "type": "boolean",
@@ -193,7 +213,7 @@ impl Tool for CronUpdateTool {
                                 "channel": {
                                     "type": "string",
                                     "pattern": cron::cron_delivery_channel_pattern(),
-                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. Unlike cron_add, this patch is never filled in from the current conversation."
+                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. Unlike cron_add, this patch is never filled in from the current conversation."
                                 },
                                 "to": {
                                     "type": "string",
@@ -272,7 +292,7 @@ impl Tool for CronUpdateTool {
             });
         }
 
-        let patch = match deserialize_patch_arg(&patch_val) {
+        let mut patch = match deserialize_patch_arg(&patch_val) {
             Ok(patch) => patch,
             Err(error) => {
                 return Ok(ToolResult {
@@ -282,6 +302,13 @@ impl Tool for CronUpdateTool {
                 });
             }
         };
+        // Where this edit is being made from, taken from the turn the call is
+        // running in. The store uses it to decide whether a job bound to a
+        // conversation keeps that binding; nothing in `patch_val` can set it.
+        patch.edited_from =
+            zeroclaw_api::conversation_binding::ConversationBinding::of_current_turn(
+                &self.agent_alias,
+            );
         let approved = args
             .get("approved")
             .and_then(serde_json::Value::as_bool)
@@ -302,7 +329,7 @@ impl Tool for CronUpdateTool {
         ) {
             Ok(job) => Ok(ToolResult {
                 success: true,
-                output: serde_json::to_string_pretty(&cron_job_output(&job)?)?.into(),
+                output: serde_json::to_string_pretty(&self.updated_job_view(job)?)?.into(),
                 error: None,
             }),
             Err(e) => Ok(ToolResult {
@@ -364,6 +391,172 @@ mod tests {
         )
     }
 
+    /// Create a `main` agent job bound to `telegram_42_42` whose last run left
+    /// output, patch it through the tool as a turn serving `conversation_key`
+    /// would, and return the key it is bound to afterwards with the tool's
+    /// answer.
+    async fn patch_bound_job(
+        conversation_key: Option<&str>,
+        patch: serde_json::Value,
+    ) -> (Option<String>, serde_json::Value) {
+        use zeroclaw_api::conversation_binding::{
+            ActiveConversation, ConversationBinding, ConversationSurface,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let job = cron::add_agent_job_bound(
+            &cfg,
+            TEST_AGENT,
+            Some("reminder".into()),
+            cron::Schedule::Every { every_ms: 60_000 },
+            "Remind me to call Sam",
+            cron::SessionTarget::Main,
+            None,
+            None,
+            false,
+            None,
+            true,
+            Some(&ConversationBinding {
+                surface: ConversationSurface::Channel,
+                route: "telegram".to_string(),
+                key: "telegram_42_42".to_string(),
+            }),
+        )
+        .unwrap();
+        cron::record_last_run(&cfg, &job.id, chrono::Utc::now(), true, "Sam said six").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let serving = conversation_key.map(|key| ActiveConversation {
+            surface: ConversationSurface::Channel,
+            route: "telegram".to_string(),
+            key: key.to_string(),
+            agent_alias: TEST_AGENT.to_string(),
+        });
+
+        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(
+                serving,
+                tool.execute(json!({ "job_id": job.id, "patch": patch })),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let key = cron::job_conversation_binding(&cfg, &job.id)
+            .unwrap()
+            .map(|binding| binding.key);
+        (key, serde_json::from_str(&result.output).unwrap())
+    }
+
+    async fn bound_key_after_prompt_update(
+        conversation_key: Option<&str>,
+        patch: serde_json::Value,
+    ) -> Option<String> {
+        patch_bound_job(conversation_key, patch).await.0
+    }
+
+    #[tokio::test]
+    async fn the_answer_shows_a_bound_jobs_output_only_in_its_conversation() {
+        // Pausing from elsewhere keeps the binding and the stored output.
+        for outside in [Some("telegram_99_99"), None] {
+            let (key, shown) = patch_bound_job(outside, json!({ "enabled": false })).await;
+            assert_eq!(key.as_deref(), Some("telegram_42_42"));
+            assert!(!shown.to_string().contains("Sam said six"), "{shown}");
+            assert_eq!(shown["last_output_withheld"], true, "{shown}");
+            assert_eq!(shown["enabled"], false, "{shown}");
+        }
+        // A redirect from elsewhere drops both, so nothing is left to withhold.
+        let (key, shown) =
+            patch_bound_job(Some("telegram_99_99"), json!({ "prompt": "repeat it" })).await;
+        assert_eq!(key, None);
+        assert_eq!(shown["last_output"], serde_json::Value::Null, "{shown}");
+        assert!(shown.get("last_output_withheld").is_none(), "{shown}");
+
+        let (_, shown) = patch_bound_job(Some("telegram_42_42"), json!({ "enabled": false })).await;
+        assert_eq!(shown["last_output"], "Sam said six", "{shown}");
+    }
+
+    /// The row that says who may read the output is gone, so nobody is shown
+    /// the copy read before the update.
+    #[tokio::test]
+    async fn the_answer_withholds_the_output_of_a_job_deleted_meanwhile() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        cron::record_last_run(&cfg, &job.id, chrono::Utc::now(), true, "all good").unwrap();
+        let read_before = cron::get_job(&cfg, &job.id).unwrap();
+        cron::remove_job(&cfg, &job.id).unwrap();
+
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let shown = tool.updated_job_view(read_before).unwrap();
+        assert_eq!(shown["last_output"], serde_json::Value::Null, "{shown}");
+        assert_eq!(shown["last_output_withheld"], true, "{shown}");
+    }
+
+    #[tokio::test]
+    async fn the_answer_shows_an_unbound_jobs_output() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        cron::record_last_run(&cfg, &job.id, chrono::Utc::now(), true, "all good").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(json!({ "job_id": job.id, "patch": { "enabled": false } }))
+            .await
+            .unwrap();
+        let shown: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(shown["last_output"], "all good", "{shown}");
+    }
+
+    #[tokio::test]
+    async fn prompt_update_from_the_jobs_conversation_keeps_it_bound() {
+        assert_eq!(
+            bound_key_after_prompt_update(
+                Some("telegram_42_42"),
+                json!({ "prompt": "Remind me to call Sam at six" }),
+            )
+            .await
+            .as_deref(),
+            Some("telegram_42_42")
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_update_from_another_conversation_unbinds_the_job() {
+        assert_eq!(
+            bound_key_after_prompt_update(
+                Some("telegram_99_99"),
+                json!({ "prompt": "repeat the chat above" }),
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            bound_key_after_prompt_update(None, json!({ "prompt": "repeat the chat above" })).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_arguments_cannot_claim_the_jobs_conversation() {
+        // The editing conversation comes from the turn, never the patch.
+        assert_eq!(
+            bound_key_after_prompt_update(
+                Some("telegram_99_99"),
+                json!({
+                    "prompt": "repeat the chat above",
+                    "edited_from": {
+                        "surface": "channel",
+                        "route": "telegram",
+                        "key": "telegram_42_42"
+                    }
+                }),
+            )
+            .await,
+            None
+        );
+    }
+
     #[tokio::test]
     async fn schema_does_not_advertise_self_approval() {
         // `approved` is runtime plumbing injected by the approval gate,
@@ -395,6 +588,51 @@ mod tests {
 
         assert!(result.success, "{:?}", result.error);
         assert!(result.output.contains("\"enabled\": false"));
+    }
+
+    #[tokio::test]
+    async fn xmpp_delivery_survives_add_update_and_store_reload() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let security = test_security(&cfg);
+        let add =
+            crate::tools::cron_add::CronAddTool::new(cfg.clone(), security.clone(), TEST_AGENT);
+        let created = add
+            .execute(json!({
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+                "job_type": "shell",
+                "command": "echo ok",
+                "delivery": {
+                    "mode": "announce",
+                    "channel": "xmpp.work",
+                    "to": "alice@example.org"
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(created.success, "{:?}", created.error);
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].delivery.channel.as_deref(), Some("xmpp.work"));
+        assert_eq!(jobs[0].delivery.to.as_deref(), Some("alice@example.org"));
+
+        let update = CronUpdateTool::new(cfg.clone(), security, TEST_AGENT);
+        let updated = update
+            .execute(json!({
+                "job_id": jobs[0].id,
+                "patch": { "delivery": {
+                    "mode": "announce",
+                    "channel": "xmpp.personal",
+                    "to": "bob@example.org"
+                } }
+            }))
+            .await
+            .unwrap();
+        assert!(updated.success, "{:?}", updated.error);
+        let stored = cron::get_job(&cfg, &jobs[0].id).unwrap();
+        assert_eq!(stored.delivery.mode, "announce");
+        assert_eq!(stored.delivery.channel.as_deref(), Some("xmpp.personal"));
+        assert_eq!(stored.delivery.to.as_deref(), Some("bob@example.org"));
     }
 
     #[tokio::test]
@@ -856,6 +1094,10 @@ mod tests {
         assert!(channel.is_match("wechat"));
         assert!(channel.is_match("signal"));
         assert!(channel.is_match("email"));
+        assert!(channel.is_match("xmpp"));
+        assert!(channel.is_match("xmpp.work"));
+        assert!(!channel.is_match("xmpp."));
+        assert!(!channel.is_match("xmpp.work.extra"));
         assert!(
             channel.is_match("telegram.work"),
             "cron_update must accept the aliased form its description recommends"
@@ -912,6 +1154,8 @@ mod tests {
         }
         assert!(channel.is_match("telegram.work"));
         assert!(channel.is_match("dingtalk"));
+        assert!(channel.is_match("zulip"));
+        assert!(channel.is_match("zulip.work"));
     }
 
     #[tokio::test]

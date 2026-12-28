@@ -17,7 +17,7 @@ use std::collections::HashMap;
 /// make the model answer more creatively. (Default: 0.8)".
 const TEMPERATURE_DEFAULT: f64 = 0.8;
 /// Local inference is CPU/GPU-bound; give it more headroom than cloud calls.
-const TIMEOUT_SECS_DEFAULT: u64 = 600;
+pub(crate) const TIMEOUT_SECS_DEFAULT: u64 = 600;
 /// Ollama's standard localhost endpoint. Overrideable via
 /// `model_providers.<name>.base-url` for remote GPU boxes or non-default ports.
 pub(crate) const BASE_URL: &str = "http://localhost:11434";
@@ -203,7 +203,7 @@ impl OllamaModelProvider {
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.ollama",
-            300,
+            TIMEOUT_SECS_DEFAULT,
             10,
         )
     }
@@ -531,6 +531,7 @@ impl OllamaModelProvider {
                 output_tokens: response.eval_count,
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             })
         } else {
             None
