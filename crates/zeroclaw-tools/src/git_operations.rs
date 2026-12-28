@@ -2606,8 +2606,10 @@ impl GitOperationsTool {
         let mut commits = Vec::new();
 
         for line in output.lines() {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() >= 5 {
+            // The subject is the last field and may itself contain `|`, so
+            // only split off the leading fields.
+            let parts: Vec<&str> = line.splitn(5, '|').collect();
+            if parts.len() == 5 {
                 commits.push(json!({
                     "hash": parts[0],
                     "author": parts[1],
@@ -7027,6 +7029,32 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_log_keeps_pipe_characters_in_commit_subject() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &[]).await;
+        std::fs::write(tmp.path().join("README.md"), "changed").unwrap();
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-am", "feat: accept a|b in filters"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "test commit must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool
+            .execute(json!({"operation": "log", "limit": 1}))
+            .await
+            .unwrap();
+        assert!(result.success, "log failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(
+            parsed["commits"][0]["message"], "feat: accept a|b in filters",
+            "commit subject must not be cut at the first '|': {parsed}"
+        );
     }
 
     #[tokio::test]
