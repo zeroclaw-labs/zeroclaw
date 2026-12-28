@@ -2442,20 +2442,14 @@ impl GitOperationsTool {
         for line in output.lines() {
             if line.starts_with("# branch.head ") {
                 branch = line.trim_start_matches("# branch.head ").to_string();
-            } else if let Some(rest) = line.strip_prefix("1 ") {
-                // Ordinary changed entry
-                let mut parts = rest.splitn(3, ' ');
-                if let (Some(staging), Some(path)) = (parts.next(), parts.next())
-                    && !staging.is_empty()
-                {
-                    let status_char = staging.chars().next().unwrap_or(' ');
-                    if status_char != '.' && status_char != ' ' {
-                        staged.push(json!({"path": path, "status": status_char}));
-                    }
-                    let status_char = staging.chars().nth(1).unwrap_or(' ');
-                    if status_char != '.' && status_char != ' ' {
-                        unstaged.push(json!({"path": path, "status": status_char}));
-                    }
+            } else if let Some((staging, path)) = porcelain_v2_changed_entry(line) {
+                let status_char = staging.chars().next().unwrap_or(' ');
+                if status_char != '.' && status_char != ' ' {
+                    staged.push(json!({"path": path, "status": status_char}));
+                }
+                let status_char = staging.chars().nth(1).unwrap_or(' ');
+                if status_char != '.' && status_char != ' ' {
+                    unstaged.push(json!({"path": path, "status": status_char}));
                 }
             } else if let Some(rest) = line.strip_prefix("? ") {
                 untracked.push(rest.to_string());
@@ -3799,6 +3793,25 @@ impl Tool for GitOperationsTool {
             }),
         }
     }
+}
+
+/// Split a `--porcelain=2` ordinary (`1`) or renamed/copied (`2`) entry into
+/// its `XY` status and path. The path is the last field and may contain
+/// spaces; for renames it is followed by a tab and the original path.
+fn porcelain_v2_changed_entry(line: &str) -> Option<(&str, &str)> {
+    // Fields between the `XY` status and the path:
+    // `1 XY sub mH mI mW hH hI path`
+    // `2 XY sub mH mI mW hH hI Xscore path<TAB>origPath`
+    let (rest, skip) = if let Some(rest) = line.strip_prefix("1 ") {
+        (rest, 6)
+    } else {
+        (line.strip_prefix("2 ")?, 7)
+    };
+    let mut parts = rest.splitn(skip + 2, ' ');
+    let staging = parts.next().filter(|s| !s.is_empty())?;
+    let path = parts.nth(skip)?;
+    let path = path.split_once('\t').map_or(path, |(path, _orig)| path);
+    Some((staging, path))
 }
 
 #[cfg(test)]
@@ -7027,6 +7040,36 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_status_reports_changed_and_renamed_paths() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["tracked.txt", "old name.txt"]).await;
+        std::fs::write(tmp.path().join("tracked.txt"), "modified").unwrap();
+        let mv = std::process::Command::new("git")
+            .args(["mv", "old name.txt", "new name.txt"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(mv.status.success(), "test rename must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "status"})).await.unwrap();
+        assert!(result.success, "status failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(
+            parsed["unstaged"],
+            json!([{"path": "tracked.txt", "status": "M"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["staged"],
+            json!([{"path": "new name.txt", "status": "R"}]),
+            "{parsed}"
+        );
+        assert_eq!(parsed["clean"], json!(false), "{parsed}");
     }
 
     #[tokio::test]
