@@ -56,8 +56,10 @@ impl QdrantMemory {
         let embedding = if is_recent_recall_query(query) {
             Vec::new()
         } else {
+            // Same query instruction as ordinary recall, embedded once for all pages.
             let embedder = self.embedder.read().clone();
-            tokio::time::timeout_at(deadline, embedder.embed_one(query)).await??
+            let text = crate::embeddings::query_embedding_text(self.query_prefix.as_deref(), query);
+            tokio::time::timeout_at(deadline, embedder.embed_one(&text)).await??
         };
         let search = !embedding.is_empty();
         let endpoint = if search { "search" } else { "scroll" };
@@ -1579,7 +1581,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_recall_paths_embed_the_query_with_its_prefix() {
+    async fn archive_and_prompt_recall_embed_the_query_with_its_prefix() {
         let texts = Arc::new(parking_lot::Mutex::new(Vec::new()));
         // The embedder fails after recording, so each recall ends at the query
         // embedding; the URL is never contacted.
@@ -1601,10 +1603,23 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Prompt recall feeds the injected memory block, so it must embed
+        // the same instructed query as archive recall.
+        assert!(mem.recall_for_prompt("green van", 5, None).await.is_err());
+        assert!(
+            mem.recall_for_prompt_for_agents(&["alpha"], "pink boat", 5, None)
+                .await
+                .is_err()
+        );
 
         assert_eq!(
             *texts.lock(),
-            vec!["query: red car".to_string(), "query: blue bike".to_string()]
+            vec![
+                "query: red car".to_string(),
+                "query: blue bike".to_string(),
+                "query: green van".to_string(),
+                "query: pink boat".to_string(),
+            ]
         );
     }
 
