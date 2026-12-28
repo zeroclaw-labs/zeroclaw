@@ -4086,7 +4086,11 @@ pub(crate) fn voice_override_from_sender_verdict(verdict: Option<bool>) -> (Opti
 }
 
 fn clear_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) {
-    acquire_persist_lock(ctx, sender_key).set_seen(Seen::Lost);
+    // Without a store there is nothing a cursor could name: the cache stays
+    // untracked, so a trim still merges in what the cache gained meanwhile.
+    if ctx.session_store.is_some() {
+        acquire_persist_lock(ctx, sender_key).set_seen(Seen::Lost);
+    }
     ctx.conversation_histories
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5323,7 +5327,8 @@ fn turns_appended_after<'a>(
 /// provider's working history.
 ///
 /// Returns `true` once the durable write (if any) has succeeded and the
-/// in-memory cache and `history_crumb_flags` now match the published state.
+/// in-memory cache and `history_crumb_flags` now match the published state,
+/// except for a withheld write (see the last paragraph).
 /// Returns `false` when a session store is configured but
 /// `replace_conversation_state` failed. `replace_conversation_state` may
 /// have partially applied (e.g. a JSONL transcript rewrite that lands before
@@ -5337,10 +5342,15 @@ fn turns_appended_after<'a>(
 /// provenance is not the same as a confirmed absence, and publishing a
 /// guess in its place could make a later trim treat a synthetic marker as
 /// a real turn or vice versa.
+///
 /// With a tracked cache (`seen` from the turn's inbound message) rows stored
-/// past it are kept, and `true` also covers a write withheld because the
-/// viewed rows are gone: storage and cache are then left for the next inbound
-/// message to reload.
+/// past it are kept. A write withheld because the viewed rows are gone also
+/// returns `true`, but then neither storage nor the cache nor
+/// `history_crumb_flags` is updated: the cursor is marked lost and the next
+/// inbound message reloads them. Without a store there is no cursor, so the
+/// cache is merged from memory and a reset during the turn is not detected;
+/// `/new` runs in the conversation's serial lane, after the turn it follows
+/// has finished.
 fn resync_sender_history_after_trim(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -30273,6 +30283,61 @@ api_key = "anthropic-key"
 
             assert_eq!(contents(store, key), ["between", "pending"]);
         });
+    }
+
+    #[test]
+    fn trim_keeps_a_bound_exchange_added_during_a_turn_after_new_without_a_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(dir.path()).unwrap());
+        let mut ctx = test_channel_ctx_with_backend(backend);
+        Arc::get_mut(&mut ctx).unwrap().session_store = None;
+        let key = "no_store_after_new";
+
+        // `/new` first, then a later turn is admitted: its cache holds only
+        // the inbound message, and its cursor state is read here.
+        clear_sender_history(&ctx, key);
+        let inbound = ChatMessage::user("inbound");
+        ctx.conversation_histories
+            .lock()
+            .unwrap()
+            .push(key.to_string(), vec![inbound.clone()]);
+        let known = [inbound];
+        let seen = acquire_persist_lock(&ctx, key).seen();
+        assert_eq!(seen, Seen::Untracked);
+
+        // A bound exchange lands while the turn's loop is running.
+        append_bound_exchange(
+            &ctx,
+            key,
+            &[
+                ChatMessage::user("reminder"),
+                ChatMessage::assistant("reminder reply"),
+            ],
+        )
+        .unwrap();
+
+        assert!(resync_sender_history_after_trim(
+            &ctx,
+            key,
+            &[ChatMessage::user("kept")],
+            false,
+            &known,
+            false,
+            seen,
+            &mut AdmittedRow::NotStored,
+        ));
+
+        let cached: Vec<String> = ctx
+            .conversation_histories
+            .lock()
+            .unwrap()
+            .peek(key)
+            .unwrap()
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(cached, ["kept", "reminder", "reminder reply"]);
     }
 
     #[test]
