@@ -351,7 +351,9 @@ pub enum RowRemoval {
     Unidentified,
 }
 
-/// Rows, breadcrumb flag and cursor taken in one read.
+/// Rows, breadcrumb flag and cursor taken in one read. The JSONL backend reads
+/// the file several times under its process-local lock, so another process
+/// can write between those reads; SQLite takes them in one transaction.
 #[derive(Debug)]
 pub struct ConversationView {
     pub messages: Vec<ChatMessage>,
@@ -1192,11 +1194,12 @@ pub trait SessionBackend: Send + Sync {
     /// session in between.
     ///
     /// Nothing is created for an empty or missing transcript, and `decide` is
-    /// not called for one. It may be called twice: a first look that takes no
-    /// write lock, whose `Unchanged` is final, then the guarded one. If the
-    /// transcript is gone by then,
-    /// the second call receives an empty one and nothing is written. It runs
-    /// with the backend's guard possibly held and must not reenter storage.
+    /// not called for one on the first look. It may be called twice: a first
+    /// look that takes no write lock, whose `Unchanged` is final, then the
+    /// guarded one. If the transcript is gone by then, `decide` is called once
+    /// more with an empty one so it can see that, and whatever it returns is
+    /// discarded: nothing is written. It runs with the backend's guard possibly
+    /// held and must not reenter storage.
     ///
     /// The JSONL backend excludes writers in this process only, and its
     /// closing row and flag are two file writes, not one.

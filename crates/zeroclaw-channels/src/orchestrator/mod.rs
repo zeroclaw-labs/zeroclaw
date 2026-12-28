@@ -835,9 +835,10 @@ struct ChannelRuntimeContext {
     show_receipts_in_response: bool,
     last_applied_config_stamp: Arc<Mutex<Option<ConfigFileStamp>>>,
     runtime_defaults_override: Arc<Mutex<Option<Arc<ChannelRuntimeOverride>>>>,
-    /// Per-conversation-history-key locks that serialize persistence mutations
-    /// (append / remove_last / delete_session) for the same sender without
-    /// serializing the full message-processing loop.
+    /// Per-conversation-history-key slots: a lock that serializes persistence
+    /// mutations (append / remove_last / delete_session) for the same sender
+    /// without serializing the full message-processing loop, and the cursor
+    /// state that says how far that sender's cache matches the store.
     persist_locks: Arc<std::sync::Mutex<HashMap<String, Arc<PersistSlot>>>>,
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
@@ -930,7 +931,20 @@ fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, written: &[ChatMe
             slot.set_seen(Seen::At(next));
             Seen::At(next)
         }
-        Ok(None) | Err(_) => Seen::Lost,
+        Ok(None) => Seen::Lost,
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "sender_key": sender_key,
+                        "error": format!("{}", error),
+                    })),
+                "Could not advance the transcript cursor; the next inbound message reloads"
+            );
+            Seen::Lost
+        }
     }
 }
 
@@ -30338,6 +30352,67 @@ api_key = "anthropic-key"
             .map(|m| m.content.clone())
             .collect();
         assert_eq!(cached, ["kept", "reminder", "reminder reply"]);
+    }
+
+    #[test]
+    fn trim_keeps_a_bound_exchange_added_during_a_tracked_turn() {
+        let jsonl = tempfile::TempDir::new().unwrap();
+        let sqlite = tempfile::TempDir::new().unwrap();
+        let backends: [Arc<dyn SessionBackend>; 2] = [
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(jsonl.path()).unwrap()),
+            Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite.path()).unwrap(),
+            ),
+        ];
+        for store in backends {
+            let key = "tracked_bound_exchange";
+            store.append(key, &ChatMessage::user("old")).unwrap();
+            store
+                .append(key, &ChatMessage::assistant("old reply"))
+                .unwrap();
+            let ctx = test_channel_ctx_with_backend(Arc::clone(&store));
+            let mut admitted =
+                append_sender_turn_admitted(&ctx, key, ChatMessage::user("inbound"), true).unwrap();
+            assert!(
+                matches!(admitted.seen, Seen::At(_)),
+                "a store-backed turn must be tracked by a cursor"
+            );
+
+            // A bound exchange lands while the turn's loop is running.
+            append_bound_exchange(
+                &ctx,
+                key,
+                &[
+                    ChatMessage::user("reminder"),
+                    ChatMessage::assistant("reminder reply"),
+                ],
+            )
+            .unwrap();
+
+            assert!(resync_sender_history_after_trim(
+                &ctx,
+                key,
+                &[ChatMessage::user("kept")],
+                false,
+                &admitted.history,
+                false,
+                admitted.seen,
+                &mut admitted.row,
+            ));
+
+            let expected = ["kept", "reminder", "reminder reply"];
+            assert_eq!(contents(&store, key), expected);
+            let cached: Vec<String> = ctx
+                .conversation_histories
+                .lock()
+                .unwrap()
+                .peek(key)
+                .unwrap()
+                .iter()
+                .map(|m| m.content.clone())
+                .collect();
+            assert_eq!(cached, expected);
+        }
     }
 
     #[test]

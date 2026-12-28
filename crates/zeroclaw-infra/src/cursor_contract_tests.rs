@@ -311,6 +311,40 @@ fn changes() -> Vec<Change> {
                     .unwrap();
             },
         ),
+        change("an exchange appended", Holds, Holds, |other, _, _| {
+            other
+                .append_exchange(KEY, &[later(), ChatMessage::assistant("reply")])
+                .unwrap();
+        }),
+        change(
+            "an authorized deletion, then copies appended",
+            Broken,
+            Broken,
+            |other, _, _| {
+                assert!(
+                    other
+                        .delete_session_authorized(KEY, None, &|_| Ok(Box::new(())))
+                        .unwrap()
+                );
+                append(other, &first());
+                append(other, &second());
+            },
+        ),
+        change(
+            "a guarded replacement without the first row",
+            Broken,
+            Broken,
+            |other, _, _| {
+                assert!(
+                    other
+                        .replace_conversation_state_if_exists(KEY, &[second()], false)
+                        .unwrap()
+                );
+            },
+        ),
+        change("a compaction", Holds, Either, |other, _, _| {
+            other.compact(KEY).unwrap();
+        }),
         change(
             "a later row appended, then removed",
             Holds,
