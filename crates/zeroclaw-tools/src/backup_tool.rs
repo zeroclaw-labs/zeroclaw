@@ -2763,6 +2763,152 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_never_leaves_a_database_more_open_than_its_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        for (archived, before, after) in [
+            (0o600, 0o644, 0o600),
+            (0o644, 0o600, 0o600),
+            (0o644, 0o644, 0o644),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let live = open_live_db(tmp.path());
+            add_note(&live, "private");
+            let files = [DB.to_string(), format!("{DB}-wal")].map(|file| tmp.path().join(file));
+            let set_mode = |mode| {
+                for file in &files {
+                    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+                }
+            };
+            set_mode(archived);
+            let tool = make_tool(&tmp);
+            let name = create(&tool).await;
+            set_mode(before);
+
+            let restored = restore(&tool, &name).await;
+
+            assert!(restored.success, "{:?}", restored.error);
+            for file in &files {
+                let mode = std::fs::metadata(file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, after, "{}", file.display());
+            }
+            add_note(&live, "after restore");
+            assert_eq!(notes(&live).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_hard_linked_wal() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::write(tmp.path().join("config/settings.toml"), "archived").unwrap();
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        add_note(&live, "after backup");
+        let wal = tmp.path().join(format!("{DB}-wal"));
+        std::fs::hard_link(wal, tmp.path().join("linked")).unwrap();
+
+        let config = tmp.path().join("config/settings.toml");
+        std::fs::write(&config, "changed").unwrap();
+
+        assert!(!restore(&tool, &name).await.success);
+
+        assert_eq!(notes(&live).len(), 1);
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "changed");
+    }
+
+    /// Restore `DB` from the archive without the checks that come before it.
+    async fn restore_directly(
+        tmp: &TempDir,
+        name: &str,
+        checkpoint: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let root = tmp.path().canonicalize().unwrap();
+        let (folder, file) = DB.split_once('/').unwrap();
+        let live_path = root.join(folder);
+        let archive_path = root.join("backups").join(name).join(folder);
+        let open = |path: &Path| {
+            cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap()
+        };
+        let archive = open(&archive_path);
+        let permissions = archive.metadata(file).unwrap().permissions();
+        sqlite::restore(
+            &archive,
+            &archive_path,
+            std::ffi::OsStr::new(file),
+            &open(&live_path),
+            &live_path,
+            permissions,
+            checkpoint,
+        )
+    }
+
+    #[tokio::test]
+    async fn restore_finishes_a_repair_that_is_cancelled() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        for _ in 0..50 {
+            add_note(&live, &"x".repeat(2000));
+        }
+        let name = create(&make_tool(&tmp)).await;
+        drop(live);
+        std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join(DB))
+            .unwrap()
+            .set_len(5000)
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let cancelled_after_the_first = || {
+            checks.set(checks.get() + 1);
+            anyhow::ensure!(checks.get() == 1, "cancelled");
+            Ok(())
+        };
+
+        restore_directly(&tmp, &name, &cancelled_after_the_first)
+            .await
+            .unwrap();
+
+        assert_eq!(notes(&open_live_db(tmp.path())).len(), 50);
+    }
+
+    #[tokio::test]
+    async fn restore_checks_for_a_hard_link_again_before_it_writes() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        let name = create(&make_tool(&tmp)).await;
+        add_note(&live, "after backup");
+        std::fs::hard_link(tmp.path().join(DB), tmp.path().join("linked")).unwrap();
+
+        assert!(restore_directly(&tmp, &name, &|| Ok(())).await.is_err());
+
+        assert_eq!(notes(&live).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_database_named_like_a_sidecar_is_copied_through_sqlite() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("memory")).unwrap();
+        let path = tmp.path().join("memory/notes-journal");
+        let live = rusqlite::Connection::open(&path).unwrap();
+        live.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
+            .unwrap();
+        live.execute_batch("CREATE TABLE notes (body TEXT)")
+            .unwrap();
+        add_note(&live, "before backup");
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+
+        let restored = restore(&tool, &name).await;
+
+        assert!(restored.success, "{:?}", restored.error);
+        add_note(&live, "after restore");
+        drop(live);
+        assert_eq!(notes(&rusqlite::Connection::open(&path).unwrap()).len(), 2);
+    }
+
     #[tokio::test]
     async fn restore_repairs_a_damaged_live_database() {
         let truncate_to = |len: u64| {

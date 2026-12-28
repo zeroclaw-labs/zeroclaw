@@ -9,7 +9,7 @@
 use super::{WriteTarget, boundary_violation, tool_text_arg};
 use crate::helpers::filesystem_boundary::{FilesystemBoundaryError, open_file_nofollow};
 use cap_fs_ext::MetadataExt;
-use cap_std::fs::{Dir, Permissions};
+use cap_std::fs::{Dir, Metadata, Permissions};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -43,7 +43,9 @@ pub(super) fn is_database(
     target: WriteTarget,
 ) -> anyhow::Result<bool> {
     // Opening a shared-memory file would drop the locks on it, see above.
-    if sidecar_owner(name).is_some() {
+    if let Some(owner) = sidecar_owner(name)
+        && src.try_exists(owner)?
+    {
         return Ok(false);
     }
     match src.symlink_metadata(name) {
@@ -141,16 +143,62 @@ pub(super) fn check_destination(
     live_path: &Path,
 ) -> anyhow::Result<()> {
     if is_database(archive, archive_path, name, WriteTarget::Live)? {
-        // The restore writes into the existing file, so it would reach through
-        // a hard link, possibly out of the data directory.
-        if live.symlink_metadata(name)?.nlink() > 1 {
-            return Err(refusal(
-                "tool-backup-error-database-linked",
-                &live_path.join(name),
-            ));
-        }
+        refuse_hard_links(live, live_path, name)?;
     } else if is_database(live, live_path, name, WriteTarget::Archive)? {
         return Err(refusal(DAMAGED, &archive_path.join(name)));
+    }
+    Ok(())
+}
+
+/// A restore writes into the existing files, so it would reach through a hard
+/// link, possibly out of the data directory.
+fn refuse_hard_links(live: &Dir, live_path: &Path, name: &OsStr) -> anyhow::Result<()> {
+    for file in std::iter::once(PathBuf::from(name)).chain(sidecar_names(name)) {
+        if metadata_if_present(live, &file)?.is_some_and(|metadata| metadata.nlink() > 1) {
+            return Err(refusal(
+                "tool-backup-error-database-linked",
+                &live_path.join(file),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Other connections create and delete sidecars at any time.
+fn metadata_if_present(dir: &Dir, name: &Path) -> std::io::Result<Option<Metadata>> {
+    match dir.symlink_metadata(name) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove the access to a live database and its sidecars that the archived mode
+/// does not give. This goes by path, because closing a descriptor on these
+/// files would drop the locks on them. SQLite needs the owner's access.
+#[cfg(unix)]
+fn tighten_mode(
+    live: &Dir,
+    live_path: &Path,
+    name: &OsStr,
+    archived: &Permissions,
+) -> std::io::Result<()> {
+    use cap_std::fs::PermissionsExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    for file in std::iter::once(PathBuf::from(name)).chain(sidecar_names(name)) {
+        let Some(metadata) = metadata_if_present(live, &file)?.filter(Metadata::is_file) else {
+            continue;
+        };
+        let mode = metadata.permissions().mode() & 0o777;
+        let tightened = mode & (archived.mode() | 0o600);
+        if tightened == mode {
+            continue;
+        }
+        let permissions = std::fs::Permissions::from_mode(tightened);
+        match std::fs::set_permissions(live_path.join(&file), permissions) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -174,9 +222,13 @@ pub(super) fn restore(
             remove_if_present(live, &sidecar)?;
         }
         create_private_file(live, name)?;
-        live.set_permissions(name, permissions)?;
+        live.set_permissions(name, permissions.clone())?;
     }
     let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // Again, because the file can have changed since `check_destination`.
+    refuse_hard_links(live, live_path, name)?;
+    #[cfg(unix)]
+    tighten_mode(live, live_path, name, &permissions)?;
     match copy_pages(&from.connection, &mut to, &destination, checkpoint) {
         Err(error) if is_unusable(&error) => {
             reset(&to).map_err(|error| match error.sqlite_error_code() {
@@ -185,7 +237,8 @@ pub(super) fn restore(
                 }
                 _ => error.into(),
             })?;
-            copy_pages(&from.connection, &mut to, &destination, checkpoint)
+            // The database is empty now, so a cancellation must wait.
+            copy_pages(&from.connection, &mut to, &destination, &|| Ok(()))
         }
         result => result,
     }
@@ -239,13 +292,15 @@ impl ArchivedDatabase {
                 _staging: None,
             });
         }
-        let mut staging = tempfile::Builder::new();
         #[cfg(unix)]
-        {
+        let staging = {
             use std::os::unix::fs::PermissionsExt;
-            staging.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let staging = staging.tempdir()?;
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?
+        };
+        #[cfg(not(unix))]
+        let staging = tempfile::tempdir()?;
         // SQLite refuses a path that contains a symlink.
         let root = staging.path().canonicalize()?;
         for file in [PathBuf::from(name), wal, journal] {
