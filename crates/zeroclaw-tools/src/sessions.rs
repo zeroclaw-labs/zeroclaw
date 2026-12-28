@@ -11,7 +11,9 @@ use zeroclaw_config::policy::ToolOperation;
 use zeroclaw_infra::acp_session_store::{
     AcpSessionAccess, AcpSessionData, AcpSessionStore, AcpSessionSummary,
 };
-use zeroclaw_infra::session_backend::SessionBackend;
+use zeroclaw_infra::session_backend::{
+    SESSION_SEARCH_DEFAULT_LIMIT, SESSION_SEARCH_MAX_LIMIT, SessionBackend, SessionMessageQuery,
+};
 use zeroclaw_infra::session_prompts::{SessionPromptSetOutcome, validate_prompt};
 
 static SESSION_PROMPT_LIST_DESCRIPTION: OnceLock<String> = OnceLock::new();
@@ -442,6 +444,125 @@ struct SessionListEntry {
     channel: String,
     last_activity: chrono::DateTime<chrono::Utc>,
     message_count: usize,
+}
+
+// ── SessionsSearchTool ─────────────────────────────────────────────
+
+/// Searches message content across the calling agent's own sessions.
+pub struct SessionsSearchTool {
+    backend: Arc<dyn SessionBackend>,
+    agent_alias: String,
+}
+
+impl SessionsSearchTool {
+    pub fn new(backend: Arc<dyn SessionBackend>, agent_alias: impl Into<String>) -> Self {
+        Self {
+            backend,
+            agent_alias: agent_alias.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionsSearchTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Searches the agent's other sessions without a principal ownership check.
+        true
+    }
+
+    fn name(&self) -> &str {
+        "sessions_search"
+    }
+
+    fn description(&self) -> &str {
+        "Search the calling agent's past session messages by keyword. Returns a JSON array of hits, newest first, with session key, message id, role, creation time, and a short content snippet."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search terms to match against message content"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max hits to return, from 1 to 50 (default: 10)"
+                },
+                "session_key": {
+                    "type": "string",
+                    "description": "Restrict the search to one session key"
+                },
+                "roles": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["user", "assistant", "tool"]
+                    },
+                    "description": "Restrict hits to these message roles"
+                }
+            },
+            "required": ["query"]
+        })
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        let query = args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if query.trim().is_empty() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some("query must not be empty".into()),
+            });
+        }
+
+        let limit = match args.get("limit") {
+            Some(value) => value
+                .as_i64()
+                .unwrap_or(SESSION_SEARCH_DEFAULT_LIMIT as i64)
+                .clamp(1, SESSION_SEARCH_MAX_LIMIT as i64) as usize,
+            None => SESSION_SEARCH_DEFAULT_LIMIT,
+        };
+
+        let session_key = args
+            .get("session_key")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string);
+
+        let roles: Vec<String> = args
+            .get("roles")
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let hits = self.backend.search_messages(&SessionMessageQuery {
+            query: query.to_string(),
+            limit,
+            session_key,
+            roles,
+            agent_alias: Some(self.agent_alias.clone()),
+        });
+
+        Ok(ToolResult {
+            success: true,
+            output: serde_json::to_string(&hits)?.into(),
+            error: None,
+        })
+    }
 }
 
 // ── SessionsHistoryTool ─────────────────────────────────────────────
@@ -1470,6 +1591,7 @@ mod tests {
     use zeroclaw_api::model_provider::ChatMessage;
     use zeroclaw_infra::session_backend::SessionMetadata;
     use zeroclaw_infra::session_prompts::render_session_prompts;
+    use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
 
     fn test_security() -> Arc<SecurityPolicy> {
@@ -1497,6 +1619,12 @@ mod tests {
         store
             .append("discord__bob", &ChatMessage::user("Hey from Bob"))
             .unwrap();
+        (tmp, Arc::new(store))
+    }
+
+    fn sqlite_backend() -> (TempDir, Arc<dyn SessionBackend>) {
+        let tmp = TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
         (tmp, Arc::new(store))
     }
 
@@ -1683,6 +1811,80 @@ mod tests {
         let tool = SessionsListTool::new(backend);
         assert_eq!(tool.name(), "sessions_list");
         assert!(tool.parameters_schema()["properties"]["limit"].is_object());
+    }
+
+    // ── SessionsSearchTool tests ────────────────────────────────────
+
+    #[tokio::test]
+    async fn search_rejects_empty_query() {
+        let (_tmp, backend) = sqlite_backend();
+        let tool = SessionsSearchTool::new(backend, "rowan");
+        for args in [json!({}), json!({"query": ""}), json!({"query": "   "})] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success);
+            assert_eq!(result.error.as_deref(), Some("query must not be empty"));
+        }
+    }
+
+    #[test]
+    fn search_tool_name_and_schema() {
+        let (_tmp, backend) = sqlite_backend();
+        let tool = SessionsSearchTool::new(backend, "rowan");
+        assert_eq!(tool.name(), "sessions_search");
+        assert!(tool.parameters_schema()["properties"]["query"].is_object());
+        assert!(tool.requires_unrestricted_principal());
+    }
+
+    #[tokio::test]
+    async fn search_defaults_to_ten_hits_newest_first() {
+        let (_tmp, backend) = sqlite_backend();
+        backend.set_session_agent_alias("s1", "rowan").unwrap();
+        for index in 0..12 {
+            backend
+                .append("s1", &ChatMessage::user(format!("needle message {index}")))
+                .unwrap();
+        }
+        let tool = SessionsSearchTool::new(backend, "rowan");
+        let result = tool.execute(json!({"query": "needle"})).await.unwrap();
+        assert!(result.success);
+        let hits: Vec<serde_json::Value> = serde_json::from_str(result.output.as_str()).unwrap();
+        assert_eq!(hits.len(), 10);
+        let ids: Vec<i64> = hits
+            .iter()
+            .map(|hit| hit["message_id"].as_i64().expect("message id"))
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
+    }
+
+    #[tokio::test]
+    async fn search_happy_path_scopes_to_the_calling_agent() {
+        let (_tmp, backend) = sqlite_backend();
+        backend.set_session_agent_alias("mine", "rowan").unwrap();
+        backend.set_session_agent_alias("theirs", "clover").unwrap();
+        backend
+            .append("mine", &ChatMessage::user("the deployment needle is green"))
+            .unwrap();
+        backend
+            .append("theirs", &ChatMessage::user("their private needle"))
+            .unwrap();
+        let tool = SessionsSearchTool::new(backend, "rowan");
+        let result = tool
+            .execute(json!({"query": "needle", "roles": ["user"]}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let hits: Vec<serde_json::Value> = serde_json::from_str(result.output.as_str()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["session_key"], "mine");
+        assert_eq!(hits[0]["role"], "user");
+        assert!(hits[0]["message_id"].as_i64().is_some());
+        assert!(hits[0]["created_at"].as_str().is_some());
+        assert!(
+            hits[0]["snippet"]
+                .as_str()
+                .expect("snippet")
+                .contains("needle")
+        );
     }
 
     // ── SessionsHistoryTool tests ───────────────────────────────────

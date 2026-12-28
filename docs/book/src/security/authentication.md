@@ -749,10 +749,11 @@ Some tools do work that does not carry the caller's principal, so no
 principal without `admin` holds them in its sessions, whatever its selectors
 name, `"*"` included:
 
-- `sessions_list`, `sessions_history`, and `sessions_send` list, read, and
-  append to other sessions without checking who owns them, and so would
-  `sessions_reset` and `sessions_delete` if an agent registered them.
-  `sessions_current`, which reports only the caller's own session, stays.
+- `sessions_list`, `sessions_history`, `sessions_search`, and `sessions_send`
+  list, read, search, and append to other sessions without carrying the
+  caller's principal ownership check, and so would `sessions_reset` and
+  `sessions_delete` if an agent registered them. `sessions_current`, which
+  reports only the caller's own session, stays.
 - `cron_add`, `cron_update`, `cron_run`, `cron_list`, `cron_runs`,
   `cron_remove`, and `schedule`: scheduled turns do not carry the caller's
   restrictions, and cron rows and run output are shared by agent rather than
@@ -809,8 +810,8 @@ separate agent-selector checks.
 Until the session-data tools check ownership, scheduled agent jobs, SOP runs,
 and peer turns started by an administrator or a trigger can still call them.
 To remove them from those runs too, list `sessions_list`, `sessions_history`,
-and `sessions_send`, plus any skill tool that targets them, in
-`excluded_tools` of the risk profile of each agent those runs use. That
+`sessions_search`, and `sessions_send`, plus any skill tool that targets them,
+in `excluded_tools` of the risk profile of each agent those runs use. That
 removes them from every run of those agents, administrators' sessions
 included.
 

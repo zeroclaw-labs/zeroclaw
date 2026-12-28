@@ -132,7 +132,7 @@ pub use zeroclaw_tools::send_via::{
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
     SessionPromptSetTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
-    SessionsListTool, SessionsSendTool,
+    SessionsListTool, SessionsSearchTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -569,8 +569,12 @@ pub const TOOLS_MOD_SOURCE_FOR_TEST: &[u8] = include_bytes!("mod.rs");
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub const SESSION_DATA_TOOL_NAMES: &[&str] =
-    &["sessions_list", "sessions_history", "sessions_send"];
+pub const SESSION_DATA_TOOL_NAMES: &[&str] = &[
+    "sessions_list",
+    "sessions_history",
+    "sessions_search",
+    "sessions_send",
+];
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -3183,6 +3187,7 @@ fn all_tools_with_runtime_on_thread(
         "sessions_current",
         "sessions_list",
         "sessions_history",
+        "sessions_search",
         "sessions_send",
     ]
     .iter()
@@ -3224,6 +3229,10 @@ fn all_tools_with_runtime_on_thread(
                 ))
             );
             register_tool!(
+                "sessions_search",
+                Arc::new(SessionsSearchTool::new(backend.clone(), agent_alias))
+            );
+            register_tool!(
                 "sessions_send",
                 Arc::new(SessionsSendTool::with_acp_sessions(
                     backend,
@@ -3243,6 +3252,10 @@ fn all_tools_with_runtime_on_thread(
             register_tool!(
                 "sessions_history",
                 Arc::new(SessionsHistoryTool::new(backend.clone(), security.clone(),))
+            );
+            register_tool!(
+                "sessions_search",
+                Arc::new(SessionsSearchTool::new(backend.clone(), agent_alias))
             );
             register_tool!(
                 "sessions_send",
