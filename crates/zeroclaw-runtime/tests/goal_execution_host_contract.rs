@@ -3851,7 +3851,21 @@ mod supervisor_error_contract {
         static RESTART_READ_FAILURE: Arc<Notify>;
     }
 
+    // The worker runs in a separate task. Hold its objective lookup so the
+    // test can commit a competing transition before the worker rechecks.
+    #[derive(Default)]
+    struct WorkerFailure {
+        fail_objective: AtomicBool,
+        entered: Notify,
+        release: Notify,
+        fail_recheck: AtomicBool,
+        fail_write: AtomicBool,
+        writes: AtomicUsize,
+        write_finished: Notify,
+    }
+
     struct ProjectionRaceRegistry {
+        worker_failure: Option<Arc<WorkerFailure>>,
         store: Arc<SqliteTaskStore>,
         resume: Arc<ResumeAtProjection>,
         admission_cleanup: Option<Arc<Notify>>,
@@ -3965,6 +3979,11 @@ mod supervisor_error_contract {
             &self,
             session_id: &str,
         ) -> anyhow::Result<Option<TaskRecord>> {
+            if let Some(fault) = &self.worker_failure
+                && fault.fail_recheck.swap(false, Ordering::SeqCst)
+            {
+                anyhow::bail!("fixture lifecycle read failed");
+            }
             if let Ok(entered) = RESTART_READ_FAILURE.try_with(Arc::clone) {
                 entered.notify_one();
                 anyhow::bail!("fixture restart registry read failed");
@@ -4017,6 +4036,13 @@ mod supervisor_error_contract {
         }
 
         async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
+            if let Some(fault) = &self.worker_failure
+                && fault.fail_objective.swap(false, Ordering::SeqCst)
+            {
+                fault.entered.notify_one();
+                fault.release.notified().await;
+                anyhow::bail!("fixture objective lookup failed");
+            }
             if let Ok(entered) = ADMISSION_PROJECTION_HELD.try_with(Arc::clone) {
                 // The Start CAS returned Applied; the first projection read
                 // will not finish until the test drops the submission future.
@@ -4090,15 +4116,29 @@ mod supervisor_error_contract {
             error: Option<String>,
         ) -> anyhow::Result<GoalTransitionResult> {
             if status == TaskStatus::Failed {
+                if let Some(fault) = &self.worker_failure {
+                    fault.writes.fetch_add(1, Ordering::SeqCst);
+                    if fault.fail_write.swap(false, Ordering::SeqCst) {
+                        fault.write_finished.notify_one();
+                        anyhow::bail!("fixture failure write rejected");
+                    }
+                }
                 self.pause_during_missing_completion(
                     task_id,
                     MissingCompletionPausePoint::FailureWrite,
                 )
                 .await?;
             }
-            self.store
+            let result = self
+                .store
                 .finish_session_goal(task_id, session_id, expected_epoch, status, error)
-                .await
+                .await;
+            if status == TaskStatus::Failed
+                && let Some(fault) = &self.worker_failure
+            {
+                fault.write_finished.notify_one();
+            }
+            result
         }
 
         async fn latest_active_goal_for_agent(
@@ -4493,6 +4533,7 @@ mod supervisor_error_contract {
             store: store.clone(),
             resume: Arc::new(ResumeAtProjection::default()),
             admission_cleanup: Some(cleanup.clone()),
+            worker_failure: None,
         }));
         let supervisor = GoalExecutionSupervisor::new(Arc::new(
             runtime.execution_engine(Arc::new(ScriptedAccountingFactory)),
@@ -4559,6 +4600,7 @@ mod supervisor_error_contract {
                     store,
                     resume: Arc::clone(&resume),
                     admission_cleanup: None,
+                    worker_failure: None,
                 })
             })
             .await;
@@ -4630,6 +4672,7 @@ mod supervisor_error_contract {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
                     admission_cleanup: None,
+                    worker_failure: None,
                 })
             },
         )
@@ -4866,6 +4909,7 @@ mod supervisor_error_contract {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
                     admission_cleanup: None,
+                    worker_failure: None,
                 })
             })
             .await;
@@ -5050,6 +5094,7 @@ mod supervisor_error_contract {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
                     admission_cleanup: None,
+                    worker_failure: None,
                 })
             },
         )
@@ -5882,6 +5927,131 @@ mod supervisor_error_contract {
         );
     }
 
+    async fn hold_worker_objective() -> (Fixture, Arc<WorkerFailure>) {
+        let fault = Arc::new(WorkerFailure::default());
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                    worker_failure: Some(fault.clone()),
+                })
+            })
+            .await;
+        fault.fail_objective.store(true, Ordering::SeqCst);
+        fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut fixture.started.take().unwrap())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), fault.entered.notified())
+            .await
+            .expect("worker must reach objective lookup");
+        (fixture, fault)
+    }
+
+    #[tokio::test]
+    async fn worker_recheck_error_still_settles_or_reports_the_guarded_write_failure() {
+        for reject_write in [false, true] {
+            let (fixture, fault) = hold_worker_objective().await;
+            fault.fail_recheck.store(true, Ordering::SeqCst);
+            fault.fail_write.store(reject_write, Ordering::SeqCst);
+            fault.release.notify_one();
+
+            // A healthy drain can also fail a Running task. Check the worker's
+            // own write and durable outcome before giving drain that chance.
+            timeout(Duration::from_secs(3), fault.write_finished.notified())
+                .await
+                .expect("a failed read must not suppress the guarded failure write");
+            assert_eq!(fault.writes.load(Ordering::SeqCst), 1);
+            if reject_write {
+                assert_eq!(fixture.task().await.status, TaskStatus::Running);
+                assert_eq!(fixture.reason().await, None);
+            } else {
+                assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+                assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
+            }
+            let error = fixture.supervisor.drain(&fixture.scope).await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("fixture objective lookup failed"),
+                "{message}"
+            );
+            assert!(
+                message.contains("fixture lifecycle read failed"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("fixture failure write rejected"),
+                reject_write
+            );
+            assert_eq!(
+                fault.writes.load(Ordering::SeqCst),
+                1 + usize::from(reject_write)
+            );
+            assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+            assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
+            assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_failure_preserves_newer_state_and_skips_writes_only_for_proven_fences() {
+        for fail_read in [false, true] {
+            for expected in [
+                TaskStatus::Paused,
+                TaskStatus::Cancelled,
+                TaskStatus::Running,
+            ] {
+                let command = if expected == TaskStatus::Paused {
+                    GoalCommand::Pause { immediate: true }
+                } else {
+                    GoalCommand::Cancel
+                };
+                let (fixture, fault) = hold_worker_objective().await;
+                let transition = fixture
+                    .supervisor
+                    .submit(
+                        &host_settings(&fixture.config),
+                        matrix_ingress(),
+                        fixture.driver.clone(),
+                        command,
+                    )
+                    .await
+                    .unwrap();
+                drop(transition);
+                // Keep the replacement admission alive until the old worker drains.
+                let replacement = if expected == TaskStatus::Running {
+                    Some(fixture.start_replacement().await)
+                } else {
+                    None
+                };
+                let current = fixture.task().await;
+                assert_eq!(current.status, expected);
+                assert_eq!(current.id != fixture.scope.task_id(), replacement.is_some());
+                fault.fail_recheck.store(fail_read, Ordering::SeqCst);
+                fault.release.notify_one();
+                let error = fixture.supervisor.drain(&fixture.scope).await.unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("fixture objective lookup failed"),
+                    "{message}"
+                );
+                assert_eq!(message.contains("fixture lifecycle read failed"), fail_read);
+                assert_eq!(
+                    message.contains("Goal failure lost its execution fence"),
+                    fail_read
+                );
+                assert_eq!(fault.writes.load(Ordering::SeqCst), usize::from(fail_read));
+                let after = fixture.task().await;
+                assert_eq!(after.id, current.id);
+                assert_eq!(after.execution_epoch, current.execution_epoch);
+                assert_eq!(after.status, current.status);
+            }
+        }
+    }
+
     async fn assert_missing_completion_is_terminal_after_racing_pause(
         point: MissingCompletionPausePoint,
     ) {
@@ -5895,6 +6065,7 @@ mod supervisor_error_contract {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
                     admission_cleanup: None,
+                    worker_failure: None,
                 })
             },
         )

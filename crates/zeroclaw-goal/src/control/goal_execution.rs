@@ -480,13 +480,20 @@ impl GoalExecutionSupervisor {
                     .await
             };
 
-            // The engine normally records its own expected execution failures.
-            // Acquisition and other unexpected failures can occur before that
-            // path. Do not leave their exact durable epoch Running without an
-            // owner: terminalize it while the scope still proves the fence.
+            // Early errors can precede the engine's own failure handling.
+            // Only a confirmed transition releases this worker from settlement.
+            // The write checks the exact epoch even if the read failed.
             let result = match result {
-                Err(error) => {
-                    if engine.exact_running_task(&scope).await.is_ok() {
+                Err(error) => match engine.exact_running_task_or_fenced(&scope).await {
+                    Ok(None) => Err(error),
+                    current => {
+                        let error = match current {
+                            Err(read_error) => with_visible_context(
+                                error,
+                                &format!("failed to recheck Goal lifecycle: {read_error:#}"),
+                            ),
+                            Ok(_) => error,
+                        };
                         match engine.fail(&scope, "executor_failed").await {
                             Ok(()) => Err(error),
                             Err(transition_error) => Err(with_visible_context(
@@ -496,10 +503,8 @@ impl GoalExecutionSupervisor {
                                 ),
                             )),
                         }
-                    } else {
-                        Err(error)
                     }
-                }
+                },
                 result => result,
             };
             let completion = result.map_err(|error| GoalWorkerFailure {
@@ -2404,31 +2409,6 @@ impl GoalExecutionEngine {
                 ),
             ),
         }
-    }
-
-    async fn exact_running_task(&self, scope: &GoalExecutionScope) -> Result<TaskRecord> {
-        let task = self
-            .registry
-            .current_goal_for_session(scope.session_id())
-            .await?;
-        Self::ensure_exact_running(scope, task)
-    }
-
-    fn ensure_exact_running(
-        scope: &GoalExecutionScope,
-        task: Option<TaskRecord>,
-    ) -> Result<TaskRecord> {
-        let task = task.context("Goal session no longer has a current task")?;
-        ensure!(task.id == scope.task_id(), "Goal task identity is stale");
-        ensure!(
-            task.status == TaskStatus::Running,
-            "Goal task is no longer running"
-        );
-        ensure!(
-            task.execution_epoch == scope.execution_epoch(),
-            "Goal execution epoch is stale"
-        );
-        Ok(task)
     }
 
     async fn exact_running_task_or_fenced(
