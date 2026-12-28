@@ -958,6 +958,9 @@ pub struct LocalWhisperProvider {
     /// Optional `model` selector sent as a multipart form field; `None` keeps
     /// the legacy wire shape for servers that choose their model at startup.
     model: Option<String>,
+    /// Optional `language` hint sent as a multipart form field; `None` keeps
+    /// the field off the wire so the endpoint auto-detects.
+    language: Option<String>,
     max_audio_bytes: usize,
     timeout_secs: u64,
 }
@@ -1036,6 +1039,7 @@ impl LocalWhisperProvider {
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(str::to_string),
+            language: None,
             max_audio_bytes: config.max_audio_bytes,
             timeout_secs: config.timeout_secs,
         })
@@ -1063,7 +1067,14 @@ impl LocalWhisperProvider {
             max_audio_bytes: cfg.max_audio_bytes,
             timeout_secs: cfg.timeout_secs,
         };
-        Self::from_http_config(family, alias, &bridge)
+        let mut provider = Self::from_http_config(family, alias, &bridge)?;
+        provider.language = cfg
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty())
+            .map(str::to_string);
+        Ok(provider)
     }
 }
 
@@ -1116,6 +1127,9 @@ impl AsrProvider for LocalWhisperProvider {
         // `[providers.transcription.local_whisper.<alias>]`.
         if let Some(model) = self.model.as_deref() {
             form = form.text("model", model.to_string());
+        }
+        if let Some(language) = self.language.as_deref() {
+            form = form.text("language", language.to_string());
         }
 
         let resp = req
@@ -2726,6 +2740,64 @@ mod tests {
         assert!(
             multipart.contains("\r\n\r\nQwen3-ASR-1.7B-6bit\r\n"),
             "model field value must be the configured model id;\ngot:\n{multipart}"
+        );
+    }
+
+    /// `language` on a typed `[providers.transcription.local_whisper.<alias>]`
+    /// entry is documented as passed through to the endpoint, so it must reach
+    /// the multipart body; a blank value stays off the wire.
+    #[tokio::test]
+    async fn local_whisper_sends_configured_language() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "privet"
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = LocalWhisperProvider::from_typed_config(
+            "local_whisper",
+            &zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
+                uri: format!("{}/v1/audio/transcriptions", server.uri()),
+                language: Some("ru".to_string()),
+                ..zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig::default()
+            },
+        )
+        .expect("typed local_whisper config with language must load");
+        let blank = LocalWhisperProvider::from_typed_config(
+            "local_whisper",
+            &zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
+                uri: format!("{}/v1/audio/transcriptions", server.uri()),
+                language: Some("  ".to_string()),
+                ..zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig::default()
+            },
+        )
+        .expect("blank language must be accepted as 'not configured'");
+
+        provider
+            .transcribe(b"fake-ogg-bytes", "voice.ogg")
+            .await
+            .expect("transcription request must succeed");
+        blank
+            .transcribe(b"fake-ogg-bytes", "voice.ogg")
+            .await
+            .expect("transcription request must succeed");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let multipart = String::from_utf8_lossy(&requests[0].body);
+        assert!(
+            multipart.contains("name=\"language\"\r\n\r\nru\r\n"),
+            "multipart body must carry the configured language;\ngot:\n{multipart}"
+        );
+        let multipart = String::from_utf8_lossy(&requests[1].body);
+        assert!(
+            !multipart.contains("name=\"language\""),
+            "blank language must not appear on the wire;\ngot:\n{multipart}"
         );
     }
 
