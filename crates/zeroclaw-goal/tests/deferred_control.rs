@@ -1,4 +1,4 @@
-//! R8 / BR62: ordinary controls are deferred; immediate controls are not.
+//! Ordinary controls are deferred while immediate controls take effect at once.
 //! These component tests do not substitute for the real surface-driver gates.
 
 use std::{sync::Arc, time::Duration};
@@ -1474,10 +1474,11 @@ async fn revoked_live_bind_preserves_the_error_without_disclosing_task_state() {
     ));
 }
 
-#[tokio::test]
-async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
-    let config = goal_config();
-    let (driver, ingress) = serialized_fixture();
+async fn restart_supervisor() -> (
+    Arc<Registry>,
+    zeroclaw_goal::GoalExecutionRestartCoordinator,
+    Arc<GoalExecutionSupervisor>,
+) {
     let registry = Arc::new(Registry::default());
     let coordinator = zeroclaw_goal::GoalExecutionRestartCoordinator::new();
     let runtime = GoalRuntime::new(registry.clone());
@@ -1486,6 +1487,19 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
             runtime.execution_engine(Arc::new(NoModelAccounting)),
         ))
         .await;
+    (registry, coordinator, supervisor)
+}
+
+async fn queue_restart_start(
+    config: &Config,
+    driver: &Arc<SerializedBoundaryDriver>,
+    ingress: &GoalIngressContext,
+    supervisor: &Arc<GoalExecutionSupervisor>,
+) -> (
+    tokio::sync::OwnedMutexGuard<()>,
+    GoalCommand,
+    GoalDeferredControl,
+) {
     let ordinary = driver.boundary.clone().lock_owned().await;
     let start = GoalCommand::Start {
         budget: GoalBudgetSelection::Defaults,
@@ -1494,7 +1508,7 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
     let deferred = queued(
         supervisor
             .admit_control(
-                &settings(&config),
+                &settings(config),
                 ingress.clone(),
                 driver.clone(),
                 start.clone(),
@@ -1503,6 +1517,55 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
             .unwrap(),
         GoalQueuedControl::Start,
     );
+    (ordinary, start, deferred)
+}
+
+#[tokio::test]
+async fn restart_refusal_survives_failed_audit_settlement() {
+    let config = goal_config();
+    let (driver, ingress) = serialized_fixture();
+    let (registry, coordinator, supervisor) = restart_supervisor().await;
+    let (ordinary, _, deferred) =
+        queue_restart_start(&config, &driver, &ingress, &supervisor).await;
+    drop(ordinary);
+    let limit = Duration::from_secs(3);
+    let ready = tokio::time::timeout(limit, deferred.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(limit, coordinator.quiesce_for_restart())
+        .await
+        .unwrap()
+        .unwrap();
+    registry.0.lock().unwrap().fail_next_settlement = true;
+    let result = tokio::time::timeout(limit, ready.commit(&settings(&config)))
+        .await
+        .unwrap();
+    let error = result.expect_err("restart must refuse the ready Start");
+    assert_eq!(
+        error.to_string(),
+        "Goal execution is quiescing for daemon restart"
+    );
+    assert!(format!("{error:#}").contains("fixture intent settlement unavailable"));
+    assert_exact_retry(
+        &registry,
+        GoalControlIntentSettlement::Abandoned {
+            reason: "refused_admission".into(),
+        },
+    )
+    .await;
+    let state = registry.0.lock().unwrap();
+    assert!(state.task.is_none());
+    assert!(state.transitions.is_empty());
+}
+
+#[tokio::test]
+async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
+    let config = goal_config();
+    let (driver, ingress) = serialized_fixture();
+    let (registry, coordinator, supervisor) = restart_supervisor().await;
+    let (ordinary, start, deferred) =
+        queue_restart_start(&config, &driver, &ingress, &supervisor).await;
     let (retired, restarted) = tokio::join!(
         retire_without_waiting(&supervisor),
         tokio::time::timeout(Duration::from_secs(1), coordinator.quiesce_for_restart()),
@@ -1645,10 +1708,13 @@ async fn closing_a_wait_does_not_release_an_admitted_ordinary_turn() {
     assert!(driver.boundary.try_lock().is_ok());
 }
 
-#[tokio::test]
-async fn each_normal_control_waits_for_the_ordinary_turn_and_retains_commit_guards() {
-    let config = goal_config();
-    let cases = [
+fn normal_controls() -> [(
+    Option<TaskStatus>,
+    GoalCommand,
+    GoalQueuedControl,
+    &'static str,
+); 4] {
+    [
         (
             None,
             GoalCommand::Start {
@@ -1678,7 +1744,150 @@ async fn each_normal_control_waits_for_the_ordinary_turn_and_retains_commit_guar
             GoalQueuedControl::Budget,
             "budget",
         ),
-    ];
+    ]
+}
+
+async fn projection_fixture(
+    status: Option<TaskStatus>,
+    command: GoalCommand,
+    expected: GoalQueuedControl,
+) -> (
+    Arc<Registry>,
+    tokio::sync::oneshot::Sender<Result<()>>,
+    tokio::task::JoinHandle<Result<zeroclaw_goal::GoalDeferredCommit>>,
+) {
+    let config = goal_config();
+    let (driver, ingress) = serialized_fixture();
+    let registry = Arc::new(Registry::default());
+    if let Some(status) = status {
+        registry.seed(&ingress.session_key().durable_id(), status);
+    }
+    let supervisor = supervisor(registry.clone());
+    let ordinary = driver.boundary.clone().lock_owned().await;
+    let admission = supervisor
+        .admit_control(&settings(&config), ingress, driver.clone(), command)
+        .await
+        .unwrap();
+    let deferred = queued(admission, expected);
+    drop(ordinary);
+    let ready = deferred.wait().await.unwrap();
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    registry.0.lock().unwrap().projection_gate = Some((entered, gate));
+    let committing = zeroclaw_spawn::spawn!(async move { ready.commit(&settings(&config)).await });
+    tokio::time::timeout(Duration::from_secs(1), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    (registry, release, committing)
+}
+
+async fn assert_applied_once(registry: &Registry) {
+    assert_eq!(
+        wait_for_settlement(registry).await,
+        IntentState::Settled(GoalControlIntentSettlement::Applied)
+    );
+    assert_eq!(
+        registry.0.lock().unwrap().settlement_attempts,
+        [GoalControlIntentSettlement::Applied]
+    );
+}
+
+fn assert_nonlaunch_transition(registry: &Registry, transition: &str) {
+    let state = registry.0.lock().unwrap();
+    assert_eq!(state.transitions, [transition]);
+    if transition == "pause" {
+        assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+    } else {
+        assert_eq!(state.goal.as_ref().unwrap().effective_token_limit, None);
+    }
+}
+
+#[tokio::test]
+async fn projection_error_preserves_applied_audit_and_retries_only_the_audit() {
+    for retry in [false, true] {
+        for (status, command, expected, transition) in normal_controls() {
+            let (registry, release, committing) =
+                projection_fixture(status, command, expected).await;
+            registry.0.lock().unwrap().fail_next_settlement = retry;
+            release
+                .send(Err(anyhow::Error::msg("fixture projection unavailable")))
+                .unwrap();
+            let error = committing.await.unwrap().unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("fixture projection unavailable"),
+                "{message}"
+            );
+            if retry {
+                assert!(
+                    message.contains("fixture intent settlement unavailable"),
+                    "{message}"
+                );
+                assert_exact_retry(&registry, GoalControlIntentSettlement::Applied).await;
+            } else {
+                assert_applied_once(&registry).await;
+            }
+            if matches!(transition, "start" | "resume") {
+                let state = registry.0.lock().unwrap();
+                assert_eq!(state.transitions, [transition, "finish"]);
+                assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Failed);
+            } else {
+                assert_nonlaunch_transition(&registry, transition);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_projection_preserves_applied_audit_and_competing_winner() {
+    for (status, command, expected, transition) in normal_controls() {
+        let (registry, release, committing) = projection_fixture(status, command, expected).await;
+        {
+            let mut state = registry.0.lock().unwrap();
+            if transition == "budget" {
+                state.goal.as_mut().unwrap().effective_token_limit = Some(42);
+            } else {
+                let task = state.task.as_mut().unwrap();
+                task.status = TaskStatus::Cancelled;
+                task.execution_epoch += 1;
+            }
+        }
+        release.send(Ok(())).unwrap();
+        let committed = committing.await.unwrap().unwrap();
+        assert!(matches!(committed.response(), GoalResponse::Stale));
+        drop(committed);
+        assert_applied_once(&registry).await;
+        let state = registry.0.lock().unwrap();
+        assert_eq!(state.transitions, [transition]);
+        if transition == "budget" {
+            assert_eq!(state.goal.as_ref().unwrap().effective_token_limit, Some(42));
+        } else {
+            assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Cancelled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn abort_during_projection_preserves_applied_audit() {
+    for (status, command, expected, transition) in normal_controls() {
+        let (registry, _release, committing) = projection_fixture(status, command, expected).await;
+        let task = registry.0.lock().unwrap().task.clone().unwrap();
+        committing.abort();
+        assert!(committing.await.unwrap_err().is_cancelled());
+        assert_applied_once(&registry).await;
+        if matches!(transition, "start" | "resume") {
+            assert_unlaunched_epoch_paused(&registry, &task.id, task.execution_epoch).await;
+        } else {
+            assert_nonlaunch_transition(&registry, transition);
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_normal_control_waits_for_the_ordinary_turn_and_retains_commit_guards() {
+    let config = goal_config();
+    let cases = normal_controls();
     for (status, command, expected, transition) in cases {
         let (driver, ingress) = serialized_fixture();
         let registry = Arc::new(Registry::default());

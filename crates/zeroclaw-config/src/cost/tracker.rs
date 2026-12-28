@@ -205,6 +205,32 @@ struct AgentTotals {
     request_count: u64,
 }
 
+impl AgentTotals {
+    fn record(&mut self, cost_usd: f64, total_tokens: u64) {
+        self.cost_usd += cost_usd;
+        self.total_tokens = self.total_tokens.saturating_add(total_tokens);
+        self.request_count = self.request_count.saturating_add(1);
+    }
+}
+
+/// Only the attempt recorder knows whether the adapter reported zero or
+/// omitted the counter. Existing tracker callers supply normalized usage.
+#[derive(Default)]
+struct LedgerContext {
+    conversation_id: Option<String>,
+    cached_input_tokens_reported: Option<bool>,
+}
+
+// Ledger-only metadata: keep both published Rust structs source
+// compatible. Readers aggregating normalized counts ignore the flag.
+#[derive(serde::Serialize)]
+struct LedgerRow<'a> {
+    #[serde(flatten)]
+    record: &'a CostRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_input_tokens_reported: Option<bool>,
+}
+
 impl CostTracker {
     /// Create a new cost tracker.
     pub fn new(config: CostConfig, workspace_dir: &Path) -> Result<Self> {
@@ -642,8 +668,36 @@ impl CostTracker {
             usage,
             agent_alias,
             task_id,
-            None,
-            conversation_id,
+            LedgerContext {
+                conversation_id,
+                ..Default::default()
+            },
+            true,
+            File::sync_all,
+        )
+    }
+
+    /// As `record_usage_attributed`, preserving the presence of a cache-read
+    /// count before pricing normalized it. A positive count is always reported.
+    /// The flag affects the ledger only.
+    pub fn record_provider_usage_attributed(
+        &self,
+        usage: TokenUsage,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        conversation_id: Option<String>,
+        cached_input_tokens_reported: bool,
+    ) -> Result<()> {
+        let cached_input_tokens_reported =
+            cached_input_tokens_reported || usage.cached_input_tokens > 0;
+        self.record_usage_with_owned_task_attribution_inner_with_sync(
+            usage,
+            agent_alias,
+            task_id,
+            LedgerContext {
+                conversation_id,
+                cached_input_tokens_reported: Some(cached_input_tokens_reported),
+            },
             true,
             File::sync_all,
         )
@@ -658,29 +712,6 @@ impl CostTracker {
         self.record_usage_with_owned_task_attribution_inner(usage, agent_alias, task_id, false)
     }
 
-    /// Persist a task-scoped event with the actual configured provider route,
-    /// even when ordinary cost tracking is disabled.
-    pub fn record_scoped_usage_with_owned_task_and_provider_attribution(
-        &self,
-        usage: TokenUsage,
-        agent_alias: Option<&str>,
-        task_id: Option<String>,
-        provider_ref: impl Into<String>,
-    ) -> Result<()> {
-        let provider_ref = provider_ref.into();
-        anyhow::ensure!(
-            !provider_ref.trim().is_empty(),
-            "Task-scoped usage provider reference must be nonblank"
-        );
-        self.record_usage_with_owned_task_attribution_inner_with_provider(
-            usage,
-            agent_alias,
-            task_id,
-            Some(provider_ref),
-            false,
-        )
-    }
-
     /// Persist ordered task-scoped usage events with their actual provider
     /// routes in one ledger append and one file sync. Before reporting success,
     /// also sync the ledger's directory entries where the platform supports
@@ -690,6 +721,10 @@ impl CostTracker {
     /// Each event updates every derived total and inherited ancestor exactly
     /// as the single scoped writer would. The optional conversation ID is the
     /// public ID bound to the admitted session, not the daemon tracker ID.
+    ///
+    /// Normalized usage leaves cache-read presence unknown. Use
+    /// [`Self::record_scoped_provider_usage_batch`] to preserve whether the
+    /// adapter supplied a cache-read count, including an explicit zero.
     pub fn record_scoped_usage_batch_with_owned_task_and_provider_attribution(
         &self,
         events: Vec<(TokenUsage, String)>,
@@ -707,6 +742,29 @@ impl CostTracker {
         )
     }
 
+    /// Append a scoped batch while retaining each adapter's cache-read evidence.
+    /// Each tuple carries normalized usage, the provider route and whether the
+    /// adapter supplied a cache-read count before normalization.
+    pub fn record_scoped_provider_usage_batch(
+        &self,
+        events: Vec<(TokenUsage, String, bool)>,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        conversation_id: Option<String>,
+    ) -> Result<()> {
+        self.append_scoped_batch(
+            events.into_iter().map(|(usage, route, reported)| {
+                let reported = reported || usage.cached_input_tokens > 0;
+                (usage, route, Some(reported))
+            }),
+            agent_alias,
+            task_id,
+            conversation_id,
+            File::sync_all,
+            crate::migration::sync_directory,
+        )
+    }
+
     fn record_scoped_usage_batch_with_owned_task_and_provider_attribution_with_sync(
         &self,
         events: Vec<(TokenUsage, String)>,
@@ -716,7 +774,28 @@ impl CostTracker {
         sync_file: fn(&File) -> std::io::Result<()>,
         sync_directory: fn(&Path) -> Result<()>,
     ) -> Result<()> {
-        if events.is_empty() {
+        self.append_scoped_batch(
+            events
+                .into_iter()
+                .map(|(usage, route)| (usage, route, None)),
+            agent_alias,
+            task_id,
+            conversation_id,
+            sync_file,
+            sync_directory,
+        )
+    }
+
+    fn append_scoped_batch(
+        &self,
+        events: impl ExactSizeIterator<Item = (TokenUsage, String, Option<bool>)>,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        conversation_id: Option<String>,
+        sync_file: fn(&File) -> std::io::Result<()>,
+        sync_directory: fn(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if events.len() == 0 {
             return Ok(());
         }
 
@@ -729,7 +808,7 @@ impl CostTracker {
         let mut totals = Vec::with_capacity(events.len());
         let mut record_days_and_costs = Vec::with_capacity(events.len());
 
-        for (usage, provider_ref) in events {
+        for (usage, provider_ref, cached_input_tokens_reported) in events {
             anyhow::ensure!(
                 !provider_ref.trim().is_empty(),
                 "Task-scoped usage provider reference must be nonblank"
@@ -740,7 +819,7 @@ impl CostTracker {
             );
             totals.push((usage.cost_usd, usage.total_tokens));
             record_days_and_costs.push((usage.timestamp.naive_utc().date(), usage.cost_usd));
-            records.push(
+            records.push((
                 CostRecord::with_attribution_and_provider(
                     &self.session_id,
                     effective_alias.clone(),
@@ -749,7 +828,8 @@ impl CostTracker {
                     usage,
                 )
                 .with_conversation_id(conversation_id.clone()),
-            );
+                cached_input_tokens_reported,
+            ));
         }
 
         let mut storage = self.lock_storage();
@@ -759,11 +839,7 @@ impl CostTracker {
             let mut session_totals = self.lock_session_totals();
             let entry = session_totals.entry(effective_alias).or_default();
             for (cost_usd, total_tokens) in totals {
-                entry.cost_usd += cost_usd;
-                // The durable append has already happened. Reporting totals
-                // must retain a lower bound instead of wrapping or panicking.
-                entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
-                entry.request_count = entry.request_count.saturating_add(1);
+                entry.record(cost_usd, total_tokens);
             }
         }
 
@@ -786,29 +862,11 @@ impl CostTracker {
         task_id: Option<String>,
         honor_enabled: bool,
     ) -> Result<()> {
-        self.record_usage_with_owned_task_attribution_inner_with_provider(
-            usage,
-            agent_alias,
-            task_id,
-            None,
-            honor_enabled,
-        )
-    }
-
-    fn record_usage_with_owned_task_attribution_inner_with_provider(
-        &self,
-        usage: TokenUsage,
-        agent_alias: Option<&str>,
-        task_id: Option<String>,
-        provider_ref: Option<String>,
-        honor_enabled: bool,
-    ) -> Result<()> {
         self.record_usage_with_owned_task_attribution_inner_with_sync(
             usage,
             agent_alias,
             task_id,
-            provider_ref,
-            None,
+            LedgerContext::default(),
             honor_enabled,
             File::sync_all,
         )
@@ -819,8 +877,7 @@ impl CostTracker {
         usage: TokenUsage,
         agent_alias: Option<&str>,
         task_id: Option<String>,
-        provider_ref: Option<String>,
-        conversation_id: Option<String>,
+        context: LedgerContext,
         honor_enabled: bool,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
@@ -850,14 +907,9 @@ impl CostTracker {
         // Kept past the session-totals move below: the ancestor
         // accumulator loop compares it against each ancestor's alias.
         let recorded_alias = effective_alias.clone();
-        let record = CostRecord::with_attribution_and_provider(
-            &self.session_id,
-            effective_alias.clone(),
-            task_id,
-            provider_ref,
-            usage,
-        )
-        .with_conversation_id(conversation_id);
+        let record =
+            CostRecord::with_attribution(&self.session_id, effective_alias.clone(), task_id, usage)
+                .with_conversation_id(context.conversation_id);
         // The UTC day this record belongs to. The ledger's rebuild folds
         // the row into this day's aggregates and no other day's, so the
         // descendant accumulator keys on the same day and the two agree
@@ -865,14 +917,18 @@ impl CostTracker {
         let record_day = record.usage.timestamp.naive_utc().date();
 
         let mut storage = self.lock_storage();
-        let append_outcome = storage.add_record_with_sync(record, sync_file)?;
+        let append_outcome = storage.add_record_with_sync(
+            record,
+            context.cached_input_tokens_reported,
+            sync_file,
+        )?;
 
         {
             let mut totals = self.lock_session_totals();
-            let entry = totals.entry(effective_alias).or_default();
-            entry.cost_usd += cost_usd;
-            entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
-            entry.request_count = entry.request_count.saturating_add(1);
+            totals
+                .entry(effective_alias)
+                .or_default()
+                .record(cost_usd, total_tokens);
         }
 
         drop(storage);
@@ -994,9 +1050,10 @@ impl CostTracker {
             (d, m, models, recs, rejected)
         };
         let total_cost: f64 = records.iter().map(|r| r.usage.cost_usd).sum();
-        let total_tokens = records.iter().fold(0_u64, |total, record| {
-            total.saturating_add(record.usage.total_tokens)
-        });
+        let total_tokens: u64 = records
+            .iter()
+            .map(|r| r.usage.total_tokens)
+            .fold(0, u64::saturating_add);
         let request_count = records.len();
         let by_model = build_model_stats(records.iter());
         let by_agent = if self.config_snapshot().track_per_agent {
@@ -1077,11 +1134,16 @@ impl CostTracker {
             }
             let usage = &record.usage;
             stats.cost_usd += usage.cost_usd;
-            stats.input_tokens += usage.input_tokens;
-            stats.output_tokens += usage.output_tokens;
-            stats.cached_input_tokens += usage.cached_input_tokens;
-            stats.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-            stats.total_tokens += usage.total_tokens;
+            add_token_counts(
+                usage,
+                &mut stats.total_tokens,
+                &mut stats.input_tokens,
+                &mut stats.output_tokens,
+                &mut stats.cached_input_tokens,
+            );
+            stats.cache_creation_input_tokens = stats
+                .cache_creation_input_tokens
+                .saturating_add(usage.cache_creation_input_tokens);
             stats.request_count += 1;
             add_model_stats(&mut stats.by_model, &record);
         })?;
@@ -1385,16 +1447,30 @@ fn add_model_stats(by_model: &mut HashMap<String, ModelStats>, record: &CostReco
     add_usage_to_model_stats(entry, record);
 }
 
+// Each reported dimension is a lower bound on overflow. Cache hits are
+// already included in input, and the ledger retains each attempt unchanged.
+fn add_token_counts(
+    usage: &TokenUsage,
+    total: &mut u64,
+    input: &mut u64,
+    output: &mut u64,
+    cached: &mut u64,
+) {
+    *total = total.saturating_add(usage.total_tokens);
+    *input = input.saturating_add(usage.input_tokens);
+    *output = output.saturating_add(usage.output_tokens);
+    *cached = cached.saturating_add(usage.cached_input_tokens);
+}
+
 fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
-    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
-    entry.output_tokens = entry
-        .output_tokens
-        .saturating_add(record.usage.output_tokens);
-    entry.cached_input_tokens = entry
-        .cached_input_tokens
-        .saturating_add(record.usage.cached_input_tokens);
+    add_token_counts(
+        &record.usage,
+        &mut entry.total_tokens,
+        &mut entry.input_tokens,
+        &mut entry.output_tokens,
+        &mut entry.cached_input_tokens,
+    );
     if record.usage.unpriced_tokens > 0 {
         entry.unpriced_tokens = entry
             .unpriced_tokens
@@ -1444,14 +1520,13 @@ fn add_agent_stats(by_agent: &mut HashMap<String, AgentCostStats>, record: &Cost
 
 fn add_usage_to_agent_stats(entry: &mut AgentCostStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
-    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
-    entry.output_tokens = entry
-        .output_tokens
-        .saturating_add(record.usage.output_tokens);
-    entry.cached_input_tokens = entry
-        .cached_input_tokens
-        .saturating_add(record.usage.cached_input_tokens);
+    add_token_counts(
+        &record.usage,
+        &mut entry.total_tokens,
+        &mut entry.input_tokens,
+        &mut entry.output_tokens,
+        &mut entry.cached_input_tokens,
+    );
     entry.request_count = entry.request_count.saturating_add(1);
 }
 
@@ -1810,6 +1885,7 @@ impl CostStorage {
     fn add_record_with_sync(
         &mut self,
         record: CostRecord,
+        cached_input_tokens_reported: Option<bool>,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<AppendOutcome> {
         self.ensure_period_cache_current()?;
@@ -1820,7 +1896,10 @@ impl CostStorage {
             .open(&self.path)
             .with_context(|| format!("Failed to open cost storage at {}", self.path.display()))?;
 
-        let mut line = serde_json::to_string(&record)?;
+        let mut line = serde_json::to_string(&LedgerRow {
+            record: &record,
+            cached_input_tokens_reported,
+        })?;
         line.push('\n');
         file.write_all(line.as_bytes())
             .with_context(|| format!("Failed to write cost record to {}", self.path.display()))?;
@@ -1887,14 +1966,20 @@ impl CostStorage {
 
     fn add_records_with_sync(
         &mut self,
-        records: Vec<CostRecord>,
+        records: Vec<(CostRecord, Option<bool>)>,
         sync_file: fn(&File) -> std::io::Result<()>,
         sync_directory: fn(&Path) -> Result<()>,
     ) -> Result<AppendOutcome> {
         self.ensure_period_cache_current()?;
         let mut encoded = Vec::new();
-        for record in &records {
-            serde_json::to_writer(&mut encoded, record)?;
+        for (record, reported) in &records {
+            serde_json::to_writer(
+                &mut encoded,
+                &LedgerRow {
+                    record,
+                    cached_input_tokens_reported: *reported,
+                },
+            )?;
             encoded.push(b'\n');
         }
 
@@ -1913,7 +1998,7 @@ impl CostStorage {
             });
         }
 
-        for record in &records {
+        for (record, _) in &records {
             self.fold_appended_record(record);
         }
 
@@ -2325,6 +2410,156 @@ mod tests {
     }
 
     #[test]
+    fn token_rollups_cap_session_totals_without_losing_rows_or_spend() {
+        for split in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = CostConfig {
+                track_per_agent: true,
+                daily_limit_usd: 1.0,
+                ..enabled_config()
+            };
+            let tracker = CostTracker::new(config.clone(), tmp.path()).unwrap();
+            let amounts = [7, u64::MAX - 7, 7, 1];
+            for (index, amount) in amounts.into_iter().enumerate() {
+                let mut row = record_at("model", 0.25, Utc::now(), None).usage;
+                row.input_tokens = amount;
+                row.output_tokens = 0;
+                row.total_tokens = amount;
+                let alias = if split && index >= 2 {
+                    "second"
+                } else {
+                    "first"
+                };
+                tracker
+                    .record_usage_attributed(
+                        row,
+                        Some(alias),
+                        Some("task".into()),
+                        Some("chat".into()),
+                    )
+                    .unwrap();
+                let summary = tracker.get_summary().unwrap();
+                assert_eq!(summary.total_tokens, if index == 0 { 7 } else { u64::MAX });
+                assert_eq!(summary.request_count, index + 1);
+            }
+            let summary = tracker.get_summary().unwrap();
+            assert_eq!(summary.session_cost_usd, 1.0);
+            assert_eq!(summary.by_agent["first"].total_tokens, u64::MAX);
+            assert_eq!(summary.by_model["model"].total_tokens, u64::MAX);
+            if split {
+                assert_eq!(
+                    tracker
+                        .get_summary_for_agent("second")
+                        .unwrap()
+                        .total_tokens,
+                    8
+                );
+            }
+            assert!(matches!(
+                tracker.check_budget(0.01).unwrap(),
+                BudgetCheck::Exceeded { .. }
+            ));
+            drop(tracker);
+            let reopened = CostTracker::new(config, tmp.path()).unwrap();
+            assert_eq!(reopened.get_summary().unwrap().total_tokens, 0);
+            let task = reopened.get_summary_for_task("task").unwrap();
+            assert_eq!(task.total_tokens, u64::MAX);
+            assert_eq!(task.request_count, 4);
+            assert_eq!(task.session_cost_usd, 1.0);
+            let records =
+                std::fs::read_to_string(resolve_storage_path(tmp.path()).unwrap()).unwrap();
+            assert_eq!(
+                records
+                    .lines()
+                    .map(|line| serde_json::from_str::<CostRecord>(line)
+                        .unwrap()
+                        .usage
+                        .total_tokens)
+                    .collect::<Vec<_>>(),
+                amounts
+            );
+        }
+    }
+
+    #[test]
+    fn token_rollups_bound_each_persisted_dimension_independently() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let rows = [u64::MAX, 7]
+            .into_iter()
+            .flat_map(|n| {
+                [(n, 0, n, 0), (n, 0, 0, n), (0, n, 0, 0)].map(|(input, output, read, write)| {
+                    let mut row = record_at("model", 0.25, now, Some("task"))
+                        .with_conversation_id(Some("chat".into()));
+                    row.usage.input_tokens = input;
+                    row.usage.output_tokens = output;
+                    row.usage.cached_input_tokens = read;
+                    row.usage.cache_creation_input_tokens = write;
+                    row.usage.total_tokens = n;
+                    row
+                })
+            })
+            .chain([record_at("other", 0.5, now, Some("other"))])
+            .collect::<Vec<_>>();
+        write_records(&resolve_storage_path(tmp.path()).unwrap(), &rows);
+        let tracker = CostTracker::new(
+            CostConfig {
+                track_per_agent: true,
+                ..enabled_config()
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        let chat = tracker.get_conversation_stats(&["chat"]).unwrap();
+        assert_eq!(chat.request_count, 6);
+        assert_eq!(chat.cost_usd, 1.5);
+        assert_eq!(
+            [
+                chat.input_tokens,
+                chat.output_tokens,
+                chat.cached_input_tokens,
+                chat.cache_creation_input_tokens,
+                chat.total_tokens
+            ],
+            [u64::MAX; 5]
+        );
+        let summary = tracker.get_summary_in_bounds(None, None).unwrap();
+        assert_eq!(summary.request_count, 7);
+        assert_eq!(summary.session_cost_usd, 2.0);
+        assert_eq!(summary.total_tokens, u64::MAX);
+        let agent = &summary.by_agent["fixture-agent"];
+        assert_eq!(
+            [
+                agent.input_tokens,
+                agent.output_tokens,
+                agent.cached_input_tokens,
+                agent.total_tokens
+            ],
+            [u64::MAX; 4]
+        );
+        let monthly = tracker.get_current_month_model_stats().unwrap();
+        for model in [
+            &monthly["model"],
+            &summary.by_model["model"],
+            &chat.by_model["model"],
+        ] {
+            assert_eq!(
+                [
+                    model.input_tokens,
+                    model.output_tokens,
+                    model.cached_input_tokens,
+                    model.total_tokens
+                ],
+                [u64::MAX; 4]
+            );
+        }
+        assert_eq!(
+            tracker.get_summary_for_task("other").unwrap().total_tokens,
+            20
+        );
+    }
+
+    #[test]
     fn conversation_stats_total_only_the_requested_conversation() {
         let tmp = TempDir::new().unwrap();
         let now = Utc::now();
@@ -2452,6 +2687,66 @@ mod tests {
     }
 
     #[test]
+    fn normalized_usage_keeps_the_original_ledger_shape() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        tracker
+            .record_usage_attributed(
+                TokenUsage::new("fixture", 10, 2, 0, 1.0, 1.0, 1.0),
+                Some("fixture"),
+                Some("job".into()),
+                Some("conversation".into()),
+            )
+            .unwrap();
+        let line = std::fs::read_to_string(tmp.path().join("state/costs.jsonl")).unwrap();
+        let record: CostRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(record.conversation_id.as_deref(), Some("conversation"));
+        assert_eq!(record.task_id.as_deref(), Some("job"));
+        assert_eq!(line.trim_end(), serde_json::to_string(&record).unwrap());
+        assert!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("cached_input_tokens_reported")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ledger_cache_marker_preserves_recovery_and_positive_counts() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        for cached in [0, 4] {
+            let usage = TokenUsage::new("fixture", 10, 2, cached, 1.0, 1.0, 1.0);
+            tracker
+                .record_provider_usage_attributed(usage, None, None, None, false)
+                .unwrap();
+        }
+        drop(tracker);
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let flags: Vec<_> = original.lines().map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["cached_input_tokens_reported"].as_bool()
+        }).collect();
+        assert_eq!(flags, [Some(false), Some(true)]);
+        let storage = CostStorage::new(&path).unwrap();
+        let mut counts = Vec::new();
+        assert_eq!(
+            storage
+                .for_each_record(|r| counts.push(r.usage.cached_input_tokens))
+                .unwrap(),
+            0
+        );
+        assert_eq!(counts, [0, 4]);
+        let mut recovered = Vec::new();
+        CostStorage::recover_concatenated_records(&original.replace('\n', ""), |r| {
+            recovered.push(r.usage.cached_input_tokens)
+        })
+        .unwrap();
+        assert_eq!(recovered, counts);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
     fn sync_failure_keeps_all_process_visible_totals_consistent() {
         fn fail_sync(_: &File) -> std::io::Result<()> {
             Err(std::io::Error::other("forced sync failure"))
@@ -2480,8 +2775,7 @@ mod tests {
                 usage,
                 None,
                 Some("task-a".to_string()),
-                None,
-                None,
+                LedgerContext::default(),
                 true,
                 fail_sync,
             )
@@ -2954,7 +3248,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_task_usage_retains_the_actual_provider_route() {
+    fn normalized_single_event_batch_retains_route_without_claiming_cache_presence() {
         let tmp = TempDir::new().unwrap();
         let tracker = CostTracker::new(
             CostConfig {
@@ -2966,16 +3260,22 @@ mod tests {
         .unwrap();
 
         tracker
-            .record_scoped_usage_with_owned_task_and_provider_attribution(
-                TokenUsage::new("served-model", 2, 1, 0, 0.0, 0.0, 0.0),
+            .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                vec![(
+                    TokenUsage::new("served-model", 2, 1, 0, 0.0, 0.0, 0.0),
+                    "openai.fallback".into(),
+                )],
                 Some("agent-a"),
                 Some("goal-a".into()),
-                "openai.fallback",
+                None,
             )
             .unwrap();
 
         let path = resolve_storage_path(tmp.path()).unwrap();
-        let record: CostRecord = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let line = fs::read_to_string(path).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(raw.get("cached_input_tokens_reported").is_none());
+        let record: CostRecord = serde_json::from_str(&line).unwrap();
         assert_eq!(record.task_id.as_deref(), Some("goal-a"));
         assert_eq!(record.provider_ref.as_deref(), Some("openai.fallback"));
     }
@@ -3289,11 +3589,11 @@ mod tests {
             let usage = |tokens| TokenUsage::new("model", tokens, 0, 0, 0.0, 0.0, 0.0);
             if prepopulate {
                 tracker
-                    .record_scoped_usage_with_owned_task_and_provider_attribution(
-                        usage(1),
+                    .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                        vec![(usage(1), "provider".into())],
                         Some("agent"),
                         Some("goal".into()),
-                        "provider",
+                        None,
                     )
                     .unwrap();
             }

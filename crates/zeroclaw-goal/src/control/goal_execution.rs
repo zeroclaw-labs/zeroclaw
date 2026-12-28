@@ -42,7 +42,7 @@ use super::{
     GoalHostSettings, GoalHostSettingsSource, GoalIngressContext, GoalParentTurn, GoalResponse,
     GoalRuntime, GoalRuntimeSubmission, GoalSessionDriver, GoalSessionExecutionLease,
     GoalSessionLease, GoalStatusProjection, GoalTurnBoundary, GoalVerifierAttribution,
-    GoalVerifierTurn, goal_verifier_feedback_message,
+    GoalVerifierTurn, SubmissionGuards, goal_verifier_feedback_message,
 };
 
 mod deferred_control;
@@ -681,10 +681,9 @@ impl GoalExecutionSupervisor {
                 )
                 .await;
 
-            // The engine normally records its own expected execution failures.
-            // Acquisition and other unexpected failures can occur before that
-            // path. Do not leave their exact durable epoch Running without an
-            // owner: terminalize it while the scope still proves the fence.
+            // Early errors can precede the engine's own failure handling.
+            // Only a confirmed transition releases this worker from settlement.
+            // The write checks the exact epoch even if the read failed.
             let result = match result {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => {
@@ -697,7 +696,16 @@ impl GoalExecutionSupervisor {
                             publication.core_error = GoalCoreErrorPublication::Parked(error);
                         }
                     }
-                    if engine.exact_running_task(&scope).await.is_ok()
+                    let needs_settlement = match engine.exact_running_task_or_fenced(&scope).await {
+                        Ok(task) => task.is_some(),
+                        Err(read_error) => {
+                            completion_text.push_str(&format!(
+                                "; failed to recheck Goal lifecycle: {read_error:#}"
+                            ));
+                            true
+                        }
+                    };
+                    if needs_settlement
                         && let Err(error) = engine.fail(&scope, "executor_failed").await
                     {
                         accounting = merge_accounting_metadata(
@@ -845,7 +853,11 @@ impl GoalExecutionSupervisor {
         } else {
             self.engine
                 .runtime
-                .apply_submission_with_launch_guard(settings, submission, Some(&mut launch_guard))
+                .apply_submission(
+                    settings,
+                    submission,
+                    SubmissionGuards::direct(&mut launch_guard),
+                )
                 .await?
         };
         Ok(self.execution_submission(
@@ -2338,14 +2350,20 @@ impl std::fmt::Display for VisibleErrorContext {
     }
 }
 
+fn with_lifecycle_recheck_failure(
+    error: anyhow::Error,
+    read_error: anyhow::Error,
+) -> anyhow::Error {
+    error.context(format!("failed to recheck Goal lifecycle: {read_error:#}"))
+}
+
 fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
-    let detail = if error.downcast_ref::<VisibleErrorContext>().is_some()
-        || error.downcast_ref::<GoalAccountingFailure>().is_some()
-    {
-        error.to_string()
-    } else {
-        format!("{error:#}")
-    };
+    let detail =
+        if error.downcast_ref::<VisibleErrorContext>().is_some() || is_accounting_failure(&error) {
+            error.to_string()
+        } else {
+            format!("{error:#}")
+        };
     error.context(VisibleErrorContext(format!("{context}: {detail}")))
 }
 
@@ -2443,13 +2461,17 @@ impl GoalExecutionEngine {
             Err(error) => {
                 // A restart can close local admission without committing its
                 // durable pause. Withdrawing the waiter isn't executor failure.
-                if checkpoint.is_closed()
-                    || self.exact_running_task_or_fenced(&scope).await?.is_none()
-                {
+                if checkpoint.is_closed() {
                     return Ok(GoalExecutionOutcome::Fenced);
                 }
-                if let Some(publication) = &failure_publication {
-                    let text = format!("acquire Goal session execution lease: {error:#}");
+                let read_error = match self.exact_running_task_or_fenced(&scope).await {
+                    Ok(None) => return Ok(GoalExecutionOutcome::Fenced),
+                    Ok(Some(_)) => None,
+                    Err(read_error) => Some(read_error),
+                };
+                // Park the original before adding context for the worker drain.
+                let error = if let Some(publication) = &failure_publication {
+                    let text = format!("{error:#}");
                     let mut publication = publication.lock().await;
                     publication.accounting = merge_accounting_metadata(
                         publication.accounting,
@@ -2458,9 +2480,15 @@ impl GoalExecutionEngine {
                     if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
                         publication.core_error = GoalCoreErrorPublication::Parked(error);
                     }
-                    return Err(anyhow::Error::msg(text));
-                }
-                return Err(error).context("acquire Goal session execution lease");
+                    anyhow::Error::msg(text)
+                } else {
+                    error
+                };
+                let error = error.context("acquire Goal session execution lease");
+                return Err(match read_error {
+                    Some(read_error) => with_lifecycle_recheck_failure(error, read_error),
+                    None => error,
+                });
             }
         };
 
@@ -2601,21 +2629,18 @@ impl GoalExecutionEngine {
                 return Err(anyhow::Error::msg(text));
             }
         };
+        // Before the first parent attempt the caller owns error settlement.
+        if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
+        let mut parent_operation = match checkpoint.admit_operation().await {
+            Ok(operation) => operation,
+            Err(_) => return Ok(GoalExecutionOutcome::Fenced),
+        };
+        if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
         loop {
-            // The driver may return from a previously admitted parent call
-            // after a pause, cancellation, or replacement fenced this epoch.
-            // That call is allowed to settle its already-incurred usage, but
-            // its result must never admit a new parent or verifier operation.
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                return Ok(GoalExecutionOutcome::Fenced);
-            }
-            let parent_operation = match checkpoint.admit_operation().await {
-                Ok(operation) => operation,
-                Err(_) => return Ok(GoalExecutionOutcome::Fenced),
-            };
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                return Ok(GoalExecutionOutcome::Fenced);
-            }
             let parent = match lease
                 .run_parent_turn(
                     &super::GoalOperationScope::new(scope.clone()),
@@ -2938,7 +2963,7 @@ impl GoalExecutionEngine {
             // while the verifier operation was in flight. A pause/cancel
             // fence must win before a completion transition or a successor
             // operation can be admitted.
-            let _decision_operation = match checkpoint.admit_operation().await {
+            let decision_operation = match checkpoint.admit_operation().await {
                 Ok(operation) => operation,
                 Err(_) => {
                     log_verifier_diagnostic(
@@ -3044,6 +3069,13 @@ impl GoalExecutionEngine {
                         "continuation_prepared",
                         "after_controller_action",
                     );
+                    // Release the decision permit so queued controls can run.
+                    // Recheck the epoch under the next parent permit.
+                    drop(decision_operation);
+                    parent_operation = match checkpoint.admit_operation().await {
+                        Ok(operation) => operation,
+                        Err(_) => return Ok(GoalExecutionOutcome::Fenced),
+                    };
                     if self
                         .running_after_operation_or_fenced(scope)
                         .await?
@@ -3215,9 +3247,7 @@ impl GoalExecutionEngine {
                         .fail_with(
                             scope,
                             LIFECYCLE_PERSISTENCE_FAILED,
-                            error.context(format!(
-                                "failed to recheck Goal lifecycle: {read_error:#}"
-                            )),
+                            with_lifecycle_recheck_failure(error, read_error),
                         )
                         .await),
                 }
@@ -3402,31 +3432,6 @@ impl GoalExecutionEngine {
         }
     }
 
-    async fn exact_running_task(&self, scope: &GoalExecutionScope) -> Result<TaskRecord> {
-        let task = self
-            .registry
-            .current_goal_for_session(scope.session_id())
-            .await?;
-        Self::ensure_exact_running(scope, task)
-    }
-
-    fn ensure_exact_running(
-        scope: &GoalExecutionScope,
-        task: Option<TaskRecord>,
-    ) -> Result<TaskRecord> {
-        let task = task.context("Goal session no longer has a current task")?;
-        ensure!(task.id == scope.task_id(), "Goal task identity is stale");
-        ensure!(
-            task.status == TaskStatus::Running,
-            "Goal task is no longer running"
-        );
-        ensure!(
-            task.execution_epoch == scope.execution_epoch(),
-            "Goal execution epoch is stale"
-        );
-        Ok(task)
-    }
-
     async fn exact_running_task_or_fenced(
         &self,
         scope: &GoalExecutionScope,
@@ -3593,8 +3598,37 @@ fn pause_reason_for_verifier_blockers(blockers: &[GoalBlocker]) -> GoalPauseReas
     }
 }
 
+/// Accept only JSON objects. Derived structs also accept positional arrays,
+/// while decoding via a JSON value would silently collapse duplicate keys.
+#[derive(Debug)]
+struct VerifierObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for VerifierObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = VerifierObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a verifier JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(VerifierObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum VerifierDecisionKind {
     Complete,
     Continue,
@@ -3606,7 +3640,7 @@ enum VerifierDecisionKind {
 struct VerifierWireResponse {
     decision: VerifierDecisionKind,
     reason: String,
-    blockers: Vec<VerifierWireBlocker>,
+    blockers: Vec<VerifierObject<VerifierWireBlocker>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3614,12 +3648,19 @@ struct VerifierWireResponse {
 struct VerifierWireBlocker {
     kind: VerifierBlockerKind,
     message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_blocker_payload")]
     payload: Option<serde_json::Value>,
 }
 
+// Only omission skips payload validation. An explicit null is not an object.
+fn present_blocker_payload<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum VerifierBlockerKind {
     NeedsUserInput,
     HumanEscalation,
@@ -3763,7 +3804,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
         raw.len() <= MAX_VERIFIER_RESPONSE_BYTES,
         "verifier response is too large"
     );
-    let response: VerifierWireResponse =
+    let VerifierObject(response): VerifierObject<VerifierWireResponse> =
         serde_json::from_str(raw).context("verifier response is not strict JSON")?;
     let reason = response.reason.trim().to_owned();
     ensure!(!reason.is_empty(), "verifier reason is empty");
@@ -3775,7 +3816,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
         response.blockers.len() <= MAX_VERIFIER_BLOCKERS,
         "verifier has too many blockers"
     );
-    for blocker in &response.blockers {
+    for VerifierObject(blocker) in &response.blockers {
         ensure!(
             !blocker.message.trim().is_empty()
                 && blocker.message.chars().count() <= MAX_VERIFIER_BLOCKER_MESSAGE_CHARS,
@@ -3820,7 +3861,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
                 blockers: response
                     .blockers
                     .into_iter()
-                    .map(|blocker| GoalBlocker {
+                    .map(|VerifierObject(blocker)| GoalBlocker {
                         kind: blocker.kind.into(),
                         message: blocker.message,
                         payload: blocker.payload,
@@ -4195,6 +4236,25 @@ mod tests {
     }
 
     #[test]
+    fn tagged_accounting_failure_shows_its_detail_once() {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
+
+        const DETAIL: &str = "fixture release outcome uncertain";
+        let failure = GoalAccountingFailure::unsettled(
+            crate::accounting::GoalUnsettledOperation::NeverDispatched,
+            DETAIL,
+        )
+        .with_source(anyhow::Error::msg(DETAIL));
+        let tagged = tag(
+            with_visible_context(anyhow::Error::new(failure), "iteration limit"),
+            TurnStop::close_out(TurnStopCode::MaxIterations, "iteration limit"),
+        );
+        let error = with_visible_context(tagged, "failed to record Goal failure");
+        assert_eq!(error.to_string().matches(DETAIL).count(), 1);
+        assert!(is_accounting_failure(&error));
+    }
+
+    #[test]
     fn accounting_failures_are_classified_by_type_through_context_layers() {
         #[derive(Debug)]
         struct ForeignWrapper(GoalAccountingFailure);
@@ -4518,37 +4578,86 @@ mod tests {
     }
 
     #[test]
-    fn verifier_protocol_rejects_unknown_fields_and_nonblocked_blockers() {
+    fn verifier_protocol_requires_named_fields_and_string_labels() {
+        let invalid = [
+            r#"{"reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","blockers":[]}"#,
+            r#"["complete","done",[]]"#,
+            r#"["continue","again",[]]"#,
+            r#"{"decision":{"complete":null},"reason":"done","blockers":[]}"#,
+            r#"{"decision":0,"reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","reason":"done"}"#,
+            r#"{"decision":"continue","reason":"work remains"}"#,
+            r#"{"decision":"complete","reason":"done","blockers":[],"extra":true}"#,
+            r#"{"decision":"complete","reason":"done","blockers":[]} {}"#,
+            r#"{"decision":"continue","dec\u0069sion":"complete","reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","reason":"done","reason":"done","blockers":[]}"#,
+            r#"{"decision":"complete","reason":"done","blockers":[],"blockers":[]}"#,
+            r#"{"decision":"continue","reason":"again","blockers":[{"kind":"needs_user_input","message":"x"}]}"#,
+        ];
+        let accepted: Vec<_> = invalid
+            .into_iter()
+            .filter(|raw| parse_verifier_response(raw).is_ok())
+            .collect();
         assert!(
-            parse_verifier_response(r#"{"decision":"complete","reason":"done","extra":true}"#)
-                .is_err()
+            accepted.is_empty(),
+            "accepted malformed replies: {accepted:?}"
         );
-        assert!(parse_verifier_response(r#"{"decision":"complete","reason":"done"}"#).is_err());
-        assert!(
-            parse_verifier_response(r#"{"decision":"continue","reason":"work remains"}"#).is_err()
-        );
-        assert!(parse_verifier_response(
-            r#"{"decision":"continue","reason":"try again","blockers":[{"kind":"budget","message":"x"}]}"#
-        )
-        .is_err());
-        assert!(parse_verifier_response(
-            r#"{"decision":"blocked","reason":"wait","blockers":[{"kind":"budget","message":"x"}]}"#
-        )
-        .is_err());
+        assert!(matches!(
+            parse_verifier_response(r#"{"blockers":[],"reason":"ok","decision":"compl\u0065te"}"#),
+            Ok(VerifierDecision::Complete { reason }) if reason == "ok"
+        ));
+    }
+
+    #[test]
+    fn verifier_protocol_requires_named_blocker_fields() {
+        for item in [
+            r#"{"message":"choose"}"#,
+            r#"{"kind":"needs_user_input"}"#,
+            r#"["needs_user_input","choose",{}]"#,
+            r#"{"kind":{"needs_user_input":null},"message":"choose"}"#,
+            r#"{"kind":0,"message":"choose"}"#,
+            r#"{"kind":"budget","message":"choose"}"#,
+            r#"{"kind":"needs_user_input","message":"choose","extra":true}"#,
+            r#"{"kind":"needs_user_input","message":"choose","kind":"human_escalation"}"#,
+            r#"{"kind":"needs_user_input","message":"choose","message":"again"}"#,
+            r#"{"kind":"needs_user_input","message":"choose","payload":{},"payload":{}}"#,
+        ] {
+            let raw = format!(r#"{{"decision":"blocked","reason":"wait","blockers":[{item}]}}"#);
+            assert!(parse_verifier_response(&raw).is_err(), "{item}");
+        }
     }
 
     #[test]
     fn verifier_protocol_accepts_a_bounded_blocked_packet() {
-        let parsed = parse_verifier_response(
-            r#"{"decision":"blocked","reason":"dependency unavailable","blockers":[{"kind":"external_dependency","message":"wait for service"}]}"#,
-        )
-        .unwrap();
-        assert!(matches!(parsed, VerifierDecision::Blocked { .. }));
+        let raw = r#"{"decision":"blocked","reason":"wait","blockers":[
+            {"message":"wait for service","kind":"external_dependency"},
+            {"kind":"human_escalation","message":"review"},
+            {"kind":"needs_user_input","message":"choose","payload":{"choices":[1,null]}}
+        ]}"#;
+        let VerifierDecision::Blocked { blockers, reason } = parse_verifier_response(raw).unwrap()
+        else {
+            panic!("expected a blocked decision");
+        };
+        assert_eq!(reason, "wait");
+        assert_eq!(blockers.len(), 3);
+        assert_eq!(blockers[0].kind, GoalBlockerKind::ExternalDependency);
+        assert!(blockers[0].payload.is_none());
+        assert_eq!(blockers[1].kind, GoalBlockerKind::HumanEscalation);
+        assert_eq!(blockers[2].kind, GoalBlockerKind::NeedsUserInput);
+        assert_eq!(
+            blockers[2].payload,
+            Some(serde_json::json!({"choices":[1,null]}))
+        );
     }
 
     #[test]
     fn verifier_protocol_bounds_payload_shape_and_size() {
-        for payload in [serde_json::json!("scalar"), serde_json::json!(["A", "B"])] {
+        for payload in [
+            serde_json::Value::Null,
+            serde_json::json!("scalar"),
+            serde_json::json!(["A", "B"]),
+        ] {
             let packet = serde_json::json!({
                 "decision": "blocked",
                 "reason": "choice required",

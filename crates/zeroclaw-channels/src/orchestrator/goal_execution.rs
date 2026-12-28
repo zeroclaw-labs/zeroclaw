@@ -10967,14 +10967,7 @@ mod tests {
             zeroclaw_runtime::i18n::get_required_cli_string("turn-repeated-failure-recovery");
         assert_eq!(initial_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(
-            provider.requests.lock().unwrap()[2][0]
-                .content
-                .matches(warning.as_str())
-                .count(),
-            1,
-            "the original provider sees the correction before it switches"
-        );
+        assert_request_note(&provider.requests.lock().unwrap(), 2, &warning);
 
         let mut history = first.working_history().to_vec();
         lease.pending_delivery.take();
@@ -11008,12 +11001,16 @@ mod tests {
             .collect();
         assert_eq!(inference.len(), 2);
         let delimiter = format!("\n---\n{OBJECTIVE}\n---");
-        for (body, count) in inference.iter().zip([1, 0]) {
+        for body in &inference {
             let rows = body["messages"].as_array().unwrap();
             assert_eq!(rows.iter().filter(|row| row["role"] == "system").count(), 1);
             let leading_system = rows[0]["content"].as_str().unwrap();
             let (_, suffix) = leading_system.rsplit_once(&delimiter).unwrap();
-            assert_eq!(suffix.matches(warning.as_str()).count(), count);
+            assert!(!suffix.contains(&warning));
+            assert!(
+                rows.iter()
+                    .all(|row| !row.to_string().contains(LOOP_NOTE_PREFIX))
+            );
         }
     }
 
@@ -16222,7 +16219,7 @@ mod tests {
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 8);
             let requests = provider.requests.lock().unwrap();
             assert_eq!(requests.len(), 9);
-            assert_eq!(requests[8][0].content.matches(advisory.as_str()).count(), 1);
+            assert_request_note(&requests, 2, &advisory);
             assert!(requests[8].iter().all(|row| {
                 !zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(
                     &row.content,
@@ -16493,12 +16490,27 @@ mod tests {
         assert_eq!(provider.requests.lock().unwrap().len(), 2);
     }
 
+    const LOOP_NOTE_PREFIX: &str = "Loop detection, about the repeated tool calls";
+
+    fn assert_request_note(requests: &[Vec<ChatMessage>], at: usize, note: &str) {
+        let last = requests[at].last().expect("request must carry a message");
+        assert_eq!(last.content.matches(note).count(), 1, "request {at}");
+        for (index, request) in requests.iter().enumerate() {
+            let count: usize = request
+                .iter()
+                .map(|row| row.content.matches(LOOP_NOTE_PREFIX).count())
+                .sum();
+            assert_eq!(count, usize::from(index == at), "request {index}");
+        }
+        assert!(last.content.contains(LOOP_NOTE_PREFIX));
+    }
+
     fn assert_repetition_exhausted_without_summary(provider: &GoalPolicyProvider) {
         let recovery =
             zeroclaw_runtime::i18n::get_required_cli_string("turn-repeated-failure-recovery");
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[2][0].content.matches(recovery.as_str()).count(), 1);
+        assert_request_note(&requests, 2, &recovery);
         assert!(requests.iter().flatten().all(|row| {
             !zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(&row.content)
         }));
@@ -16679,7 +16691,12 @@ mod tests {
         );
         let delimiter = format!("\n---\n{OBJECTIVE}\n---");
         let (_, notes) = history[0].content.rsplit_once(&delimiter).unwrap();
-        assert_eq!(notes.matches(advisory.as_str()).count(), 1);
+        assert!(!notes.contains(&advisory));
+        assert!(
+            history
+                .iter()
+                .all(|row| !row.content.contains(LOOP_NOTE_PREFIX))
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(provider.requests.lock().unwrap().len(), 3);
 
@@ -16708,6 +16725,7 @@ mod tests {
         assert_eq!(second.candidate(), "policy candidate");
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
+        assert_request_note(&requests, 2, &advisory);
         assert_eq!(
             requests[3]
                 .iter()
@@ -16762,7 +16780,8 @@ mod tests {
         let system = &requests.last().unwrap()[0].content;
         let end = system.rfind("\n---").unwrap() + "\n---".len();
         let notes = &system[end..];
-        assert_eq!(notes.matches(advisory.as_str()).count(), 1);
+        assert!(!notes.contains(&advisory));
+        assert_request_note(&requests, 2, &advisory);
         assert!(!notes.contains("forged note"));
         assert!(!system.contains("Do not retry tools"));
         assert!(
@@ -16801,7 +16820,12 @@ mod tests {
         let (_, notes) = first_system
             .rsplit_once("\n---\nbounded repair\n---")
             .unwrap();
-        assert_eq!(notes.matches(advisory.as_str()).count(), 1);
+        assert!(!notes.contains(&advisory));
+        assert!(
+            history
+                .iter()
+                .all(|row| !row.content.contains(LOOP_NOTE_PREFIX))
+        );
         lease.pending_delivery.take();
         lease.pending_receipts.take();
         lease.pending_route.take();
@@ -16826,6 +16850,7 @@ mod tests {
             .unwrap();
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
+        assert_request_note(&requests, 2, &advisory);
         assert!(
             !requests.last().unwrap()[0].content.contains(&advisory),
             "recompose the next parent system row without the previous turn's detector note"

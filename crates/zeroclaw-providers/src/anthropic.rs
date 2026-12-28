@@ -925,6 +925,43 @@ struct AnthropicUsage {
 }
 
 impl AnthropicUsage {
+    // The three input buckets are disjoint. Only a reported uncached
+    // count and a representable sum can certify the input measurement.
+    fn exact_input(&self) -> Option<u64> {
+        Self::checked_input_sum(
+            self.input_tokens?,
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+        )
+    }
+
+    fn checked_input_sum(input: u64, read: Option<u64>, creation: Option<u64>) -> Option<u64> {
+        input
+            .checked_add(read.unwrap_or(0))?
+            .checked_add(creation.unwrap_or(0))
+    }
+
+    /// Preserve all representable dimensions and distinguish overflow from
+    /// absent input. Cache-only counts are a lower bound, not an exact input.
+    fn checked_usage(&self) -> (TokenUsage, bool) {
+        let has_input = self.input_tokens.is_some()
+            || self.cache_read_input_tokens.is_some()
+            || self.cache_creation_input_tokens.is_some();
+        let total = Self::checked_input_sum(
+            self.input_tokens.unwrap_or(0),
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+        );
+        let usage = TokenUsage {
+            input_tokens: total.filter(|_| has_input),
+            output_tokens: self.output_tokens,
+            cached_input_tokens: self.cache_read_input_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            ..Default::default()
+        };
+        (usage, total.is_none())
+    }
+
     // A delta supplies snapshots, not increments. Missing fields do not
     // erase snapshots from the opening event or an earlier delta.
     // Return whether a supplied snapshot is malformed. Omitted fields and
@@ -1102,12 +1139,38 @@ struct NativeContentIn {
     input: Option<serde_json::Value>,
 }
 
-fn refusal_chargeability(category: Option<&serde_json::Value>) -> AttemptChargeability {
+fn terminal_refusal_chargeability(
+    response: &NativeChatResponse,
+    output: Option<u64>,
+) -> AttemptChargeability {
+    let category = response
+        .stop_details
+        .as_ref()
+        .and_then(|details| details.category.as_ref())
+        .map(|value| {
+            value.as_ref().map_or(serde_json::Value::Null, |s| {
+                serde_json::Value::String(s.clone())
+            })
+        });
+    refusal_chargeability(category.as_ref(), output)
+}
+
+// A missing count cannot establish that a refusal was free. Some
+// categories establish billing even if the provider reported no count.
+fn refusal_chargeability(
+    category: Option<&serde_json::Value>,
+    output: Option<u64>,
+) -> AttemptChargeability {
+    let without_output = if output.is_some() {
+        AttemptChargeability::NotBilled
+    } else {
+        AttemptChargeability::Unknown
+    };
     match category {
-        Some(serde_json::Value::Null) => AttemptChargeability::NotBilled,
+        Some(serde_json::Value::Null) => without_output,
         Some(serde_json::Value::String(value)) => match value.as_str() {
             "bio" | "frontier_llm" | "reasoning_extraction" => AttemptChargeability::Billable,
-            "cyber" | "cryptanalysis" | "general_harms" => AttemptChargeability::NotBilled,
+            "cyber" | "cryptanalysis" | "general_harms" => without_output,
             _ => AttemptChargeability::Unknown,
         },
         _ => AttemptChargeability::Unknown,
@@ -2725,45 +2788,15 @@ impl AnthropicModelProvider {
     }
 
     fn normalize_usage(usage: Option<&AnthropicUsage>) -> Option<TokenUsage> {
-        usage.map(|usage| {
-            Self::normalize_usage_fields(
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_input_tokens,
-                usage.cache_creation_input_tokens,
-            )
+        usage.map(|raw| {
+            let (mut usage, overflowed) = raw.checked_usage();
+            // Ordinary reporting retains a lower bound. Goal accounting
+            // independently requires an exact measurement.
+            if overflowed {
+                usage.input_tokens = Some(u64::MAX);
+            }
+            usage
         })
-    }
-
-    fn normalize_usage_fields(
-        input: Option<u64>,
-        output: Option<u64>,
-        cache_read: Option<u64>,
-        cache_create: Option<u64>,
-    ) -> TokenUsage {
-        let any_input = input.is_some() || cache_read.is_some() || cache_create.is_some();
-        let total = input
-            .unwrap_or(0)
-            .saturating_add(cache_read.unwrap_or(0))
-            .saturating_add(cache_create.unwrap_or(0));
-        TokenUsage {
-            input_tokens: any_input.then_some(total),
-            output_tokens: output,
-            cached_input_tokens: cache_read,
-            cache_creation_input_tokens: cache_create,
-            ..Default::default()
-        }
-    }
-
-    fn checked_total_input(
-        input: Option<u64>,
-        cache_read: Option<u64>,
-        cache_create: Option<u64>,
-    ) -> Option<u64> {
-        input
-            .unwrap_or(0)
-            .checked_add(cache_read.unwrap_or(0))?
-            .checked_add(cache_create.unwrap_or(0))
     }
 
     fn observe_string_response_usage(
@@ -2773,22 +2806,12 @@ impl AnthropicModelProvider {
         use crate::dispatch::InvalidUsageReason;
         use crate::dispatch::accounting::{observe_invalid_string_usage, observe_string_usage};
 
-        if let (Some(raw), Some(mut normalized)) = (usage, Self::normalize_usage(usage)) {
-            // Cache counters alone measure only part of native input. Keep
-            // them for the ledger without converting absent base input to zero.
+        if let Some(raw) = usage {
+            let (mut normalized, overflowed) = raw.checked_usage();
             if raw.input_tokens.is_none() {
                 normalized.input_tokens = None;
             }
-            if Self::checked_total_input(
-                raw.input_tokens,
-                raw.cache_read_input_tokens,
-                raw.cache_creation_input_tokens,
-            )
-            .is_none()
-            {
-                // The combined input dimension cannot be represented. Do not
-                // record a saturated total or imply that partition is priced.
-                normalized.input_tokens = None;
+            if overflowed {
                 observe_invalid_string_usage(normalized.clone(), InvalidUsageReason::TotalOverflow);
             } else if malformed {
                 observe_invalid_string_usage(
@@ -2823,7 +2846,14 @@ impl AnthropicModelProvider {
         let output = counter(&iteration.output_tokens);
         let cache_read = counter(&iteration.cache_read_input_tokens);
         let cache_create = counter(&iteration.cache_creation_input_tokens);
-        let overflowed = Self::checked_total_input(input, cache_read, cache_create).is_none();
+        let (mut usage, overflowed) = AnthropicUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: cache_read,
+            cache_creation_input_tokens: cache_create,
+            iterations: None,
+        }
+        .checked_usage();
         // Cache counts are disjoint from uncached input, not a substitute
         // for a missing input measurement. String dispatch keeps this
         // distinct from malformed wire data by retaining an absent input.
@@ -2834,8 +2864,7 @@ impl AnthropicModelProvider {
             .and_then(serde_json::Value::as_str)
             .filter(|model| !model.trim().is_empty())
             .map(str::to_string);
-        let mut usage = Self::normalize_usage_fields(input, output, cache_read, cache_create);
-        if overflowed || (require_explicit_base_input && input.is_none()) {
+        if require_explicit_base_input && input.is_none() {
             usage.input_tokens = None;
         }
         IterationRecord {
@@ -3063,50 +3092,28 @@ impl AnthropicModelProvider {
             .usage
             .as_ref()
             .and_then(|usage| usage.iterations.as_deref());
+        let incomplete_input = response
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.exact_input().is_none());
+        let refusal_category = |output| match requested_model {
+            Some(_) => terminal_refusal_chargeability(response, output),
+            None => AttemptChargeability::Unknown,
+        };
         let Some(iterations) = iterations else {
-            // The normalized observation is still useful as a lower bound,
-            // but cache counts cannot fill in missing uncached input and an
-            // overflowing sum is not an exact measurement.
-            let incomplete_input = response.usage.as_ref().is_some_and(|usage| {
-                usage
-                    .input_tokens
-                    .and_then(|input| {
-                        input
-                            .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                            .and_then(|sum| {
-                                sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
-                            })
-                    })
-                    .is_none()
-            });
             let chargeability = if handoff && response.stop_reason.as_deref() == Some("refusal") {
                 let blocks = response.content.as_deref().unwrap_or_default();
                 let after_handoff = blocks.iter().rposition(|block| block.kind == "fallback");
                 let has_output = after_handoff
                     .is_some_and(|index| blocks[index + 1..].iter().any(content_has_output));
-                match (
-                    response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.output_tokens),
-                    has_output,
-                ) {
-                    (Some(output), _) if output > 0 => AttemptChargeability::Billable,
-                    (_, true) => AttemptChargeability::Billable,
-                    (None, false) => AttemptChargeability::Unknown,
-                    (Some(_), false) if requested_model.is_some() => {
-                        let category = response
-                            .stop_details
-                            .as_ref()
-                            .and_then(|details| details.category.as_ref())
-                            .map(|value| {
-                                value.as_ref().map_or(serde_json::Value::Null, |s| {
-                                    serde_json::Value::String(s.clone())
-                                })
-                            });
-                        refusal_chargeability(category.as_ref())
-                    }
-                    (Some(_), false) => AttemptChargeability::Unknown,
+                let output = response
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.output_tokens);
+                if has_output || output.is_some_and(|n| n > 0) {
+                    AttemptChargeability::Billable
+                } else {
+                    refusal_category(output)
                 }
             } else {
                 AttemptChargeability::Billable
@@ -3173,19 +3180,23 @@ impl AnthropicModelProvider {
             .usage
             .as_ref()
             .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some());
-        let settled = terminal.well_formed
+        let fallback_positions: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| (block.kind == "fallback").then_some(index))
+            .collect();
+        // Each visible handoff needs a prior usage entry. A single attempt
+        // can have several entries when the server runs tools.
+        let settled = fallback_positions.len() <= entries.len()
+            && terminal.well_formed
             && top_has_both_counters
+            && !incomplete_input
             && (single_unidentified_message
                 || terminal
                     .model
                     .as_deref()
                     .is_some_and(|entry| Some(entry) == top_model))
             && Self::usage_equal(terminal.usage.as_ref(), top.as_ref());
-        let fallback_positions: Vec<_> = blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, block)| (block.kind == "fallback").then_some(index))
-            .collect();
         let aligned = fallback_positions.len() == entries.len()
             && entries.iter().enumerate().all(|(index, entry)| {
                 let Some(prior_model) = entry.model.as_deref() else {
@@ -3219,7 +3230,6 @@ impl AnthropicModelProvider {
             let output = entry.usage.as_ref().and_then(|usage| usage.output_tokens);
             entry.chargeability = match output {
                 Some(n) if n > 0 => AttemptChargeability::Billable,
-                None => AttemptChargeability::Unknown,
                 _ if !aligned || requested_model.is_none() => AttemptChargeability::Unknown,
                 _ => {
                     let start = index
@@ -3229,7 +3239,7 @@ impl AnthropicModelProvider {
                     if blocks[start..position].iter().any(content_has_output) {
                         AttemptChargeability::Billable
                     } else {
-                        refusal_chargeability(fallback_category(&blocks[position]))
+                        refusal_chargeability(fallback_category(&blocks[position]), output)
                     }
                 }
             };
@@ -3251,35 +3261,41 @@ impl AnthropicModelProvider {
                 .is_some_and(|n| n > 0)
         {
             AttemptChargeability::Billable
-        } else if observation.as_ref().and_then(|u| u.output_tokens).is_none() {
-            AttemptChargeability::Unknown
         } else {
+            let output = observation.as_ref().and_then(|u| u.output_tokens);
+            let by_category = refusal_category(output);
             let after_last = fallback_positions.last().map_or(0, |position| position + 1);
-            if blocks[after_last..].iter().any(content_has_output) {
-                if entries.iter().skip(1).any(|entry| {
-                    entry
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.output_tokens)
-                        .is_some_and(|n| n > 0)
-                }) {
+            if !blocks[after_last..].iter().any(content_has_output) {
+                by_category
+            } else {
+                // A handoff block separates the first entry's output from this text.
+                // Without one, only an entry from the returned attempt is ruled out.
+                let fallback_ran = iterations
+                    .last()
+                    .and_then(|iteration| iteration.kind.as_deref())
+                    == Some("fallback_message");
+                let skip_first = !fallback_positions.is_empty()
+                    || entries
+                        .first()
+                        .is_some_and(|first| match first.model.as_deref() {
+                            Some(prior) => Some(prior) == model.as_deref(),
+                            None => !fallback_ran,
+                        });
+                // Only an explicit zero rules out output from a possible earlier source.
+                let possible_earlier_output =
+                    entries.iter().skip(usize::from(skip_first)).any(|entry| {
+                        entry
+                            .usage
+                            .as_ref()
+                            .and_then(|usage| usage.output_tokens)
+                            .is_none_or(|n| n > 0)
+                    });
+                // Some categories are billed with or without output.
+                if possible_earlier_output && by_category != AttemptChargeability::Billable {
                     AttemptChargeability::Unknown
                 } else {
                     AttemptChargeability::Billable
                 }
-            } else if requested_model.is_some() {
-                let category = response
-                    .stop_details
-                    .as_ref()
-                    .and_then(|details| details.category.as_ref())
-                    .map(|value| {
-                        value.as_ref().map_or(serde_json::Value::Null, |s| {
-                            serde_json::Value::String(s.clone())
-                        })
-                    });
-                refusal_chargeability(category.as_ref())
-            } else {
-                AttemptChargeability::Unknown
             }
         };
         Some(UsageChain {
@@ -3362,6 +3378,9 @@ impl AnthropicModelProvider {
                 Some(iterations) if iterations.len() > 1 && chain.prior.is_empty() => {
                     "summed_iterations"
                 }
+                Some(_) if fallback_blocks > chain.prior.len() => {
+                    "handoff_without_matching_iteration"
+                }
                 _ => "unsettled_terminal",
             };
             log(reason, count.checked_sub(1));
@@ -3372,30 +3391,9 @@ impl AnthropicModelProvider {
     }
 
     fn incomplete_usage(usage: Option<&AnthropicUsage>) -> Option<TokenUsage> {
-        let usage = usage?;
-        let has_input = usage.input_tokens.is_some()
-            || usage.cache_read_input_tokens.is_some()
-            || usage.cache_creation_input_tokens.is_some();
-        if !has_input && usage.output_tokens.is_none() {
-            return None;
-        }
-        // An overflowing disjoint sum is not a usable input measurement.
-        let input_tokens = if has_input {
-            usage
-                .input_tokens
-                .unwrap_or(0)
-                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                .and_then(|total| total.checked_add(usage.cache_creation_input_tokens.unwrap_or(0)))
-        } else {
-            None
-        };
-        Some(TokenUsage {
-            input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_input_tokens: usage.cache_read_input_tokens,
-            cache_creation_input_tokens: usage.cache_creation_input_tokens,
-            ..TokenUsage::default()
-        })
+        let (usage, overflowed) = usage?.checked_usage();
+        (overflowed || usage.input_tokens.is_some() || usage.output_tokens.is_some())
+            .then_some(usage)
     }
 
     /// Record the response's `input_transformations`. Called where each
@@ -4338,21 +4336,15 @@ impl AnthropicModelProvider {
                             || cached_input_tokens.is_some()
                             || cache_creation_input_tokens.is_some()
                         {
-                            let uncached = input_tokens.unwrap_or(0);
-                            let cache_read = cached_input_tokens.unwrap_or(0);
-                            let cache_create = cache_creation_input_tokens.unwrap_or(0);
-                            let normalized_input = Some(
-                                uncached
-                                    .saturating_add(cache_read)
-                                    .saturating_add(cache_create),
-                            );
-                            Some(TokenUsage {
-                                input_tokens: normalized_input,
+                            // Refusal recovery historically supplies a zero input
+                            // when only output was reported.
+                            Self::normalize_usage(Some(&AnthropicUsage {
+                                input_tokens: Some(input_tokens.unwrap_or(0)),
                                 output_tokens,
-                                cached_input_tokens,
+                                cache_read_input_tokens: cached_input_tokens,
                                 cache_creation_input_tokens,
-                                ..Default::default()
-                            })
+                                iterations: None,
+                            }))
                         } else {
                             None
                         };
@@ -4404,18 +4396,18 @@ impl AnthropicModelProvider {
                             "stream: message_stop"
                         );
                     }
-                    if let Some(mut usage) = Self::incomplete_usage(Some(&incomplete_usage)) {
-                        let lower_bound = Self::normalize_usage(Some(&incomplete_usage));
-                        // Only a delta establishes the final output count.
-                        usage.output_tokens = output_tokens;
+                    if let Some(mut usage) = Self::normalize_usage(Some(&incomplete_usage))
+                        .filter(|u| u.input_tokens.is_some() || u.output_tokens.is_some())
+                    {
                         if (usage_untrusted
-                            || incomplete_usage.input_tokens.is_none()
-                            || usage.input_tokens.is_none()
+                            || incomplete_usage.exact_input().is_none()
                             || output_tokens.is_none())
                             && let Some(observer) = &observation
                         {
-                            observer.record_untrusted_stream_usage(lower_bound);
+                            observer.record_untrusted_stream_usage(Some(usage.clone()));
                         }
+                        // Only a delta establishes the final output count.
+                        usage.output_tokens = output_tokens;
                         let _ = tx.send(Ok(StreamEvent::Usage(usage))).await;
                     }
                     let _ = tx.send(Ok(StreamEvent::Final)).await;
@@ -5130,22 +5122,11 @@ impl ModelProvider for AnthropicModelProvider {
                         Self::record_decoded_output_limit_usage(&parsed, &requested_model, error);
                     })
                     .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
-                if let Some(usage) = parsed.usage.as_ref() {
-                    let complete_input = usage
-                        .input_tokens
-                        .and_then(|input| {
-                            input
-                                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
-                                .and_then(|sum| {
-                                    sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
-                                })
-                        })
-                        .is_some();
-                    if (!complete_input || usage.output_tokens.is_none())
-                        && let Some(observer) = &observation
-                    {
-                        observer.record_untrusted_stream_usage(Self::normalize_usage(Some(usage)));
-                    }
+                if let Some(usage) = parsed.usage.as_ref()
+                    && (usage.exact_input().is_none() || usage.output_tokens.is_none())
+                    && let Some(observer) = &observation
+                {
+                    observer.record_untrusted_stream_usage(Self::normalize_usage(Some(usage)));
                 }
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
@@ -11477,6 +11458,175 @@ data: {\"type\":\"message_stop\"}\n\n";
         AnthropicModelProvider::usage_chain(&response, requested).expect("chain")
     }
 
+    fn missing_refusal_output(details: serde_json::Value) -> serde_json::Value {
+        let mut body = refusal_chain_fixture(serde_json::json!({"type":"refusal"}));
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["stop_details"] = details;
+        body["content"].as_array_mut().unwrap().pop();
+        body["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        body["usage"]["iterations"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        body
+    }
+
+    fn terminal_billing(body: serde_json::Value) -> AttemptChargeability {
+        fixture_chain(body, "model-a").terminal.chargeability
+    }
+
+    fn prior_billing(body: serde_json::Value) -> AttemptChargeability {
+        fixture_chain(body, "model-a").prior[0].chargeability
+    }
+
+    // Missing counts cannot prove that a refusal was free. Check the same
+    // category at each position without borrowing another attempt's output.
+    #[test]
+    fn missing_own_output_category_evidence() {
+        use AttemptChargeability::{Billable, Unknown};
+        use serde_json::json;
+        for (details, expected) in [
+            (json!({}), Unknown),
+            (json!({"category": null}), Unknown),
+            (json!({"category": "cyber"}), Unknown),
+            (json!({"category": "cryptanalysis"}), Unknown),
+            (json!({"category": "general_harms"}), Unknown),
+            (json!({"category": "unrecognized"}), Unknown),
+            (json!({"category": "bio"}), Billable),
+            (json!({"category": "frontier_llm"}), Billable),
+            (json!({"category": "reasoning_extraction"}), Billable),
+        ] {
+            let mut trigger = details.clone();
+            trigger["type"] = json!("refusal");
+            let mut prior = refusal_chain_fixture(trigger);
+            prior["usage"]["iterations"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("output_tokens");
+            let mut terminal = missing_refusal_output(details);
+            let mut handoff = terminal.clone();
+            handoff["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("iterations");
+            for count in [
+                None,
+                Some(json!(null)),
+                Some(json!("invalid")),
+                Some(json!(-1)),
+                Some(json!(1.5)),
+            ] {
+                if let Some(value) = count {
+                    prior["usage"]["iterations"][0]["output_tokens"] = value.clone();
+                    terminal["usage"]["iterations"][1]["output_tokens"] = value;
+                }
+                assert_eq!(prior_billing(prior.clone()), expected);
+                assert_eq!(terminal_billing(terminal.clone()), expected);
+            }
+            terminal["usage"]["output_tokens"] = json!(null);
+            assert_eq!(terminal_billing(terminal), expected);
+            assert_eq!(terminal_billing(handoff.clone()), expected);
+            handoff["usage"]["output_tokens"] = json!(null);
+            assert_eq!(terminal_billing(handoff.clone()), expected);
+            handoff.as_object_mut().unwrap().remove("usage");
+            assert_eq!(terminal_billing(handoff), expected);
+        }
+    }
+
+    // A handoff delimits visible output only when the attempt can be identified.
+    #[test]
+    fn missing_own_output_attribution() {
+        use AttemptChargeability::{Billable, NotBilled, Unknown};
+        use serde_json::json;
+        let mut body = missing_refusal_output(json!({"category":"cyber"}));
+        let text = json!({"type":"text","text":"reply"});
+        let prior = |trigger: serde_json::Value| {
+            let mut b = refusal_chain_fixture(json!({"type":"refusal","category":trigger}));
+            b["usage"]["iterations"][0]["output_tokens"] = json!(null);
+            b
+        };
+        let mut wrong = prior(json!("bio"));
+        wrong["content"][0]["to"]["model"] = json!("other");
+        assert_eq!(prior_billing(wrong), Unknown);
+        assert_eq!(prior_billing(prior(json!(42))), Unknown);
+        for view in [true, false] {
+            let mut zero = body.clone();
+            if view {
+                zero["usage"]["output_tokens"] = json!(0);
+            } else {
+                zero["usage"]["iterations"][1]["output_tokens"] = json!(0);
+            }
+            assert_eq!(terminal_billing(zero), NotBilled);
+        }
+        let mut ambiguous = body.clone();
+        ambiguous["usage"]["iterations"][0]["output_tokens"] = json!(10);
+        ambiguous["content"] = json!([text]);
+        assert_eq!(terminal_billing(ambiguous.clone()), Unknown);
+        ambiguous["stop_details"]["category"] = json!("bio");
+        assert_eq!(terminal_billing(ambiguous), Billable);
+        let mut visible = prior(json!("cyber"));
+        visible["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, text.clone());
+        assert_eq!(prior_billing(visible), Billable);
+        body["content"].as_array_mut().unwrap().push(text);
+        assert_eq!(terminal_billing(body.clone()), Billable);
+        body["usage"].as_object_mut().unwrap().remove("iterations");
+        assert_eq!(terminal_billing(body.clone()), Billable);
+        body["usage"]["output_tokens"] = json!("invalid");
+        assert!(serde_json::from_value::<NativeChatResponse>(body).is_err());
+    }
+
+    // Billing evidence cannot make a missing usage dimension complete.
+    #[tokio::test]
+    async fn missing_own_output_preserves_invalid_accounting() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState, InvalidUsageReason};
+        use serde_json::json;
+        let mut prior = refusal_chain_fixture(json!({"type":"refusal","category":"bio"}));
+        prior["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        let terminal = missing_refusal_output(json!({"category":"bio"}));
+        for (body, index, model, input) in
+            [(prior, 0, "model-a", 535), (terminal, 1, "model-b", 412)]
+        {
+            let outcome = accounted_messages_response(body, true).await;
+            if index == 0 {
+                assert!(outcome.result.is_ok());
+                assert!(outcome.accounting.rejected_attempts().is_empty());
+                assert_eq!(
+                    outcome.accounting.accounting_state(),
+                    CallAccountingState::Invalid
+                );
+            } else {
+                assert!(
+                    outcome
+                        .result
+                        .is_err_and(|error| error.is::<AnthropicRefusalError>())
+                );
+                assert_ne!(
+                    outcome.accounting.accounting_state(),
+                    CallAccountingState::Complete
+                );
+            }
+            let attempt = &outcome.accounting.attempts()[index];
+            assert_accounted_attempt(attempt, model, true, "invalid", Some(input), None);
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Invalid {
+                    reason: InvalidUsageReason::MissingOutput,
+                    ..
+                }
+            ));
+            assert_eq!(attempt.chargeability(), AttemptChargeability::Billable);
+        }
+    }
+
     #[test]
     fn fallback_chargeability_classifies_categories_without_losing_usage() {
         for (category, expected) in [
@@ -11637,6 +11787,20 @@ data: {\"type\":\"message_stop\"}\n\n";
             assert!(!terminal.settled);
             assert_eq!(terminal.chargeability, expected);
         }
+        let mut missing_output = body.clone();
+        missing_output["stop_details"] = serde_json::json!({"category":"bio"});
+        missing_output["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        let response = serde_json::from_value(missing_output).unwrap();
+        assert_eq!(
+            AnthropicModelProvider::usage_chain_with_top(&response, "", None, true)
+                .unwrap()
+                .terminal
+                .chargeability,
+            AttemptChargeability::Unknown
+        );
         body["stop_details"] = serde_json::json!({"category":"cyber"});
         body["usage"]["output_tokens"] = serde_json::json!(1);
         assert_eq!(
@@ -11684,6 +11848,206 @@ data: {\"type\":\"message_stop\"}\n\n";
         }
     }
 
+    fn refusal_with_earlier_output() -> serde_json::Value {
+        serde_json::json!({
+            "model": "model-b", "stop_reason": "refusal", "stop_details": {"category": "cyber"},
+            "content": [{"type": "text", "text": "partial"}],
+            "usage": {"input_tokens": 50, "output_tokens": 0, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 0}
+            ]}
+        })
+    }
+
+    #[test]
+    fn refusal_billing_preserves_independent_output_and_category_evidence() {
+        assert_independent_refusal_billing(refusal_with_earlier_output());
+    }
+
+    fn assert_independent_refusal_billing(original: serde_json::Value) {
+        use serde_json::json;
+        let billable = |body| {
+            assert_eq!(
+                fixture_chain(body, "model-a").terminal.chargeability,
+                AttemptChargeability::Billable
+            )
+        };
+        let mut body = original.clone();
+        body["stop_details"]["category"] = json!("bio");
+        billable(body);
+        let mut body = original.clone();
+        body["content"] = json!([
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}},
+            {"type": "text", "text": "partial"}
+        ]);
+        billable(body);
+        let mut body = original.clone();
+        body["usage"]["iterations"][0]["output_tokens"] = json!(0);
+        billable(body);
+        let mut body = original.clone();
+        body["model"] = json!("model-a");
+        body["usage"]["iterations"][1]["type"] = json!("message");
+        body["usage"]["iterations"][1]["model"] = json!("model-a");
+        billable(body.clone());
+        for entry in body["usage"]["iterations"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("model");
+        }
+        billable(body);
+        let mut body = original;
+        body["content"] = json!([]);
+        assert_eq!(
+            fixture_chain(body.clone(), "model-a")
+                .terminal
+                .chargeability,
+            AttemptChargeability::NotBilled
+        );
+        body.as_object_mut().unwrap().remove("content");
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::NotBilled
+        );
+    }
+
+    fn refusal_without_prior_output_count() -> serde_json::Value {
+        let mut body = refusal_with_earlier_output();
+        body["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        body
+    }
+
+    #[test]
+    fn refusal_billing_requires_evidence_to_rule_out_prior_output() {
+        use serde_json::json;
+        let original = refusal_without_prior_output_count();
+        let mut cases = vec![original.clone()];
+        for count in [json!(null), json!("invalid"), json!(-1), json!(1.5)] {
+            let mut body = original.clone();
+            body["usage"]["iterations"][0]["output_tokens"] = count;
+            cases.push(body);
+        }
+        for details in [
+            json!({}),
+            json!({"category": null}),
+            json!({"category": "other"}),
+        ] {
+            let mut body = original.clone();
+            body["stop_details"] = details;
+            cases.push(body);
+        }
+        let mut unnamed = original.clone();
+        unnamed["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        cases.push(unnamed);
+        let mut different = original.clone();
+        different["usage"]["iterations"][1]["type"] = json!("message");
+        cases.push(different);
+        let mut middle = original;
+        middle["usage"]["iterations"].as_array_mut().unwrap().insert(
+            0, json!({"type": "message", "model": "model-c", "input_tokens": 5, "output_tokens": 0})
+        );
+        cases.push(middle);
+        let actual: Vec<_> = cases
+            .into_iter()
+            .map(|body| fixture_chain(body, "model-a").terminal.chargeability)
+            .collect();
+        assert_eq!(actual, [AttemptChargeability::Unknown; 11]);
+    }
+
+    #[test]
+    fn refusal_billing_preserves_proof_independent_of_missing_prior_output() {
+        use serde_json::json;
+        assert_independent_refusal_billing(refusal_without_prior_output_count());
+
+        let mut body = refusal_without_prior_output_count();
+        body["usage"]["iterations"][0]["input_tokens"] = json!("invalid");
+        body["usage"]["iterations"][0]["output_tokens"] = json!(0);
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_billing_keeps_usage_when_prior_output_is_missing() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState, InvalidUsageReason};
+        let outcome = accounted_messages_response(refusal_without_prior_output_count(), true).await;
+        assert!(
+            outcome
+                .result
+                .is_err_and(|error| error.is::<AnthropicRefusalError>())
+        );
+        assert_ne!(
+            outcome.accounting.accounting_state(),
+            CallAccountingState::Complete
+        );
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[0], "model-a", true, "invalid", Some(100), None);
+        assert!(matches!(
+            attempts[0].outcome(),
+            AttemptUsageOutcome::Invalid {
+                reason: InvalidUsageReason::MissingOutput,
+                ..
+            }
+        ));
+        assert_accounted_attempt(&attempts[1], "model-b", true, "complete", Some(50), Some(0));
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::Unknown);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Unknown);
+    }
+
+    #[test]
+    fn refusal_billing_without_a_handoff_keeps_ambiguous_output_unpriced() {
+        use serde_json::json;
+        let mut cases = Vec::new();
+        for details in [
+            json!({"category": "cyber"}),
+            json!({}),
+            json!({"category": null}),
+            json!({"category": "other"}),
+        ] {
+            let mut body = refusal_with_earlier_output();
+            body["stop_details"] = details;
+            cases.push(body);
+        }
+        let mut unnamed = refusal_with_earlier_output();
+        unnamed["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        cases.push(unnamed);
+        let mut different = refusal_with_earlier_output();
+        different["usage"]["iterations"][1]["type"] = json!("message");
+        cases.push(different);
+        let actual: Vec<_> = cases
+            .into_iter()
+            .map(|body| fixture_chain(body, "model-a").terminal.chargeability)
+            .collect();
+        assert_eq!(actual, [AttemptChargeability::Unknown; 6]);
+    }
+
+    #[tokio::test]
+    async fn refusal_billing_uncertainty_keeps_complete_attempt_usage() {
+        let outcome = accounted_messages_response(refusal_with_earlier_output(), true).await;
+        assert!(outcome.result.is_err());
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(
+            &attempts[0],
+            "model-a",
+            true,
+            "complete",
+            Some(100),
+            Some(10),
+        );
+        assert_accounted_attempt(&attempts[1], "model-b", true, "complete", Some(50), Some(0));
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::Billable);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Unknown);
+    }
+
     #[test]
     fn terminal_refusal_content_with_earlier_output_has_unknown_chargeability() {
         let mut body =
@@ -11702,8 +12066,15 @@ data: {\"type\":\"message_stop\"}\n\n";
             {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 0}
         ]});
         assert_eq!(
-            fixture_chain(body, "model-a").terminal.chargeability,
+            fixture_chain(body.clone(), "model-a")
+                .terminal
+                .chargeability,
             AttemptChargeability::Unknown
+        );
+        body["stop_details"]["category"] = serde_json::json!("bio");
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
         );
     }
 
@@ -12676,6 +13047,104 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
+    async fn matching_iteration_cannot_certify_an_overflowing_native_input() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState};
+        use serde_json::json;
+
+        // Equal normalized counts do not prove that the raw sum fit.
+        for (read, created) in [(1, 0), (0, 1), (1, 1)] {
+            let exact = u64::MAX - read - created;
+            for (native, reported, complete) in [
+                (exact, Some(exact), true),
+                (exact, Some(exact + 1), false),
+                (0, Some(0), true),
+                (0, None, false),
+            ] {
+                let total = native + read + created;
+                for (fallback, refusal) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let mut terminal = json!({
+                        "type":"message", "input_tokens":native, "output_tokens":0,
+                        "cache_read_input_tokens":read, "cache_creation_input_tokens":created
+                    });
+                    let iterations = if fallback {
+                        terminal["type"] = json!("fallback_message");
+                        terminal["model"] = json!("model-b");
+                        json!([{"type":"message","model":"model-a","input_tokens":7,"output_tokens":0},terminal])
+                    } else {
+                        json!([terminal])
+                    };
+                    let mut body = accounted_body(iterations);
+                    let usage = &mut body["usage"];
+                    if let Some(input) = reported {
+                        usage["input_tokens"] = json!(input);
+                    } else {
+                        usage.as_object_mut().unwrap().remove("input_tokens");
+                    }
+                    usage["output_tokens"] = json!(0);
+                    usage["cache_read_input_tokens"] = json!(read);
+                    usage["cache_creation_input_tokens"] = json!(created);
+                    if refusal {
+                        body["stop_reason"] = json!("refusal");
+                        body["content"] = json!([]);
+                    }
+                    let outcome = accounted_messages_response(body, true).await;
+                    if refusal {
+                        assert!(
+                            outcome
+                                .result
+                                .is_err_and(|e| e.is::<AnthropicRefusalError>())
+                        );
+                    } else {
+                        outcome.result.unwrap();
+                    }
+                    let report = &outcome.accounting;
+                    let prior = usize::from(fallback);
+                    assert_eq!(report.attempts().len(), prior + 1);
+                    assert_eq!(
+                        report.rejected_attempts().len(),
+                        prior + usize::from(refusal)
+                    );
+                    assert_eq!(report.accepted_route().is_none(), refusal);
+                    if fallback {
+                        assert_accounted_attempt(
+                            &report.attempts()[0],
+                            "model-a",
+                            true,
+                            "complete",
+                            Some(7),
+                            Some(0),
+                        );
+                    }
+                    let terminal = &report.attempts()[prior];
+                    let (expected, state) = if !complete {
+                        ("unknown", CallAccountingState::OutcomeUnknown)
+                    } else {
+                        ("complete", CallAccountingState::Complete)
+                    };
+                    assert_eq!(report.accounting_state(), state);
+                    assert_accounted_attempt(
+                        terminal,
+                        "model-b",
+                        true,
+                        expected,
+                        Some(total),
+                        Some(0),
+                    );
+                    if let AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    } = terminal.outcome()
+                    {
+                        assert_eq!(usage.cached_input_tokens, Some(read));
+                        assert_eq!(usage.cache_creation_input_tokens, Some(created));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn plain_response_requires_complete_native_input() {
         for refusal in [false, true] {
             for cache_key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
@@ -13042,6 +13511,20 @@ data: {\"type\":\"message_stop\"}\n\n";
                     matches!(events.last(), Some(Ok(StreamEvent::Final))),
                     "{events:?}"
                 );
+                // The consumer sees the same lower bound as the observer,
+                // even when only the observer knows it is incomplete.
+                let mut emitted = events.iter().filter_map(|event| match event {
+                    Ok(StreamEvent::Usage(usage)) => {
+                        Some((usage.input_tokens, usage.output_tokens))
+                    }
+                    _ => None,
+                });
+                assert_eq!(
+                    emitted.next(),
+                    Some((input, Some(output))),
+                    "thinking={thinking}, {usage}"
+                );
+                assert!(emitted.next().is_none());
                 let report = scope.take();
                 let [attempt] = report.attempts() else {
                     panic!("expected one attempt")
@@ -13240,6 +13723,60 @@ data: {\"type\":\"message_stop\"}\n\n";
             Some(150),
             Some(15),
         );
+    }
+
+    #[tokio::test]
+    async fn accounted_handoffs_require_at_least_one_prior_entry_per_decline() {
+        use serde_json::json;
+
+        let prior = json!({"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10});
+        let terminal = json!({"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5});
+        let handoff =
+            json!({"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}});
+        let text = json!({"type": "text", "text": "done"});
+        for refusal in [false, true] {
+            for (iterations, content, expected) in [
+                // One declined model can have multiple entries after server tool use.
+                (
+                    json!([prior, prior, terminal]),
+                    json!([handoff, text]),
+                    "complete",
+                ),
+                (
+                    json!([prior, terminal]),
+                    json!([
+                        {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-c"}},
+                        {"type": "fallback", "from": {"model": "model-c"}, "to": {"model": "model-b"}},
+                        text
+                    ]),
+                    "unknown",
+                ),
+                (json!([terminal]), json!([handoff, text]), "unknown"),
+            ] {
+                let count = iterations.as_array().unwrap().len();
+                let mut body = accounted_body(iterations);
+                body["content"] = content;
+                if refusal {
+                    body["stop_reason"] = json!("refusal");
+                }
+                let outcome = accounted_messages_response(body, true).await;
+                assert_eq!(outcome.result.is_err(), refusal);
+                let attempts = outcome.accounting.attempts();
+                assert_eq!(attempts.len(), count);
+                let (last, earlier) = attempts.split_last().unwrap();
+                for attempt in earlier {
+                    assert_accounted_attempt(
+                        attempt,
+                        "model-a",
+                        true,
+                        "complete",
+                        Some(100),
+                        Some(10),
+                    );
+                }
+                assert_accounted_attempt(last, "model-b", true, expected, Some(50), Some(5));
+            }
+        }
     }
 
     #[tokio::test]

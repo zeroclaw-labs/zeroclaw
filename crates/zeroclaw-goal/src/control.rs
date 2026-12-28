@@ -12,8 +12,8 @@ use std::{fmt, sync::Arc};
 use crate::accounting::GoalOperationAccountingFactory;
 use crate::checkpoint::GoalParentTurnCheckpoint;
 use crate::task::{
-    GoalAccountingState, GoalPauseReason, GoalPauseState, GoalTaskRecord, GoalTaskRegistry,
-    GoalTransitionResult,
+    GoalAccountingState, GoalControlIntentSettlement, GoalPauseReason, GoalPauseState,
+    GoalTaskRecord, GoalTaskRegistry, GoalTransitionResult,
 };
 use anyhow::{Context, Error, Result, bail, ensure};
 use async_trait::async_trait;
@@ -34,6 +34,38 @@ use zeroclaw_config::goal::GoalDefaultBudget;
 mod deferred;
 mod goal_execution;
 mod parent_input;
+
+#[derive(Default)]
+struct SubmissionGuards<'a> {
+    launch: Option<&'a mut GoalLaunchGuard>,
+    decision: Option<&'a mut Option<GoalControlIntentSettlement>>,
+}
+
+impl<'a> SubmissionGuards<'a> {
+    fn direct(launch: &'a mut GoalLaunchGuard) -> Self {
+        Self {
+            launch: Some(launch),
+            decision: None,
+        }
+    }
+
+    fn arm_applied(&mut self, scope: GoalExecutionScope) -> Result<Option<&mut GoalLaunchGuard>> {
+        self.mark_applied();
+        let Some(guard) = self.launch.as_deref_mut() else {
+            return Ok(None);
+        };
+        guard.arm(scope)?;
+        Ok(Some(guard))
+    }
+
+    // The durable write decides the audit even if projection fails, loses a
+    // race or is cancelled before the caller can observe a response.
+    fn mark_applied(&mut self) {
+        if let Some(decision) = self.decision.as_deref_mut() {
+            *decision = Some(GoalControlIntentSettlement::Applied);
+        }
+    }
+}
 
 pub use deferred::{GoalControlClass, GoalQueuedControl, GoalTurnBoundary, classify_goal_control};
 
@@ -1215,41 +1247,32 @@ impl GoalRuntime {
         command: GoalCommand,
     ) -> Result<GoalRuntimeSubmission> {
         let submission = self.host.submit(settings, ingress, driver, command).await?;
-        self.apply_submission(settings, submission).await
+        self.apply_submission(settings, submission, SubmissionGuards::default())
+            .await
     }
 
-    async fn submit_bound_with_launch_guard(
+    async fn submit_bound(
         &self,
         settings: &GoalHostSettings<'_>,
         ingress: GoalIngressContext,
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
         lease: GoalSessionLease,
-        guard: &mut GoalLaunchGuard,
+        guards: SubmissionGuards<'_>,
     ) -> Result<GoalRuntimeSubmission> {
         let submission = self
             .host
             .submit_bound(settings, ingress, driver, command, lease)?;
-        self.apply_submission_with_launch_guard(settings, submission, Some(guard))
-            .await
+        self.apply_submission(settings, submission, guards).await
     }
 
     async fn apply_submission(
         &self,
         settings: &GoalHostSettings<'_>,
         submission: GoalSubmission,
+        mut guards: SubmissionGuards<'_>,
     ) -> Result<GoalRuntimeSubmission> {
-        self.apply_submission_with_launch_guard(settings, submission, None)
-            .await
-    }
-
-    async fn apply_submission_with_launch_guard(
-        &self,
-        settings: &GoalHostSettings<'_>,
-        submission: GoalSubmission,
-        mut guard: Option<&mut GoalLaunchGuard>,
-    ) -> Result<GoalRuntimeSubmission> {
-        if let Some(guard) = guard.as_deref_mut() {
+        if let Some(guard) = guards.launch.as_deref_mut() {
             self.retry_launch_cleanup(settings, &submission, guard, false)
                 .await?;
         }
@@ -1259,18 +1282,18 @@ impl GoalRuntime {
         };
         let response = self
             .controller
-            .submit_with_launch_guard(settings, &submission, guard.as_deref_mut())
+            .submit_with_guards(settings, &submission, &mut guards)
             .await?;
         if !matches!(
             &response,
             GoalResponse::Started(_) | GoalResponse::Resumed(_)
-        ) && let Some(guard) = guard.as_deref_mut()
+        ) && let Some(guard) = guards.launch.as_deref_mut()
             && guard.scope().is_some()
         {
             guard.reconcile_held().await?;
             guard.discharge_entry();
         }
-        if let Some(guard) = guard.as_deref_mut() {
+        if let Some(guard) = guards.launch.as_deref_mut() {
             self.retry_launch_cleanup(settings, &submission, guard, true)
                 .await?;
         }
@@ -1281,7 +1304,7 @@ impl GoalRuntime {
                 } else {
                     GoalParentTurnKind::Resume
                 };
-                let scope = match guard.as_deref() {
+                let scope = match guards.launch.as_deref() {
                     Some(guard) => guard.scope().context("Goal launch scope missing")?.clone(),
                     None => GoalExecutionScope::new(
                         projection.task_id.clone(),
@@ -1726,15 +1749,15 @@ impl GoalController {
         settings: &GoalHostSettings<'_>,
         submission: &GoalSubmission,
     ) -> Result<GoalResponse> {
-        self.submit_with_launch_guard(settings, submission, None)
+        self.submit_with_guards(settings, submission, &mut SubmissionGuards::default())
             .await
     }
 
-    async fn submit_with_launch_guard(
+    async fn submit_with_guards(
         &self,
         settings: &GoalHostSettings<'_>,
         submission: &GoalSubmission,
-        guard: Option<&mut GoalLaunchGuard>,
+        guards: &mut SubmissionGuards<'_>,
     ) -> Result<GoalResponse> {
         if !settings.enabled() {
             return Ok(GoalResponse::Disabled);
@@ -1748,16 +1771,17 @@ impl GoalController {
         match submission.command() {
             GoalCommand::Help => Ok(GoalResponse::Help),
             GoalCommand::Start { budget, objective } => {
-                self.start(settings, submission.ingress(), *budget, objective, guard)
+                self.start(settings, submission.ingress(), *budget, objective, guards)
                     .await
             }
             GoalCommand::Status => self.status(submission.ingress(), false).await,
             GoalCommand::Budget => self.status(submission.ingress(), true).await,
             GoalCommand::SetBudget(selection) => {
-                self.set_budget(submission.ingress(), *selection).await
+                self.set_budget(submission.ingress(), *selection, guards)
+                    .await
             }
-            GoalCommand::Pause { .. } => self.pause(submission.ingress()).await,
-            GoalCommand::Resume { .. } => self.resume(settings, submission.ingress(), guard).await,
+            GoalCommand::Pause { .. } => self.pause(submission.ingress(), guards).await,
+            GoalCommand::Resume { .. } => self.resume(settings, submission.ingress(), guards).await,
             GoalCommand::Cancel => self.cancel(submission.ingress()).await,
         }
     }
@@ -1783,7 +1807,7 @@ impl GoalController {
         ingress: &GoalIngressContext,
         selection: GoalBudgetSelection,
         objective: &str,
-        mut guard: Option<&mut GoalLaunchGuard>,
+        guards: &mut SubmissionGuards<'_>,
     ) -> Result<GoalResponse> {
         settings.require_execution_admissible()?;
         validate_goal_objective(objective).map_err(|error| Error::msg(format!("{error:?}")))?;
@@ -1826,9 +1850,7 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
-                if let Some(guard) = guard.as_deref_mut() {
-                    guard.arm(scope)?;
-                }
+                let guard = guards.arm_applied(scope)?;
                 self.admitted_projection_response(
                     ingress,
                     &session_id,
@@ -1889,6 +1911,7 @@ impl GoalController {
         &self,
         ingress: &GoalIngressContext,
         selection: GoalBudgetSelection,
+        guards: &mut SubmissionGuards<'_>,
     ) -> Result<GoalResponse> {
         let session_id = ingress.session_key().durable_id();
         let task = match self.current(ingress, &session_id).await? {
@@ -1918,6 +1941,7 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
+                guards.mark_applied();
                 self.projection_response(
                     ingress,
                     &session_id,
@@ -1932,7 +1956,11 @@ impl GoalController {
         }
     }
 
-    async fn pause(&self, ingress: &GoalIngressContext) -> Result<GoalResponse> {
+    async fn pause(
+        &self,
+        ingress: &GoalIngressContext,
+        guards: &mut SubmissionGuards<'_>,
+    ) -> Result<GoalResponse> {
         let session_id = ingress.session_key().durable_id();
         let task = match self.current(ingress, &session_id).await? {
             Ok(task) => task,
@@ -1973,6 +2001,7 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
+                guards.mark_applied();
                 self.projection_response(
                     ingress,
                     &session_id,
@@ -1991,7 +2020,7 @@ impl GoalController {
         &self,
         settings: &GoalHostSettings<'_>,
         ingress: &GoalIngressContext,
-        mut guard: Option<&mut GoalLaunchGuard>,
+        guards: &mut SubmissionGuards<'_>,
     ) -> Result<GoalResponse> {
         settings.require_execution_admissible()?;
         let session_id = ingress.session_key().durable_id();
@@ -2028,9 +2057,7 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
-                if let Some(guard) = guard.as_deref_mut() {
-                    guard.arm(scope)?;
-                }
+                let guard = guards.arm_applied(scope)?;
                 self.admitted_projection_response(
                     ingress,
                     &session_id,

@@ -3428,6 +3428,42 @@ pub struct CommentLlmModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── DropRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DropRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl DropRouterEndpoint {
+    /// Canonical DropRouter endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `DropRouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://droprouter.com/v1";
+}
+
+impl ModelEndpoint for DropRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.droprouter"]
+pub struct DropRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -4818,6 +4854,7 @@ impl_default_family_endpoint! {
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
     CommentLlmModelProviderConfig,
+    DropRouterModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
@@ -30607,7 +30644,8 @@ impl Config {
         // silently accepting unauthenticated clients, after it an
         // enforced-but-unusable listener. gateway.require_pairing keeps a
         // recoverable path (pair, then authenticate) even with no tokens
-        // yet.
+        // yet. The gateway manages paired_token_users and rejects public
+        // edits to it, so it is absent from the related edit paths below.
         if self.wss.enabled
             && self.oidc.is_empty()
             && self.gateway.paired_tokens.is_empty()

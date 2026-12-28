@@ -126,8 +126,7 @@ impl std::error::Error for GoalOrdinarySpendRefusal {
 /// Goal accounting made incomplete by an observed condition, closing admission
 /// to every further Goal-owned model call. Delivered errors retain their original
 /// detail; failures retained by an accounting owner are scrubbed before reuse.
-/// Bare failures have no source; the operation-source bridge retains the
-/// original error for callers that still need its type.
+/// Display shows only this diagnostic. An attached cause is available as the source.
 #[derive(Clone, Debug)]
 pub struct GoalAccountingFailure {
     message: String,
@@ -224,9 +223,7 @@ impl GoalAccountingFailure {
         pending: bool,
         source: anyhow::Error,
     ) -> Self {
-        let mut failure = Self::incomplete(state, pending);
-        failure.source = Some(Arc::new(source));
-        failure
+        Self::incomplete(state, pending).with_source(source)
     }
 
     /// Add settlement diagnostics without replacing the original operation error.
@@ -293,18 +290,22 @@ impl GoalAccountingFailure {
     }
 
     /// Return a copy whose diagnostic has passed through the caller's scrubber.
+    /// Drop the original source so retained errors cannot expose it.
     #[must_use]
     pub fn redacted(&self, scrub: impl FnOnce(&str) -> String) -> Self {
-        let diagnostic = match &self.source {
-            Some(source) => format!("{}: {source:#}", self.message),
-            None => self.message.clone(),
-        };
         Self {
-            message: scrub(&diagnostic),
             state: self.state,
             pending: self.pending,
             source: None,
+            message: scrub(&self.message),
         }
+    }
+
+    /// Attach the underlying cause. It is not scrubbed. [`Self::redacted`] drops it.
+    #[must_use]
+    pub fn with_source(mut self, source: anyhow::Error) -> Self {
+        self.source = Some(Arc::new(source));
+        self
     }
 }
 
@@ -316,7 +317,8 @@ impl std::fmt::Display for GoalAccountingFailure {
 
 impl std::error::Error for GoalAccountingFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|source| source.as_ref())
+        let source: &anyhow::Error = self.source.as_deref()?;
+        Some(source.as_ref())
     }
 }
 
@@ -676,6 +678,41 @@ mod tests {
     }
 
     #[test]
+    fn accounting_failure_source_survives_wrapping_but_not_redaction() {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
+
+        let failure =
+            GoalAccountingFailure::incomplete(crate::task::GoalAccountingState::Complete, false)
+                .with_source(std::io::Error::other("ledger secret").into());
+        assert_eq!(
+            failure.to_string(),
+            "Goal accounting is incomplete; no further Goal model call will be admitted"
+        );
+
+        let redacted = failure.redacted(str::to_owned);
+        assert!(std::error::Error::source(&redacted).is_none());
+        assert!(!redacted.to_string().contains("ledger secret"));
+        assert!(!format!("{redacted:?}").contains("ledger secret"));
+
+        let tagged = tag(
+            anyhow::Error::new(failure.clone()),
+            TurnStop::close_out(TurnStopCode::MaxIterations, "fixture limit"),
+        );
+        let refused = anyhow::Error::new(GoalOrdinarySpendRefusal::new(
+            anyhow::Error::new(failure),
+            false,
+        ));
+        for error in [tagged, refused] {
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.is::<GoalAccountingFailure>())
+            );
+            assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+        }
+    }
+
+    #[test]
     fn accounting_failure_display_is_its_complete_diagnostic() {
         // A bare durable accounting failure renders each original cause exactly once.
         let failure = GoalAccountingFailure::settled(
@@ -836,11 +873,7 @@ mod tests {
         assert_eq!(retained.accounting_state(), OutcomeUnknown);
         assert!(retained.has_pending_operation());
         assert!(std::error::Error::source(&retained).is_none());
-        assert!(
-            retained
-                .to_string()
-                .contains("operation failed: [redacted]")
-        );
+        assert!(!retained.to_string().contains("operation failed"));
         assert!(!format!("{retained:?}").contains("fixture-sensitive-inner"));
     }
 

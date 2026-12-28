@@ -503,6 +503,26 @@ impl Channel for PacedChannel {
         self.inner.supports_peer_routes()
     }
 
+    /// Pacing only delays outbound delivery. The bot's identity on the
+    /// platform must stay visible through the wrapper: the self-loop guard
+    /// reads `self_handle`, and the per-channel prompt reads
+    /// `self_addressed_mention`.
+    fn self_handle(&self) -> Option<String> {
+        self.inner.self_handle()
+    }
+
+    fn self_addressed_mention(&self) -> Option<String> {
+        self.inner.self_addressed_mention()
+    }
+
+    /// Whether an inbound message is a one-to-one conversation is a property
+    /// of the inner channel. Without this forward the trait default answers
+    /// `false`, so paced DMs go through the group reply-intent classifier and
+    /// can be left unanswered.
+    fn is_direct_message(&self, msg: &ChannelMessage) -> bool {
+        self.inner.is_direct_message(msg)
+    }
+
     fn supports_draft_updates(&self) -> bool {
         self.inner.supports_draft_updates()
     }
@@ -2315,6 +2335,15 @@ mod forwarding_tests {
         async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
             Ok(reference == "run-1" && outcome == "Approved")
         }
+        fn self_handle(&self) -> Option<String> {
+            Some("@zeroclaw".to_string())
+        }
+        fn self_addressed_mention(&self) -> Option<String> {
+            Some("<@U123>".to_string())
+        }
+        fn is_direct_message(&self, msg: &ChannelMessage) -> bool {
+            msg.reply_target == "D123"
+        }
     }
 
     /// A non-zero interval is required: `wrap` deliberately returns the inner
@@ -2379,5 +2408,40 @@ mod forwarding_tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// Identity metadata must survive the wrapper: the prompt, self-loop guard
+    /// and direct-message bypass all read these methods through the wrapper.
+    #[test]
+    fn identity_metadata_is_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        assert_eq!(wrapped.self_handle().as_deref(), Some("@zeroclaw"));
+        assert_eq!(wrapped.self_addressed_mention().as_deref(), Some("<@U123>"));
+
+        let dm = ChannelMessage {
+            reply_target: "D123".to_string(),
+            ..Default::default()
+        };
+        let group = ChannelMessage {
+            reply_target: "C123".to_string(),
+            ..Default::default()
+        };
+        assert!(wrapped.is_direct_message(&dm));
+        assert!(!wrapped.is_direct_message(&group));
+    }
+
+    #[test]
+    fn self_loop_guard_uses_the_forwarded_handle() {
+        let wrapped = paced(ContextChannel);
+        let own = ChannelMessage {
+            sender: "@Zeroclaw".to_string(),
+            ..Default::default()
+        };
+        let other = ChannelMessage {
+            sender: "@someone".to_string(),
+            ..Default::default()
+        };
+        assert!(wrapped.drop_self_messages(&own));
+        assert!(!wrapped.drop_self_messages(&other));
     }
 }

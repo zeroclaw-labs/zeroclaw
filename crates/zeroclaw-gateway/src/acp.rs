@@ -1618,6 +1618,158 @@ mod tests {
         check_acp_front_door(true).await;
     }
 
+    async fn start_front_door(
+        cfg: zeroclaw_config::schema::Config,
+    ) -> (
+        u16,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::AbortHandle,
+    ) {
+        // Reserve an ephemeral port, then hand it to the gateway.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let (reload_tx, _reload_rx) = tokio::sync::watch::channel(false);
+        let reload_controls = zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
+            shutdown_tx.clone(),
+            reload_tx,
+        );
+
+        let server = zeroclaw_spawn::spawn!(crate::run_gateway(
+            "127.0.0.1",
+            port,
+            cfg,
+            None,
+            Some(reload_controls),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        // Wait until the gateway is accepting TCP connections.
+        let addr = format!("127.0.0.1:{port}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("gateway should accept connections");
+
+        (port, shutdown_tx, server.abort_handle())
+    }
+
+    type AcpClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn initialize_acp(port: u16) -> AcpClient {
+        let url = format!("ws://127.0.0.1:{port}/acp");
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("WebSocket upgrade on /acp should succeed");
+
+        ws.send(Message::Text(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws
+    }
+
+    async fn titled_chat(ws: &mut AcpClient, prompt: &str) -> (String, serde_json::Value) {
+        ws.send(Message::Text(
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":5, "method":"session/new",
+                "params":{"interactionSurface":"webchat", "agentAlias":"test-agent"},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let sid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                if frame["id"] == 5 {
+                    assert!(frame.get("error").is_none(), "{frame}");
+                    break frame["result"]["sessionId"].as_str().unwrap().to_owned();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":6, "method":"session/prompt",
+                "params":{"sessionId":sid, "prompt":[{"type":"text","text":prompt}]},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut result = None;
+        let mut titled = false;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while result.is_none() || !titled {
+                let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                if frame["id"] == 6 {
+                    assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                    result = Some(frame["result"].clone());
+                } else if frame["method"] == "_zeroclaw/session/title" {
+                    assert_eq!(frame["params"], serde_json::json!({"sessionId":sid}));
+                    titled = true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            titled,
+            "the connected picker should receive a title refresh"
+        );
+        (sid, result.expect("new WebChat turn never completed"))
+    }
+
+    #[tokio::test]
+    async fn acp_title_follows_accepted_route() {
+        use crate::session_title::route_fixture::{PROMPT, Reply, Routes};
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        for reply in Reply::CASES {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = front_door_config(tmp.path());
+            std::fs::create_dir_all(&cfg.data_dir).unwrap();
+            cfg.gateway.acp_webchat_cutover = true;
+            cfg.channels.session_backend = "sqlite".into();
+            let routes = Routes::start(reply).await;
+            routes.configure(&mut cfg, "test-agent");
+            let (port, shutdown, server) = start_front_door(cfg).await;
+            let mut ws = initialize_acp(port).await;
+            let (_, result) = titled_chat(&mut ws, PROMPT).await;
+            shutdown.send(true).ok();
+            server.abort();
+            reply.check_meta(&result["_meta"]["zeroclaw"]);
+            routes.check_title().await;
+        }
+    }
+
     async fn check_acp_front_door(cutover: bool) {
         // `run_gateway` binds the process-global pricing config handle.
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
@@ -1701,46 +1853,8 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        // Reserve an ephemeral port, then hand it to the gateway.
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let (reload_tx, _reload_rx) = tokio::sync::watch::channel(false);
-        let reload_controls = zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
-            shutdown_tx.clone(),
-            reload_tx,
-        );
-
-        let server = zeroclaw_spawn::spawn!(crate::run_gateway(
-            "127.0.0.1",
-            port,
-            cfg,
-            None,
-            Some(reload_controls),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ));
-
-        // Wait until the gateway is accepting TCP connections.
+        let (port, shutdown_tx, server) = start_front_door(cfg).await;
         let addr = format!("127.0.0.1:{port}");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("gateway should accept connections");
-
         let dashboard = reqwest::get(format!("http://{addr}/chat"))
             .await
             .unwrap()
@@ -1767,7 +1881,6 @@ mod tests {
             if cutover { "acp" } else { "legacy" }
         );
 
-        let url = format!("ws://127.0.0.1:{port}/acp");
         if cutover {
             let legacy =
                 tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/chat")).await;
@@ -1780,17 +1893,7 @@ mod tests {
                 "legacy /ws/chat must return 410 Gone when acp_webchat_cutover is enabled"
             );
         }
-        let (mut ws, _resp) = tokio_tungstenite::connect_async(&url)
-            .await
-            .expect("WebSocket upgrade on /acp should succeed");
-
-        ws.send(Message::Text(
-            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+        let mut ws = initialize_acp(port).await;
         let req = if cutover {
             serde_json::json!({
                 "jsonrpc":"2.0","id":2,"method":"session/load",
@@ -2048,53 +2151,7 @@ mod tests {
             assert!(!legacy.session_exists("gw_team_alpha"));
 
             // A new conversation uses the same post-turn titler as legacy WebChat.
-            ws.send(Message::Text(
-                serde_json::json!({
-                    "jsonrpc":"2.0", "id":5, "method":"session/new",
-                    "params":{"interactionSurface":"webchat", "agentAlias":"test-agent"},
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-            let sid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                    if frame["id"] == 5 {
-                        assert!(frame.get("error").is_none(), "{frame}");
-                        break frame["result"]["sessionId"].as_str().unwrap().to_owned();
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            ws.send(Message::Text(serde_json::json!({
-                "jsonrpc":"2.0", "id":6, "method":"session/prompt",
-                "params":{"sessionId":sid, "prompt":[{"type":"text","text":"Plan a Postgres migration for billing"}]},
-            }).to_string().into())).await.unwrap();
-            let mut completed = false;
-            let mut titled = false;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                while !completed || !titled {
-                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                    if frame["id"] == 6 {
-                        assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
-                        completed = true;
-                    } else if frame["method"] == "_zeroclaw/session/title" {
-                        assert_eq!(frame["params"], serde_json::json!({"sessionId":sid}));
-                        titled = true;
-                    }
-                }
-            })
-            .await;
-            assert!(completed, "new WebChat turn never completed");
+            let (sid, _) = titled_chat(&mut ws, "Plan a Postgres migration for billing").await;
             let list = get_json(&client, &sessions_url).await;
             let chat = list["sessions"]
                 .as_array()
@@ -2104,10 +2161,6 @@ mod tests {
                 .unwrap();
             assert_eq!(chat["title"], "Postgres migration", "{chat}");
             assert!(chat["name"].is_null());
-            assert!(
-                titled,
-                "the connected picker should receive a title refresh"
-            );
         }
         shutdown_tx.send(true).ok();
         server.abort();

@@ -3186,9 +3186,6 @@ async fn process_chat_message(
     // can reconstruct partial content on cancellation.
     let mut accumulated_text = String::new();
 
-    // Aggregate token usage across all LLM calls in this turn.
-    // The agent emits TurnEvent::Usage once per LLM call when the provider
-    // surfaces usage; we sum to produce a single done-frame total.
     // `UsageFold` holds both the usage aggregation (every usage-bearing attempt,
     // including rejected ones) and the accepted-serving snapshot (accepted
     // events only) that the done/cancel frames render.
@@ -3769,7 +3766,9 @@ async fn process_chat_message(
                     session_id,
                     session_key,
                     &turn_alias,
-                    (provider_ref_full, effective_model),
+                    usage_fold
+                        .last_accepted_request_route()
+                        .unwrap_or((&active_provider, &active_model)),
                     title_settled,
                 );
             }
@@ -3919,7 +3918,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn session_prompt_load_failure_uses_span_attribution() {
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
@@ -4365,6 +4364,13 @@ mod tests {
             .expect("WebSocket regression thread must not panic");
     }
 
+    pub(crate) const EMPTY_STREAM: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":1}}}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
     async fn websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error_inner() {
         // This is a real WebSocket upgrade and a real agent built from live
         // config. The local Anthropic-shaped server completes an empty SSE
@@ -4374,16 +4380,7 @@ mod tests {
             "/v1/messages",
             post(|Json(request): Json<serde_json::Value>| async move {
                 if request["stream"].as_bool() == Some(true) {
-                    (
-                        [(header::CONTENT_TYPE, "text/event-stream")],
-                        "event: message_start\n\
-data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":1}}}\n\n\
-event: message_delta\n\
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
-event: message_stop\n\
-data: {\"type\":\"message_stop\"}\n\n",
-                    )
-                        .into_response()
+                    ([(header::CONTENT_TYPE, "text/event-stream")], EMPTY_STREAM).into_response()
                 } else {
                     Json(serde_json::json!({
                         "id": "msg_test",
@@ -4919,7 +4916,7 @@ data: {\"type\":\"message_stop\"}\n\n",
 
     /// Anthropic-shaped SSE prefix. The fixture sends this immediately so the
     /// gateway turn is provably in flight, then parks until released.
-    const PARKED_STREAM_HEAD: &str = "event: message_start\n\
+    pub(crate) const PARKED_STREAM_HEAD: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":1}}}\n\n\
 event: content_block_start\n\
 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
@@ -4941,7 +4938,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
 
     /// A reply that ends the head's empty text block and calls `tool` with
     /// `input`.
-    fn tool_call_stream_tail(tool: &str, input: &serde_json::Value) -> String {
+    pub(crate) fn tool_call_stream_tail(tool: &str, input: &serde_json::Value) -> String {
         let start = serde_json::json!({
             "type": "content_block_start",
             "index": 1,
@@ -6563,6 +6560,25 @@ data: {\"type\":\"message_stop\"}\n\n",
                 "only the ordinary turn may be consolidated"
             );
             fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn websocket_title_follows_accepted_route() {
+        use crate::session_title::route_fixture::{PROMPT, Reply, Routes};
+        run_ws_regression("ws-title-route", || async {
+            for reply in Reply::CASES {
+                let routes = Routes::start(reply).await;
+                let fixture =
+                    ParkedTurnFixture::spawn_with(None, None, |cfg| routes.configure(cfg, "web"))
+                        .await;
+                let (mut client, _) = fixture.connect("route-session").await;
+                send_chat(&mut client, PROMPT).await;
+                next_frame_of(&mut client, "done").await;
+                next_frame_of(&mut client, "session_title").await;
+                routes.check_title().await;
+                fixture.shutdown();
+            }
         });
     }
 
@@ -11142,6 +11158,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             provider_ref: provider_ref.to_string(),
             model: model.to_string(),
             accepted,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         }
     }
