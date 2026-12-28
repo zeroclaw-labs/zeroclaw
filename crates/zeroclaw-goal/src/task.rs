@@ -332,8 +332,9 @@ pub enum TaskContinuationConversationScope {
 }
 
 /// Proof that an admitted operation passed its final lifecycle check while
-/// holding its session's dispatch gate. Drop it immediately after the first
-/// provider-dispatch poll, without awaiting anything else while it is held.
+/// holding its session's dispatch gate. Only the final budget check may
+/// intervene before the first provider poll, and it must not suspend.
+/// Release the gate on refusal or immediately after that first poll.
 #[must_use = "dropping before dispatch entry reopens the fence race"]
 pub struct GoalDispatchStart {
     _gate: tokio::sync::OwnedMutexGuard<()>,

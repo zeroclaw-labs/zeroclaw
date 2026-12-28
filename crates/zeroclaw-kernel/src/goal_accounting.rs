@@ -3077,9 +3077,11 @@ pub(crate) mod tests {
                 .unwrap(),
             GoalTransitionResult::Applied
         );
+        use futures_util::FutureExt;
         let dispatch = accountant
             .begin_dispatch()
-            .await
+            .now_or_never()
+            .expect("the uncontended SQLite gate and final budget read must finish in one poll")
             .expect("raised limit must permit dispatch");
         drop(dispatch);
         accountant.release_unstarted().await.unwrap();
