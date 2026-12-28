@@ -22,7 +22,7 @@ const SHARED_TRANSPORT_CALL_SITES: &[&str] = &[
     "crates/zeroclaw-gateway/src/api_sop_author.rs",
     "crates/zeroclaw-gateway/src/ws.rs",
     "crates/zeroclaw-runtime/src/rpc/dispatch.rs",
-    "crates/zeroclaw-runtime/src/tools/sop_approve.rs",
+    "crates/zeroclaw-runtime/src/sop/tools/sop_approve.rs",
     "crates/zeroclaw-channels/src/orchestrator/mod.rs",
 ];
 

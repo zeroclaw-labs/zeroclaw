@@ -87,7 +87,11 @@ fn split_unescaped_pipe(s: &str) -> Option<(&str, &str)> {
     for (i, c) in s.char_indices() {
         match c {
             '\\' if !escaped => escaped = true,
-            '|' if !escaped => return Some((&s[..i], &s[i + 1..])),
+            '|' if !escaped => {
+                // `i` is the offset of an ASCII `|` from `char_indices`.
+                let (before, at_pipe) = s.split_at_checked(i)?;
+                return Some((before, at_pipe.strip_prefix('|')?));
+            }
             _ => escaped = false,
         }
     }

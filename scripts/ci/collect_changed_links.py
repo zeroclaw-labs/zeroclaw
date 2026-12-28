@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 
 DOC_PATH_RE = re.compile(r"\.mdx?$")
@@ -25,8 +26,8 @@ GENERATED_DOC_TARGETS = {
 MDBOOK_SOURCE_ROOT = Path("docs/book/src")
 
 
-def run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], check=False, capture_output=True, text=True)
+def run_git(args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], check=check, capture_output=True, text=True)
 
 
 def commit_exists(rev: str) -> bool:
@@ -61,10 +62,9 @@ def infer_docs_files(base_sha: str, provided: list[str]) -> list[str]:
         return provided
     if not base_sha:
         return []
-    diff = run_git(["diff", "--name-only", base_sha, "HEAD"])
+    diff = run_git(["diff", "--name-only", "-z", base_sha, "HEAD"], check=True)
     files: list[str] = []
-    for line in diff.stdout.splitlines():
-        path = line.strip()
+    for path in diff.stdout.split("\0"):
         if not path:
             continue
         if DOC_PATH_RE.search(path) or path in {"LICENSE", ".github/pull_request_template.md"}:
@@ -93,8 +93,8 @@ def normalize_link_target(raw_target: str, source_path: str) -> str | None:
     if target.startswith(("http://", "https://")):
         return target.rstrip(TRAILING_PUNCTUATION)
 
-    path_without_fragment = target.split("#", 1)[0].split("?", 1)[0]
-    if not path_without_fragment:
+    path = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    if not path:
         return None
 
     # Keep this changed-line gate aligned with the built-book link checker:
@@ -107,16 +107,10 @@ def normalize_link_target(raw_target: str, source_path: str) -> str | None:
         "docs/book/src/reference/config.md",
         "docs/book/src/reference/cli.md",
     }
-    if (
-        path_without_fragment.startswith("/")
-        or path_without_fragment.startswith("api/")
-        or "/api/" in path_without_fragment
-    ):
+    if Path(path).anchor or path.startswith("api/") or "/api/" in path:
         return None
 
-    resolved = os.path.normpath(
-        os.path.join(os.path.dirname(source_path) or ".", path_without_fragment)
-    )
+    resolved = os.path.normpath(os.path.join(os.path.dirname(source_path) or ".", path))
 
     if not resolved or resolved == ".":
         return None
@@ -225,7 +219,7 @@ def extract_links(text: str, source_path: str) -> list[str]:
 
 def added_lines_for_file(base_sha: str, path: str) -> list[str]:
     if base_sha:
-        diff = run_git(["diff", "--unified=0", base_sha, "HEAD", "--", path])
+        diff = run_git(["diff", "--unified=0", base_sha, "HEAD", "--", path], check=True)
         lines: list[str] = []
         for raw_line in diff.stdout.splitlines():
             if raw_line.startswith("+++"):
@@ -317,4 +311,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Unable to collect changed docs links: {error.stderr.strip() or error}")

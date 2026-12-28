@@ -1,0 +1,98 @@
+name: Reddit Release
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: "Preview unless a trusted caller explicitly requests publication"
+        type: boolean
+        default: true
+      community:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+    secrets:
+      REDDIT_CLIENT_ID:
+        required: false
+      REDDIT_CLIENT_SECRET:
+        required: false
+      REDDIT_REFRESH_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      community:
+        description: "Preview or publish to one approved community"
+        type: choice
+        options: [zeroclaw, zeroclawlabs]
+        required: true
+        default: zeroclaw
+      release_tag:
+        description: "Stable tag including the v prefix"
+        required: true
+        type: string
+      dry_run:
+        description: "Preview without contacting Reddit"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  reddit:
+    if: >-
+      inputs.dry_run ||
+      (github.repository == 'zeroclaw-labs/zeroclaw' &&
+       ((inputs.community == 'zeroclaw' && vars.REDDIT_ZEROCLAW_ENABLED == 'true') ||
+        (inputs.community == 'zeroclawlabs' && vars.REDDIT_ZEROCLAWLABS_ENABLED == 'true')) &&
+       (github.ref == 'refs/heads/master' ||
+        (github.event_name == 'push' && github.ref == format('refs/tags/{0}', inputs.release_tag))))
+    concurrency:
+      group: reddit-release-${{ inputs.community }}-${{ inputs.release_tag }}-${{ inputs.dry_run && 'preview' || 'live' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      REDDIT_SUBREDDIT: ${{ inputs.community }}
+      REDDIT_FLAIR_ID: ${{ vars[inputs.community == 'zeroclaw' && 'REDDIT_ZEROCLAW_FLAIR_ID' || 'REDDIT_ZEROCLAWLABS_FLAIR_ID'] }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Read the comparison from the tagged changelog
+        if: inputs.community == 'zeroclawlabs'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method GET repos/zeroclaw-labs/zeroclaw/contents/CHANGELOG-next.md \
+            -f ref="$RELEASE_TAG" -H 'Accept: application/vnd.github.raw+json' \
+            > "$RUNNER_TEMP/reddit-changelog.md"
+
+      - name: Preview the announcement
+        run: python3 -I scripts/ci/reddit_release.py --changelog "$RUNNER_TEMP/reddit-changelog.md"
+
+      - name: Verify GitHub Latest
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/zeroclaw-labs/zeroclaw/releases/latest \
+            --jq '{tag_name,html_url,draft,prerelease,published_at}' > "$RUNNER_TEMP/reddit-release.json"
+
+      - name: Submit one Reddit link
+        if: ${{ !inputs.dry_run }}
+        env:
+          REDDIT_RELEASE_ENABLED: ${{ vars[inputs.community == 'zeroclaw' && 'REDDIT_ZEROCLAW_ENABLED' || 'REDDIT_ZEROCLAWLABS_ENABLED'] }}
+          REDDIT_APP_USERNAME: ${{ vars.REDDIT_APP_USERNAME }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          REDDIT_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}
+        run: >-
+          python3 -I scripts/ci/reddit_release.py
+          --changelog "$RUNNER_TEMP/reddit-changelog.md"
+          --publish "$RUNNER_TEMP/reddit-release.json"

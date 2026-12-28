@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use crate::mcp_deferred::{ActivatedToolSet, DeferredMcpToolSet, deferred_search_score};
+use crate::mcp_deferred::{
+    ActivatedToolSet, DeferredMcpToolSet, deferred_search_score, query_search_terms,
+    schema_parameter_names,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 
 /// Default maximum number of search results.
@@ -131,16 +134,14 @@ impl ToolSearchTool {
             .retain_allowed(allowed);
     }
 
-    /// Advertise only still-loadable, not-yet-activated tools, from the same
-    /// registry used by both keyword search and exact selection.
+    /// Advertise every still-loadable tool the access policy admits, from
+    /// the same registry used by both keyword search and exact selection.
+    /// Activation does not remove a tool from the list: the section changes
+    /// only when the catalog or access changes, so activating a tool leaves
+    /// the cached system-prompt prefix intact.
     pub fn deferred_prompt_section(&self) -> String {
         let deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
         let activated = self.activated.lock().unwrap_or_else(|e| e.into_inner());
-        let names = activated
-            .tool_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         let mut section = match self.access_policy.as_ref() {
             Some(policy) => {
                 crate::mcp_deferred::build_deferred_builtin_tools_section(&activated, Some(policy))
@@ -148,13 +149,10 @@ impl ToolSearchTool {
             None => activated.deferred_builtin_prompt_section(),
         };
         if let Some(deferred) = deferred.as_ref() {
-            section.push_str(
-                &crate::mcp_deferred::build_deferred_tools_section_excluding(
-                    deferred,
-                    self.access_policy.as_ref(),
-                    &names,
-                ),
-            );
+            section.push_str(&crate::mcp_deferred::build_deferred_tools_section_filtered(
+                deferred,
+                self.access_policy.as_ref(),
+            ));
         }
         section
     }
@@ -277,17 +275,23 @@ impl ToolSearchTool {
                 poisoned.into_inner()
             }
         };
-        let terms: Vec<_> = query
-            .split_whitespace()
-            .map(str::to_ascii_lowercase)
-            .collect();
+        let terms = query_search_terms(query);
         // Rank the combined catalog before capping. Denied names never occupy
         // a result slot. MCP ties preserve the registry's existing order.
         let mut results = Vec::new();
         if let Some(deferred) = deferred.as_ref() {
             for stub in &deferred.stubs {
-                let hits = deferred_search_score(&stub.prefixed_name, &stub.description, &terms);
-                if hits > 0 && self.is_allowed(&stub.prefixed_name) {
+                if !self.is_allowed(&stub.prefixed_name) {
+                    continue;
+                }
+                let parameters = stub.parameter_names();
+                let hits = deferred_search_score(
+                    &stub.prefixed_name,
+                    &stub.description,
+                    &parameters,
+                    &terms,
+                );
+                if hits > 0 {
                     results.push((stub.prefixed_name.clone(), hits));
                 }
             }
@@ -295,7 +299,10 @@ impl ToolSearchTool {
         let mut builtin_specs: Vec<_> = guard.deferred_builtin_specs().collect();
         builtin_specs.sort_by(|a, b| a.name.cmp(&b.name));
         for spec in builtin_specs {
-            let hits = deferred_search_score(&spec.name, &spec.description, &terms);
+            let projected = crate::send_via::contextual_discovery_spec(spec);
+            let spec = projected.as_ref().unwrap_or(spec);
+            let parameters = schema_parameter_names(&spec.parameters);
+            let hits = deferred_search_score(&spec.name, &spec.description, &parameters, &terms);
             if hits > 0 && self.is_allowed(&spec.name) {
                 results.push((spec.name.clone(), hits));
             }
@@ -425,6 +432,8 @@ impl ToolSearchTool {
 /// Keep the existing function envelope while escaping descriptions as JSON
 /// and retaining any declared structured-output schema and parameter domains.
 fn write_schema(output: &mut String, spec: &ToolSpec) -> serde_json::Result<()> {
+    let current = crate::send_via::contextual_discovery_spec(spec);
+    let spec = current.as_ref().unwrap_or(spec);
     let _ = write!(
         output,
         "<function>{{\"name\": {}, \"description\": {}, \"parameters\": {}",
@@ -454,6 +463,76 @@ mod tests {
         DeferredMcpToolStub, build_deferred_tools_section, build_deferred_tools_section_filtered,
     };
     use crate::mcp_protocol::McpToolDef;
+
+    #[tokio::test]
+    async fn send_via_discovery_uses_current_turn_without_rewriting_shared_catalog() {
+        let state = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let cached = ToolSpec::new(
+            "send_via",
+            "cached metadata",
+            serde_json::json!({"type": "object"}),
+        );
+        state
+            .lock()
+            .unwrap()
+            .set_deferred_builtin_specs(vec![cached.clone()]);
+        let search = ToolSearchTool::for_builtin_schemas(Arc::clone(&state));
+        let query = serde_json::json!({"query": "select:send_via"});
+        let background = search.execute(query.clone()).await.unwrap();
+        assert!(
+            background
+                .output
+                .contains("\"required\":[\"target\",\"body\"]")
+        );
+
+        let routing = Arc::new(Mutex::new(Vec::new()));
+        let channel = crate::send_via::TURN_ROUTING
+            .scope(Some(routing), search.execute(query.clone()))
+            .await
+            .unwrap();
+        assert!(channel.output.contains("routing instruction"));
+        assert!(
+            !channel
+                .output
+                .contains("\"required\":[\"target\",\"body\"]")
+        );
+        for keyword in ["voice", "text only"] {
+            let handle = Arc::new(Mutex::new(Vec::new()));
+            let found = crate::send_via::TURN_ROUTING
+                .scope(
+                    Some(handle),
+                    search.execute(serde_json::json!({"query": keyword})),
+                )
+                .await
+                .unwrap();
+            assert!(
+                found.output.contains("send_via"),
+                "{keyword}: {}",
+                found.output
+            );
+        }
+        let listing = crate::send_via::TURN_ROUTING
+            .scope(Some(Arc::new(Mutex::new(Vec::new()))), async {
+                {
+                    let mut fresh = ActivatedToolSet::new();
+                    fresh.set_deferred_builtin_specs(vec![cached.clone()]);
+                    crate::mcp_deferred::build_deferred_builtin_tools_section(&fresh, None)
+                }
+            })
+            .await;
+        assert!(!listing.contains("cached metadata"));
+        assert!(listing.contains("send_via"));
+        let background_again = search.execute(query).await.unwrap();
+        assert!(
+            background_again
+                .output
+                .contains("\"required\":[\"target\",\"body\"]")
+        );
+        let guard = state.lock().unwrap();
+        let retained = guard.deferred_builtin_specs().next().unwrap();
+        assert_eq!(retained.description, cached.description);
+        assert_eq!(retained.parameters, cached.parameters);
+    }
 
     async fn make_deferred_set(stubs: Vec<DeferredMcpToolStub>) -> DeferredMcpToolSet {
         let registry = Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
@@ -547,7 +626,7 @@ mod tests {
         assert!(guard.tool_specs().is_empty());
         drop(guard);
         assert!(seen.lock().unwrap().is_empty());
-        assert!(tool.deferred_prompt_section().is_empty());
+        assert_eq!(tool.deferred_prompt_section(), prompt);
     }
 
     #[tokio::test]
@@ -567,6 +646,7 @@ mod tests {
             .is_err()
         );
         let tool = ToolSearchTool::for_builtin_schemas(Arc::clone(&activated));
+        let prompt = tool.deferred_prompt_section();
         let result = tool
             .execute(serde_json::json!({
                 "query": "select:calendar,calendar,weather", "max_results": 1
@@ -580,13 +660,13 @@ mod tests {
             assert!(guard.is_builtin_schema_exposed("weather"));
             assert!(guard.tool_specs().is_empty());
         }
-        assert!(tool.deferred_prompt_section().is_empty());
+        assert_eq!(tool.deferred_prompt_section(), prompt);
         let result = tool
             .execute(serde_json::json!({"query": "select:weather"}))
             .await
             .unwrap();
         assert_eq!(returned_schemas(&result)[0]["name"], "weather");
-        assert!(tool.deferred_prompt_section().is_empty());
+        assert_eq!(tool.deferred_prompt_section(), prompt);
     }
 
     #[tokio::test]
@@ -634,7 +714,7 @@ mod tests {
         assert_eq!(returned_schemas(&result).len(), 3);
         assert_eq!(returned_schemas(&result)[0]["name"], "weather");
         assert_eq!(seen.lock().unwrap().as_slice(), ["remote__calendar"]);
-        assert!(tool.deferred_prompt_section().is_empty());
+        assert_eq!(tool.deferred_prompt_section(), prompt);
     }
 
     #[tokio::test]
@@ -757,7 +837,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_activated("mcp__keep")
         );
-        assert!(tool.deferred_prompt_section().is_empty());
+        assert_eq!(tool.deferred_prompt_section(), prompt);
     }
 
     #[tokio::test]
@@ -796,6 +876,103 @@ mod tests {
             .unwrap();
         assert!(result.success);
         assert!(result.output.contains("Not found"));
+    }
+
+    #[tokio::test]
+    async fn keyword_search_ranks_by_the_words_that_matter() {
+        let stubs = vec![
+            make_stub(
+                "files__list",
+                "List the files in a directory for the given path.",
+            ),
+            make_stub("github__create_pull_request", "Open a pull request."),
+        ];
+        let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let tool = ToolSearchTool::new(make_deferred_set(stubs).await, activated);
+        let query = "open a pull request for the changes in the branch";
+        let result = tool
+            .execute(serde_json::json!({ "query": query }))
+            .await
+            .unwrap();
+        let first = &returned_schemas(&result)[0]["name"];
+        assert_eq!(first, "github__create_pull_request");
+    }
+
+    #[tokio::test]
+    async fn keyword_search_matches_parameter_names_and_cjk() {
+        let stub_with_params = |name: &str, desc: &str, props: &str| {
+            let def = McpToolDef {
+                name: name.to_string(),
+                description: Some(desc.to_string()),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": serde_json::from_str::<serde_json::Value>(props).unwrap(),
+                }),
+            };
+            DeferredMcpToolStub::new(name.to_string(), def)
+        };
+        let stubs = vec![
+            stub_with_params(
+                "issues__list",
+                "List repository issues.",
+                r#"{"milestone": {"type": "string"}}"#,
+            ),
+            stub_with_params(
+                "issues__assign",
+                "Assign an issue.",
+                r#"{"assignee": {"type": "string"}}"#,
+            ),
+            make_stub("vault__getSecretValue", "Read a stored value."),
+            stub_with_params("notes__search", "搜索笔记内容。", r#"{}"#),
+        ];
+        let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let tool = ToolSearchTool::new(make_deferred_set(stubs).await, activated);
+        let assignee = tool
+            .execute(serde_json::json!({"query": "issues by assignee"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&assignee)[0]["name"],
+            "issues__assign",
+            "{}",
+            assignee.output
+        );
+        let vault = tool
+            .execute(serde_json::json!({"query": "get_secret_value"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&vault)[0]["name"],
+            "vault__getSecretValue",
+            "{}",
+            vault.output
+        );
+        let cjk = tool
+            .execute(serde_json::json!({"query": "搜索笔记"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&cjk)[0]["name"],
+            "notes__search",
+            "{}",
+            cjk.output
+        );
+        for (query, expected) in [
+            ("查询milestone", "issues__list"),
+            // One character is dropped beside other words, and searched when it is alone.
+            ("milestone搜", "issues__list"),
+            ("搜", "notes__search"),
+        ] {
+            let result = tool
+                .execute(serde_json::json!({"query": query}))
+                .await
+                .unwrap();
+            let names: Vec<_> = returned_schemas(&result)
+                .iter()
+                .map(|schema| schema["name"].clone())
+                .collect();
+            assert_eq!(names, [expected], "{query}: {}", result.output);
+        }
     }
 
     #[tokio::test]
@@ -1083,7 +1260,7 @@ mod tests {
         // Runtime-discovered MCP tools (names containing "__") are auto-admitted
         // when an allow-list is present, so the operator-visible way to block a
         // specific MCP tool is the deny-list (the `excluded_tools` equivalent).
-        // See `ToolAccessPolicy::is_tool_allowed` and
+        // See `ToolAccessPolicy::is_tool_allowed`.
         let policy = ToolAccessPolicy {
             allowed: Some(vec!["srv__ok".into()]),
             denied: Some(vec!["srv__nope".into()]),

@@ -7,7 +7,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
-use zeroclaw_config::policy::SecurityPolicy;
+use zeroclaw_config::policy::{IDENTITY_HISTORY_DIR, SecurityPolicy};
 
 /// Shared-data lifecycle tool: retention status, purge preview, and storage
 /// statistics. Confirmed purge is currently unavailable.
@@ -285,6 +285,17 @@ fn retention_cutoff(retention_days: u64) -> chrono::DateTime<chrono::Utc> {
         .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
 }
 
+// Never enumerate operator-only history. Keep all other enumeration errors
+// and denied-child checks, including a denial on the requested root itself.
+fn report_names(
+    dir: &Dir,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<std::ffi::OsString>>> {
+    Ok(dir
+        .entries()?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .filter(|name| !matches!(name, Ok(n) if n.eq_ignore_ascii_case(IDENTITY_HISTORY_DIR))))
+}
+
 fn retention_summary(
     dir: &Dir,
     absolute_path: &Path,
@@ -294,9 +305,8 @@ fn retention_summary(
     ensure_readable(security, absolute_path)?;
     let mut count = 0;
     let mut bytes = 0;
-    for entry in dir.entries()? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for name in report_names(dir)? {
+        let name = name?;
         let child_path = absolute_path.join(&name);
         let metadata = dir.symlink_metadata(&name)?;
         let file_type = metadata.file_type();
@@ -340,9 +350,8 @@ fn dir_stats(
     let mut total_bytes = 0u64;
     let mut breakdown = serde_json::Map::new();
 
-    for entry in root.entries()? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for name in report_names(root)? {
+        let name = name?;
         let child_path = absolute_path.join(&name);
         let metadata = root.symlink_metadata(&name)?;
         let file_type = metadata.file_type();
@@ -383,9 +392,8 @@ fn count_dir_contents(
     ensure_readable(security, absolute_path)?;
     let mut files = 0usize;
     let mut bytes = 0u64;
-    for entry in dir.entries()? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for name in report_names(dir)? {
+        let name = name?;
         let child_path = absolute_path.join(&name);
         let metadata = dir.symlink_metadata(&name)?;
         let file_type = metadata.file_type();
@@ -578,6 +586,55 @@ mod tests {
         assert!(res.success);
         let v: serde_json::Value = serde_json::from_str(&res.output).unwrap();
         assert_eq!(v["total_files"], 3);
+    }
+
+    #[tokio::test]
+    async fn enrollment_excludes_private_history_from_all_reports() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let data = tmp.path().join("data");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&data)?;
+        std::fs::create_dir(&workspace)?;
+        let old = data.join("old.txt");
+        std::fs::write(&old, b"keep")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&old)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(172_800))?;
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            data_dir: Some(data.clone()),
+            ..SecurityPolicy::default()
+        });
+        let tool =
+            DataManagementTool::new_with_data_root_and_security(data.clone(), 1, security.clone());
+        crate::identity_history::enable(&security, &crate::identity_history::generate_key())?;
+        let private = data.join(IDENTITY_HISTORY_DIR).canonicalize()?;
+        assert!(!tool.security.is_resolved_path_readable(&private));
+        assert!(!tool.security.is_resolved_path_allowed(&private));
+        let direct = DataManagementTool::new_with_data_root_and_security(private, 1, security);
+        for command in ["stats", "retention_status", "purge"] {
+            let args = json!({"command":command, "dry_run":true});
+            assert!(!direct.execute(args.clone()).await?.success);
+            let result = tool.execute(args).await?;
+            assert!(result.success, "{command} failed after history enrollment");
+            assert!(!result.output.as_str().contains(IDENTITY_HISTORY_DIR));
+            let report: serde_json::Value = serde_json::from_str(&result.output)?;
+            match command {
+                "stats" => {
+                    assert_eq!(report["total_files"], 1);
+                    assert_eq!(report["total_size"], 4);
+                    assert_eq!(report["subdirectories"], json!({}));
+                }
+                "retention_status" => assert_eq!(report["affected_files"], 1),
+                _ => {
+                    assert_eq!(report["files"], 1);
+                    assert_eq!(report["bytes_freed"], 4);
+                }
+            }
+        }
+        assert!(old.exists() && crate::identity_history::status(&tool.security)?.enabled);
+        Ok(())
     }
 
     #[tokio::test]

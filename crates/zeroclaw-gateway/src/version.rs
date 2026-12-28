@@ -1,15 +1,15 @@
 //! Version-check and restart-classification helpers for the dashboard's
 //! upgrade affordance (RFC: In-app upgrade with optional supervised restart).
 //!
-//! Phase 1 (read-only): `GET /api/version/check` reports whether a newer
+//! `GET /api/version/check` reports whether a newer
 //! release exists, plus release notes, by shelling out to
 //! `zeroclaw update --check --json` — keeping a single source of truth for
 //! update logic. Results are cached for an hour to stay well under GitHub's
 //! unauthenticated rate limit.
 //!
-//! Restart classification is advisory only here: it tells the dashboard which
-//! restart command to show after an upgrade. The gateway never restarts itself
-//! in Phase 1.
+//! Restart classification tells the dashboard which restart command to show
+//! after an upgrade, and decides whether an upgrade request may opt into
+//! `auto_restart`.
 
 use super::AppState;
 use super::api::require_auth;
@@ -99,7 +99,7 @@ fn is_container() -> bool {
 
 /// Classify the runtime environment to pick exit-vs-manual and hint text.
 ///
-/// This only chooses what to *show*; the gateway does not act on it in Phase 1.
+/// The upgrade handler also uses it to refuse `auto_restart` where it is unavailable.
 /// The classification is static for the process lifetime (env vars + cgroup), so
 /// it is computed once and cached — `/api/status` calls this on every poll.
 pub fn detect_restart() -> RestartInfo {
@@ -258,12 +258,11 @@ pub async fn handle_version_check(
     }
 
     let use_cache = !q.force && q.version.is_none();
-    if use_cache {
-        if let Some((ts, cached)) = lock_recover(&CHECK_CACHE).as_ref() {
-            if ts.elapsed() < CHECK_CACHE_TTL {
-                return Json(VersionCheckResponse::from(cached)).into_response();
-            }
-        }
+    if use_cache
+        && let Some((ts, cached)) = lock_recover(&CHECK_CACHE).as_ref()
+        && ts.elapsed() < CHECK_CACHE_TTL
+    {
+        return Json(VersionCheckResponse::from(cached)).into_response();
     }
 
     match run_cli_check(q.version.as_deref()).await {
@@ -286,10 +285,10 @@ pub async fn handle_version_check(
     }
 }
 
-// ── Upgrade (Phase 2/3) ──────────────────────────────────────────
+// ── Upgrade ──────────────────────────────────────────
 
 /// Lifecycle of an in-flight upgrade. `Restarting` is only reached when the
-/// caller opted into auto-restart under a supervisor (Phase 3).
+/// caller opted into auto-restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpgradeState {
     Running,
@@ -429,10 +428,10 @@ pub async fn handle_version_upgrade(
 
     // One upgrade at a time.
     let mut slot = lock_recover(&UPGRADE);
-    if let Some(existing) = slot.as_ref() {
-        if !lock_recover(existing).state.is_terminal() {
-            return json_error(StatusCode::CONFLICT, "an upgrade is already in progress");
-        }
+    if let Some(existing) = slot.as_ref()
+        && !lock_recover(existing).state.is_terminal()
+    {
+        return json_error(StatusCode::CONFLICT, "an upgrade is already in progress");
     }
 
     let handoff_id = uuid::Uuid::new_v4().to_string();
@@ -540,10 +539,10 @@ pub async fn handle_version_upgrade_status(
         .into_response();
     };
     let p = lock_recover(progress);
-    if let Some(id) = q.handoff_id.as_deref() {
-        if id != p.handoff_id {
-            return json_error(StatusCode::NOT_FOUND, "unknown handoff_id");
-        }
+    if let Some(id) = q.handoff_id.as_deref()
+        && id != p.handoff_id
+    {
+        return json_error(StatusCode::NOT_FOUND, "unknown handoff_id");
     }
     Json(UpgradeStatusResponse {
         handoff_id: Some(p.handoff_id.clone()),
@@ -646,7 +645,7 @@ enum RestartAction {
     },
 }
 
-/// Drive `zeroclaw update`, then either mark done or (Phase 3) restart.
+/// Drive `zeroclaw update`, then either mark done or restart.
 async fn run_upgrade(
     progress: Arc<Mutex<UpgradeProgress>>,
     version: Option<String>,

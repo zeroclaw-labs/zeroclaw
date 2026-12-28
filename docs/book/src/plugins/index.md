@@ -133,6 +133,13 @@ because verifying compiles and instantiates every component. A skill bundle
 ships no component, so it is reported as not applicable rather than as a
 failure.
 
+A package that signature policy refuses at discovery is still installed, and
+both commands say so instead of reporting it as missing. `plugin list --verify`
+annotates its row with `not loaded:` and admission's refusal reason, and
+`plugin info` prints the refusal, names `signature_mode = strict` as the
+setting behind it, and exits non-zero, because the package is present but the
+agent cannot call it.
+
 For a tool plugin whose component instantiates, both commands also apply the
 check the runtime makes on the tool's configuration before it registers the
 tool. `plugin remove` keeps the package's `[[plugins.entries]]` row and its
@@ -573,12 +580,15 @@ path, spaces included, always qualify. When a value does not (it contains `"`,
 shape a hostile manifest would declare), the whole line is printed instead as
 the marker `# PowerShell only, cmd.exe cannot pass this value literally:`
 followed by a space and the PowerShell form, where an embedded quote is
-doubled (`''`). Pasted whole, that
-line runs nothing in either shell (`cmd.exe` cannot run `#`, and PowerShell
-reads it as a comment); copy the command after the marker into PowerShell
-alone. `cmd.exe` has no quoting that keeps such a value literal (`%name%`
-expands inside its double quotes, and a single quote is an ordinary character
-there), so it is never trusted with one.
+doubled (`''`). This legacy marker is advisory, not an execution guard: PowerShell treats
+it as a comment, but cmd.exe does not, and separators later in the line may
+execute. Do not paste a marked PowerShell line into cmd.exe; use only the
+command after the marker in a known PowerShell session. Copy-ready registry
+install and update commands do not use this fallback: when any argument is outside the
+shared Windows literal subset (including control characters), the install
+recipe is unavailable. The registry entry and structured installation remain
+available. Origins with userinfo, queries, or fragments are not included in
+copy-ready commands on any platform.
 
 `zeroclaw plugin list` repeats the same comparison as a standing diagnostic,
 one instance at a time, for every installed plugin holding `http_client`,

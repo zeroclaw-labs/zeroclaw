@@ -1495,9 +1495,9 @@ impl ProtocolStore for RusqliteStore {
     }
 
     /// Delete sent messages older than `cutoff_timestamp` (unix seconds).
-    /// TODO(wacore-0.6): wire to a periodic cleanup cron in the daemon. The
-    /// current implementation is correct but the table will grow unbounded
-    /// until the cron is hooked up.
+    /// The whatsapp-rust client's keepalive loop calls this as its periodic
+    /// retention sweep; the cutoff comes from
+    /// `CacheConfig::sent_message_ttl_secs`.
     async fn delete_expired_sent_messages(
         &self,
         cutoff_timestamp: i64,

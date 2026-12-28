@@ -12,7 +12,7 @@
 //! Mobile clients implement [`CsrSigner`] against their keystore and return a
 //! [`ClientKey::HardwareAlias`]. In either case only the CSR ever leaves the
 //! device; the issuer overrides the requested subject with the device id it
-//! assigns (A7), so a client cannot choose its own identity.
+//! assigns, so a client cannot choose its own identity.
 
 use anyhow::Result;
 use zeroize::Zeroizing;
@@ -40,11 +40,11 @@ pub struct ClientCsr {
 /// Produces a client CSR while holding the private key per the platform.
 ///
 /// Desktop uses [`SoftwareP256Signer`]; mobile clients implement this against a
-/// hardware keystore so the key is non-exportable (A5). Implementations MUST NOT
+/// hardware keystore so the key is non-exportable. Implementations MUST NOT
 /// return the private key in the CSR or transmit it off-device.
 pub trait CsrSigner {
     /// Generate a keypair and a CSR for `subject_hint`. The hint is advisory: the
-    /// issuer overrides the subject with the device id it assigns (A7).
+    /// issuer overrides the subject with the device id it assigns.
     fn generate_csr(&self, subject_hint: &str) -> Result<ClientCsr>;
 }
 

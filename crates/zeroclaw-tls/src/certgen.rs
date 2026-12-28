@@ -146,13 +146,9 @@ fn create_secure_dir(dir: &Path) -> Result<()> {
 fn load_ca_from_pem(
     ca_cert_pem: &str,
     ca_key_pem: &str,
-) -> Result<(rcgen::Certificate, rcgen::KeyPair)> {
+) -> Result<rcgen::Issuer<'static, rcgen::KeyPair>> {
     let ca_key = rcgen::KeyPair::from_pem(ca_key_pem).context("loading CA key")?;
-    let ca_cert = rcgen::CertificateParams::from_ca_cert_pem(ca_cert_pem)
-        .context("loading CA certificate")?
-        .self_signed(&ca_key)
-        .context("reconstructing CA issuer")?;
-    Ok((ca_cert, ca_key))
+    rcgen::Issuer::from_ca_cert_pem(ca_cert_pem, ca_key).context("loading CA certificate")
 }
 
 /// Reconstruct the CA issuer from on-disk PEM so it can sign new leaves without
@@ -161,7 +157,7 @@ fn load_ca(
     ca_cert_path: &Path,
     ca_key_path: &Path,
     protection: &CaKeyProtection,
-) -> Result<(rcgen::Certificate, rcgen::KeyPair)> {
+) -> Result<rcgen::Issuer<'static, rcgen::KeyPair>> {
     let ca_key_pem = load_ca_key_pem(ca_key_path, protection)?;
     let ca_cert_pem = std::fs::read_to_string(ca_cert_path)
         .with_context(|| format!("reading CA certificate {}", ca_cert_path.display()))?;
@@ -243,25 +239,29 @@ pub fn ensure_server_materials_protected(
 
     // The CA is the crown jewel: reuse it whenever it exists, generate only when
     // its key is genuinely absent.
-    let (ca_cert, ca_key) = if materials.ca_cert_path.exists() && materials.ca_key_path.exists() {
+    let issuer = if materials.ca_cert_path.exists() && materials.ca_key_path.exists() {
         load_ca(&materials.ca_cert_path, &materials.ca_key_path, protection)?
     } else {
-        let ca_key = rcgen::KeyPair::generate().context("generating CA key")?;
-        let ca_cert = ca_params("ZeroClaw WSS CA")?
+        // Keep the existing P-256 profile when rcgen's default algorithm changes.
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .context("generating CA key")?;
+        let params = ca_params("ZeroClaw WSS CA")?;
+        let ca_cert = params
             .self_signed(&ca_key)
             .context("self-signing CA certificate")?;
         write_public_pem(&materials.ca_cert_path, &ca_cert.pem())?;
         let ca_key_pem = Zeroizing::new(ca_key.serialize_pem());
         write_ca_key(&materials.ca_key_path, ca_key_pem.as_str(), protection)?;
-        (ca_cert, ca_key)
+        rcgen::Issuer::new(params, ca_key)
     };
 
     // (Re)generate the server leaf if it is missing or its configured SANs changed.
     // The CA is never touched, so already-issued client certs keep verifying.
     if !materials.server_cert_path.exists() || !materials.server_key_path.exists() || sans_changed {
-        let server_key = rcgen::KeyPair::generate().context("generating server key")?;
+        let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .context("generating server key")?;
         let server_cert = server_params(&want_sans)?
-            .signed_by(&server_key, &ca_cert, &ca_key)
+            .signed_by(&server_key, &issuer)
             .context("signing server certificate")?;
         write_public_pem(&materials.server_cert_path, &server_cert.pem())?;
         write_private_pem(&materials.server_key_path, &server_key.serialize_pem())?;
@@ -337,12 +337,12 @@ pub fn issue_client_cert(
     ca_key_pem: &str,
     subject_common_name: &str,
 ) -> Result<Pem> {
-    let (ca_cert, ca_key) = load_ca_from_pem(ca_cert_pem, ca_key_pem)?;
+    let issuer = load_ca_from_pem(ca_cert_pem, ca_key_pem)?;
 
     let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .context("generating client key")?;
     let leaf = client_params(subject_common_name)?
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &issuer)
         .context("signing client certificate")?;
 
     Ok(Pem {
@@ -384,7 +384,7 @@ pub fn sign_csr(
     device_id: &str,
     csr_pem: &str,
 ) -> Result<IssuedLeaf> {
-    let (ca_cert, ca_key) = load_ca_from_pem(ca_cert_pem, ca_key_pem)?;
+    let issuer = load_ca_from_pem(ca_cert_pem, ca_key_pem)?;
 
     // `from_pem` verifies the CSR self-signature and rejects unsupported
     // extensions; we ignore the requested params entirely below.
@@ -398,9 +398,7 @@ pub fn sign_csr(
     let not_after = profile.not_after.unix_timestamp();
     csr.params = profile;
 
-    let cert = csr
-        .signed_by(&ca_cert, &ca_key)
-        .context("signing client CSR")?;
+    let cert = csr.signed_by(&issuer).context("signing client CSR")?;
     let fingerprint = crate::cert_sha256_fingerprint(cert.der().as_ref());
     Ok(IssuedLeaf {
         cert_pem: cert.pem(),
@@ -508,7 +506,7 @@ fn is_encrypted_ca_key(bytes: &[u8]) -> bool {
 
 fn encrypt_ca_key_pem(pem: &str, passphrase: &str) -> Result<Vec<u8>> {
     use chacha20poly1305::aead::Aead;
-    use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 
     let mut salt = [0u8; CA_KEY_SALT_LEN];
     let mut nonce_bytes = [0u8; CA_KEY_NONCE_LEN];
@@ -517,10 +515,11 @@ fn encrypt_ca_key_pem(pem: &str, passphrase: &str) -> Result<Vec<u8>> {
         .map_err(|e| anyhow::Error::msg(format!("nonce rng: {e}")))?;
 
     let key = derive_ca_key(passphrase, &salt)?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(&key[..]).context("Invalid CA encryption key length")?;
+    let nonce = XNonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, pem.as_bytes())
+        .encrypt(&nonce, pem.as_bytes())
         .map_err(|e| anyhow::Error::msg(format!("CA key encrypt: {e}")))?;
 
     let mut out = Vec::with_capacity(
@@ -535,7 +534,7 @@ fn encrypt_ca_key_pem(pem: &str, passphrase: &str) -> Result<Vec<u8>> {
 
 fn decrypt_ca_key_pem(bytes: &[u8], passphrase: &str) -> Result<Zeroizing<String>> {
     use chacha20poly1305::aead::Aead;
-    use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 
     let header = CA_KEY_ENC_MAGIC.len() + CA_KEY_SALT_LEN + CA_KEY_NONCE_LEN;
     if !is_encrypted_ca_key(bytes) || bytes.len() < header {
@@ -546,9 +545,10 @@ fn decrypt_ca_key_pem(bytes: &[u8], passphrase: &str) -> Result<Zeroizing<String
     let ciphertext = &bytes[header..];
 
     let key = derive_ca_key(passphrase, salt)?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-    let nonce = XNonce::from_slice(nonce_bytes);
-    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| {
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(&key[..]).context("Invalid CA encryption key length")?;
+    let nonce = XNonce::try_from(nonce_bytes).context("Invalid CA nonce length")?;
+    let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| {
         anyhow::Error::msg("CA key decrypt failed (wrong passphrase or corrupt file)")
     })?;
     let s = String::from_utf8(plaintext).context("decrypted CA key is not valid UTF-8")?;
@@ -598,6 +598,11 @@ mod tests {
         let m1 = ensure_server_materials(dir.path(), &[]).unwrap();
         assert!(m1.ca_cert_path.exists() && m1.server_key_path.exists());
         let ca1 = std::fs::read_to_string(&m1.ca_cert_path).unwrap();
+        for path in [&m1.ca_key_path, &m1.server_key_path] {
+            let pem = Zeroizing::new(std::fs::read_to_string(path).unwrap());
+            let key = rcgen::KeyPair::from_pem(&pem).unwrap();
+            assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+        }
 
         // Second call must NOT regenerate (CA is stable / never silently rotated).
         let m2 = ensure_server_materials(dir.path(), &[]).unwrap();
@@ -875,6 +880,46 @@ mod tests {
             .as_ref()
             .to_vec()
     }
+    #[test]
+    fn ca_key_envelope_from_chacha20poly1305_010_remains_compatible() {
+        // Synthetic 0.10.1 fixture: fixed salt/nonce, no real key material.
+        let hex = concat!(
+            "5a4343414b45310a11111111111111111111111111111111",
+            "222222222222222222222222222222222222222222222222",
+            "a4da0a89ee6bb717cd250fbdfc9f68892fd136cd1f9db88719e4739a020959e46cc7b12d2be3da295076"
+        );
+        let envelope: Vec<u8> = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let plaintext = "synthetic-ca-key-material\n";
+        assert_eq!(
+            &*decrypt_ca_key_pem(&envelope, "fixture-passphrase").unwrap(),
+            plaintext
+        );
+
+        // The new library emits the exact old ciphertext, allowing rollback
+        // with the unchanged envelope, passphrase KDF and authentication tag.
+        use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
+        let key = derive_ca_key("fixture-passphrase", &[0x11; CA_KEY_SALT_LEN]).unwrap();
+        let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).unwrap();
+        let ciphertext = cipher
+            .encrypt(
+                &XNonce::from([0x22; CA_KEY_NONCE_LEN]),
+                plaintext.as_bytes(),
+            )
+            .unwrap();
+        let header = CA_KEY_ENC_MAGIC.len() + CA_KEY_SALT_LEN + CA_KEY_NONCE_LEN;
+        assert_eq!(ciphertext, envelope[header..]);
+        let mut tampered = envelope.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(decrypt_ca_key_pem(&tampered, "fixture-passphrase").is_err());
+        assert!(decrypt_ca_key_pem(&envelope[..envelope.len() - 1], "fixture-passphrase").is_err());
+    }
+
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         needle.len() <= haystack.len() && haystack.windows(needle.len()).any(|w| w == needle)
     }

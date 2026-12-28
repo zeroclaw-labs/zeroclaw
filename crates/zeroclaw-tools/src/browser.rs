@@ -15,6 +15,14 @@ use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
+/// Deadline for the `agent-browser --version` availability probe. It is a
+/// liveness check, not user work, so it is deliberately short and not
+/// configurable.
+const AGENT_BROWSER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fallback for `browser.timeout_secs` used by the legacy `new()` constructor.
+const AGENT_BROWSER_DEFAULT_TIMEOUT_SECS: u64 = 60;
+
 /// Computer-use sidecar settings.
 #[derive(Clone)]
 pub struct ComputerUseConfig {
@@ -73,6 +81,7 @@ pub struct BrowserTool {
     #[cfg(feature = "browser-native")]
     native_chrome_path: Option<String>,
     computer_use: ComputerUseConfig,
+    timeout_secs: u64,
     #[cfg(feature = "browser-native")]
     native_state: tokio::sync::Mutex<native_backend::NativeBrowserState>,
 }
@@ -83,6 +92,16 @@ enum BrowserBackendKind {
     RustNative,
     ComputerUse,
     Auto,
+}
+
+/// Outcome of the bounded `agent-browser --version` probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentBrowserProbe {
+    Available,
+    /// The executable is missing, cannot start, or exits with a failure.
+    Unusable,
+    /// The executable started but did not answer before the deadline.
+    TimedOut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,11 +237,15 @@ impl BrowserTool {
             "http://127.0.0.1:9515".into(),
             None,
             ComputerUseConfig::default(),
+            AGENT_BROWSER_DEFAULT_TIMEOUT_SECS,
             Vec::new(),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the runtime passes the security policy and ten [browser] config values"
+    )]
     pub fn new_with_backend(
         security: Arc<SecurityPolicy>,
         allowed_domains: Vec<String>,
@@ -233,6 +256,7 @@ impl BrowserTool {
         native_webdriver_url: String,
         native_chrome_path: Option<String>,
         computer_use: ComputerUseConfig,
+        timeout_secs: u64,
         allowed_private_hosts: Vec<String>,
     ) -> anyhow::Result<Self> {
         #[cfg(not(feature = "browser-native"))]
@@ -258,6 +282,7 @@ impl BrowserTool {
             #[cfg(feature = "browser-native")]
             native_chrome_path,
             computer_use,
+            timeout_secs,
             #[cfg(feature = "browser-native")]
             native_state: tokio::sync::Mutex::new(native_backend::NativeBrowserState::default()),
         })
@@ -265,19 +290,40 @@ impl BrowserTool {
 
     /// Check if agent-browser CLI is available
     pub async fn is_agent_browser_available() -> bool {
+        Self::probe_installed_agent_browser().await == AgentBrowserProbe::Available
+    }
+
+    async fn probe_installed_agent_browser() -> AgentBrowserProbe {
         let cmd = if cfg!(target_os = "windows") {
             "agent-browser.cmd"
         } else {
             "agent-browser"
         };
-        Command::new(cmd)
+        Self::probe_agent_browser(Command::new(cmd), AGENT_BROWSER_PROBE_TIMEOUT).await
+    }
+
+    /// Bounded `--version` probe: a wedged CLI must make the backend read as
+    /// unavailable instead of hanging the agent turn indefinitely. The timeout
+    /// stays distinct from a missing CLI so backend selection can report it.
+    async fn probe_agent_browser(mut command: Command, deadline: Duration) -> AgentBrowserProbe {
+        command
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .kill_on_drop(true);
+        match tokio::time::timeout(deadline, command.status()).await {
+            Ok(Ok(status)) if status.success() => AgentBrowserProbe::Available,
+            Ok(_) => AgentBrowserProbe::Unusable,
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "agent-browser availability probe timed out; treating backend as unavailable"
+                );
+                AgentBrowserProbe::TimedOut
+            }
+        }
     }
 
     /// Backward-compatible alias.
@@ -362,6 +408,32 @@ impl BrowserTool {
         Ok(parsed)
     }
 
+    /// Backend selection error for an `agent-browser` that is installed but did
+    /// not answer the availability probe. `computer_use_error` is the reason the
+    /// `auto` fallback was rejected, when there is one.
+    fn probe_timeout_message(
+        configured: BrowserBackendKind,
+        computer_use_error: Option<&str>,
+    ) -> String {
+        let seconds = AGENT_BROWSER_PROBE_TIMEOUT.as_secs().to_string();
+        match (configured, computer_use_error) {
+            (BrowserBackendKind::Auto, Some(error)) => {
+                crate::i18n::get_required_tool_string_with_args(
+                    "tool-browser-error-auto-probe-timeout-computer-use",
+                    &[("seconds", &seconds), ("error", error)],
+                )
+            }
+            (BrowserBackendKind::Auto, None) => crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-auto-probe-timeout",
+                &[("seconds", &seconds)],
+            ),
+            _ => crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-probe-timeout",
+                &[("backend", configured.as_str()), ("seconds", &seconds)],
+            ),
+        }
+    }
+
     fn computer_use_available(&self) -> anyhow::Result<bool> {
         let endpoint = self.computer_use_endpoint_url()?;
         Ok(endpoint_reachable(&endpoint, Duration::from_millis(500)))
@@ -371,10 +443,12 @@ impl BrowserTool {
         let configured = self.configured_backend()?;
 
         match configured {
-            BrowserBackendKind::AgentBrowser => {
-                if Self::is_agent_browser_available().await {
-                    Ok(ResolvedBackend::AgentBrowser)
-                } else {
+            BrowserBackendKind::AgentBrowser => match Self::probe_installed_agent_browser().await {
+                AgentBrowserProbe::Available => Ok(ResolvedBackend::AgentBrowser),
+                AgentBrowserProbe::TimedOut => {
+                    anyhow::bail!(Self::probe_timeout_message(configured, None))
+                }
+                AgentBrowserProbe::Unusable => {
                     #[cfg(target_os = "windows")]
                     let install_hint = "Install with: npm install -g agent-browser (ensure npm global bin is in PATH)";
                     #[cfg(not(target_os = "windows"))]
@@ -385,7 +459,7 @@ impl BrowserTool {
                         install_hint
                     )
                 }
-            }
+            },
             BrowserBackendKind::RustNative => {
                 if !Self::rust_native_compiled() {
                     anyhow::bail!(
@@ -411,7 +485,8 @@ impl BrowserTool {
                 if Self::rust_native_compiled() && self.rust_native_available() {
                     return Ok(ResolvedBackend::RustNative);
                 }
-                if Self::is_agent_browser_available().await {
+                let agent_browser = Self::probe_installed_agent_browser().await;
+                if agent_browser == AgentBrowserProbe::Available {
                     return Ok(ResolvedBackend::AgentBrowser);
                 }
 
@@ -420,6 +495,13 @@ impl BrowserTool {
                     Ok(false) => None,
                     Err(err) => Some(err.to_string()),
                 };
+
+                if agent_browser == AgentBrowserProbe::TimedOut {
+                    anyhow::bail!(Self::probe_timeout_message(
+                        configured,
+                        computer_use_err.as_deref()
+                    ));
+                }
 
                 if Self::rust_native_compiled() {
                     if let Some(err) = computer_use_err {
@@ -509,6 +591,12 @@ impl BrowserTool {
 
     /// Execute an agent-browser command
     async fn run_command(&self, args: &[&str]) -> anyhow::Result<AgentBrowserResponse> {
+        if self.timeout_secs == 0 {
+            anyhow::bail!(crate::i18n::get_required_tool_string(
+                "tool-browser-error-zero-timeout"
+            ));
+        }
+
         let mut cmd = self.agent_browser_command();
 
         // Add --json for machine-readable output
@@ -520,11 +608,9 @@ impl BrowserTool {
             &format!("Running: agent-browser {} --json", args.join(" "))
         );
 
-        let output = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+        let action = args.first().copied().unwrap_or("<none>");
+        let output =
+            Self::run_bounded_command(cmd, action, Duration::from_secs(self.timeout_secs)).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -555,6 +641,36 @@ impl BrowserTool {
                 data: None,
                 error: Some(stderr.trim().to_string()),
             })
+        }
+    }
+
+    /// Await an agent-browser subprocess with a wall-clock deadline, killing
+    /// the child when the deadline passes or the awaiting future is dropped.
+    /// The error names the action so a hung command is distinguishable from a
+    /// hung availability probe.
+    ///
+    /// Containment is scoped to the direct child: `kill_on_drop` does not
+    /// walk the process tree, so descendants the CLI spawned (e.g. a
+    /// browser) are left to the CLI's own lifecycle handling. Bounding the
+    /// agent turn is this seam's contract; tree-wide reaping would need the
+    /// process-group/Job-Object approach used by the coding-CLI runners.
+    async fn run_bounded_command(
+        mut cmd: Command,
+        action: &str,
+        deadline: Duration,
+    ) -> anyhow::Result<std::process::Output> {
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match tokio::time::timeout(deadline, cmd.output()).await {
+            Ok(output) => Ok(output?),
+            Err(_) => anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-action-timeout",
+                &[
+                    ("action", action),
+                    ("seconds", &deadline.as_secs().to_string())
+                ],
+            )),
         }
     }
 
@@ -605,7 +721,6 @@ impl BrowserTool {
     }
 
     /// Execute a browser action via agent-browser CLI
-    #[allow(clippy::too_many_lines)]
     async fn execute_agent_browser_action(
         &self,
         action: BrowserAction,
@@ -744,7 +859,6 @@ impl BrowserTool {
         }
     }
 
-    #[allow(clippy::unused_async)]
     async fn execute_rust_native_action(
         &self,
         action: BrowserAction,
@@ -1321,6 +1435,13 @@ impl BrowserTool {
         mut action: BrowserAction,
         backend: ResolvedBackend,
     ) -> anyhow::Result<ToolResult> {
+        // Validate navigation URLs centrally before dispatching to ANY backend
+        // (agent_browser, rust_native, etc.) so `allowed_domains` and the
+        // private/metadata host blocks cannot drift across backends.
+        if let BrowserAction::Open { ref url } = action {
+            self.validate_url(url)?;
+        }
+
         // Validate screenshot path before any backend writes a file
         let mut screenshot_target: Option<String> = None;
         if matches!(action, BrowserAction::Screenshot { .. }) {
@@ -1372,7 +1493,6 @@ impl BrowserTool {
         }
     }
 
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
     fn to_result(&self, resp: AgentBrowserResponse) -> anyhow::Result<ToolResult> {
         if resp.success {
             let output = resp
@@ -1619,7 +1739,6 @@ mod native_backend {
             webdriver_endpoint_reachable(webdriver_url, Duration::from_millis(500))
         }
 
-        #[allow(clippy::too_many_lines)]
         pub async fn execute_action(
             &mut self,
             action: BrowserAction,
@@ -2871,6 +2990,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             ComputerUseConfig::default(),
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -2899,6 +3019,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             ComputerUseConfig::default(),
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -2927,6 +3048,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             ComputerUseConfig::default(),
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -2946,6 +3068,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             ComputerUseConfig::default(),
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -2971,6 +3094,7 @@ mod tests {
                 endpoint: "http://computer-use.example.com/v1/actions".into(),
                 ..ComputerUseConfig::default()
             },
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -2995,6 +3119,7 @@ mod tests {
                 allow_remote_endpoint: true,
                 ..ComputerUseConfig::default()
             },
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -3019,6 +3144,7 @@ mod tests {
                 max_coordinate_y: Some(100),
                 ..ComputerUseConfig::default()
             },
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -3206,6 +3332,352 @@ mod tests {
         }
     }
 
+    // ── bounded subprocess wait tests ───────────────────────────
+
+    #[cfg(unix)]
+    async fn wait_for_test_child_pid(path: &std::path::Path) -> libc::pid_t {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(contents) = std::fs::read_to_string(path)
+                    && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the direct child must report its PID")
+    }
+
+    #[cfg(unix)]
+    async fn assert_test_child_reaped(pid: libc::pid_t) {
+        // Clean up the fixture if this assertion catches a containment regression.
+        let cleanup = scopeguard::guard(pid, |pid| unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // Signal zero observes process existence without sending a signal.
+                if unsafe { libc::kill(pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the direct child must be killed and reaped");
+        scopeguard::ScopeGuard::into_inner(cleanup);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_waits_reap_direct_child_on_timeout_and_cancellation() {
+        for probe in [true, false] {
+            for cancel in [false, true] {
+                let fixture = tempfile::tempdir().unwrap();
+                let pid_path = fixture.path().join("child.pid");
+                let mut command = Command::new("sh");
+                command
+                    .args([
+                        "-c",
+                        "printf '%s' \"$$\" > \"$1\"; exec sleep 60",
+                        "fixture",
+                    ])
+                    .arg(&pid_path);
+                let deadline = Duration::from_secs(if cancel { 60 } else { 1 });
+                let task = zeroclaw_spawn::spawn!(async move {
+                    if probe {
+                        assert_eq!(
+                            BrowserTool::probe_agent_browser(command, deadline).await,
+                            AgentBrowserProbe::TimedOut
+                        );
+                    } else {
+                        assert!(
+                            BrowserTool::run_bounded_command(command, "snapshot", deadline)
+                                .await
+                                .is_err()
+                        );
+                    }
+                });
+                let mut task = scopeguard::guard(task, |task| task.abort());
+                let pid = wait_for_test_child_pid(&pid_path).await;
+                assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child must start");
+                if cancel {
+                    task.abort();
+                    assert!((&mut *task).await.unwrap_err().is_cancelled());
+                } else {
+                    tokio::time::timeout(Duration::from_secs(5), &mut *task)
+                        .await
+                        .expect("the wait must be bounded")
+                        .unwrap();
+                }
+                assert_test_child_reaped(pid).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_timeout_errors_use_selected_locale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let locale_dir = fixture.path().join("data/ftl/fr");
+        std::fs::create_dir_all(&locale_dir).unwrap();
+        std::fs::write(fixture.path().join("config.toml"), "locale = 'fr'\n").unwrap();
+        std::fs::write(
+            locale_dir.join("tools.ftl"),
+            "tool-browser-error-zero-timeout = Délai invalide : browser.timeout_secs\n\
+             tool-browser-error-action-timeout = Délai dépassé : { $action }, { $seconds }s (browser.timeout_secs)\n",
+        )
+        .unwrap();
+        let binary = fixture.path().join("agent-browser");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s' \"$$\" > \"$ZEROCLAW_BROWSER_TEST_PID\"\nexec /bin/sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Fresh process: the locale OnceLocks and PATH remain isolated from
+        // parallel tests, and the real backend selection and execute path run.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "browser::tests::browser_timeout_locale_child",
+                "--nocapture",
+            ])
+            .env("ZEROCLAW_BROWSER_LOCALE_CHILD", "1")
+            .env("ZEROCLAW_CONFIG_DIR", fixture.path())
+            .env(
+                "ZEROCLAW_BROWSER_TEST_PID",
+                fixture.path().join("child.pid"),
+            )
+            .env("PATH", fixture.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_timeout_locale_child() {
+        if std::env::var_os("ZEROCLAW_BROWSER_LOCALE_CHILD").is_none() {
+            return;
+        }
+        let mut tool = private_host_tool(vec!["*"], vec![]);
+        tool.timeout_secs = 0;
+        let error = tool
+            .execute(json!({"action": "snapshot"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Délai invalide : browser.timeout_secs");
+        tool.timeout_secs = 1;
+        let error = tool
+            .execute(json!({"action": "snapshot"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Délai dépassé : snapshot, 1s (browser.timeout_secs)"
+        );
+        let pid_path =
+            std::path::PathBuf::from(std::env::var_os("ZEROCLAW_BROWSER_TEST_PID").unwrap());
+        assert_test_child_reaped(wait_for_test_child_pid(&pid_path).await).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_times_out_stalled_cli_and_reports_unavailable() {
+        // `sh -c 'sleep 60'` ignores the appended `--version` argument, so
+        // this models a CLI that accepts the probe but never returns.
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exec sleep 60");
+
+        let started = std::time::Instant::now();
+        let probe = BrowserTool::probe_agent_browser(command, Duration::from_millis(20)).await;
+
+        assert_eq!(probe, AgentBrowserProbe::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe waited too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_reports_available_for_successful_process() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exit 0");
+        assert_eq!(
+            BrowserTool::probe_agent_browser(command, Duration::from_secs(5)).await,
+            AgentBrowserProbe::Available
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reports_unavailable_for_missing_binary() {
+        let command = Command::new("zeroclaw-test-missing-agent-browser");
+        assert_eq!(
+            BrowserTool::probe_agent_browser(command, Duration::from_secs(5)).await,
+            AgentBrowserProbe::Unusable
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_error_separates_stalled_probe_from_unusable_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (script, expected) in [
+            (Some("#!/bin/sh\nexec /bin/sleep 60\n"), "timed-out"),
+            (Some("#!/bin/sh\nexit 1\n"), "unusable"),
+            (None, "unusable"),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            if let Some(script) = script {
+                let binary = fixture.path().join("agent-browser");
+                std::fs::write(&binary, script).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            // Fresh process: PATH selects the fake CLI without touching
+            // parallel tests, and the real probe and execute path run.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "browser::tests::browser_probe_error_child",
+                    "--nocapture",
+                ])
+                .env("ZEROCLAW_BROWSER_PROBE_CHILD", expected)
+                .env("ZEROCLAW_CONFIG_DIR", fixture.path())
+                .env("PATH", fixture.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{script:?}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_probe_error_child() {
+        let Some(expected) = std::env::var_os("ZEROCLAW_BROWSER_PROBE_CHILD") else {
+            return;
+        };
+        let tool_error = |backend: &str| {
+            let mut tool = private_host_tool(vec!["*"], vec![]);
+            tool.backend = backend.into();
+            // A zero timeout is rejected before any connection attempt, so no
+            // local sidecar can satisfy the `auto` fallback.
+            tool.computer_use.timeout_ms = 0;
+            // Likewise, a WebDriver on this host must not be selected.
+            #[cfg(feature = "browser-native")]
+            {
+                tool.native_webdriver_url = "invalid".into();
+            }
+            async move {
+                let result = tool.execute(json!({"action": "snapshot"})).await.unwrap();
+                assert!(!result.success);
+                result.error.unwrap()
+            }
+        };
+        let (direct, auto) = tokio::join!(tool_error("agent_browser"), tool_error("auto"));
+
+        let timeout = "agent-browser did not answer '--version' within 5s";
+        if expected == "timed-out" {
+            assert!(direct.contains(timeout), "{direct}");
+            assert!(!direct.contains("npm install"), "{direct}");
+            assert!(auto.contains(timeout), "{auto}");
+            assert!(auto.contains("computer-use is invalid"), "{auto}");
+        } else {
+            assert!(direct.contains("npm install -g agent-browser"), "{direct}");
+            assert!(!direct.contains(timeout), "{direct}");
+            assert!(!auto.contains(timeout), "{auto}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_command_times_out_and_names_action() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("exec sleep 60");
+
+        let started = std::time::Instant::now();
+        let error = BrowserTool::run_bounded_command(cmd, "open", Duration::from_millis(20))
+            .await
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("'open' timed out"),
+            "timeout error must name the action: {message}"
+        );
+        assert!(
+            message.contains("browser.timeout_secs"),
+            "timeout error must name the config key: {message}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded command waited too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_command_passes_through_completed_process() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("printf ok");
+
+        let output = BrowserTool::run_bounded_command(cmd, "open", Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ok");
+    }
+
+    #[tokio::test]
+    async fn run_command_rejects_zero_timeout() {
+        let security = Arc::new(SecurityPolicy::default());
+        let tool = BrowserTool::new_with_backend(
+            security,
+            vec!["*".into()],
+            None,
+            "agent_browser".into(),
+            None,
+            true,
+            "http://127.0.0.1:9515".into(),
+            None,
+            ComputerUseConfig::default(),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let error = tool.run_command(&["open"]).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("browser.timeout_secs must be > 0")
+        );
+    }
+
     // ── allowed_private_hosts opt-in tests ──────────────────────
 
     fn private_host_tool(
@@ -3223,6 +3695,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             ComputerUseConfig::default(),
+            60,
             allowed_private_hosts
                 .into_iter()
                 .map(String::from)
@@ -3685,6 +4158,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             test_computer_use_config(),
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -4155,6 +4629,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             config,
+            60,
             Vec::new(),
         )
         .unwrap()
@@ -4246,6 +4721,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             config,
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -4314,6 +4790,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             config,
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -4386,6 +4863,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             config,
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -4478,6 +4956,7 @@ mod tests {
             "http://127.0.0.1:9515".into(),
             None,
             config,
+            60,
             Vec::new(),
         )
         .unwrap();
@@ -4632,6 +5111,7 @@ mod tests {
                 "http://127.0.0.1:9515".into(),
                 None,
                 config,
+                60,
                 Vec::new(),
             )
             .unwrap();

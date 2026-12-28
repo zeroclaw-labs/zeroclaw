@@ -171,40 +171,33 @@ impl TodoTracker {
 
         let total = self.total().to_string();
         let done = self.done().to_string();
-        let title = format!(
-            " {} ",
-            crate::i18n::t_args("zc-todo-plan-title", &[("total", &total), ("done", &done)],)
-        );
-        // Themed pane chrome: dim border + bold themed title, matching
-        // every other split-pane in the Code/Chat view. `fill_style`
-        // paints the panel interior with the theme background so the
-        // tracker never shows the terminal default through.
+        let title =
+            crate::i18n::t_args("zc-todo-plan-title", &[("total", &total), ("done", &done)]);
         let close_rect = show_close.then(|| close_hit_rect(area)).flatten();
-        let block = theme::panel_block(&title).style(theme::fill_style());
-
+        let block = theme::drawer_block(&title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if let Some(rect) = close_rect {
+            frame.render_widget(Paragraph::new(Span::styled("✕", theme::dim_style())), rect);
+        }
         if self.entries.is_empty() {
             let placeholder = Paragraph::new(Span::styled(
                 crate::i18n::t("zc-todo-plan-empty"),
                 theme::dim_style(),
             ))
-            .style(theme::fill_style())
-            .block(block);
-            frame.render_widget(placeholder, area);
-            if let Some(rect) = close_rect {
-                frame.render_widget(
-                    Paragraph::new(Span::styled("✕", theme::dim_style()))
-                        .style(theme::fill_style()),
-                    rect,
-                );
-            }
+            .wrap(ratatui::widgets::Wrap { trim: true });
+            frame.render_widget(placeholder, inner);
             return close_rect;
         }
 
+        // Continuation rows start after the two-cell task marker.
+        let text_width = inner.width.saturating_sub(2).max(1);
         let mut lines: Vec<Line> = Vec::with_capacity(self.entries.len());
+        // The first rendered row of the in-progress task, so a long task that
+        // wraps can be kept visible in the scroll window instead of being
+        // pushed off it.
+        let mut current_task_row: Option<usize> = None;
         for e in &self.entries {
-            // Map each plan status onto a theme role so the tracker
-            // tracks the active palette (and per-agent overrides) live:
-            // completed → dim, in-progress → bold accent, pending → body.
             let (glyph, style, label): (&str, Style, &str) = match e.status {
                 PlanStatus::Completed => (
                     "✔",
@@ -218,23 +211,60 @@ impl TodoTracker {
                 ),
                 PlanStatus::Pending => ("○", theme::body_style(), e.content.as_str()),
             };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{glyph} "), style),
-                Span::styled(label.to_string(), style),
-            ]));
+            if e.status == PlanStatus::InProgress && current_task_row.is_none() {
+                current_task_row = Some(lines.len());
+            }
+            let wrapped = crate::input_bar::wrap_visual_lines(label, text_width);
+            for (line_index, visual) in wrapped.iter().enumerate() {
+                let marker = if line_index == 0 {
+                    format!("{glyph} ")
+                } else {
+                    "  ".to_string()
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(marker, style),
+                    Span::styled(
+                        label.get(visual.start..visual.end).unwrap_or_default(),
+                        style,
+                    ),
+                ]));
+            }
         }
 
-        let para = Paragraph::new(lines)
-            .style(theme::fill_style())
-            .block(block);
-        frame.render_widget(para, area);
-        if let Some(rect) = close_rect {
-            frame.render_widget(
-                Paragraph::new(Span::styled("✕", theme::dim_style())).style(theme::fill_style()),
-                rect,
-            );
-        }
+        // Wrapping a single task can push later tasks outside the drawer. Keep
+        // the current task visible by anchoring the scroll window on it.
+        let scroll_offset =
+            self.current_task_scroll_offset(current_task_row, lines.len(), inner.height);
+
+        frame.render_widget(Paragraph::new(lines).scroll((scroll_offset, 0)), inner);
         close_rect
+    }
+
+    /// Scroll offset that keeps the in-progress task visible. Returns zero
+    /// when nothing is in progress or everything fits, matching the unscrolled
+    /// framing. `current_row` is the first rendered row of the in-progress
+    /// task; `visible_rows` is the number of rows the drawer has.
+    fn current_task_scroll_offset(
+        &self,
+        current_row: Option<usize>,
+        total_lines: usize,
+        visible_rows: u16,
+    ) -> u16 {
+        let visible_rows = usize::from(visible_rows);
+        let Some(current_row) = current_row else {
+            return 0;
+        };
+        if visible_rows == 0 || total_lines <= visible_rows {
+            return 0;
+        }
+        let current_row = current_row.min(total_lines.saturating_sub(1));
+        // Anchor the current row at the top of the window: the task (and its
+        // wrapped continuation lines) sits at the start of what shows,
+        // followed by the remaining pending tasks. Clamp to the end of the plan.
+        current_row
+            .min(total_lines.saturating_sub(visible_rows))
+            .try_into()
+            .unwrap_or(u16::MAX)
     }
 }
 
@@ -584,6 +614,26 @@ mod tests {
     }
 
     #[test]
+    fn plan_items_wrap_on_word_boundaries_at_the_dock_width() {
+        let task =
+            "Review a long task across the narrow plan drawer and keep the final phrase visible";
+        let mut tracker = TodoTracker::new(TodoLocation::Right, true, true);
+        tracker.set_plan(vec![entry(task, PlanStatus::InProgress)]);
+        let width = 18;
+        let buffer = render_to_buffer(&tracker, width, 10);
+        let rendered = buffer
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Review a long"), "{rendered}");
+        assert!(rendered.contains("narrow"), "{rendered}");
+        assert!(rendered.contains("plan drawer"), "{rendered}");
+        assert!(rendered.contains("final phrase"), "{rendered}");
+    }
+
+    #[test]
     fn rendered_close_control_matches_hit_target() {
         let t = TodoTracker::new(TodoLocation::Right, true, true);
         let backend = TestBackend::new(24, 5);
@@ -737,5 +787,96 @@ mod tests {
         let mut t = TodoTracker::new(TodoLocation::Bottom, true, true);
         t.set_plan(vec![entry("A", PlanStatus::Pending)]);
         assert!(t.wants_space());
+    }
+
+    /// Render into a `TestBackend` and return one string per row, so wrapped
+    /// task lines are assertable row by row.
+    fn rendered_rows(t: &TodoTracker, w: u16, h: u16) -> Vec<String> {
+        let buf = render_to_buffer(t, w, h);
+        buf.content()
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_completed_tasks_do_not_hide_the_current_task() {
+        // Long completed tasks wrap across the drawer; the InProgress row must
+        // stay visible rather than be pushed past the bottom edge.
+        let long_completed = || {
+            entry(
+                "long completed task that wraps across many rows because it is verbose and wordy",
+                PlanStatus::Completed,
+            )
+        };
+        let mut t = TodoTracker::new(TodoLocation::Right, true, true);
+        t.set_plan(vec![
+            long_completed(),
+            long_completed(),
+            long_completed(),
+            PlanEntry {
+                content: "Current task".to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::Medium,
+                active_form: None,
+            },
+        ]);
+        let rows = rendered_rows(&t, 24, 8);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("Current task"),
+            "current task must stay visible in the wrapped plan: {text}"
+        );
+    }
+
+    #[test]
+    fn wrapped_in_progress_task_renders_its_continuation_lines() {
+        // The InProgress task is long enough to wrap; the wrapped continuation
+        // lines must render inside the window, not only the first row.
+        let mut t = TodoTracker::new(TodoLocation::Right, true, true);
+        t.set_plan(vec![
+            entry("completed task", PlanStatus::Completed),
+            entry("a current task that wraps across several rows so the wrapped continuation must stay visible", PlanStatus::InProgress),
+        ]);
+        let rows = rendered_rows(&t, 18, 8);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("a current task"),
+            "current task first line stays visible: {text}"
+        );
+        assert!(
+            text.contains("continuation"),
+            "the current task's wrapped continuation lines stay visible: {text}"
+        );
+    }
+
+    #[test]
+    fn short_plan_keeps_top_framing_with_no_scroll() {
+        let mut t = TodoTracker::new(TodoLocation::Right, true, true);
+        t.set_plan(vec![
+            entry("Alpha", PlanStatus::Completed),
+            entry("Beta", PlanStatus::InProgress),
+        ]);
+        let rows = rendered_rows(&t, 30, 6);
+        let text = rows.join("\n");
+        assert!(text.contains("Alpha"), "first task visible: {text}");
+        assert!(text.contains("Beta"), "second task visible: {text}");
+    }
+
+    #[test]
+    fn long_plan_without_in_progress_keeps_top_framing() {
+        // No task is in progress: show the beginning of the plan (the old
+        // framing) rather than scrolling to a nonexistent current row.
+        let mut t = TodoTracker::new(TodoLocation::Right, true, true);
+        let mut entries = Vec::new();
+        for i in 0..12 {
+            entries.push(entry(&format!("pending task {i}"), PlanStatus::Pending));
+        }
+        t.set_plan(entries);
+        let text = rendered_rows(&t, 24, 6).join("\n");
+        assert!(
+            text.contains("pending task 0"),
+            "top of plan stays visible: {text}"
+        );
     }
 }

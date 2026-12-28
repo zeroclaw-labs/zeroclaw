@@ -187,7 +187,7 @@ fn truncate_output(output: &str) -> String {
         cutoff -= 1;
     }
 
-    let mut truncated = output[..cutoff].to_string();
+    let mut truncated = output.get(..cutoff).unwrap_or_default().to_string();
     truncated.push_str(TRUNCATED_MARKER);
     truncated
 }

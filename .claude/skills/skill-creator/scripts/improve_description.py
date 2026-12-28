@@ -68,6 +68,9 @@ def improve_description(
         if not r["should_trigger"] and not r["pass"]
     ]
 
+    if eval_results["summary"].get("errored") or (test_results and test_results["summary"].get("errored")):
+        raise ValueError("description improvement requires complete trigger evaluations")
+
     # Build scores summary
     train_score = f"{eval_results['summary']['passed']}/{eval_results['summary']['total']}"
     if test_results:

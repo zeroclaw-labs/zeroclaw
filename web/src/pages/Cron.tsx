@@ -12,8 +12,15 @@ import {
   triggerCronJob,
 } from '@/lib/api';
 import { agentBoundChannels, type AgentBoundChannel } from '@/lib/agentChannels';
+import {
+  CRON_DEFAULT_EXPRESSION,
+  cronSchedulePatchForEdit,
+  getGuidedCronExpression,
+  isValidCronExpression,
+} from '@/lib/cron';
 import { t } from '@/lib/i18n';
 import { Badge, Button, Card, PageHeader } from '@/components/ui';
+import CronFieldsInput from '@/components/CronFieldsInput';
 import ToolPicker from '@/components/ToolPicker';
 import type { CronJob, CronRun } from '@/types/api';
 import {
@@ -180,8 +187,10 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
 export default function Cron() {
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [expandedJob, setExpandedJob] = useState<string | null>(null);
   const [triggering, setTriggering] = useState<string | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
@@ -200,7 +209,7 @@ export default function Cron() {
 
   // Shared form state for both add and edit
   const [formName, setFormName] = useState('');
-  const [formSchedule, setFormSchedule] = useState('');
+  const [formSchedule, setFormSchedule] = useState(CRON_DEFAULT_EXPRESSION);
   const [formTimezone, setFormTimezone] = useState('');
   const [formCommand, setFormCommand] = useState('');
   const [formJobType, setFormJobType] = useState<'shell' | 'agent'>('shell');
@@ -217,13 +226,37 @@ export default function Cron() {
   const [agentOptions, setAgentOptions] = useState<string[]>([]);
   const [boundChannels, setBoundChannels] = useState<AgentBoundChannel[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
+  const [scheduleValid, setScheduleValid] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   const isEditing = modalJob !== null && modalJob !== 'add';
+  const editingJob = isEditing ? (modalJob as CronJob) : null;
+  const canEditSchedule =
+    modalJob === 'add' ||
+    (editingJob !== null && getGuidedCronExpression(editingJob.schedule) !== undefined);
+  const canEditTimezone = editingJob === null || editingJob.schedule.kind === 'cron';
+  const preservedSchedule = editingJob?.schedule ?? null;
+  const preservedScheduleLabel =
+    preservedSchedule?.kind === 'cron'
+      ? t('cron.schedule_type_cron')
+      : preservedSchedule?.kind === 'at'
+        ? t('cron.schedule_type_at')
+        : preservedSchedule?.kind === 'every'
+          ? t('cron.schedule_type_every')
+          : '';
+  const preservedScheduleValue =
+    preservedSchedule?.kind === 'cron'
+      ? preservedSchedule.expr
+      : preservedSchedule?.kind === 'at'
+        ? preservedSchedule.at
+          : preservedSchedule?.kind === 'every'
+            ? String(preservedSchedule.every_ms)
+            : '';
 
   const openAddModal = () => {
     setFormName('');
-    setFormSchedule('');
+    setFormSchedule(CRON_DEFAULT_EXPRESSION);
+    setScheduleValid(true);
     setFormTimezone(browserProvidedTimezone());
     setFormCommand('');
     setFormJobType('shell');
@@ -243,8 +276,12 @@ export default function Cron() {
 
   const openEditModal = (job: CronJob) => {
     const jobType = job.job_type === 'agent' ? 'agent' : 'shell';
+    const guidedSchedule = getGuidedCronExpression(job.schedule);
     setFormName(job.name ?? '');
-    setFormSchedule(job.expression);
+    setFormSchedule(
+      guidedSchedule ?? (job.schedule.kind === 'cron' ? job.schedule.expr : ''),
+    );
+    setScheduleValid(guidedSchedule !== undefined);
     setFormTimezone(scheduleTimezone(job) ?? '');
     setFormJobType(jobType);
     setFormAgent((job as CronJob & { agent_alias?: string }).agent_alias ?? 'default');
@@ -289,7 +326,7 @@ export default function Cron() {
 
   const fetchJobs = () => {
     setLoading(true);
-    getCronJobs().then(setJobs).catch((err) => setError(err.message)).finally(() => setLoading(false));
+    getCronJobs().then(setJobs).catch((err) => setLoadError(err.message)).finally(() => setLoading(false));
   };
 
   const fetchSettings = () => {
@@ -350,7 +387,7 @@ export default function Cron() {
 
   const handleSubmit = async () => {
     const isAgent = formJobType === 'agent';
-    if (!formSchedule.trim()) {
+    if (canEditSchedule && !formSchedule.trim()) {
       setFormError(t('cron.validation_error'));
       return;
     }
@@ -364,6 +401,12 @@ export default function Cron() {
     }
     setSubmitting(true);
     setFormError(null);
+
+    if (canEditSchedule && (!scheduleValid || !isValidCronExpression(formSchedule))) {
+      setFormError(t('cron.schedule_invalid'));
+      setSubmitting(false);
+      return;
+    }
 
     if (!isEditing && !formAgent.trim()) {
       setFormError(t('cron.agent_required_error'));
@@ -395,7 +438,7 @@ export default function Cron() {
           // name/schedule/prompt edit doesn't 422 with "missing field agent".
           agent: (modalJob as CronJob).agent_alias ?? '',
           name: formName.trim() || undefined,
-          schedule: formSchedule.trim(),
+          ...cronSchedulePatchForEdit((modalJob as CronJob).schedule, formSchedule),
         };
         if (timezone) {
           patch.tz = timezone;
@@ -459,13 +502,19 @@ export default function Cron() {
   };
 
   const handleDelete = async (id: string) => {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
     try {
       await deleteCronJob(id);
       setJobs((prev) => prev.filter((j) => j.id !== id));
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t('cron.delete_error'));
+      const label = t('cron.delete_error');
+      const detail = err instanceof Error ? err.message : '';
+      setDeleteError(detail ? `${label}: ${detail}` : label);
     } finally {
-      setConfirmDelete(null);
+      setConfirmDelete((current) => (current === id ? null : current));
+      setDeleting(false);
     }
   };
 
@@ -540,11 +589,11 @@ export default function Cron() {
     }
   };
 
-  if (error) {
+  if (loadError) {
     return (
       <div className="p-6">
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
-          {t('cron.load_error')}: {error}
+          {t('cron.load_error')}: {loadError}
         </div>
       </div>
     );
@@ -560,7 +609,6 @@ export default function Cron() {
 
   return (
     <div className="flex flex-col h-full p-6 gap-6 overflow-hidden">
-      {/* Header */}
       <PageHeader
         title={t('cron.scheduled_tasks')}
         actions={
@@ -570,7 +618,6 @@ export default function Cron() {
         }
       />
 
-      {/* Catch-up toggle */}
       {settings && (
         <Card className="px-4 py-3 flex items-center justify-between">
           <div>
@@ -620,7 +667,6 @@ export default function Cron() {
               </div>
             )}
             <div className="space-y-4">
-              {/* Job Type Selector */}
               <div>
                 <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                   {t('cron.job_type')}
@@ -703,18 +749,38 @@ export default function Cron() {
               </div>
               <div>
                 <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
-                  {t('cron.schedule_required')} <span className="text-status-error">*</span>
+                  {t('cron.schedule_required')}
+                  {canEditSchedule && <span className="text-status-error"> *</span>}
                 </label>
-                <input type="text" value={formSchedule} onChange={(e) => setFormSchedule(e.target.value)} placeholder={t('cron.schedule_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm" />
+                {canEditSchedule ? (
+                  <CronFieldsInput
+                    value={formSchedule}
+                    onChange={setFormSchedule}
+                    onValidityChange={setScheduleValid}
+                  />
+                ) : (
+                  <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3">
+                    <div className="text-xs font-medium uppercase tracking-wider text-pc-text-faint">
+                      {preservedScheduleLabel}
+                    </div>
+                    <code className="mt-2 block break-all text-sm text-pc-text-secondary">
+                      {preservedScheduleValue}
+                    </code>
+                    <p className="mt-2 text-xs text-pc-text-faint">
+                      {t('cron.schedule_preserved_note')}
+                    </p>
+                  </div>
+                )}
               </div>
-              <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
-                  {t('cron.timezone')}
-                </label>
-                <input type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
-              </div>
+              {canEditTimezone && (
+                <div>
+                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                    {t('cron.timezone')}
+                  </label>
+                  <input type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
+                </div>
+              )}
 
-              {/* Conditional fields based on job type */}
               {formJobType === 'shell' ? (
                 <div>
                   <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
@@ -840,7 +906,6 @@ export default function Cron() {
                 </>
               )}
 
-              {/* Uses memory toggle */}
               <div>
                 <label className="flex items-center gap-2 text-sm cursor-pointer">
                   <input
@@ -974,13 +1039,27 @@ export default function Cron() {
               <Button variant="ghost" size="md" onClick={closeModal}>
                 {t('cron.cancel')}
               </Button>
-              <Button variant="primary" size="md" onClick={handleSubmit} disabled={submitting}>
+              <Button
+                variant="primary"
+                size="md"
+                onClick={handleSubmit}
+                disabled={submitting || (canEditSchedule && !scheduleValid)}
+              >
                 {submitting
                   ? t(isEditing ? 'cron.saving' : 'cron.adding')
                   : t(isEditing ? 'cron.save' : 'cron.add_job')}
               </Button>
             </div>
           </div>
+        </div>
+      )}
+
+      {deleteError && (
+        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+          <span className="whitespace-pre-wrap break-words">{deleteError}</span>
+          <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setDeleteError(null)} aria-label={t('cron.dismiss')}>
+            <X className="h-4 w-4" />
+          </Button>
         </div>
       )}
 
@@ -1005,7 +1084,6 @@ export default function Cron() {
         </div>
       )}
 
-      {/* Jobs Table */}
       {jobs.length === 0 ? (
         <Card className="p-10 text-center">
           <Clock className="h-10 w-10 mx-auto mb-3 text-pc-text-faint" />
@@ -1138,7 +1216,8 @@ export default function Cron() {
                             <button
                               type="button"
                               onClick={() => handleDelete(job.id)}
-                              className="text-xs font-medium text-status-error cursor-pointer hover:underline"
+                              disabled={deleting}
+                              className="text-xs font-medium text-status-error cursor-pointer hover:underline disabled:cursor-wait disabled:no-underline disabled:opacity-60"
                             >
                               {t('cron.yes')}
                             </button>

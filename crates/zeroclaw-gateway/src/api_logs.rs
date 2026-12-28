@@ -93,7 +93,10 @@ fn attribution_keys_for_response() -> Vec<String> {
 /// The scope comes from the writer that is actually running, so a daemon with
 /// persistence disabled answers `persistence_enabled: false` rather than
 /// serving a stale file left at the configured path.
-#[allow(deprecated)] // we still forward the legacy cursor for backwards compat
+#[expect(
+    deprecated,
+    reason = "the response still forwards the deprecated next_cursor for older clients"
+)]
 pub(crate) fn load_logs_response(
     filter: &LogFilter,
     limit: usize,

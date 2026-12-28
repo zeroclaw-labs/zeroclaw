@@ -14,6 +14,8 @@ interface SessionRow {
   /** Bare session id — what `/ws/chat`, rename and abort all take. */
   id: string;
   name?: string;
+  /** Generated topic title; a `name` always wins over it. */
+  title?: string;
   messageCount: number;
   lastActivity: string | null;
   /** False for the active conversation before its first persisted turn. */
@@ -22,11 +24,12 @@ interface SessionRow {
 
 function rowLabel(row: SessionRow): string {
   if (row.name) return row.name;
+  if (row.title) return row.title;
   return `${t('agent.session_untitled')} ${row.id.slice(0, 8)}`;
 }
 
 /**
- * Conversation switcher for one agent (issue #7543).
+ * Conversation switcher for one agent.
  *
  * The gateway keys history by session id, so a single agent can hold any number
  * of independent conversations; this exposes them — new, switch, rename,
@@ -43,6 +46,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     goToSession,
     removeSession,
     renameConversation,
+    sessionListVersion,
   } = useAgent();
 
   // Conversations another pane of this agent is showing. Opening one here would
@@ -110,6 +114,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
         .map<SessionRow>((s) => ({
           id: s.session_id,
           name: s.name,
+          title: s.title,
           messageCount: s.message_count,
           lastActivity: s.last_activity,
           persisted: true,
@@ -139,11 +144,13 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     }
   }, [agentAlias, sessionId]);
 
-  // Load on mount and after every session switch. Opening the menu reloads
-  // separately (see the trigger's onClick) to refresh names and message counts.
+  // Load on mount, after every session switch, and when the gateway reports a
+  // newly generated title for the active conversation. Opening the menu
+  // reloads separately (see the trigger's onClick) to refresh names and
+  // message counts.
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, sessionListVersion]);
 
   // Close on outside click, mirroring the model dropdown in the same header.
   useEffect(() => {
@@ -255,7 +262,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     : `${t('agent.session_untitled')} ${sessionId.slice(0, 8)}`;
 
   return (
-    <div className="relative" ref={containerRef}>
+    <div className="relative min-w-0" ref={containerRef}>
       <button
         ref={triggerRef}
         type="button"
@@ -270,19 +277,25 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         title={t('agent.sessions')}
-        className="flex items-center gap-2 px-3 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="flex items-center gap-2 px-3 h-7 max-w-full rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
-        <MessagesSquare className="h-3.5 w-3.5" />
+        <MessagesSquare className="h-3.5 w-3.5 shrink-0" />
         <span className="max-w-[160px] truncate">{activeLabel}</span>
-        <ChevronDown className="h-3 w-3" />
+        <ChevronDown className="h-3 w-3 shrink-0" />
       </button>
 
+      {/* Breakpoint: see the AgentChat header comment. Below it the trigger
+          starts its own line, so the panel opens from the inline start; the
+          model panel stays end-anchored because that picker is always last.
+          `100cqw` can't name a container, so it uses the nearest size
+          container, which is the header as long as nothing in between becomes
+          one. */}
       {open && (
         <div
           id={panelId}
           role="group"
           aria-label={t('agent.sessions')}
-          className="absolute right-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 w-[300px] max-h-80 overflow-y-auto"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 w-[300px] max-w-[100cqw] max-h-80 overflow-y-auto"
         >
           {storesConversations ? (
             <button
@@ -452,7 +465,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                         setConfirmingDeleteId(null);
                         setRenameFailed(false);
                         setRenamingId(row.id);
-                        setRenameDraft(row.name ?? '');
+                        setRenameDraft(row.name ?? row.title ?? '');
                       }}
                       // Renaming is safe from either pane; only opening and
                       // deleting would collide.

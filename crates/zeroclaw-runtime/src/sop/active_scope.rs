@@ -60,15 +60,14 @@ impl HeadlessStepScope {
     }
 }
 
-tokio::task_local! {
-    /// The headless step scope in force on this task.
-    ///
-    /// Set once around the step's `agent::run` by the headless driver, which is
-    /// the single site that resolves the scope. Tool calls execute inline on
-    /// that task (the turn loop awaits them directly), so a tool that starts a
-    /// nested run can read the boundary it is running under instead of being
-    /// handed a copy through every registry constructor between the two.
-    static ACTIVE_HEADLESS_STEP_SCOPE: HeadlessStepScope;
+impl crate::ports::sop::StepScopeFilter for HeadlessStepScope {
+    fn excluded(&self, registry_names: &[String]) -> Vec<String> {
+        HeadlessStepScope::excluded(self, registry_names)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 /// Run `future` with `scope` as the active headless step scope.
@@ -76,7 +75,7 @@ pub async fn with_active_headless_step_scope<T>(
     scope: HeadlessStepScope,
     future: impl Future<Output = T>,
 ) -> T {
-    ACTIVE_HEADLESS_STEP_SCOPE.scope(scope, future).await
+    crate::ports::sop::with_active_step_scope(Arc::new(scope), future).await
 }
 
 /// Re-establish an inherited scope on a task that could not inherit it.
@@ -88,10 +87,8 @@ pub async fn with_inherited_headless_step_scope<T>(
     scope: Option<HeadlessStepScope>,
     future: impl Future<Output = T>,
 ) -> T {
-    match scope {
-        Some(scope) => with_active_headless_step_scope(scope, future).await,
-        None => future.await,
-    }
+    let scope = scope.map(|s| Arc::new(s) as crate::ports::sop::ActiveStepScopeHandle);
+    crate::ports::sop::with_inherited_step_scope(scope, future).await
 }
 
 /// The headless step scope this task is running under, if any.
@@ -103,7 +100,8 @@ pub async fn with_inherited_headless_step_scope<T>(
 /// carry.
 #[must_use]
 pub fn active_headless_step_scope() -> Option<HeadlessStepScope> {
-    ACTIVE_HEADLESS_STEP_SCOPE.try_with(Clone::clone).ok()
+    crate::ports::sop::active_step_scope()
+        .and_then(|scope| scope.as_any().downcast_ref::<HeadlessStepScope>().cloned())
 }
 
 /// Resolve the active step's enforced tool scope, if step-scope enforcement is

@@ -617,6 +617,18 @@ mod tests {
     }
 
     #[test]
+    fn retired_irc_and_twitch_kinds_are_absent_from_default_trigger_registry() {
+        let registry = registry_from_config(&zeroclaw_config::schema::Config::default());
+        assert!(
+            registry
+                .channels
+                .iter()
+                .all(|row| row.channel != "irc" && row.channel != "twitch"),
+            "the historical IRC and Twitch attribution kinds must not appear as live SOP sources"
+        );
+    }
+
+    #[test]
     fn every_channel_surfaces_enumerated_walkable_fields() {
         // Anti-drift guard: no channel may fall back to a free-typed condition
         // path. Every inbound channel must enumerate a closed field set so the
@@ -685,6 +697,28 @@ mod tests {
         assert!(!discord.configured);
         assert!(discord.aliases.is_empty());
         assert_eq!(discord.setup_path, "/config/channels/discord");
+    }
+
+    #[test]
+    fn speech_to_speech_alias_projects_under_its_ingress_identity() {
+        // Configuration, inbound topics (`speech_to_speech/<alias>`), attribution
+        // records and this projection must name the channel the same way. While
+        // they disagreed, discovery reported no configured alias for a channel
+        // that was configured, and the setup link pointed at a page that does
+        // not exist.
+        let registry = build_registry(&[configured("speech_to_speech", "desk", true)]);
+        let kind = registry
+            .channels
+            .iter()
+            .find(|c| c.channel == "speech_to_speech")
+            .expect("speech_to_speech must appear in the channel projection");
+        assert!(
+            kind.configured,
+            "a configured alias must mark its own channel kind as configured"
+        );
+        assert_eq!(kind.aliases.len(), 1);
+        assert!(kind.aliases.iter().any(|a| a.alias == "desk" && a.enabled));
+        assert_eq!(kind.setup_path, "/config/channels/speech_to_speech");
     }
 
     #[test]

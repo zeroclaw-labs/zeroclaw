@@ -11,7 +11,7 @@ pub struct WeComChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
@@ -37,6 +37,75 @@ impl WeComChannel {
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={}",
             self.webhook_key
         )
+    }
+
+    /// POST `body` to a Bot Webhook URL.
+    ///
+    /// The URL carries the webhook key in its query, and a reqwest transport
+    /// error (refused connection, DNS failure, timeout) repeats the URL in its
+    /// `Display` and `Debug` output. A failed send is logged by the
+    /// orchestrator and handed to the model by tools, so the URL is stripped
+    /// from the error here. Both requests in this file go through this method.
+    async fn post_webhook(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.http_client()
+            .post(url)
+            .json(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+    }
+
+    /// Remove the webhook key from text that came back in a response, in case
+    /// whatever answered quoted the request URL.
+    fn without_key(&self, text: &str) -> String {
+        if self.webhook_key.is_empty() {
+            return text.to_string();
+        }
+        text.replace(&self.webhook_key, "[REDACTED_WEBHOOK_KEY]")
+    }
+
+    /// Send `message` to a Bot Webhook URL. A text message may carry at most
+    /// 2048 bytes of content, so longer replies go out as several messages.
+    async fn send_to(&self, url: &str, message: &SendMessage) -> anyhow::Result<()> {
+        for chunk in split_text_chunks(&message.content) {
+            self.send_text(url, chunk).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_text(&self, url: &str, content: &str) -> anyhow::Result<()> {
+        let body = serde_json::json!({
+            "msgtype": "text",
+            "text": {
+                "content": content,
+            }
+        });
+
+        let resp = self.post_webhook(url, &body).await?;
+
+        let resp = crate::util::ensure_success(resp, "WeCom webhook send")
+            .await
+            .map_err(|err| anyhow::Error::msg(self.without_key(&err.to_string())))?;
+
+        // WeCom returns {"errcode":0,"errmsg":"ok"} on success.
+        let result: serde_json::Value = resp.json().await?;
+        let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if errcode != 0 {
+            let errmsg = result
+                .get("errmsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            anyhow::bail!(
+                "WeCom API error (errcode={errcode}): {}",
+                self.without_key(errmsg)
+            );
+        }
+
+        Ok(())
     }
 
     pub fn is_user_allowed(&self, user_id: &str) -> bool {
@@ -74,34 +143,7 @@ impl Channel for WeComChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        let body = serde_json::json!({
-            "msgtype": "text",
-            "text": {
-                "content": message.content,
-            }
-        });
-
-        let resp = self
-            .http_client()
-            .post(self.webhook_url())
-            .json(&body)
-            .send()
-            .await?;
-
-        let resp = crate::util::ensure_success(resp, "WeCom webhook send").await?;
-
-        // WeCom returns {"errcode":0,"errmsg":"ok"} on success.
-        let result: serde_json::Value = resp.json().await?;
-        let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if errcode != 0 {
-            let errmsg = result
-                .get("errmsg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            anyhow::bail!("WeCom API error (errcode={errcode}): {errmsg}");
-        }
-
-        Ok(())
+        self.send_to(&self.webhook_url(), message).await
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
@@ -117,15 +159,15 @@ impl Channel for WeComChannel {
     async fn health_check(&self) -> bool {
         // Verify we can reach the WeCom API endpoint.
         let resp = self
-            .http_client()
-            .post(self.webhook_url())
-            .json(&serde_json::json!({
-                "msgtype": "text",
-                "text": {
-                    "content": "health_check"
-                }
-            }))
-            .send()
+            .post_webhook(
+                &self.webhook_url(),
+                &serde_json::json!({
+                    "msgtype": "text",
+                    "text": {
+                        "content": "health_check"
+                    }
+                }),
+            )
             .await;
 
         match resp {
@@ -133,6 +175,31 @@ impl Channel for WeComChannel {
             Err(_) => false,
         }
     }
+}
+
+/// Maximum content length of a Bot Webhook text message, in bytes.
+const WECOM_TEXT_MAX_BYTES: usize = 2048;
+
+/// Split `content` into pieces of at most `WECOM_TEXT_MAX_BYTES` bytes,
+/// preferring to break after a newline and never inside a character.
+fn split_text_chunks(content: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut rest = content;
+    while rest.len() > WECOM_TEXT_MAX_BYTES {
+        let limit = rest.floor_char_boundary(WECOM_TEXT_MAX_BYTES);
+        let window = rest.get(..limit).unwrap_or(rest);
+        let cut = match window.rfind('\n') {
+            Some(i) if i > 0 => i + 1,
+            _ => limit,
+        };
+        let Some((head, tail)) = rest.split_at_checked(cut) else {
+            break;
+        };
+        chunks.push(head);
+        rest = tail;
+    }
+    chunks.push(rest);
+    chunks
 }
 
 #[cfg(test)]
@@ -143,6 +210,140 @@ mod tests {
     fn test_name() {
         let ch = WeComChannel::new("test-key".into(), "wecom_test_alias", Arc::new(Vec::new));
         assert_eq!(ch.name(), "wecom");
+    }
+
+    /// The webhook URL carries the key and a reqwest transport error repeats
+    /// the URL. The server closes the connection, so the request fails the
+    /// way a refused connection or a timeout against the real API does.
+    #[tokio::test]
+    async fn transport_error_does_not_carry_the_webhook_key() {
+        const KEY: &str = "WECOM-TEST-KEY-0123456789";
+        // A server that closes every connection: the request fails at the
+        // transport level on every platform, and the port stays this test's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let url = format!("http://{addr}/cgi-bin/webhook/send?key={KEY}");
+        let ch = WeComChannel::new(KEY.into(), "wecom_test_alias", Arc::new(Vec::new));
+
+        let err = ch
+            .post_webhook(&url, &serde_json::json!({"msgtype": "text"}))
+            .await
+            .expect_err("the server closes the connection");
+        let err = anyhow::Error::from(err);
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("error sending request"),
+            "expected a transport error, got {chain}"
+        );
+        for rendered in [format!("{err}"), chain, format!("{err:?}")] {
+            assert!(
+                !rendered.contains(KEY),
+                "transport error carries the webhook key: {rendered}"
+            );
+        }
+    }
+
+    /// Both requests go through `post_webhook`; a second `.send()` in
+    /// production code would be a request whose error can carry the key.
+    #[test]
+    fn every_webhook_request_goes_through_post_webhook() {
+        const SRC: &str = include_str!("wecom.rs");
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("#[cfg(test)] boundary not found");
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(production.matches(".send()").count(), 1);
+        assert_eq!(production.matches(".post_webhook(").count(), 2);
+    }
+
+    #[test]
+    fn without_key_removes_the_key_from_response_text() {
+        let ch = WeComChannel::new("abc-123".into(), "wecom_test_alias", Arc::new(Vec::new));
+        assert_eq!(
+            ch.without_key("no route for /cgi-bin/webhook/send?key=abc-123"),
+            "no route for /cgi-bin/webhook/send?key=[REDACTED_WEBHOOK_KEY]"
+        );
+        assert_eq!(ch.without_key("invalid webhook url"), "invalid webhook url");
+        let empty = WeComChannel::new(String::new(), "wecom_test_alias", Arc::new(Vec::new));
+        assert_eq!(empty.without_key("abc"), "abc");
+    }
+
+    #[tokio::test]
+    async fn long_text_is_sent_in_chunks_within_the_webhook_limit() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"errcode": 0, "errmsg": "ok"})),
+            )
+            .mount(&server)
+            .await;
+
+        // 800 CJK characters are 2401 bytes: over the 2048-byte text limit
+        // even though the character count is well under it.
+        let first = "企业微信".repeat(150);
+        let second = "机器人消息".repeat(40);
+        let content = format!("{first}\n{second}");
+        assert!(content.len() > WECOM_TEXT_MAX_BYTES);
+
+        let ch = WeComChannel::new("k".into(), "wecom_test_alias", Arc::new(Vec::new));
+        ch.send_to(&server.uri(), &SendMessage::new(content.clone(), "group"))
+            .await
+            .expect("send succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        let sent: Vec<String> = requests
+            .iter()
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                body["text"]["content"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(sent.len(), 2, "expected two chunks, got {sent:?}");
+        for chunk in &sent {
+            assert!(
+                chunk.len() <= WECOM_TEXT_MAX_BYTES,
+                "chunk is {} bytes",
+                chunk.len()
+            );
+        }
+        assert_eq!(sent[0], format!("{first}\n"));
+        assert_eq!(sent.concat(), content);
+    }
+
+    #[test]
+    fn split_text_chunks_keeps_short_text_and_char_boundaries() {
+        assert_eq!(split_text_chunks("hello"), vec!["hello"]);
+        assert_eq!(split_text_chunks(""), vec![""]);
+        let long = "é".repeat(WECOM_TEXT_MAX_BYTES);
+        let chunks = split_text_chunks(&long);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.len() <= WECOM_TEXT_MAX_BYTES));
+        assert_eq!(chunks.concat(), long);
+    }
+
+    #[test]
+    fn split_text_chunks_handles_multibyte_text_without_newlines() {
+        let long = "界".repeat(1500);
+        let chunks = split_text_chunks(&long);
+        // 4500 bytes; 2048 falls inside a character, so each cut rounds down.
+        assert_eq!(chunks.len(), 3);
+        for chunk in &chunks {
+            assert!(chunk.len() <= WECOM_TEXT_MAX_BYTES);
+            assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+        }
+        assert_eq!(chunks.concat(), long);
     }
 
     #[test]

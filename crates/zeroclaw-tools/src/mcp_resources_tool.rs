@@ -7,15 +7,25 @@ use serde_json::json;
 
 use crate::mcp_client::McpRegistry;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::policy::SecurityPolicy;
 
 /// Generic MCP resource access tool. Routes through `McpRegistry`.
 pub struct McpResourcesTool {
     registry: Arc<McpRegistry>,
+    security: Option<Arc<SecurityPolicy>>,
 }
 
 impl McpResourcesTool {
     pub fn new(registry: Arc<McpRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            security: None,
+        }
+    }
+
+    pub fn with_security(mut self, security: Arc<SecurityPolicy>) -> Self {
+        self.security = Some(security);
+        self
     }
 
     fn ok(output: String) -> ToolResult {
@@ -122,6 +132,23 @@ impl Tool for McpResourcesTool {
                     Some(u) if !u.is_empty() => u.to_string(),
                     _ => return Ok(Self::fail("`read` requires a non-empty `uri`")),
                 };
+                if let Some(security) = &self.security
+                    && let Some((server, raw_uri)) = McpRegistry::split_prefixed(&uri)
+                {
+                    let server_ctx = self.registry.server_path_context(&server);
+                    if server_ctx.is_none_or(|ctx| ctx.enforce_path_policy)
+                        && let Some(blocked) = crate::mcp_tool::check_mcp_string_arg(
+                            security,
+                            server_ctx,
+                            Some("uri"),
+                            &raw_uri,
+                        )
+                    {
+                        return Ok(Self::fail(format!(
+                            "Path blocked by security policy: {blocked}"
+                        )));
+                    }
+                }
                 match self.registry.read_resource(&uri).await {
                     Ok(contents) => {
                         let server = McpRegistry::split_prefixed(&uri)
@@ -218,5 +245,119 @@ mod tests {
         let tool = McpResourcesTool::new(empty_registry().await);
         assert_eq!(tool.name(), "mcp_resources");
         assert!(tool.parameters_schema().get("properties").is_some());
+    }
+
+    #[tokio::test]
+    async fn read_blocks_outside_file_uri_and_allows_non_file_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_str = outside.join("o.txt").to_string_lossy().into_owned();
+        let outside_uri = format!(
+            "fs__file:///{}",
+            outside_str.trim_start_matches('/').replace('\\', "/")
+        );
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+        let tool = McpResourcesTool::new(empty_registry().await).with_security(security);
+
+        let blocked = tool
+            .execute(json!({ "action": "read", "uri": outside_uri }))
+            .await
+            .unwrap();
+        assert!(!blocked.success);
+        assert!(
+            blocked
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected policy block, got: {:?}",
+            blocked.error
+        );
+
+        // Non-file resource URIs are not treated as local filesystem paths.
+        let non_file = tool
+            .execute(json!({ "action": "read", "uri": "fs__db://users/1" }))
+            .await
+            .unwrap();
+        assert!(!non_file.success);
+        assert!(
+            !non_file
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "non-file resource URI should reach registry lookup, got: {:?}",
+            non_file.error
+        );
+    }
+
+    #[tokio::test]
+    async fn read_blocks_remote_host_file_uri_and_symlink_with_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("o.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: true,
+            ..Default::default()
+        });
+        let tool = McpResourcesTool::new(empty_registry().await).with_security(security);
+
+        let remote_uri = format!(
+            "fs__file://otherhost/{}",
+            outside_file
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+        );
+        let blocked_remote = tool
+            .execute(json!({ "action": "read", "uri": remote_uri }))
+            .await
+            .unwrap();
+        assert!(!blocked_remote.success);
+        assert!(
+            blocked_remote
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected remote host file URI block, got: {:?}",
+            blocked_remote.error
+        );
+
+        #[cfg(unix)]
+        {
+            let link = workspace.join("link.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let link_uri = format!(
+                "fs__file:///{}?x=1",
+                link.to_string_lossy()
+                    .trim_start_matches('/')
+                    .replace('\\', "/")
+            );
+            let blocked_link = tool
+                .execute(json!({ "action": "read", "uri": link_uri }))
+                .await
+                .unwrap();
+            assert!(!blocked_link.success);
+            assert!(
+                blocked_link
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Path blocked by security policy")),
+                "expected symlink URI with query block, got: {:?}",
+                blocked_link.error
+            );
+        }
     }
 }
