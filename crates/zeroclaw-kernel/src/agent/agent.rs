@@ -581,10 +581,6 @@ pub struct Agent {
     /// `assemble()` (the seal).
     tools: crate::tools::scoped::ScopedToolRegistry,
     registry_recipe: Option<Box<live_registry::RegistryRecipe>>,
-    /// Set while this session's own SQLite store is paused. It outlives the
-    /// recipe, so a pause that cannot be undone stays different from a session
-    /// that never had a store.
-    store_paused: bool,
     memory: Arc<dyn Memory>,
     /// The security policy the memory-backed tools were assembled with. Kept so
     /// that [`Agent::route_memory_to_principal`] can rebuild those tools over a
@@ -1445,7 +1441,6 @@ impl AgentBuilder {
             })?,
             tools,
             registry_recipe: None,
-            store_paused: false,
             forwarded_environment: None,
             memory: memory.clone(),
             memory_security: self

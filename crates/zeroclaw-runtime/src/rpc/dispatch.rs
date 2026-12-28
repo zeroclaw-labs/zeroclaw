@@ -49887,65 +49887,11 @@ mod tests {
                 result.unwrap();
                 assert_eq!(receipt["outcome"], "applied_live");
             } else {
-                result.expect("a session that never had a store keeps running");
-                assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+                assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
+                assert_eq!(server.received_requests().await.unwrap().len(), before);
                 assert_eq!(receipt["outcome"], "queued_for_reload");
             }
         }
-    }
-
-    /// Moving memory to another backend waits for the reload. Until then the
-    /// session keeps the store it has, and it can still be paused.
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn live_store_keeps_running_while_memory_moves_to_another_backend() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
-            ))
-            .mount(&server)
-            .await;
-        let tmp = tempfile::tempdir().unwrap();
-        let (dispatcher, _rx, sessions) =
-            make_dispatcher_with_capture(live_store_fixture(&tmp, &server.uri()));
-        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
-        let agent = sessions.get_agent(&sid).await.unwrap();
-        let store = agent.lock().await.retained_store_for_test();
-        for (backend, prompt, outcome, last_saved) in [
-            (
-                "markdown",
-                "after the move",
-                "queued_for_reload",
-                "after the move",
-            ),
-            ("none", "while paused", "applied_live", "after the move"),
-            ("sqlite", "after resuming", "applied_live", "after resuming"),
-        ] {
-            dispatcher
-                .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
-                .await
-                .unwrap();
-            dispatcher
-                .handle_session_prompt(&json!({"session_id":sid,"prompt":prompt}))
-                .await
-                .unwrap();
-            assert_eq!(
-                live_store_receipt(&dispatcher, &sid).await["outcome"],
-                outcome,
-                "{backend}"
-            );
-            assert_eq!(
-                store.get("user_msg").await.unwrap().unwrap().content,
-                last_saved,
-                "{backend}"
-            );
-        }
-        assert!(Arc::ptr_eq(
-            &agent.lock().await.retained_store_for_test(),
-            &store
-        ));
     }
 
     #[tokio::test]
@@ -50470,6 +50416,53 @@ mod tests {
             store.get("user_msg").await.unwrap().unwrap().content,
             "allowed again"
         );
+    }
+
+    /// A session must not write to a store the settings no longer name, nor
+    /// drop what it is told while they name one it never opened.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_stops_when_the_settings_name_a_store_it_does_not_hold() {
+        for (opened, steps) in [
+            (
+                "sqlite",
+                &[
+                    ("markdown", false),
+                    ("sqlite", true),
+                    ("none", true),
+                    ("markdown", false),
+                    ("none", true),
+                ][..],
+            ),
+            ("none", &[("sqlite", false), ("none", true)][..]),
+        ] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = live_store_fixture(&tmp, &server.uri());
+            config.memory.backend = opened.into();
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            let store = agent.lock().await.retained_store_for_test();
+            let mut answered = 0;
+            for (step, (backend, answers)) in steps.iter().enumerate() {
+                dispatcher
+                    .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                    .await
+                    .unwrap();
+                let result = answer(&dispatcher, &sid).await;
+                assert_eq!(
+                    result.is_ok(),
+                    *answers,
+                    "opened {opened}, step {step} {backend}: {result:?}"
+                );
+                answered += usize::from(*answers);
+                assert_eq!(server.received_requests().await.unwrap().len(), answered);
+                if step == 0 {
+                    assert!(store.get("user_msg").await.unwrap().is_none(), "{opened}");
+                }
+            }
+        }
     }
 
     /// Memory can also be turned off for this agent alone, or for everyone

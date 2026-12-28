@@ -286,20 +286,19 @@ impl Agent {
     #[doc(hidden)]
     pub fn local_store_stale(&self, config: &Config) -> bool {
         // Once an operator paused persistence, an unsupported session must
-        // not fall back to writing the old database, and a paused session must
-        // not carry on without it. Any other switch waits for the reload and
-        // leaves the session running. Supplied and explicitly memory-free
-        // sessions retain their caller's own contract.
-        let configured =
-            zeroclaw_memory::configured_memory_backend(config, Some(&self.agent_alias));
+        // not fall back to writing the old database. Nor may a session go on
+        // with a store the settings no longer name, or without the one they
+        // name. Supplied and explicitly memory-free sessions retain their
+        // caller's own contract.
         self.supplied_capabilities.is_none()
             && self.inject_memory
             && self
                 .provider_switch_config
                 .as_ref()
                 .is_some_and(|s| s.live.is_some())
-            && (config.memory.backend == "none" || configured == "none" || self.store_paused)
-            && self.memory.name() != configured
+            && (config.memory.backend == "none" || matches!(self.memory.name(), "none" | "sqlite"))
+            && self.memory.name()
+                != zeroclaw_memory::configured_memory_backend(config, Some(&self.agent_alias))
     }
 
     fn unchecked_sqlite(&self, config: &zeroclaw_config::live::LiveConfigReadGuard<'_>) -> bool {
@@ -605,11 +604,6 @@ impl Agent {
         {
             original.verified = Some(admitted.revision());
         }
-        self.store_paused = self.memory.name() == "none"
-            && self
-                .registry_recipe
-                .as_ref()
-                .is_some_and(|r| r.original_store.is_some());
         true
     }
 }
