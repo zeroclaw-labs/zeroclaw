@@ -1047,6 +1047,11 @@ test('no recorded usage is not zero; a later completed turn can supply a page-on
     assert.doesNotMatch(chat.text(), /Cache hit|Est\. spend/);
     await chat.receive(done({ usage_by_provider: [
       { provider_ref: 'openai.fixture', model: 'one', cost_usd: 0,
+        input_tokens: 20, output_tokens: 4, cached_input_tokens: 0 },
+    ] }));
+    assert.match(chat.text(), /Cached input tokensUnknownCache hit \(reported input\)Unknown/);
+    await chat.receive(done({ usage_by_provider: [
+      { provider_ref: 'openai.fixture', model: 'one', cost_usd: 0,
         input_tokens: 20, output_tokens: 4, cached_input_tokens: 8 },
     ] }));
     assert.match(chat.text(), /Only usage observed on this page/);
@@ -1076,6 +1081,18 @@ test('usage separates cache coverage and partial reasoning without adding to out
     await settle();
     assert.match(chat.text(), /Cached input tokensUnknownCache hit \(reported input\)UnknownCache reporting coverage0%/);
     assert.doesNotMatch(chat.text(), /Reasoning tokens/);
+    for (const cached of [0, 500]) {
+      costReply.conversation = { ...saved, cached_input_tokens: cached };
+      delete costReply.conversation.cache_reported_input_tokens;
+      await chat.click('Refresh');
+      await settle();
+      assert.match(chat.text(), /Cache hit \(reported input\)UnknownCache reporting coverageUnknown/);
+      assert.ok(chat.text().includes(`Cached input tokens${cached || 'Unknown'}`));
+    }
+    costReply.conversation = { ...saved, cached_input_tokens: 0, cache_reported_input_tokens: 1_000 };
+    await chat.click('Refresh');
+    await settle();
+    assert.match(chat.text(), /Cached input tokens0Cache hit \(reported input\)0%Cache reporting coverage50%/);
     costReply.conversation = { ...saved, cached_input_tokens: 0, reasoning_tokens: 0, reasoning_request_count: 2 };
     await chat.click('Refresh');
     await settle();

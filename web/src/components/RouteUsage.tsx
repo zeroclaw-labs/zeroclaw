@@ -173,8 +173,8 @@ function LocalUsage({ state, liveUsage, showBudget }: {
                 <Stat
                   label={reporting === ledger.request_count ? t('agent.route_usage_reasoning')
                     : t('agent.route_usage_partial_reasoning')
-                      .replace('{count}', reporting.toLocaleString())
-                      .replace('{total}', ledger.request_count.toLocaleString())}
+                      .replace('{count}', () => reporting.toLocaleString())
+                      .replace('{total}', () => ledger.request_count.toLocaleString())}
                   value={reasoning.toLocaleString()}
                 />
               )}

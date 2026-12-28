@@ -118,7 +118,10 @@ cached tokens by the input tokens of requests with a known cache-read count.
 **Cache reporting coverage** shows what share of all input tokens those requests
 represent. A reported zero counts as a miss; a missing count does not. A
 positive count on an older row still counts as reported. An unknown denominator
-shows **Unknown**, not a zero hit rate. If providers report reasoning tokens,
+shows **Unknown**, not a zero hit rate. This also applies to page-only totals
+and older gateways without coverage data. With partial coverage the hit rate
+can be biased, especially when older records kept hits but not misses.
+If providers report reasoning tokens,
 their sum is shown separately, with a request count for partial data. It is
 not added to the output or charged a second time.
 
@@ -331,7 +334,8 @@ Outside a cron turn or a conversation the provider sends neither field.
 
 To check it, look at `cached_input_tokens` beside `input_tokens` in the cost
 log (see [Cost tracking](../ops/cost-tracking.md)). When the count is absent,
-only `cached_input_tokens_reported = true` establishes a reported zero. Within one conversation, calls after the first normally
+only `cached_input_tokens_reported = true` establishes a reported zero.
+Within one conversation, calls after the first normally
 show most of their input as cached. An idle gap, a prompt below the provider's
 minimum cacheable size, or a history trim that rewrites the prefix is a
 legitimate miss.

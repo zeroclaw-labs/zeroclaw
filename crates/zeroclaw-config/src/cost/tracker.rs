@@ -226,14 +226,33 @@ pub struct ConversationUsageReport {
     pub reasoning_request_count: usize,
 }
 
-/// Only the conversation report needs the presence flag from the raw ledger.
+/// Mirror `CostRecord` at the ledger boundary. Deserialize the nested usage
+/// directly: flattening here would buffer every record under the storage lock.
 #[derive(serde::Deserialize)]
 struct ConversationRow {
-    #[serde(flatten)]
-    record: CostRecord,
-    // An unknown marker must not make an otherwise readable cost disappear.
+    id: String,
+    usage: TokenUsage,
+    session_id: String,
+    conversation_id: Option<String>,
+    agent_alias: Option<String>,
+    #[serde(rename = "goal_task_id", alias = "task_id")]
+    task_id: Option<String>,
+    // A non-boolean extension must not make an otherwise readable cost disappear.
     #[serde(default)]
     cached_input_tokens_reported: serde_json::Value,
+}
+
+impl ConversationRow {
+    fn into_record(self) -> CostRecord {
+        CostRecord {
+            id: self.id,
+            usage: self.usage,
+            session_id: self.session_id,
+            conversation_id: self.conversation_id,
+            agent_alias: self.agent_alias,
+            task_id: self.task_id,
+        }
+    }
 }
 
 impl CostTracker {
@@ -978,19 +997,18 @@ impl CostTracker {
         let mut report = ConversationUsageReport::default();
         let stats = &mut report.stats;
         storage.for_each_row(|row: ConversationRow| {
-            let record = row.record;
-            if !record
+            if !row
                 .conversation_id
                 .as_deref()
                 .is_some_and(|id| conversation_ids.contains(&id))
             {
                 return;
             }
+            let reported = row.cached_input_tokens_reported.as_bool() == Some(true);
+            let record = row.into_record();
             let usage = &record.usage;
             // Positive counts predate the marker. A legacy zero is ambiguous.
-            if usage.cached_input_tokens > 0
-                || row.cached_input_tokens_reported.as_bool() == Some(true)
-            {
+            if usage.cached_input_tokens > 0 || reported {
                 report.cache_reported_input_tokens = report
                     .cache_reported_input_tokens
                     .saturating_add(usage.input_tokens);
@@ -2099,6 +2117,37 @@ mod tests {
         assert_eq!(unknown.cache_reported_input_tokens, 0);
         assert_eq!(unknown.reasoning_tokens, None);
         assert_eq!(unknown.reasoning_request_count, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn conversation_report_keeps_valid_prefix_and_ignores_non_boolean_markers() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let mut usage = TokenUsage::new("fixture", 10, 3, 0, 0., 0., 0.);
+        usage.reasoning_tokens = Some(2);
+        let record = CostRecord::new("fixture", usage).with_conversation_id(Some("a".into()));
+        let mut row = serde_json::to_value(record).unwrap();
+        let mut content = String::new();
+        for marker in serde_json::json!(["true", 1, {}, null, true])
+            .as_array()
+            .unwrap()
+        {
+            row["cached_input_tokens_reported"] = marker.clone();
+            content.push_str(&row.to_string());
+        }
+        content.push_str("{bad tail\n");
+        std::fs::write(&path, &content).unwrap();
+        let report = tracker.get_conversation_usage(&["a"]).unwrap();
+        assert_eq!(report.stats.request_count, 5);
+        assert_eq!(report.stats.input_tokens, 50);
+        assert_eq!(report.cache_reported_input_tokens, 10);
+        assert_eq!(report.reasoning_tokens, Some(10));
+        assert_eq!(report.reasoning_request_count, 5);
+        let storage = tracker.lock_storage();
+        assert_eq!(storage.for_each_row(|_: ConversationRow| {}).unwrap(), 1);
+        assert_eq!(storage.for_each_record(|_| {}).unwrap(), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
 
