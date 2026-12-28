@@ -1252,6 +1252,597 @@ for (const outcome of fallbackOutcomes) {
 }
 
 for (const outcome of fallbackOutcomes) {
+  test(`an ACP reconnect during fallback keeps cached history around an early push (${outcome})`, async () => {
+    const runtime = new FakeSessionRuntime();
+    Object.defineProperty(runtime, 'getState', { value: undefined });
+    const firstHydration = new Deferred<SessionMessagesResponse>();
+    const reconnectHydration = new Deferred<SessionMessagesResponse>();
+    const timestamp = '2026-10-18T00:00:00Z';
+    saveChatHistory('B', [
+      { id: 'u1', role: 'user', content: 'cached prompt', timestamp },
+      { id: 'a1', role: 'agent', content: 'cached answer', timestamp },
+    ]);
+    const mounted = await mountWithDeferredBHistory(runtime, firstHydration);
+    runtime.queueMessages('B', () => reconnectHydration.promise);
+    await act(async () => {
+      runtime.sockets[1]!.emitMessage({
+        type: 'message',
+        session_id: 'B',
+        content: 'pushed while loading',
+      });
+    });
+    const pushedMessage = mounted.context().messages[0];
+    assert.ok(pushedMessage);
+    await act(async () => {
+      runtime.sockets[1]!.emitMessage({ type: 'turn_reset' });
+      runtime.sockets[1]!.emitOpen();
+    });
+    await settle();
+    assert.equal(runtime.messageCalls.filter((id) => id === 'B').length, 2);
+    await act(async () => {
+      resolveFallbackHistory(reconnectHydration, 'B', outcome);
+    });
+    await settle();
+
+    assert.equal(mounted.context().hydrated, true);
+    assert.equal(mounted.context().sessionPersistence, expectedFallbackPersistence(outcome));
+    assert.deepEqual(messageShapes(mounted.context().messages), [
+      {
+        role: 'user',
+        content: 'cached prompt',
+        local: false,
+        fromHistory: true,
+        markdown: false,
+        notice: false,
+        ephemeral: false,
+        thinking: null,
+        toolCall: null,
+      },
+      {
+        role: 'agent',
+        content: 'cached answer',
+        local: false,
+        fromHistory: true,
+        markdown: false,
+        notice: false,
+        ephemeral: false,
+        thinking: null,
+        toolCall: null,
+      },
+      {
+        role: 'agent',
+        content: 'pushed while loading',
+        local: false,
+        fromHistory: false,
+        markdown: true,
+        notice: false,
+        ephemeral: false,
+        thinking: null,
+        toolCall: null,
+      },
+    ]);
+    assertSameMessageIdentity(mounted.context().messages[2], pushedMessage);
+    await unmount(mounted.renderer);
+  });
+}
+
+for (const snapshotIncludesPush of [false, true]) {
+  test(
+    `an ACP reconnect during history load keeps an early push when the reload succeeds `
+    + `(${snapshotIncludesPush ? 'persisted' : 'not yet persisted'})`,
+    async () => {
+      const runtime = new FakeSessionRuntime();
+      Object.defineProperty(runtime, 'getState', { value: undefined });
+      const firstHydration = new Deferred<SessionMessagesResponse>();
+      const reconnectHydration = new Deferred<SessionMessagesResponse>();
+      const mounted = await mountWithDeferredBHistory(runtime, firstHydration);
+      runtime.queueMessages('B', () => reconnectHydration.promise);
+      await act(async () => {
+        runtime.sockets[1]!.emitMessage({
+          type: 'message',
+          session_id: 'B',
+          content: 'pushed while loading',
+        });
+      });
+      const pushedMessage = mounted.context().messages[0];
+      assert.ok(pushedMessage);
+      await act(async () => {
+        runtime.sockets[1]!.emitMessage({ type: 'turn_reset' });
+        runtime.sockets[1]!.emitOpen();
+      });
+      await settle();
+      await act(async () => {
+        reconnectHydration.resolve({
+          session_id: 'B',
+          session_persistence: true,
+          messages: assistantRows(
+            'stored answer',
+            ...(snapshotIncludesPush ? ['pushed while loading'] : []),
+          ),
+        });
+      });
+      await settle();
+
+      assert.equal(mounted.context().hydrated, true);
+      assert.deepEqual(messageShapes(mounted.context().messages), [
+        {
+          role: 'agent',
+          content: 'stored answer',
+          local: false,
+          fromHistory: true,
+          markdown: true,
+          notice: false,
+          ephemeral: false,
+          thinking: null,
+          toolCall: null,
+        },
+        {
+          role: 'agent',
+          content: 'pushed while loading',
+          local: false,
+          fromHistory: snapshotIncludesPush,
+          markdown: true,
+          notice: false,
+          ephemeral: false,
+          thinking: null,
+          toolCall: null,
+        },
+      ]);
+      if (!snapshotIncludesPush) {
+        assertSameMessageIdentity(mounted.context().messages[1], pushedMessage);
+      }
+      await unmount(mounted.renderer);
+    },
+  );
+}
+
+test('an ACP reconnect during history load keeps an early cron result when the reload succeeds', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  const firstHydration = new Deferred<SessionMessagesResponse>();
+  const reconnectHydration = new Deferred<SessionMessagesResponse>();
+  const mounted = await mountWithDeferredBHistory(runtime, firstHydration);
+  runtime.queueMessages('B', () => reconnectHydration.promise);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'cron_result',
+      job_id: 'job-1',
+      success: true,
+      output: 'cron output while loading',
+      timestamp: '2026-10-18T00:00:05Z',
+    });
+  });
+  const cronMessage = mounted.context().messages[0];
+  assert.ok(cronMessage);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({ type: 'turn_reset' });
+    runtime.sockets[1]!.emitOpen();
+  });
+  await settle();
+  await act(async () => {
+    reconnectHydration.resolve({
+      session_id: 'B',
+      session_persistence: true,
+      messages: assistantRows('stored answer'),
+    });
+  });
+  await settle();
+
+  assert.equal(mounted.context().hydrated, true);
+  assert.deepEqual(mounted.context().messages.map((message) => message.content), [
+    'stored answer',
+    'cron output while loading',
+  ]);
+  const restoredCron = mounted.context().messages[1];
+  assertSameMessageIdentity(restoredCron, cronMessage);
+  assert.equal(restoredCron?.timestamp.toISOString(), '2026-10-18T00:00:05.000Z');
+  await unmount(mounted.renderer);
+});
+
+for (const outcome of fallbackOutcomes) {
+  test(`an early tool result during a cached fallback updates the cached card (${outcome})`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const hydration = new Deferred<SessionMessagesResponse>();
+    const timestamp = '2026-10-18T00:00:00Z';
+    saveChatHistory('B', [
+      { id: 'u1', role: 'user', content: 'earlier', timestamp },
+      {
+        id: 'card',
+        role: 'agent',
+        content: 'Ran shell',
+        timestamp,
+        toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' } },
+      },
+    ]);
+    const mounted = await mountWithDeferredBHistory(runtime, hydration);
+    await act(async () => {
+      runtime.sockets[1]!.emitMessage({
+        type: 'tool_result',
+        id: 'call-1',
+        name: 'shell',
+        output: '/workspace',
+      });
+    });
+    await act(async () => {
+      resolveFallbackHistory(hydration, 'B', outcome);
+    });
+    await settle();
+
+    assert.equal(mounted.context().hydrated, true);
+    assert.deepEqual(messageShapes(mounted.context().messages), [
+      {
+        role: 'user',
+        content: 'earlier',
+        local: false,
+        fromHistory: true,
+        markdown: false,
+        notice: false,
+        ephemeral: false,
+        thinking: null,
+        toolCall: null,
+      },
+      {
+        role: 'agent',
+        content: 'Ran shell',
+        local: false,
+        fromHistory: true,
+        markdown: false,
+        notice: false,
+        ephemeral: false,
+        thinking: null,
+        toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' }, output: '/workspace' },
+      },
+    ]);
+    await unmount(mounted.renderer);
+  });
+}
+
+test('an early tool result during history hydration updates the cached card on success', async () => {
+  const runtime = new FakeSessionRuntime();
+  const hydration = new Deferred<SessionMessagesResponse>();
+  const timestamp = '2026-10-18T00:00:00Z';
+  saveChatHistory('B', [
+    { id: 'u1', role: 'user', content: 'earlier', timestamp },
+    {
+      id: 'card',
+      role: 'agent',
+      content: 'Ran shell',
+      timestamp,
+      toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' } },
+    },
+  ]);
+  const mounted = await mountWithDeferredBHistory(runtime, hydration);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'tool_result',
+      id: 'call-1',
+      name: 'shell',
+      output: '/workspace',
+    });
+  });
+  await act(async () => {
+    hydration.resolve({
+      session_id: 'B',
+      session_persistence: true,
+      messages: assistantRows('stored answer'),
+    });
+  });
+  await settle();
+
+  assert.equal(mounted.context().hydrated, true);
+  const messages = mounted.context().messages;
+  assert.deepEqual(messages.map((message) => message.toolCall?.id ?? message.content), [
+    'call-1', 'stored answer',
+  ]);
+  assert.equal(messages[0]?.id, 'card');
+  assert.equal(messages[0]?.toolCall?.output, '/workspace');
+  assert.equal(messages.some((message) => message.content.startsWith('Tool result:')), false);
+  await unmount(mounted.renderer);
+});
+
+for (const outcome of fallbackOutcomes) {
+  test(`an early push before a tool result keeps cached card order on fallback (${outcome})`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const hydration = new Deferred<SessionMessagesResponse>();
+    const timestamp = '2026-10-18T00:00:00Z';
+    saveChatHistory('B', [
+      { id: 'u1', role: 'user', content: 'earlier', timestamp },
+      {
+        id: 'card',
+        role: 'agent',
+        content: 'Ran shell',
+        timestamp,
+        toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' } },
+      },
+    ]);
+    const mounted = await mountWithDeferredBHistory(runtime, hydration);
+    await act(async () => {
+      runtime.sockets[1]!.emitMessage({
+        type: 'message',
+        session_id: 'B',
+        content: 'pushed while loading',
+      });
+    });
+    await act(async () => {
+      runtime.sockets[1]!.emitMessage({
+        type: 'tool_result',
+        id: 'call-1',
+        name: 'shell',
+        output: '/workspace',
+      });
+    });
+    await act(async () => {
+      resolveFallbackHistory(hydration, 'B', outcome);
+    });
+    await settle();
+
+    const messages = mounted.context().messages;
+    assert.deepEqual(messages.map((message) => message.toolCall?.id ?? message.content), [
+      'earlier', 'call-1', 'pushed while loading',
+    ]);
+    assert.equal(messages[1]?.id, 'card');
+    assert.equal(messages[1]?.toolCall?.output, '/workspace');
+    await unmount(mounted.renderer);
+  });
+}
+
+test('an early tool result only updates a cached card with its own id', async () => {
+  const runtime = new FakeSessionRuntime();
+  const hydration = new Deferred<SessionMessagesResponse>();
+  const timestamp = '2026-10-18T00:00:00Z';
+  saveChatHistory('B', [
+    { id: 'u1', role: 'user', content: 'earlier', timestamp },
+    {
+      id: 'card',
+      role: 'agent',
+      content: 'Ran shell',
+      timestamp,
+      toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' } },
+    },
+  ]);
+  const mounted = await mountWithDeferredBHistory(runtime, hydration);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'tool_result',
+      id: 'call-2',
+      name: 'shell',
+      output: '/other',
+    });
+  });
+  await act(async () => { resolveFallbackHistory(hydration, 'B', 'no session persistence'); });
+  await settle();
+
+  const messages = mounted.context().messages;
+  assert.equal(messages.length, 3);
+  assert.equal(messages[1]?.id, 'card');
+  assert.equal(messages[1]?.toolCall?.output, undefined);
+  assert.equal(messages[2]?.toolCall?.name, 'shell');
+  assert.equal(messages[2]?.toolCall?.output, '/other');
+  assert.match(messages[2]!.content, /\/other/);
+  await unmount(mounted.renderer);
+});
+
+test('a repeated tool result updates its cached card once', async () => {
+  const runtime = new FakeSessionRuntime();
+  const hydration = new Deferred<SessionMessagesResponse>();
+  const timestamp = '2026-10-18T00:00:00Z';
+  saveChatHistory('B', [
+    { id: 'u1', role: 'user', content: 'earlier', timestamp },
+    {
+      id: 'card',
+      role: 'agent',
+      content: 'Ran shell',
+      timestamp,
+      toolCall: { id: 'call-1', name: 'shell', args: { command: 'pwd' } },
+    },
+  ]);
+  const mounted = await mountWithDeferredBHistory(runtime, hydration);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'tool_result', id: 'call-1', name: 'shell', output: '/first',
+    });
+  });
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'tool_result', id: 'call-1', name: 'shell', output: '/second',
+    });
+  });
+  await act(async () => { resolveFallbackHistory(hydration, 'B', 'no session persistence'); });
+  await settle();
+
+  const messages = mounted.context().messages;
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1]?.id, 'card');
+  assert.equal(messages[1]?.toolCall?.output, '/second');
+  await unmount(mounted.renderer);
+});
+
+test('a cached uncommitted prompt and an early push survive an ACP reconnect reload', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  const firstHydration = new Deferred<SessionMessagesResponse>();
+  const reconnectHydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => firstHydration.promise);
+  runtime.queueMessages('A', () => reconnectHydration.promise);
+  const timestamp = '2026-10-18T00:00:00Z';
+  saveChatHistory('A', [
+    { id: 'pending', role: 'user', content: 'pending prompt', local: true, timestamp },
+  ]);
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'message',
+      session_id: 'A',
+      content: 'pushed while loading',
+    });
+  });
+  const promptMessage = mounted.context().messages[0];
+  const pushedMessage = mounted.context().messages[1];
+  assert.ok(promptMessage);
+  assert.ok(pushedMessage);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'turn_reset' });
+    runtime.sockets[0]!.emitOpen();
+  });
+  await settle();
+  await act(async () => {
+    reconnectHydration.resolve({
+      session_id: 'A',
+      session_persistence: true,
+      messages: assistantRows('stored answer'),
+    });
+  });
+  await settle();
+
+  assert.equal(mounted.context().hydrated, true);
+  assert.deepEqual(messageShapes(mounted.context().messages), [
+    {
+      role: 'agent',
+      content: 'stored answer',
+      local: false,
+      fromHistory: true,
+      markdown: true,
+      notice: false,
+      ephemeral: false,
+      thinking: null,
+      toolCall: null,
+    },
+    {
+      role: 'user',
+      content: 'pending prompt',
+      local: true,
+      fromHistory: true,
+      markdown: false,
+      notice: false,
+      ephemeral: false,
+      thinking: null,
+      toolCall: null,
+    },
+    {
+      role: 'agent',
+      content: 'pushed while loading',
+      local: false,
+      fromHistory: false,
+      markdown: true,
+      notice: false,
+      ephemeral: false,
+      thinking: null,
+      toolCall: null,
+    },
+  ]);
+  assertSameMessageIdentity(mounted.context().messages[1], promptMessage);
+  assertSameMessageIdentity(mounted.context().messages[2], pushedMessage);
+  await unmount(mounted.renderer);
+});
+
+test('a delete during hydration is not resurrected by the failed-load retry', async () => {
+  const runtime = new FakeSessionRuntime();
+  const firstHydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => firstHydration.promise);
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', false)));
+  saveChatHistory('A', [
+    {
+      id: 'local-old',
+      role: 'agent',
+      content: 'old local',
+      timestamp: '2026-10-18T00:00:00Z',
+    },
+  ]);
+  const mounted = await mountChat(runtime);
+  await settle();
+  await openSocket(runtime, 0);
+  await act(async () => { mounted.context().deleteMessage('local-old'); });
+  await act(async () => { runtime.sockets[0]!.emitMessage(sessionStart(0)); });
+  await act(async () => { firstHydration.reject(new Error('history failed')); });
+  await settle();
+
+  assert.equal(mounted.context().hydrated, true);
+  assert.deepEqual(mounted.context().messages, []);
+  assert.deepEqual(runtime.messageCalls, ['A', 'A']);
+  await unmount(mounted.renderer);
+});
+
+test('a replay failure committed before a push stays before that push', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  const replayHydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer'));
+  runtime.queueMessages('A', () => replayHydration.promise);
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+  const socket = runtime.sockets[0]!;
+  await act(async () => {
+    socket.emitMessage({
+      type: 'error', code: 'PROVIDER_ERROR', message: 'Upstream interrupted', replayed_completion: true,
+    });
+  });
+  await settle();
+  await act(async () => {
+    socket.emitMessage({ type: 'session_message', content: 'pushed after failure' });
+  });
+  await act(async () => {
+    replayHydration.resolve(answered('earlier', 'old answer'));
+  });
+  await settle();
+
+  const messages = mounted.context().messages;
+  assert.equal(messages.length, 4);
+  assert.deepEqual(messages.map((message) => message.role), ['user', 'agent', 'agent', 'agent']);
+  assert.deepEqual(messages.map((message) => message.content).slice(0, 2), ['earlier', 'old answer']);
+  assert.match(messages[2]!.content, /Upstream interrupted/);
+  assert.equal(messages[2]!.ephemeral, true);
+  assert.equal(messages[3]!.content, 'pushed after failure');
+  assert.notEqual(messages[3]!.fromHistory, true);
+  await unmount(mounted.renderer);
+});
+
+test('a fenced replay hydration keeps replay details for the next load', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer'));
+  const replayHydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => replayHydration.promise);
+  const nextHydration = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => nextHydration.promise);
+  const mounted = await mountChat(runtime);
+  try {
+    await openSocket(runtime, 0);
+    await settle();
+    const socket = runtime.sockets[0]!;
+    await act(async () => {
+      socket.emitMessage({ type: 'thinking', content: 'replayed reasoning' });
+      socket.emitMessage({ type: 'tool_call', id: 'replayed-call', name: 'shell', args: { command: 'pwd' } });
+      socket.emitMessage({ type: 'chunk', content: 'same answer' });
+      socket.emitMessage({ type: 'done', full_response: 'same answer', replayed_completion: true });
+    });
+    await settle();
+    const oldAnswer = mounted.context().messages.find((message) => message.content === 'old answer');
+    assert.ok(oldAnswer);
+    await act(async () => { mounted.context().deleteMessage(oldAnswer.id); });
+    await act(async () => { replayHydration.resolve(answered('earlier', 'same answer')); });
+    await settle();
+
+    await act(async () => {
+      socket.emitMessage({ type: 'turn_reset' });
+      socket.emitOpen();
+    });
+    await settle();
+    await act(async () => { nextHydration.resolve(answered('earlier', 'same answer')); });
+    await settle();
+
+    const messages = mounted.context().messages;
+    assert.deepEqual(messages.map((message) => message.toolCall?.id ?? message.content), [
+      'earlier', 'replayed-call', 'same answer',
+    ]);
+    assert.equal(messages[2]?.thinking, 'replayed reasoning');
+  } finally {
+    await unmount(mounted.renderer);
+  }
+});
+
+for (const outcome of fallbackOutcomes) {
   test(`a reconnect keeps more than 100 live messages on fallback (${outcome})`, async () => {
     const runtime = new FakeSessionRuntime();
     const contents = Array.from({ length: 120 }, (_, index) => `message ${index + 1}`);

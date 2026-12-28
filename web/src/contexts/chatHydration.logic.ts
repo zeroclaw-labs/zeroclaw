@@ -107,10 +107,12 @@ export function uncommittedLocalTail<T extends HydrationBubble>(
  * `snapshot` is the fetched transcript, `baseline` is the pre-fetch local
  * transcript (on-screen messages plus the cached browser copy), and `late`
  * holds the messages appended during the fetch (for example an API-pushed chat
- * message or a cron result). An item in `late` is skipped when the snapshot
- * already contains an occurrence beyond what `baseline` had; repeated identical messages count
- * separately, so a server snapshot that persisted the push is not duplicated
- * while one that predates it keeps the pushed bubble.
+ * message or a cron result). A late bubble whose id matches a snapshot row
+ * replaces that snapshot row in place. Otherwise an item in `late` is skipped
+ * when the snapshot already contains an occurrence beyond what `baseline` had;
+ * repeated identical messages count separately, so a server snapshot that
+ * persisted the push is not duplicated while one that predates it keeps the
+ * pushed bubble.
  */
 export function appendLateHydrationMessages<T extends HydrationBubble>(
   snapshot: readonly T[],
@@ -119,11 +121,14 @@ export function appendLateHydrationMessages<T extends HydrationBubble>(
 ): T[] {
   if (late.length === 0) return [...snapshot];
   const snapshotIndices = new Map<string, number[]>();
+  const snapshotIndexById = new Map<string, number>();
   snapshot.forEach((bubble, index) => {
     const key = hydrationKey(bubble);
     const indices = snapshotIndices.get(key) ?? [];
     indices.push(index);
     snapshotIndices.set(key, indices);
+    const id = bubbleId(bubble);
+    if (id !== undefined && !snapshotIndexById.has(id)) snapshotIndexById.set(id, index);
   });
   const baselineCounts = new Map<string, number>();
   for (const bubble of baseline) {
@@ -139,11 +144,32 @@ export function appendLateHydrationMessages<T extends HydrationBubble>(
 
   const matches: Array<{ item: T; index: number | null }> = [];
   const matchedLateByIndex = new Map<number, T>();
+  const sameIdMatchedIndices = new Set<number>();
+  const claimedSnapshotIndices = new Set<number>();
   for (const bubble of late) {
+    const id = bubbleId(bubble);
+    const byId = id === undefined ? undefined : snapshotIndexById.get(id);
+    if (byId !== undefined && !claimedSnapshotIndices.has(byId)) {
+      claimedSnapshotIndices.add(byId);
+      matchedLateByIndex.set(byId, bubble);
+      sameIdMatchedIndices.add(byId);
+      matches.push({ item: bubble, index: byId });
+      continue;
+    }
     const key = hydrationKey(bubble);
     const extras = extraIndices.get(key);
-    const matched = extras?.shift();
-    if (matched !== undefined) matchedLateByIndex.set(matched, bubble);
+    let matched: number | undefined;
+    while (extras && extras.length > 0) {
+      const candidate = extras.shift()!;
+      if (!claimedSnapshotIndices.has(candidate)) {
+        matched = candidate;
+        break;
+      }
+    }
+    if (matched !== undefined) {
+      claimedSnapshotIndices.add(matched);
+      matchedLateByIndex.set(matched, bubble);
+    }
     matches.push({ item: bubble, index: matched ?? null });
   }
 
@@ -177,7 +203,13 @@ export function appendLateHydrationMessages<T extends HydrationBubble>(
     const before = beforeAnchor.get(index);
     if (before) merged.push(...before);
     const matchedLate = matchedLateByIndex.get(index);
-    merged.push(matchedLate ? mergeMatchedLateBubble(bubble, matchedLate) : bubble);
+    merged.push(
+      matchedLate
+        ? sameIdMatchedIndices.has(index)
+          ? mergeSameIdBubble(bubble, matchedLate)
+          : mergeMatchedLateBubble(bubble, matchedLate)
+        : bubble,
+    );
   });
   merged.push(...trailing);
   return merged;
@@ -189,19 +221,25 @@ export function appendLateHydrationMessages<T extends HydrationBubble>(
  * position in `base`; a client-only baseline bubble absent from the server
  * snapshot is inserted before the next baseline bubble that appears in `base`,
  * or after the previous matching baseline bubble (or at the start) when no
- * later one does.
+ * later one does. Key-based anchors only consider bubbles whose ids appear in
+ * `anchorBase`; callers pass the pre-late base plus any cached baseline rows
+ * still pending, so a late push cannot stand in for a missing baseline row.
  */
 export function mergeHydrationBaselineUpdates<T extends HydrationBubble & { id: string }>(
   base: readonly T[],
   baseline: readonly T[],
   updated: readonly T[],
+  anchorBase: readonly T[] = base,
 ): T[] {
   if (updated.length === 0) return [...base];
   const merged = [...base];
   const baseIndexById = new Map<string, number>();
   merged.forEach((bubble, index) => baseIndexById.set(bubble.id, index));
+  const anchorIds = new Set<string>();
+  anchorBase.forEach((bubble) => anchorIds.add(bubble.id));
   const baseIndicesByKey = new Map<string, number[]>();
   merged.forEach((bubble, index) => {
+    if (!anchorIds.has(bubble.id)) return;
     const key = hydrationKey(bubble);
     const indices = baseIndicesByKey.get(key) ?? [];
     indices.push(index);
@@ -271,7 +309,20 @@ function mergeMatchedLateBubble<T extends HydrationBubble>(snapshot: T, late: T)
   if (late.notice !== undefined && merged.notice === undefined) merged.notice = late.notice;
   if (late.ephemeral !== undefined && merged.ephemeral === undefined) merged.ephemeral = late.ephemeral;
   if (late.markdown !== undefined && merged.markdown === undefined) merged.markdown = late.markdown;
+  if (late.local === true) {
+    merged.local = true;
+    merged.content = late.content;
+  }
   return merged;
+}
+
+function mergeSameIdBubble<T extends HydrationBubble>(snapshot: T, late: T): T {
+  return { ...snapshot, ...late };
+}
+
+function bubbleId(bubble: HydrationBubble): string | undefined {
+  const id = (bubble as { id?: unknown }).id;
+  return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
 function hydrationKey(bubble: HydrationBubble): string {

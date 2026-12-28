@@ -13,7 +13,7 @@ export interface PersistedChatBubble {
   /** Verbatim locally-composed user input — never gateway-prefixed, so the
    *  bubble skips the server-prefix stripping for it. (Server rows omit this.) */
   local?: boolean;
-  toolCall?: { name: string; args?: unknown; output?: string };
+  toolCall?: { id?: string; name: string; args?: unknown; output?: string };
   timestamp: string;
 }
 
@@ -109,7 +109,7 @@ export function persistedToUiMessages(
   thinking?: string;
   markdown?: boolean;
   local?: boolean;
-  toolCall?: { name: string; args?: unknown; output?: string };
+  toolCall?: { id?: string; name: string; args?: unknown; output?: string };
   timestamp: Date;
   fromHistory: true;
 }> {
@@ -135,7 +135,7 @@ export function uiMessagesToPersisted(
     markdown?: boolean;
     local?: boolean;
     ephemeral?: boolean;
-    toolCall?: { name: string; args?: unknown; output?: string };
+    toolCall?: { id?: string; name: string; args?: unknown; output?: string };
     timestamp: Date;
   }>,
 ): PersistedChatBubble[] {

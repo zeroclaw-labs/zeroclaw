@@ -275,10 +275,30 @@ test('same-name tool calls with different arguments or output are distinct', () 
 
 test('a late local prompt matches a date-prefixed server row', () => {
   const snapshot = [user(stamp('long task'))];
-  const expected = cloneBubbles(snapshot);
   assert.deepEqual(
     appendLateHydrationMessages(snapshot, [], [user('long task', true)]),
-    expected,
+    [{ ...snapshot[0]!, content: 'long task', local: true }],
+  );
+});
+
+test('a late message with the same id replaces the matching snapshot row in place', () => {
+  const oldCard = {
+    id: 'card',
+    role: 'agent' as const,
+    content: 'Ran shell',
+    toolCall: { id: 'call-1', name: 'shell' },
+  };
+  const snapshot = [
+    oldCard,
+    { id: 'answer', role: 'agent' as const, content: 'answer' },
+  ];
+  const updatedCard = {
+    ...oldCard,
+    toolCall: { id: 'call-1', name: 'shell', output: '/workspace' },
+  };
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, [oldCard], [updatedCard]),
+    [updatedCard, snapshot[1]],
   );
 });
 
@@ -378,6 +398,32 @@ test('a missing anchor occurrence falls through to the next matching baseline ro
     updated[0],
     base[1],
   ]);
+});
+
+test('a late push does not satisfy a missing baseline anchor', () => {
+  const hydrated = [
+    { id: 's1', role: 'agent' as const, content: 'same' },
+    { id: 's2', role: 'agent' as const, content: 'end' },
+  ];
+  const push = { id: 'push', role: 'agent' as const, content: 'same' };
+  const baseline = [
+    { id: 'b1', role: 'agent' as const, content: 'same' },
+    {
+      id: 'card',
+      role: 'agent' as const,
+      content: 'Ran shell',
+      toolCall: { id: 'call-1' },
+    },
+    { id: 'b2', role: 'agent' as const, content: 'same' },
+    { id: 'b3', role: 'agent' as const, content: 'end' },
+  ];
+  const updated = [
+    { ...baseline[1]!, toolCall: { id: 'call-1', output: '/workspace' } },
+  ];
+  assert.deepEqual(
+    mergeHydrationBaselineUpdates([...hydrated, push], baseline, updated, hydrated),
+    [hydrated[0], updated[0], hydrated[1], push],
+  );
 });
 
 test('a trailing baseline update stays before a later appended message', () => {
