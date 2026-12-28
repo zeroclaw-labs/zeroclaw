@@ -476,7 +476,7 @@ pub(crate) async fn compact_after_turn(
                 None => "summary response was empty".to_string(),
             }
         }
-        SummaryCall::Done(Err(error)) => zeroclaw_providers::sanitize_api_error(&error.to_string()),
+        SummaryCall::Done(Err(error)) => super::max_iter::summary_error_for_log(&error),
         SummaryCall::TimedOut => format!("summary call timed out after {}s", settings.timeout_secs),
         SummaryCall::Cancelled => "summary call cancelled".to_string(),
     };
@@ -566,7 +566,7 @@ async fn report_compaction(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent::history_pruner::remove_orphaned_tool_messages;
     use crate::agent::history_trim::{insert_breadcrumb_deduped, scope_breadcrumb_context};
@@ -835,7 +835,7 @@ mod tests {
         )
     }
 
-    async fn run_interrupted_compaction(
+    pub(in crate::agent::turn) async fn run_interrupted_compaction(
         provider: &dyn ModelProvider,
         cancel: Option<&CancellationToken>,
         events: &Sender<TurnEvent>,

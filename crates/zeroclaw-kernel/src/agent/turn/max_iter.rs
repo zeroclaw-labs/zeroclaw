@@ -49,6 +49,12 @@ impl CompletionLimit {
     }
 }
 
+/// Scrub the full diagnostic before the provider formatter bounds its length.
+/// The caller keeps the original error for accounting and stop classification.
+pub(super) fn summary_error_for_log(error: &anyhow::Error) -> String {
+    zeroclaw_providers::sanitize_api_error(&crate::security::scrub(&error.to_string()))
+}
+
 /// Project a finished summary call's settled attempts as `TurnEvent::Usage`
 /// so the gateway ledger includes the final-summary billed work. Mirrors
 /// `emit_rejected_attempt_usage`, but carries each summary's own `accepted`
@@ -497,7 +503,7 @@ pub(crate) async fn finish_after_max_iterations(
                         "provider": provider_name,
                         "limit": format!("{limit:?}"),
                         "trace_id": turn_id,
-                        "error": format!("{e}"),
+                        "error": summary_error_for_log(&e),
                     })),
                 "final summary LLM call failed after iteration exhaustion; bailing"
             );
@@ -1466,12 +1472,134 @@ mod graceful_summary_metering_tests {
                 accountant,
                 store,
                 scope,
-                DispatchProbeMode::LowerBudgetReleaseFailed,
+                DispatchProbeMode::LowerBudgetReleaseFailed(DETAIL),
             ));
             let accounting: Arc<dyn GoalOperationAccounting> = probe.clone();
             assert_failed_summary(accounting, limit, DETAIL).await;
             assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn summary_error_log_scrubs_before_truncation() {
+        let prefix = format!(
+            "{}https://example.org/bot",
+            " ".repeat(490 - "https://example.org/bot".len())
+        );
+        let error = anyhow::Error::msg(format!("{prefix}123456:ABC-def_GHI/getUpdates"));
+        let logged = super::summary_error_for_log(&error);
+        assert!(logged.starts_with(&format!("{prefix}[REDACTED")));
+        assert!(logged.ends_with("..."));
+        assert_eq!(logged.len(), 503);
+        let query =
+            anyhow::Error::msg("failure at https://example.org/path?detail=private-query#fragment");
+        let logged = super::summary_error_for_log(&query);
+        assert!(logged.contains("example.org/path"));
+        assert!(!logged.contains("private-query"));
+        assert!(!logged.contains("fragment"));
+    }
+
+    #[tokio::test]
+    async fn summary_error_log_preserves_only_safe_details_at_both_sinks() {
+        use super::super::summary_compaction::{
+            CompactionOutcome, tests::run_interrupted_compaction,
+        };
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode, fixture};
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalOperationAccounting, GoalOperationAccountingFactory,
+        };
+
+        const CASE: &str = "summary-log-release";
+        const CLEAN: &str = "fixture release outcome uncertain";
+        const SENSITIVE: &str =
+            "fixture release failed for https://api.telegram.org/bot123456:ABC-def_GHI/getUpdates";
+        let _guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let installed = zeroclaw_log::current_broadcast_hook().is_none();
+        let mut logs = zeroclaw_log::subscribe_or_install();
+        let mut leaked = Vec::new();
+        for detail in [CLEAN, SENSITIVE] {
+            for compact in [false, true] {
+                let (store, factory, _tracker, scope, _directory) = fixture().await;
+                let accountant = factory.for_scope(scope.clone());
+                settle_twelve_tokens(accountant.as_ref()).await;
+                let probe = Arc::new(DispatchProbe::new(
+                    accountant,
+                    store,
+                    scope,
+                    DispatchProbeMode::LowerBudgetReleaseFailed(detail),
+                ));
+                let accounting: Arc<dyn GoalOperationAccounting> = probe.clone();
+                ::zeroclaw_log::scope!(test_case: CASE, => async {
+                    if compact {
+                        let calls = Arc::new(AtomicUsize::new(0));
+                        let provider = CountingUsageProvider { calls: calls.clone(), delay: Duration::ZERO };
+                        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+                        let outcome = GOAL_OPERATION_ACCOUNTING.scope(Some(accounting),
+                            run_interrupted_compaction(&provider, None, &tx, CASE)).await;
+                        assert_eq!(outcome, CompactionOutcome::Failed);
+                        assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    } else {
+                        assert_failed_summary(accounting, SUMMARY_LIMITS[0], detail).await;
+                    }
+                }).await;
+                assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+                let mut matched = 0;
+                loop {
+                    let record = match logs.try_recv() {
+                        Ok(record) => record,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(error) => panic!("incomplete capture: {error}"),
+                    };
+                    let attrs = &record["attributes"];
+                    if attrs["test_case"] != CASE {
+                        continue;
+                    }
+                    if record.to_string().contains("123456:ABC-def_GHI") {
+                        leaked.push(record["message"].clone());
+                    }
+                    let Some(error) = attrs["error"].as_str() else {
+                        continue;
+                    };
+                    matched += 1;
+                    assert_eq!(record["event"]["action"], "fail");
+                    assert_eq!(record["event"]["outcome"], "failure");
+                    if compact {
+                        assert_eq!(
+                            record["message"],
+                            "Summary compaction skipped; history left unchanged"
+                        );
+                        assert_eq!(record["severity_text"], "WARN");
+                        assert_eq!(attrs["trace_id"], CASE);
+                        assert_eq!(attrs["model_provider"], "fallback");
+                        assert_eq!(attrs["model"], "model");
+                    } else {
+                        assert_eq!(
+                            record["message"],
+                            "final summary LLM call failed after iteration exhaustion; bailing"
+                        );
+                        assert_eq!(record["severity_text"], "ERROR");
+                        assert_eq!(attrs["trace_id"], "trace-req-test");
+                        assert_eq!(attrs["provider"], "custom");
+                        assert_eq!(attrs["model"], "test-model");
+                        assert_eq!(attrs["limit"], "LocalIterations(2)");
+                    }
+                    if detail == CLEAN {
+                        assert_eq!(error.matches(CLEAN).count(), 1);
+                    } else {
+                        assert!(error.contains("fixture release failed"));
+                        if !error.contains("123456:ABC-def_GHI") {
+                            assert_eq!(error.matches("[REDACTED_BOT_TOKEN]").count(), 1);
+                        }
+                    }
+                }
+                assert_eq!(matched, 1);
+            }
+        }
+        if installed {
+            zeroclaw_log::clear_broadcast_hook();
+        }
+        assert!(leaked.is_empty(), "unscrubbed summary records: {leaked:?}");
     }
 
     #[tokio::test]

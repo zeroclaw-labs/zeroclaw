@@ -831,7 +831,9 @@ mod run_model_query_tests {
                 Arc::clone(&store),
                 scope.clone(),
                 if release_fails {
-                    DispatchProbeMode::LowerBudgetReleaseFailed
+                    DispatchProbeMode::LowerBudgetReleaseFailed(
+                        "fixture release outcome uncertain after commit",
+                    )
                 } else {
                     DispatchProbeMode::LowerBudgetBeforeStart
                 },

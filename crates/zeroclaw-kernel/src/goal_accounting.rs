@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
         FenceBeforeStart,
         QueueFenceAfterStart,
         LowerBudgetBeforeStart,
-        LowerBudgetReleaseFailed,
+        LowerBudgetReleaseFailed(&'static str),
     }
 
     pub(crate) struct DispatchProbe {
@@ -1413,7 +1413,7 @@ pub(crate) mod tests {
             if matches!(
                 self.mode,
                 DispatchProbeMode::LowerBudgetBeforeStart
-                    | DispatchProbeMode::LowerBudgetReleaseFailed
+                    | DispatchProbeMode::LowerBudgetReleaseFailed(_)
             ) {
                 assert_eq!(
                     self.store
@@ -1477,8 +1477,8 @@ pub(crate) mod tests {
             self.releases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.release_unstarted().await?;
-            if matches!(self.mode, DispatchProbeMode::LowerBudgetReleaseFailed) {
-                bail!("fixture release outcome uncertain after commit");
+            if let DispatchProbeMode::LowerBudgetReleaseFailed(detail) = self.mode {
+                bail!("{detail}");
             }
             Ok(())
         }
