@@ -1388,68 +1388,6 @@ struct HttpCredentialGrant {
     http_use_allowed: bool,
 }
 
-fn scoped_credential_expectations(
-    commit: &ConfigWriteGuard,
-    dirty_paths: &std::collections::HashSet<String>,
-) -> Vec<(String, Option<String>)> {
-    // Retain only the targeted alias values across the persistence await.
-    // Keeping a whole Config in that shared future enlarges the stack even
-    // for ordinary configuration writes that never edit credentials.
-    let current = commit.current_config();
-    dirty_paths
-        .iter()
-        // Overrides have their own source and cannot be edited by this route.
-        .filter(|path| !current.prop_is_env_overridden(path))
-        .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
-        .map(|name| {
-            (
-                name.to_owned(),
-                current.http_request.scoped_credentials.get(name).cloned(),
-            )
-        })
-        .collect()
-}
-
-fn ensure_scoped_credential_disk_unchanged(
-    expected: &[(String, Option<String>)],
-    snapshot: Option<&[u8]>,
-) -> Result<(), ConfigApiError> {
-    let conflict = || {
-        ConfigApiError::new(
-            ConfigApiCode::ConfigChangedExternally,
-            "Credential configuration changed on disk. Reload the daemon configuration before editing; no credential change was saved.",
-        )
-    };
-    let disk = snapshot
-        .map(std::str::from_utf8)
-        .transpose()
-        .map_err(|_| conflict())?
-        .map(toml::from_str::<toml::Value>)
-        .transpose()
-        .map_err(|_| conflict())?;
-    if let Some(http) = disk.as_ref().and_then(|value| value.get("http_request"))
-        && (!http.is_table()
-            || http
-                .get("scoped_credentials")
-                .is_some_and(|credentials| !credentials.is_table()))
-    {
-        return Err(conflict());
-    }
-    for (name, expected_value) in expected {
-        let stored = disk
-            .as_ref()
-            .and_then(|value| value.get("http_request"))
-            .and_then(|value| value.get("scoped_credentials"))
-            .and_then(|value| value.get(name.as_str()));
-        if stored.is_some_and(|value| value.as_str().is_none())
-            || stored.and_then(toml::Value::as_str) != expected_value.as_deref()
-        {
-            return Err(conflict());
-        }
-    }
-    Ok(())
-}
-
 fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
     format!("v1:{}:{}", revision.epoch(), revision.sequence())
 }

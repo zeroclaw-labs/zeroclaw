@@ -259,7 +259,6 @@ impl DeviceDeadlines {
         self.take_at(alias, binding, device_code, None, Instant::now)
     }
 
-    #[cfg(test)]
     fn sweep_expired(&self) {
         let mut held = self.held.lock();
         let now = Instant::now();
