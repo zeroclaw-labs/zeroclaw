@@ -2478,12 +2478,23 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
 
     let pfx = path_prefix.unwrap_or("");
-    println!("🦀 ZeroClaw Gateway listening on http://{display_addr}{pfx}");
+    let gateway_url = format!("http://{display_addr}{pfx}");
+    println!(
+        "{}",
+        i18n::get_required_cli_string_with_args("cli-gateway-listening", &[("url", &gateway_url)])
+    );
     if let Some(ref url) = tunnel_url {
         println!("  🌐 Public URL: {url}");
     }
     if availability.is_some() {
-        println!("  🌐 Web Dashboard: http://{display_addr}{pfx}/");
+        let dashboard_url = format!("{gateway_url}/");
+        println!(
+            "{}",
+            i18n::get_required_cli_string_with_args(
+                "cli-gateway-dashboard",
+                &[("url", &dashboard_url)]
+            )
+        );
     } else {
         println!(
             "  ⚠️  Web Dashboard: not available — reinstall with the supported installer \

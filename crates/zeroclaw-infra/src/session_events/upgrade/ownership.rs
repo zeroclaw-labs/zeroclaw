@@ -105,13 +105,15 @@ fn sqlite_owner(conn: &Connection, key: &str) -> io::Result<Option<String>> {
     {
         return Ok(None);
     }
-    conn.query_row(
-        "SELECT agent_alias FROM session_metadata WHERE session_key=?1",
-        [key],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(io_error)
+    let owner: Option<Option<String>> = conn
+        .query_row(
+            "SELECT agent_alias FROM session_metadata WHERE session_key=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_error)?;
+    Ok(owner.flatten())
 }
 
 fn sqlite_message_count(conn: &Connection, key: &str) -> io::Result<usize> {
@@ -225,14 +227,7 @@ pub fn claim(
             if !exists {
                 return Ok(ClaimResult::Missing);
             }
-            let owner: Option<String> = tx
-                .query_row(
-                    "SELECT agent_alias FROM session_metadata WHERE session_key=?1",
-                    [key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(io_error)?;
+            let owner = sqlite_owner(&tx, key)?;
             if let Some(owner) = owner.filter(|value| !value.is_empty()) {
                 return Ok(ClaimResult::Conflict(owner));
             }

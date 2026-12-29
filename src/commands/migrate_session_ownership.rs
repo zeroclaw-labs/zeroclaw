@@ -30,6 +30,11 @@ pub fn handle(
     if list {
         return list_unowned(config, backend);
     }
+    if backend == NativeBackend::Jsonl {
+        bail!(get_required_cli_string(
+            "cli-migrate-session-ownership-err-backend-unsupported"
+        ));
+    }
 
     if let Some(key) = claim {
         let alias = agent_alias.ok_or_else(|| {
