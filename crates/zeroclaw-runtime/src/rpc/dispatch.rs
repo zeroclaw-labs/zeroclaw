@@ -18212,6 +18212,7 @@ mod tests {
     }
 
     fn enforcement_ctx(config: zeroclaw_config::schema::Config) -> Arc<RpcContext> {
+        crate::install_default_ports();
         use zeroclaw_infra::session_queue::SessionActorQueue;
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
