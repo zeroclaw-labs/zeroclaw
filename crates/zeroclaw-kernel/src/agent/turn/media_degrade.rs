@@ -25,12 +25,12 @@ pub fn is_turn_opening_user_message(message: &ConversationMessage) -> bool {
     )
 }
 
-/// Replace image references in a single message with an omission note.
+/// Replace image and eligible user video references in a single message with an omission note.
 ///
 /// The per-message form of [`degrade_media_in_messages`]: callers that carry
 /// their own span bookkeeping (for example a provenance-preserving projection
 /// of seed rows) apply it row by row, while span-shaped callers keep using the
-/// slice form. Returns the number of image references degraded.
+/// slice form. Returns the number of attachment references degraded.
 ///
 /// Tool-result carriers degrade only their declared attachments — the count
 /// header / array entries — and keep the body verbatim, because a marker in
@@ -61,7 +61,15 @@ pub fn degrade_media_in_message(message: &mut ConversationMessage) -> usize {
         return count;
     }
     let (cleaned, refs) = multimodal::parse_image_markers(&chat.content);
-    if refs.is_empty() {
+    // Qwen promotes complete video markers only in real user messages.
+    // Preserve system/assistant examples and the carrier body contract above.
+    let (cleaned, video_count) = if chat.role == "user" {
+        zeroclaw_providers::strip_video_markers(cleaned)
+    } else {
+        (cleaned, 0)
+    };
+    let count = refs.len() + video_count;
+    if count == 0 {
         return 0;
     }
     chat.content = if cleaned.is_empty() {
@@ -69,10 +77,10 @@ pub fn degrade_media_in_message(message: &mut ConversationMessage) -> usize {
     } else {
         format!("{cleaned}\n\n{omitted}")
     };
-    refs.len()
+    count
 }
 
-/// Replace image references in this message span with an omission note.
+/// Replace attachment references in this message span with an omission note.
 ///
 /// A turn that ended in a non-retryable failure may have had its attachments
 /// rejected by the provider. That rejection is durable knowledge about those
@@ -81,7 +89,7 @@ pub fn degrade_media_in_message(message: &mut ConversationMessage) -> usize {
 /// session. The marker is replaced with a note rather than deleted so the
 /// model still sees that something was attached; surrounding text survives.
 ///
-/// Returns the number of image references degraded. Callers own the span
+/// Returns the number of attachment references degraded. Callers own the span
 /// policy (which messages belong to the failed turn); this helper only
 /// performs the projection.
 pub fn degrade_media_in_messages(messages: &mut [ConversationMessage]) -> usize {
@@ -198,6 +206,52 @@ mod tests {
             matches!(&message, ConversationMessage::Chat(chat) if chat.content == legacy_native_text),
             "a legacy native carrier is untouched"
         );
+    }
+
+    #[test]
+    fn rejected_video_degrades_user_video_and_image_markers() {
+        let mut message = chat(
+            "user",
+            "compare [VIDEO:/tmp/rejected.mp4] and [IMAGE:/tmp/still.png] with [VIDEO:data:video/mp4;base64,AAAA]".to_string(),
+        );
+        assert_eq!(degrade_media_in_message(&mut message), 3);
+        let ConversationMessage::Chat(chat) = &message else {
+            panic!("user message stays a chat message");
+        };
+        assert!(!chat.content.contains("[VIDEO:"));
+        assert!(!chat.content.contains("[IMAGE:"));
+        assert!(chat.content.contains("compare"));
+        assert!(chat.content.contains("and"));
+        assert!(chat.content.contains("with"));
+        let omitted = crate::i18n::get_required_cli_string("turn-failed-attachment-omitted");
+        assert_eq!(chat.content.matches(omitted.as_str()).count(), 1);
+    }
+
+    #[test]
+    fn rejected_video_keeps_non_user_marker_examples_and_tool_body() {
+        for role in ["system", "assistant"] {
+            let text = "example [VIDEO:/tmp/example.mp4]".to_string();
+            let mut message = chat(role, text.clone());
+            assert_eq!(degrade_media_in_message(&mut message), 0);
+            assert!(matches!(&message, ConversationMessage::Chat(chat) if chat.content == text));
+        }
+        let body = "example [VIDEO:/tmp/example.mp4]";
+        let mut carrier = chat(
+            "tool",
+            serde_json::json!({
+                "tool_call_id": "tc1",
+                "content": body,
+                "attachments": [{"kind": "video", "target": "/tmp/rejected.mp4"}],
+            })
+            .to_string(),
+        );
+        assert_eq!(degrade_media_in_message(&mut carrier), 1);
+        let ConversationMessage::Chat(chat) = &carrier else {
+            panic!("carrier stays a chat message");
+        };
+        let parsed = zeroclaw_api::tool_carrier::parse_native_tool_carrier(&chat.content).unwrap();
+        assert!(parsed.attachments.is_empty());
+        assert!(parsed.text.contains(body));
     }
 
     /// Real user messages still degrade their image markers as before.

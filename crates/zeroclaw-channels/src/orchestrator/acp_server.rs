@@ -2882,7 +2882,7 @@ impl AcpServer {
                         // durable transcript keeps the original attachment for
                         // client replay, while the LIVE agent copy below is
                         // degraded so a vision-capable provider does not
-                        // re-attach the same rejected image to the very next
+                        // re-attach the same rejected media to the very next
                         // prompt of this still-active session.
                         let full_history = session.agent.history().to_vec();
                         let trim_breadcrumb = session.agent.history_has_trim_breadcrumb();
@@ -2894,7 +2894,7 @@ impl AcpServer {
                                     .with_outcome(::zeroclaw_log::EventOutcome::Success)
                                     .with_attrs(::serde_json::json!({
                                         "session_id": persist_session_id,
-                                        "degraded_image_refs": degraded,
+                                        "degraded_media_refs": degraded,
                                     })),
                                 "Degraded rejected attachments in live ACP history after a failed turn"
                             );
@@ -3538,13 +3538,12 @@ impl AcpServer {
         (stored, seed, repaired)
     }
 
-    /// Drop image references from the messages of a turn that ended in failure.
+    /// Drop attachment references from the messages of a turn that ended in failure.
     ///
-    /// Persisting a failed turn makes its prompt durable, and an image the
-    /// provider rejected is part of that prompt. `resolve_vision_provider`
-    /// keeps historical image markers whenever the active provider advertises
-    /// vision, so without this the concrete attachment that failed the turn is
-    /// attached to every later request on the session: one rejection becomes a
+    /// Persisting a failed turn makes its prompt durable, including media the
+    /// provider rejected. Vision routing and Qwen video preparation can replay
+    /// historical media, so without this the attachment that failed the turn
+    /// is attached to every later request on the session: one rejection becomes a
     /// permanently poisoned transcript. The reference is replaced with a note
     /// rather than deleted so the model still sees that something was attached.
     ///
@@ -3556,7 +3555,7 @@ impl AcpServer {
     /// in the seed. Recognition is structural (`is_failure_sentinel`), so a
     /// transcript persisted under one locale degrades correctly after a
     /// restart under another. Only the provider seed is touched; the stored
-    /// transcript still replays the image to the client. Each sentinel is then
+    /// transcript still retains the original attachment for the client. Each sentinel is then
     /// projected to its localized marker by `project_failure_sentinels` before
     /// the seed reaches the agent.
     fn degrade_failed_turn_media(seed: &mut [SeededMessage]) {
@@ -10296,6 +10295,187 @@ mod tests {
             "the failed turn's transcript must keep the attachment for client replay: {:?}",
             stored.messages
         );
+    }
+
+    // Use the real Qwen adapter behind ACP and reject every request containing
+    // the same bad clip, rather than making a stub accept the second request.
+    async fn rejected_video_recovers_acp_session(restore: bool) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+        use zeroclaw_api::model_provider::ConversationMessage;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let bad = b"\0\0\0\x18ftypisom";
+        assert!(zeroclaw_api::media::is_mp4_container(bad));
+        let bad_url = format!("data:video/mp4;base64,{}", STANDARD.encode(bad));
+        let good_url = format!(
+            "data:video/mp4;base64,{}",
+            STANDARD.encode(b"\0\0\0\x18ftypisom\0\0\0\0isommp42")
+        );
+        let http = MockServer::start().await;
+        let rejected_url = bad_url.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let has_rejected_video = body["messages"]
+                    .as_array().unwrap().iter()
+                    .filter_map(|m| m["content"].as_array()).flatten()
+                    .any(|p| p["type"] == "video_url" && p["video_url"]["url"] == rejected_url);
+                if has_rejected_video {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": {"message": "Invalid video: truncated MP4", "type": "invalid_request_error"}
+                    }))
+                } else if body["stream"] == true {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "recovered"}}]
+                    }))
+                }
+            })
+            .mount(&http)
+            .await;
+
+        let mut config = make_test_config(cwd.path());
+        config.providers.models.qwen.insert(
+            "test".into(),
+            zeroclaw_config::schema::QwenModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    model: Some("qwen3.8-flash".into()),
+                    api_key: Some("test-only".into()),
+                    uri: Some(http.uri()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config
+            .agents
+            .insert("test-agent".into(), dispatchable_test_agent("qwen.test"));
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let server = AcpServer::new_with_store(
+            config.clone(),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        );
+        let session_id = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(), "agentAlias": "test-agent"
+            }))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let marker = format!("describe rejected clip [VIDEO:{bad_url}]");
+        server
+            .handle_session_prompt(
+                &serde_json::json!({"sessionId": session_id, "prompt": marker}),
+                &serde_json::json!(1),
+            )
+            .await
+            .expect_err("the provider must reject the bad video");
+
+        let first_requests = http.received_requests().await.unwrap();
+        assert!(
+            !first_requests.is_empty(),
+            "the failure must reach the Qwen HTTP boundary"
+        );
+        assert!(
+            first_requests.iter().any(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .any(|p| p["type"] == "video_url" && p["video_url"]["url"] == bad_url)
+            }),
+            "the first request really carried the bad video"
+        );
+
+        let stored = store.load_session(&session_id).unwrap().unwrap();
+        assert!(
+            stored.messages.iter().any(
+                |m| matches!(m, ConversationMessage::Chat(chat) if chat.content.contains(&marker))
+            ),
+            "the durable transcript must retain the original clip"
+        );
+
+        let server = if restore {
+            let reopened =
+                AcpServer::new_with_store(config, AcpServerConfig::default(), Arc::clone(&store));
+            reopened
+                .handle_session_load(&serde_json::json!({
+                    "sessionId": session_id, "cwd": cwd.path().to_string_lossy()
+                }))
+                .await
+                .unwrap();
+            reopened
+        } else {
+            server
+        };
+        server
+            .handle_session_prompt(
+                &serde_json::json!({"sessionId": session_id, "prompt": "just text now"}),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next text-only prompt must succeed, not resend the rejected video");
+
+        let requests = http.received_requests().await.unwrap();
+        assert!(requests.len() > first_requests.len());
+        let omitted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed-attachment-omitted");
+        for request in &requests[first_requests.len()..] {
+            let wire = std::str::from_utf8(&request.body).unwrap();
+            assert!(
+                !wire.contains(&bad_url),
+                "the rejected input must not leave the session again"
+            );
+            assert!(
+                wire.contains(&omitted),
+                "the model must see the omission note"
+            );
+            assert!(
+                wire.contains("describe rejected clip"),
+                "the original caption must survive"
+            );
+        }
+
+        // A subsequent new video is still accepted by the provider fixture.
+        server.handle_session_prompt(
+            &serde_json::json!({"sessionId": session_id, "prompt": format!("new clip [VIDEO:{good_url}]")}),
+            &serde_json::json!(3),
+        ).await.expect("new video input must still work");
+        let requests = http.received_requests().await.unwrap();
+        assert!(
+            requests.last().is_some_and(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .any(|p| p["type"] == "video_url" && p["video_url"]["url"] == good_url)
+            }),
+            "the new video must still be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_video_recovers_live_acp_session() {
+        rejected_video_recovers_acp_session(false).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_video_recovers_restored_acp_session() {
+        rejected_video_recovers_acp_session(true).await;
     }
 
     #[tokio::test]

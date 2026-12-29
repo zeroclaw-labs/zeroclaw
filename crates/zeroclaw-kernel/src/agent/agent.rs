@@ -1735,7 +1735,7 @@ impl Agent {
         true
     }
 
-    /// Degrade image references in the trailing turn of live history.
+    /// Degrade attachment references in the trailing turn of live history.
     ///
     /// A turn that just ended in a non-retryable failure is the newest whole
     /// turn: its opening user prompt is the last turn-opening user message and
@@ -1749,7 +1749,7 @@ impl Agent {
     /// `media_degrade::degrade_media_in_messages`); the durable transcript
     /// keeps the original content for client replay.
     ///
-    /// Returns the number of image references degraded.
+    /// Returns the number of attachment references degraded.
     pub fn degrade_trailing_turn_media(&mut self) -> usize {
         let Some(start) = self
             .history

@@ -29,6 +29,34 @@ const MAX_VIDEO_BYTES: usize = 7_000_000 - 1;
 const PREFIX: &str = "[VIDEO:";
 const DATA_PREFIX: &str = "data:video/mp4;base64,";
 
+// Keep failure recovery and request preparation on the same literal grammar.
+fn next_video_marker(content: &str) -> Option<(&str, &str, &str)> {
+    let (before, after) = content.split_once(PREFIX)?;
+    let (source, rest) = after.split_once(']')?;
+    Some((before, source, rest))
+}
+
+/// Remove complete video marker candidates from a failed user prompt.
+///
+/// The caller owns the failed-turn and user-role boundary (including tool
+/// carrier classification). Do not load files or attempt codec validation:
+/// a provider may reject a clip whose local container check succeeded.
+pub fn strip_video_markers(content: String) -> (String, usize) {
+    let mut remaining = content.as_str();
+    let mut text = String::new();
+    let mut count = 0;
+    while let Some((before, _, rest)) = next_video_marker(remaining) {
+        text.push_str(before);
+        remaining = rest;
+        count += 1;
+    }
+    if count == 0 {
+        return (content, 0);
+    }
+    text.push_str(remaining);
+    (text.trim().to_string(), count)
+}
+
 pub(crate) fn supports_model(model: &str) -> bool {
     // Keep the transport scoped to documented video-capable model families.
     [
@@ -114,10 +142,7 @@ pub(crate) async fn prepare_messages(
         {
             let mut remaining = message.content.as_str();
             let mut text = String::new();
-            while let Some((before, after)) = remaining.split_once(PREFIX) {
-                let Some((source, rest)) = after.split_once(']') else {
-                    break;
-                };
+            while let Some((before, source, rest)) = next_video_marker(remaining) {
                 text.push_str(before);
                 match load_video(source.trim(), remaining_bytes).await {
                     Ok(bytes) => {
@@ -246,6 +271,20 @@ mod tests {
     use super::*;
 
     const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+
+    #[test]
+    fn strip_video_markers_preserves_non_candidates_and_surrounding_text() {
+        let input = "before [VIDEO:rel.mp4] after [video:/literal.mp4] [VIDEO:unterminated";
+        let (text, count) = strip_video_markers(input.to_string());
+        assert_eq!(count, 1);
+        assert_eq!(
+            text,
+            "before  after [video:/literal.mp4] [VIDEO:unterminated"
+        );
+        let (unchanged, count) = strip_video_markers(text.clone());
+        assert_eq!(count, 0);
+        assert_eq!(unchanged, text);
+    }
 
     #[tokio::test]
     async fn video_input_validation_is_bounded_and_checks_container() {
