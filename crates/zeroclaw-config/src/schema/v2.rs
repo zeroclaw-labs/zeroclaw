@@ -3823,8 +3823,7 @@ pub fn migrate_postgres_memory_to_v3(
         .get(0);
 
     client.batch_execute(&format!(
-        "ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS agent_id TEXT;
-         CREATE INDEX IF NOT EXISTS idx_memories_agent_id ON {qualified_table}(agent_id);"
+        "ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS agent_id TEXT;"
     ))?;
     client.execute(
         &format!("UPDATE {qualified_table} SET agent_id = $1 WHERE agent_id IS NULL"),
@@ -3844,6 +3843,7 @@ pub fn migrate_postgres_memory_to_v3(
             check_name text := left('zc_mem_' || md5('{qualified_table}') || '_check', 63);
             fk_name text := left('zc_mem_' || md5('{qualified_table}') || '_fk', 63);
             uniq_name text := left('zc_mem_' || md5('{qualified_table}') || '_uniq', 63);
+            index_name text := left('zc_mem_' || md5('{qualified_table}') || '_idx_agent_id', 63);
         BEGIN
             SELECT conname INTO existing_name
             FROM pg_constraint
@@ -3892,6 +3892,19 @@ pub fn migrate_postgres_memory_to_v3(
                 EXECUTE format(
                     'ALTER TABLE %s ADD CONSTRAINT %I UNIQUE (agent_id, key)',
                     target, uniq_name
+                );
+            END IF;
+
+            SELECT c.relname INTO existing_name
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            WHERE i.indrelid = target
+              AND c.relname IN ('idx_memories_agent_id', index_name)
+            LIMIT 1;
+            IF existing_name IS NULL THEN
+                EXECUTE format(
+                    'CREATE INDEX %I ON %s (agent_id)',
+                    index_name, target
                 );
             END IF;
         END$$;

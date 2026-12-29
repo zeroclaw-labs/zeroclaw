@@ -369,9 +369,13 @@ impl PostgresMemory {
                     );
                 }
             }
-            if let Err(error) = client.batch_execute(&format!(
-                "CREATE INDEX IF NOT EXISTS idx_memories_namespace ON {qualified_table}(namespace)"
-            )) {
+            if let Err(error) = Self::ensure_memory_index(
+                client,
+                qualified_table,
+                "idx_namespace",
+                "idx_memories_namespace",
+                "(namespace)",
+            ) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1095,6 +1099,44 @@ impl PostgresMemory {
         state.column_dimensions = next_column_dimensions;
     }
 
+    fn ensure_memory_index(
+        client: &mut Client,
+        qualified_table: &str,
+        suffix: &str,
+        legacy_name: &str,
+        definition: &str,
+    ) -> Result<()> {
+        // Index names are schema-scoped in PostgreSQL, so multiple memory
+        // tables in one schema need hashed names. Keep an existing legacy
+        // index on this table instead of creating a duplicate.
+        let index_name: String = client
+            .query_one(
+                "SELECT left('zc_mem_' || md5($1) || '_' || $2, 63)",
+                &[&qualified_table, &suffix],
+            )?
+            .get(0);
+        let exists: bool = client
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_index i
+                    JOIN pg_class c ON c.oid = i.indexrelid
+                    WHERE i.indrelid = $1::text::regclass
+                      AND c.relname IN ($2, $3)
+                )",
+                &[&qualified_table, &legacy_name, &index_name],
+            )?
+            .get(0);
+        if exists {
+            return Ok(());
+        }
+        client.batch_execute(&format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {qualified_table}{definition}",
+            quote_identifier(&index_name)
+        ))?;
+        Ok(())
+    }
+
     fn init_schema(client: &mut Client, schema_ident: &str, qualified_table: &str) -> Result<()> {
         client.batch_execute(&format!(
             "
@@ -1111,14 +1153,30 @@ impl PostgresMemory {
             );
             -- Composite (agent_id, key) uniqueness lands in the V3 migration
             -- once the `agent_id` column is added and backfilled.
-
-            CREATE INDEX IF NOT EXISTS idx_memories_category ON {qualified_table}(category);
-            CREATE INDEX IF NOT EXISTS idx_memories_session_id ON {qualified_table}(session_id);
-            CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON {qualified_table}(updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_memories_content_fts ON {qualified_table} USING gin(to_tsvector('simple', content));
-            CREATE INDEX IF NOT EXISTS idx_memories_key_fts ON {qualified_table} USING gin(to_tsvector('simple', key));
             "
         ))?;
+
+        for (suffix, legacy_name, definition) in [
+            ("idx_category", "idx_memories_category", "(category)"),
+            ("idx_session_id", "idx_memories_session_id", "(session_id)"),
+            (
+                "idx_updated_at",
+                "idx_memories_updated_at",
+                "(updated_at DESC)",
+            ),
+            (
+                "idx_content_fts",
+                "idx_memories_content_fts",
+                " USING gin(to_tsvector('simple', content))",
+            ),
+            (
+                "idx_key_fts",
+                "idx_memories_key_fts",
+                " USING gin(to_tsvector('simple', key))",
+            ),
+        ] {
+            Self::ensure_memory_index(client, qualified_table, suffix, legacy_name, definition)?;
+        }
 
         Self::migrate_session_ids_to_sanitized(client, qualified_table)?;
 
@@ -2239,6 +2297,7 @@ impl Memory for PostgresMemory {
                     category = EXCLUDED.category,
                     updated_at = EXCLUDED.updated_at,
                     session_id = EXCLUDED.session_id
+                RETURNING (xmax <> 0) AS updated
                 "
             );
 
@@ -2295,30 +2354,17 @@ impl Memory for PostgresMemory {
                                     "key": key.as_str(),
                                     "error": format!("{error}"),
                                 })),
-                                "memory store: could not write the embedding column; persisting row without touching it"
+                                "memory store: could not write the embedding column; falling back to plain row write without touching it"
                             );
                         }
                     }
                 }
                 let row_existed: bool = tx
                     .query_one(
-                        &format!(
-                            "SELECT EXISTS (
-                                SELECT 1 FROM {qualified_table}
-                                WHERE key = $1
-                                  AND agent_id = COALESCE(
-                                      $2,
-                                      (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)
-                                  )
-                            )"
-                        ),
-                        &[&key, &aid],
+                        &stmt_plain,
+                        &[&id, &key, &content, &category, &now, &now, &sid, &aid],
                     )?
-                    .get(0);
-                tx.execute(
-                    &stmt_plain,
-                    &[&id, &key, &content, &category, &now, &now, &sid, &aid],
-                )?;
+                    .get("updated");
                 let could_retain_old_vector =
                     row_existed && (column_state.is_vector() || known_vector_column);
                 let mut stale_marked = false;
@@ -2350,7 +2396,7 @@ impl Memory for PostgresMemory {
                                     "key": key.as_str(),
                                     "error": format!("{marker_error}"),
                                 })),
-                                "memory store: saved content without updating the embedding column, but could not mark table vectors stale"
+                                "memory store: could not update the embedding column and could not mark table vectors stale"
                             );
                         }
                     }
@@ -3381,6 +3427,22 @@ mod tests {
             .get(0)
     }
 
+    fn table_index_names(schema: &mut TestSchema, table: &str) -> Vec<String> {
+        schema
+            .admin
+            .query(
+                "SELECT indexname::text
+                 FROM pg_indexes
+                 WHERE schemaname = $1 AND tablename = $2
+                 ORDER BY indexname",
+                &[&schema.name, &table],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
     fn postgres_vector_only_recall_uses_pgvector_cosine_similarity() {
@@ -4263,6 +4325,103 @@ mod tests {
     }
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_preserves_legacy_index_names_and_hashes_indexes_for_second_table() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "legacy_indexes");
+        let schema_ident = quote_identifier(&schema.name);
+        schema
+            .admin
+            .batch_execute(&format!(
+                "CREATE TABLE {schema_ident}.memories (
+                    id TEXT PRIMARY KEY,
+                    key TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL,
+                    session_id TEXT,
+                    agent_id TEXT
+                );
+                CREATE INDEX idx_memories_category ON {schema_ident}.memories(category);
+                CREATE INDEX idx_memories_agent_id ON {schema_ident}.memories(agent_id);"
+            ))
+            .unwrap();
+        let runtime = vector_test_runtime();
+        let legacy = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Bm25,
+            Arc::new(TestEmbedding::new(4)),
+            None,
+            false,
+        );
+        let second = new_vector_memory_on_table(
+            &database_url,
+            &schema,
+            "memories_b",
+            4,
+            SearchMode::Bm25,
+            Arc::new(TestEmbedding::new(4)),
+            None,
+            false,
+        );
+        runtime.block_on(async {
+            legacy
+                .store("k", "teal legacy", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            second
+                .store("k", "teal second", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+
+        let legacy_indexes = table_index_names(&mut schema, "memories");
+        assert!(
+            legacy_indexes
+                .iter()
+                .any(|name| name == "idx_memories_category"),
+            "legacy index name must be preserved: {legacy_indexes:?}"
+        );
+        assert!(
+            legacy_indexes
+                .iter()
+                .any(|name| name == "idx_memories_agent_id"),
+            "legacy agent_id index name must be preserved: {legacy_indexes:?}"
+        );
+        assert_eq!(
+            legacy_indexes
+                .iter()
+                .filter(|name| name.ends_with("_idx_category") || name.ends_with("_idx_agent_id"))
+                .count(),
+            0,
+            "hashed duplicates must not be created when legacy indexes exist: {legacy_indexes:?}"
+        );
+        assert!(
+            legacy_indexes
+                .iter()
+                .any(|name| name.starts_with("zc_mem_") && name.ends_with("_idx_session_id")),
+            "legacy table still gets hashed indexes for new index definitions: {legacy_indexes:?}"
+        );
+
+        let second_indexes = table_index_names(&mut schema, "memories_b");
+        assert!(
+            second_indexes
+                .iter()
+                .any(|name| name.starts_with("zc_mem_") && name.ends_with("_idx_category")),
+            "second table gets its own hashed category index: {second_indexes:?}"
+        );
+        assert!(
+            !second_indexes
+                .iter()
+                .any(|name| name == "idx_memories_category"),
+            "second table must not reuse the legacy schema-wide index name: {second_indexes:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
     fn postgres_identity_is_scoped_per_memory_table() {
         let database_url = postgres_test_url();
         let mut schema = TestSchema::create(&database_url, "identity_tables");
@@ -4294,6 +4453,35 @@ mod tests {
         assert_eq!(
             memory_b.stored_embedding_identity().unwrap(),
             Some(test_identity("model-b", 4))
+        );
+        let index_suffixes = [
+            "_idx_category",
+            "_idx_session_id",
+            "_idx_updated_at",
+            "_idx_content_fts",
+            "_idx_key_fts",
+            "_idx_namespace",
+            "_idx_agent_id",
+        ];
+        let indexes_a = table_index_names(&mut schema, "memories_a");
+        let indexes_b = table_index_names(&mut schema, "memories_b");
+        for suffix in index_suffixes {
+            assert!(
+                indexes_a
+                    .iter()
+                    .any(|name| name.starts_with("zc_mem_") && name.ends_with(suffix)),
+                "table A is missing {suffix}: {indexes_a:?}"
+            );
+            assert!(
+                indexes_b
+                    .iter()
+                    .any(|name| name.starts_with("zc_mem_") && name.ends_with(suffix)),
+                "table B is missing {suffix}: {indexes_b:?}"
+            );
+        }
+        assert!(
+            indexes_a.iter().all(|name| !indexes_b.contains(name)),
+            "hashed index names must be scoped per table: {indexes_a:?} vs {indexes_b:?}"
         );
         runtime.block_on(async {
             memory_a
