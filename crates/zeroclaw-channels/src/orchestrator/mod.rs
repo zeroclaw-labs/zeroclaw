@@ -6170,10 +6170,7 @@ fn protocol_tag_name_at(after_lt: &str) -> Option<&'static str> {
 /// Whether `typed`, the text after a final `<`, is a still-incomplete opener —
 /// a strict prefix of some protocol element name, with nothing after it yet to
 /// say otherwise.
-fn is_partial_protocol_tag_open(rest: &str) -> bool {
-    let Some(typed) = rest.strip_prefix('<') else {
-        return false;
-    };
+fn is_partial_protocol_tag_open(typed: &str) -> bool {
     tool_protocol_tag_names().any(|name| {
         name.len() >= typed.len()
             && name
@@ -6583,6 +6580,12 @@ async fn run_draft_updater_with_leak_detection(
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
     let mut accumulated = String::new();
+    let multi_message_streaming = channel.supports_multi_message_streaming();
+    let outbound_hooks_active = outbound_hooks
+        .as_ref()
+        .is_some_and(|hooks| !hooks.is_empty());
+    let mut pending_multi_narration = false;
+    let mut multi_message_turn_start = 0usize;
     // Watermark of narration already run through outbound policy this stream, so
     // a completed turn crosses the (non-idempotent) hook exactly once across the
     // `Status` and `FlushBarrier` events.
@@ -6614,8 +6617,7 @@ async fn run_draft_updater_with_leak_detection(
                     );
                 }
             }
-            StreamDelta::NarrationBoundary => {}
-            StreamDelta::Status(text) => {
+            event @ (StreamDelta::NarrationBoundary | StreamDelta::Status(_)) => {
                 // Publish the completed narration turn through outbound policy
                 // before any progress edit, so the permanent send crosses the same
                 // hook + leak-detection boundary as the final reply. A narration
@@ -6640,22 +6642,76 @@ async fn run_draft_updater_with_leak_detection(
                     )
                     .await;
                 }
-                let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
-                if let Err(e) = session_history::observe_delivery(
-                    "update_draft_progress",
-                    channel.name(),
-                    &reply_target,
-                    &visible,
-                    channel.update_draft_progress(&reply_target, &draft_id, &visible),
-                )
-                .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                if multi_message_streaming && !turn_flush_narration && pending_multi_narration {
+                    pending_multi_narration = false;
+                    let raw_turn = accumulated
+                        .get(multi_message_turn_start..)
+                        .unwrap_or_default();
+                    let new_turn = sanitize_streaming_draft_text(raw_turn, &known_tool_names);
+                    if !new_turn.is_empty() {
+                        let prior_tail = bounded_char_suffix(
+                            owned_guarded.as_str(),
+                            NARRATION_LEAK_CONTEXT_CHARS,
+                        )
+                        .to_string();
+                        if let Some(mut guarded_turn) = apply_multi_message_narration_policy(
+                            outbound_hooks.as_deref(),
+                            &leak_detection,
+                            content_format,
+                            &outbound_channel,
+                            &reply_target,
+                            &prior_tail,
+                            new_turn,
+                        )
+                        .await
+                        {
+                            while guarded_turn.ends_with(['\n', '\r', ' ', '\t']) {
+                                guarded_turn.pop();
+                            }
+                            if !guarded_turn.is_empty() {
+                                owned_guarded.push_str(&guarded_turn);
+                                owned_guarded.push_str("\n\n");
+                            }
+                        }
+                    }
+                    multi_message_turn_start = accumulated.len();
+                    let frame = owned_guarded.clone();
+                    *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
+                    if !frame.is_empty()
+                        && let Err(e) = channel.update_draft(&reply_target, &draft_id, &frame).await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note,
+                            )
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "Draft progress update failed"
-                    );
+                            "Draft update failed"
+                        );
+                    }
+                }
+                if let StreamDelta::Status(text) = event {
+                    let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
+                    if let Err(e) = session_history::observe_delivery(
+                        "update_draft_progress",
+                        channel.name(),
+                        &reply_target,
+                        &visible,
+                        channel.update_draft_progress(&reply_target, &draft_id, &visible),
+                    )
+                    .await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            "Draft progress update failed"
+                        );
+                    }
                 }
             }
             // Structured tool events remain visible to ordinary draft
@@ -6695,11 +6751,42 @@ async fn run_draft_updater_with_leak_detection(
             StreamDelta::Reasoning(_) => {}
             StreamDelta::Text(text) => {
                 accumulated.push_str(&text);
-                let visible = redact_channel_outbound_leaks(
-                    &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
-                    &leak_detection,
-                    content_format,
-                );
+                if multi_message_streaming && !turn_flush_narration && !text.trim().is_empty() {
+                    pending_multi_narration = true;
+                }
+                let visible = if multi_message_streaming && !turn_flush_narration {
+                    if outbound_hooks_active {
+                        owned_guarded.clone()
+                    } else {
+                        let raw_tail = accumulated
+                            .get(multi_message_turn_start..)
+                            .unwrap_or_default();
+                        let mut tail = sanitize_streaming_draft_text(raw_tail, &known_tool_names);
+                        if !tail.is_empty() {
+                            let prior_tail = bounded_char_suffix(
+                                owned_guarded.as_str(),
+                                NARRATION_LEAK_CONTEXT_CHARS,
+                            )
+                            .to_string();
+                            tail = redact_channel_outbound_leaks_with_prior_context(
+                                &prior_tail,
+                                &tail,
+                                &leak_detection,
+                                content_format,
+                            );
+                        }
+                        let mut frame = String::with_capacity(owned_guarded.len() + tail.len());
+                        frame.push_str(&owned_guarded);
+                        frame.push_str(&tail);
+                        frame
+                    }
+                } else {
+                    redact_channel_outbound_leaks(
+                        &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                        &leak_detection,
+                        content_format,
+                    )
+                };
                 // Keep the exact visible frame used for MultiMessage offsets;
                 // retaining the raw accumulation here could reintroduce a
                 // protocol payload during finalization.
@@ -21578,7 +21665,7 @@ pub(crate) mod tests {
         // the Matrix safe policy still covers.
         let outside_inventory = BTreeSet::from([
             // Implemented, but the agent registry does not register them.
-            "sessions_reset",
+            // Implemented, but the agent registry does not register them.
             // Registered only by the opt-in background skill review.
             "skills_list",
             "skill_view",
