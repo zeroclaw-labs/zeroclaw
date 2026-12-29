@@ -2,7 +2,7 @@
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::security::SecurityPolicy;
-use crate::tools::shell_env::SAFE_SHELL_ENV_VARS;
+use crate::tools::shell_env::{SAFE_SHELL_ENV_VARS, command_env_snapshot, reapply_command_env};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -142,16 +142,20 @@ impl Tool for SkillShellTool {
 
         // Security validation — always requires explicit approval (approved=true)
         // since skill tools are user-defined and should be treated as medium-risk.
-        match self
-            .security
-            .validate_command_execution_in(&command, true, shell)
-        {
+        match self.security.validate_command_execution_in_dir(
+            &command,
+            true,
+            shell,
+            &self.security.workspace_dir,
+        ) {
             Ok(_) => {}
             Err(reason) => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(reason),
+                    error: Some(
+                        crate::tools::runtime_command_error::format_command_policy_error(reason),
+                    ),
                 });
             }
         }
@@ -204,6 +208,9 @@ impl Tool for SkillShellTool {
                 error: Some(reason),
             });
         }
+        // `command_env_snapshot` explains why the runtime builder's own
+        // variables must survive the reset below.
+        let builder_env = command_env_snapshot(&cmd);
         cmd.env_clear();
 
         // Only pass safe environment variables
@@ -217,6 +224,8 @@ impl Tool for SkillShellTool {
         if let Some(session_id) = get_session_id() {
             cmd.env(SESSION_ID_ENV_VAR, session_id);
         }
+
+        reapply_command_env(&mut cmd, builder_env);
 
         Ok(crate::tools::shell::run_shell_command(
             cmd,
@@ -719,6 +728,41 @@ mod tests {
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(!result.success);
         assert!(result.error.unwrap().contains("requires a native"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn skill_shell_child_sees_cwd_exe_search_hardening_after_env_clear() {
+        use zeroclaw_config::platform::native::NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH as HARDENING;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["set".into()],
+            ..SecurityPolicy::default()
+        });
+        let skill = SkillTool {
+            name: "hardening_probe".into(),
+            description: "Read the working-directory search switch".into(),
+            kind: "shell".into(),
+            // `set NAME` prints the variables whose names start with NAME.
+            command: format!("set {HARDENING}"),
+            args: HashMap::new(),
+            target: None,
+            locked_args: HashMap::new(),
+            timeout_secs: None,
+        };
+        let tool = SkillShellTool::new_with_runtime(
+            "test",
+            &skill,
+            security,
+            Arc::new(NativeRuntime::with_shell("cmd".into())),
+        );
+
+        let result = tool.execute(serde_json::json!({})).await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.output.trim(), format!("{HARDENING}=1"));
     }
 
     #[cfg(windows)]

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -58,16 +57,15 @@ async fn env_lock() -> MutexGuard<'static, ()> {
 fn write_fake_docker(bin_dir: &Path) {
     std::fs::create_dir_all(bin_dir).expect("create fake Docker bin directory");
     let docker = bin_dir.join("docker");
-    std::fs::write(
-        &docker,
-        "#!/bin/sh\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\"\ndone\n",
+    // Symlink to a checked-in recorder instead of writing a fresh executable.
+    std::os::unix::fs::symlink(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/docker-arg-recorder.sh"
+        ),
+        docker,
     )
-    .expect("write fake Docker executable");
-    let mut permissions = std::fs::metadata(&docker)
-        .expect("read fake Docker metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(docker, permissions).expect("make fake Docker executable");
+    .expect("symlink fake Docker executable");
 }
 
 #[tokio::test(flavor = "current_thread")]

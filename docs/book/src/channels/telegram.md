@@ -180,24 +180,22 @@ keeps the text in its own message.
 
 ### Voice-note transcripts
 
-When `[transcription]` is enabled, ZeroClaw transcribes voice notes and passes
-the text to the agent as `[Voice] ...`. The sender does not see that text, so a
-misheard word only shows up in the agent's answer.
+When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.
 
-Set `send_transcript = true` on the channel alias to have ZeroClaw send the
-transcript back to the sender first, as a plain text message in the same chat
-or topic.
+Set `send_transcript = true` on the channel alias to have ZeroClaw send the transcript back to the sender first, as a plain text message in the same chat or topic, for recordings that start an active turn.
 
 ```toml
 [channels.telegram.home]
 send_transcript = true
 ```
 
-The echo is off by default. It is a direct text message and is not part of
-the message the agent receives, so it is never read by the model or spoken in
-a voice reply. If the echo cannot be sent, a warning is logged and the voice
-note is still processed. Each voice note produces one extra message, so
-enable it only where that is acceptable.
+The echo is off by default. It is a direct text message and is not part of the message the agent receives, so it is never read by the model or spoken in a voice reply. If the echo cannot be sent, a warning is logged and the recording is still processed. Each successfully transcribed active recording can produce one extra message, so enable it only where that is acceptable.
+
+### Passive group recordings
+
+`passive_group_context = true` is a separate, default-off group listening setting. In groups with `mention_only = true`, setting it alongside enabled `[transcription]` also admits eligible unaddressed voice notes and ordinary Telegram audio file messages. ZeroClaw checks sender and chat authorization before downloading the recording and sending its audio to the configured transcription service. The normal duration and audio size limits still apply. If that service is remote, the audio leaves the local runtime and can incur additional provider charges. Successful transcripts and any nonempty captions become passive shared group or topic history that can inform later addressed model turns.
+
+There is no separate Telegram passive-audio switch. If both listening and transcription are already enabled in a mention-only group, upgrading begins this audio processing without another configuration change. With `passive_group_context = false`, unaddressed recordings in mention-only groups are skipped. Disable transcription to retain passive text listening without transcribing recordings, which also disables transcription for addressed recordings. Photos, documents, and media groups are still skipped when unaddressed. Passive recordings do not start an agent turn, change voice-reply mode, send a transcript echo even with `send_transcript = true`, or send a failure notice.
 
 ## 3. Choose how the first users are authorized
 
@@ -492,17 +490,9 @@ Telegram.
 
 ## Voice and audio failures
 
-If a recording is permanently rejected, for example because it is too large or
-uses an unsupported format, ZeroClaw discards the pending update and attempts
-to notify the sender. Temporary download or transcription failures are retried
-up to ten consecutive failed attempts for the same voice or audio update.
+If a recording is permanently rejected, for example because it is too large or uses an unsupported format, ZeroClaw discards the pending update. For active recordings it also attempts to notify the sender. Temporary download or transcription failures are retried up to ten consecutive failed attempts for the same voice or audio update.
 
-After those ten failures, ZeroClaw attempts to send a notice asking the sender
-to resend, logs an error, and acknowledges and discards the update without
-delivering it to the agent. This allows later messages to proceed. The notice
-is best effort: if sending it fails or times out, the recording is still
-discarded from processing. **A voice or audio message can therefore be lost
-without the sender receiving a notice.**
+After those ten failures, ZeroClaw logs an error and acknowledges and discards the update without delivering it to the agent. This allows later messages to proceed. For active recordings, it also attempts to send a notice asking the sender to resend. The notice is best effort, and passive group recordings never produce a notice. **A voice or audio message can therefore be lost without the sender receiving a notice.**
 
 Service recovery does not automatically replay a discarded update. The sender
 must resend the recording after service recovers, or send its contents as

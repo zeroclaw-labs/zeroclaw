@@ -6,6 +6,7 @@ pub mod attribution;
 mod config_file;
 pub mod helpers;
 pub(crate) mod i18n;
+pub mod identity_history;
 pub mod inventory;
 #[cfg(feature = "tool-microsoft365")]
 pub mod microsoft365;
@@ -74,6 +75,7 @@ pub mod llm_task;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;
+pub mod mcp_oauth;
 pub mod mcp_prompt;
 pub mod mcp_prompts_tool;
 pub mod mcp_protocol;

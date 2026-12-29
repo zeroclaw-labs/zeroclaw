@@ -403,29 +403,23 @@ impl AgentSidebar {
             };
 
             let name_width = (content_rect.width as usize).saturating_sub(2 + tag_width);
-            let duplicate = rows
-                .iter()
-                .filter(|row| row.agent_alias == summary.agent_alias)
-                .count()
-                > 1;
+            let label = summary.label();
+            let duplicate = rows.iter().filter(|row| row.label() == label).count() > 1;
             let name = if duplicate {
                 let ordinal = rows
                     .iter()
                     // Moving a row must not rename duplicate-agent sessions.
                     .take(source_index + 1)
-                    .filter(|row| row.agent_alias == summary.agent_alias)
+                    .filter(|row| row.label() == label)
                     .count();
                 let suffix = format!(" #{ordinal}");
                 format!(
                     "{}{}",
-                    widgets::truncate_to_width(
-                        &summary.agent_alias,
-                        name_width.saturating_sub(suffix.len())
-                    ),
+                    widgets::truncate_to_width(label, name_width.saturating_sub(suffix.len())),
                     suffix
                 )
             } else {
-                widgets::truncate_to_width(&summary.agent_alias, name_width)
+                widgets::truncate_to_width(label, name_width)
             };
             let pad = name_width.saturating_sub(crate::display_width::display_width(&name));
 
@@ -786,6 +780,7 @@ mod tests {
     fn summary(alias: &str, sid: &str, focused: bool) -> SidebarSessionSummary {
         SidebarSessionSummary {
             session_id: sid.into(),
+            session_name: None,
             agent_alias: alias.into(),
             message_count: 0,
             status: SidebarStatus::Ready,

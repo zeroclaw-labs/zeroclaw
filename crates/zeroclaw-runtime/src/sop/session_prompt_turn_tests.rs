@@ -223,6 +223,7 @@ async fn drive_step(
         parent_tools,
         observer,
         true,
+        false,
         None,
         // security: no policy on the test path
         None,
