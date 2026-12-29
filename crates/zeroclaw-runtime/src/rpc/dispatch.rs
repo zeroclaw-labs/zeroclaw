@@ -11732,10 +11732,12 @@ impl RpcDispatcher {
                 format!("Unknown agent {alias:?} (no [agents.{alias}] entry configured)"),
             ));
         }
-        if matches!(
-            config.agents.get(alias).map(|agent| agent.memory.backend),
-            Some(zeroclaw_config::multi_agent::MemoryBackendKind::None)
-        ) {
+        if method == Method::MemoryStore
+            && matches!(
+                config.agents.get(alias).map(|agent| agent.memory.backend),
+                Some(zeroclaw_config::multi_agent::MemoryBackendKind::None)
+            )
+        {
             return Err(rpc_err(
                 INTERNAL_ERROR,
                 format!("Memory is disabled for agent {alias:?}"),
@@ -20742,8 +20744,13 @@ mod tests {
             Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(data_dir).unwrap());
         let repository =
             Arc::new(zeroclaw_infra::session_repository::SessionRepository::new(data_dir).unwrap());
-        let ctx =
+        let mut ctx =
             RpcContext::for_persistence_tests(config, Arc::clone(&sessions), Some(repository));
+        Arc::get_mut(&mut ctx)
+            .expect("persistence fixture context should be uniquely owned")
+            .native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            ctx.config.clone(),
+        )));
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
         dispatcher.set_authenticated_for_test();
@@ -26533,6 +26540,9 @@ mod tests {
         let mut ctx = Arc::try_unwrap(ctx)
             .ok()
             .expect("persistence test context should be uniquely owned");
+        ctx.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            ctx.config.clone(),
+        )));
         let mem_cfg = zeroclaw_config::schema::MemoryConfig {
             backend: "sqlite".into(),
             ..zeroclaw_config::schema::MemoryConfig::default()
