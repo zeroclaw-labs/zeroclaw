@@ -34,6 +34,67 @@ fn completion_emotion(error_notice: bool) -> &'static str {
 
 type TokenCache = Arc<Mutex<Option<(String, std::time::Instant)>>>;
 
+/// DingTalk session webhooks expire ~1.5h after the inbound message that
+/// issued them; proactive sends (cron announce) hours later cannot rely
+/// on them and must fall back to the Open API.
+const SESSION_WEBHOOK_TTL_SECS: u64 = 5400;
+const DINGTALK_API_BASE: &str = "https://api.dingtalk.com";
+
+/// One inbound session, keyed in the channel map by both the chat id
+/// (sender staff id for private chat, conversation id for group) and the
+/// sender staff id. In-memory only: Open API sends need just the routing
+/// ids, and the webhook URL (which embeds a session token, never log it)
+/// is a short-lived fallback.
+#[derive(Clone)]
+struct SessionWebhook {
+    conversation_id: String,
+    /// "1" private chat, "2" group chat (DingTalk conversationType).
+    conversation_type: String,
+    sender_staff_id: String,
+    session_webhook: String,
+    /// Unix seconds after which the webhook is assumed expired.
+    expires_at: u64,
+}
+
+impl SessionWebhook {
+    fn is_expired(&self, now: u64) -> bool {
+        now >= self.expires_at
+    }
+}
+
+/// Where an Open API fallback send goes when the session webhook is
+/// missing, expired, or fails.
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackTarget {
+    /// Single chat: /v1.0/robot/oToMessages/batchSend with userIds.
+    Oto(String),
+    /// Group chat: /v1.0/robot/groupMessages/send.
+    Group(String),
+}
+
+fn fallback_target(entry: Option<&SessionWebhook>, recipient: &str) -> FallbackTarget {
+    match entry {
+        Some(entry) if entry.conversation_type == "2" => {
+            FallbackTarget::Group(entry.conversation_id.clone())
+        }
+        Some(entry) => FallbackTarget::Oto(entry.sender_staff_id.clone()),
+        // No session on record (e.g. cron announce before any inbound, or
+        // after a restart without state): a numeric recipient is a staff
+        // id, anything else is treated as a group conversation id.
+        None if !recipient.is_empty() && recipient.bytes().all(|b| b.is_ascii_digit()) => {
+            FallbackTarget::Oto(recipient.to_string())
+        }
+        None => FallbackTarget::Group(recipient.to_string()),
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Log an access-token failure with a safe category/status only — never
 /// credentials or response bodies.
 fn log_token_failure(category: &str, status: Option<u16>) {
@@ -96,6 +157,7 @@ async fn thinking_retry_loop<F, Fut>(
 
 /// Fetch (and cache) a DingTalk access token. Best-effort: None on failure.
 async fn dingtalk_access_token(
+    api_base: &str,
     client: &reqwest::Client,
     client_id: &str,
     client_secret: &str,
@@ -107,7 +169,7 @@ async fn dingtalk_access_token(
         return Some(token);
     }
     let resp = match client
-        .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
+        .post(format!("{api_base}/v1.0/oauth2/accessToken"))
         .json(&serde_json::json!({"appKey": client_id, "appSecret": client_secret}))
         .timeout(Duration::from_secs(5))
         .send()
@@ -162,7 +224,14 @@ async fn dingtalk_emotion_call(
     if msg_id.is_empty() || conversation_id.is_empty() {
         return false;
     }
-    let Some(token) = dingtalk_access_token(&client, &client_id, &client_secret, &cache).await
+    let Some(token) = dingtalk_access_token(
+        DINGTALK_API_BASE,
+        &client,
+        &client_id,
+        &client_secret,
+        &cache,
+    )
+    .await
     else {
         return false;
     };
@@ -268,7 +337,7 @@ pub struct DingTalkChannel {
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Per-chat session webhooks for sending replies (chatID -> webhook URL).
     /// DingTalk provides a unique webhook URL with each incoming message.
-    session_webhooks: Arc<RwLock<HashMap<String, String>>>,
+    session_webhooks: Arc<RwLock<HashMap<String, SessionWebhook>>>,
     /// Emotion-feedback targets keyed by inbound `ChannelMessage.id`, so
     /// Done lands on the exact message being answered even when messages
     /// overlap in the same chat.
@@ -286,6 +355,8 @@ pub struct DingTalkChannel {
     stream_liveness: Mutex<StreamLiveness>,
     #[cfg(test)]
     gateway_url: Option<String>,
+    #[cfg(test)]
+    api_base: Option<String>,
 }
 
 /// Response from DingTalk gateway connection registration.
@@ -315,6 +386,8 @@ impl DingTalkChannel {
             stream_liveness: Mutex::new(StreamLiveness::Pending),
             #[cfg(test)]
             gateway_url: None,
+            #[cfg(test)]
+            api_base: None,
         }
     }
 
@@ -338,6 +411,78 @@ impl DingTalkChannel {
     ) -> Self {
         self.ack_reactions_resolver = ack_reactions_resolver;
         self
+    }
+
+    fn api_base(&self) -> &str {
+        #[cfg(test)]
+        if let Some(base) = &self.api_base {
+            return base;
+        }
+        DINGTALK_API_BASE
+    }
+
+    /// Open API fallback send (robotCode = client_id): single chat via
+    /// oToMessages/batchSend, group via groupMessages/send. Auth uses the
+    /// robot's own appKey/appSecret token (cached), so it works long
+    /// after the session webhook expires. Errors carry status/category
+    /// only — never tokens or webhook URLs.
+    async fn send_via_open_api(
+        &self,
+        target: &FallbackTarget,
+        title: &str,
+        content: &str,
+    ) -> anyhow::Result<()> {
+        let client = self.http_client();
+        let token = dingtalk_access_token(
+            self.api_base(),
+            &client,
+            &self.client_id,
+            &self.client_secret,
+            &self.token_cache,
+        )
+        .await
+        .ok_or_else(|| anyhow::Error::msg("dingtalk open api: access token unavailable"))?;
+        let msg_param = serde_json::json!({"title": title, "text": content}).to_string();
+        let (path, body) = match target {
+            FallbackTarget::Oto(staff_id) => (
+                "/v1.0/robot/oToMessages/batchSend",
+                serde_json::json!({
+                    "robotCode": self.client_id,
+                    "userIds": [staff_id],
+                    "msgKey": "sampleMarkdown",
+                    "msgParam": msg_param,
+                }),
+            ),
+            FallbackTarget::Group(conversation_id) => (
+                "/v1.0/robot/groupMessages/send",
+                serde_json::json!({
+                    "robotCode": self.client_id,
+                    "openConversationId": conversation_id,
+                    "msgKey": "sampleMarkdown",
+                    "msgParam": msg_param,
+                }),
+            ),
+        };
+        let resp = client
+            .post(format!("{}{path}", self.api_base()))
+            .header("x-acs-dingtalk-access-token", token)
+            .json(&body)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let status = resp.status();
+        let data: serde_json::Value = resp.json().await.unwrap_or_default();
+        // v1.0 errors surface as HTTP status and/or a non-zero `code`.
+        let code = data.get("code").and_then(|c| c.as_str()).unwrap_or("");
+        if !status.is_success() || (!code.is_empty() && code != "0") {
+            anyhow::bail!(
+                "dingtalk open api send failed: status={} code={}",
+                status.as_u16(),
+                if code.is_empty() { "-" } else { code }
+            );
+        }
+        Ok(())
     }
 
     fn ack_reactions_enabled(&self) -> bool {
@@ -593,66 +738,104 @@ impl Channel for DingTalkChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let result = async {
-            let webhooks = self.session_webhooks.read().await;
-            let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "recipient": message.recipient,
-                            "reason": "no_session_webhook",
-                        })),
-                    "dingtalk: no session webhook for recipient"
-                );
-                anyhow::Error::msg(format!(
-                    "No session webhook found for chat {}. \
-                     The user must send a message first to establish a session.",
-                    message.recipient
-                ))
-            })?;
-            drop(webhooks);
-
             let title = message.subject.as_deref().unwrap_or("ZeroClaw");
-            let body = serde_json::json!({
-                "msgtype": "markdown",
-                "markdown": {
-                    "title": title,
-                    "text": message.content,
-                }
-            });
-
-            // The session webhook URL carries the session's access token in its
-            // query, and a reqwest transport error repeats the URL. A failed send
-            // is logged and handed to the model, so the URL is stripped first.
-            let resp = self
-                .http_client()
-                .post(webhook_url)
-                .json(&body)
-                .send()
+            let entry = {
+                let webhooks = self.session_webhooks.read().await;
+                webhooks.get(&message.recipient).cloned()
+            };
+            // 1) Open API primary. The recipient already carries what it
+            // needs: private-chat recipient is the sender staff id
+            // (oTo batchSend userIds), group recipient is the
+            // conversation id (groupMessages/send openConversationId);
+            // a remembered session disambiguates when present. Unlike
+            // the session webhook (~1.5h expiry) this works for cron
+            // announce hours after the last inbound, and after restarts
+            // with no persisted state.
+            let target = fallback_target(entry.as_ref(), &message.recipient);
+            let open_api_error = match self
+                .send_via_open_api(&target, title, &message.content)
                 .await
-                .map_err(reqwest::Error::without_url)?;
-
-            let resp = crate::util::ensure_success(resp, "webhook reply").await?;
-
-            // DingTalk rejects a reply (expired session webhook, rate limit,
-            // oversized content) with HTTP 200 and a non-zero `errcode`;
-            // success is {"errcode":0,"errmsg":"ok"}. A body that cannot be
-            // read means the reply's outcome is unknown, so it is a failed
-            // send; a readable body that is not JSON or has no `errcode` is
-            // still taken as delivered.
-            let text = resp.text().await.map_err(reqwest::Error::without_url)?;
-            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-            let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
-            if errcode != 0 {
-                let errmsg = result
-                    .get("errmsg")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown error");
-                anyhow::bail!("DingTalk webhook reply error (errcode={errcode}): {errmsg}");
-            }
-
-            Ok(())
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            // 2) Session webhook fallback, while it is still fresh
+            // (covers Open API permission/scope gaps for in-conversation
+            // replies).
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "recipient": message.recipient,
+                        "reason": format!("{open_api_error:#}"),
+                    })),
+                "dingtalk: open api send failed, falling back to session webhook"
+            );
+            let webhook_error = match &entry {
+                Some(entry) if !entry.is_expired(now_unix()) => {
+                    let body = serde_json::json!({
+                        "msgtype": "markdown",
+                        "markdown": {"title": title, "text": message.content}
+                    });
+                    // The session webhook URL carries the session's access
+                    // token in its query, and a reqwest transport error
+                    // repeats the URL. A failed send is logged and handed
+                    // to the model, so the URL is stripped first.
+                    let attempt = async {
+                        let resp = self
+                            .http_client()
+                            .post(&entry.session_webhook)
+                            .json(&body)
+                            .timeout(Duration::from_secs(10))
+                            .send()
+                            .await
+                            .map_err(reqwest::Error::without_url)?;
+                        let resp = crate::util::ensure_success(resp, "webhook reply").await?;
+                        // DingTalk rejects a reply (expired session
+                        // webhook, rate limit, oversized content) with
+                        // HTTP 200 and a non-zero `errcode`; success is
+                        // {"errcode":0,"errmsg":"ok"}. A body that cannot
+                        // be read means the reply's outcome is unknown, so
+                        // it is a failed send; a readable body that is not
+                        // JSON or has no `errcode` is still delivered.
+                        let text = resp.text().await.map_err(reqwest::Error::without_url)?;
+                        let result: serde_json::Value =
+                            serde_json::from_str(&text).unwrap_or_default();
+                        let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if errcode != 0 {
+                            let errmsg = result
+                                .get("errmsg")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown error");
+                            anyhow::bail!(
+                                "DingTalk webhook reply error (errcode={errcode}): {errmsg}"
+                            );
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match attempt {
+                        Ok(_) => return Ok(()),
+                        Err(e) => e,
+                    }
+                }
+                Some(_) => anyhow::Error::msg("session webhook expired"),
+                None => anyhow::Error::msg("no session webhook for recipient"),
+            };
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "recipient": message.recipient,
+                        "reason": format!("{webhook_error:#}"),
+                    })),
+                "dingtalk: delivery failed (open api and session webhook)"
+            );
+            Err(anyhow::Error::msg(format!(
+                "dingtalk delivery failed: open api: {open_api_error:#}; webhook: {webhook_error:#}"
+            )))
         }
         .await;
         if message.error_notice {
@@ -851,16 +1034,47 @@ impl Channel for DingTalkChannel {
                     // Private chat uses sender ID, group chat uses conversation ID.
                     let chat_id = Self::resolve_chat_id(&data, sender_id);
 
-                    // Store session webhook for later replies
+                    // Remember the session (in memory only) so sends
+                    // can be routed: conversation type + sender staff
+                    // id disambiguate Open API oTo vs group sends. The
+                    // webhook itself expires ~1.5h after this message
+                    // and is only a fallback; Open API is primary, so
+                    // nothing here needs to survive a restart.
                     if let Some(webhook) = data.get("sessionWebhook").and_then(|w| w.as_str()) {
-                        let webhook = webhook.to_string();
-                        let mut webhooks =
-                            time::timeout_at(stall_deadline, self.session_webhooks.write())
-                                .await
-                                .context("DingTalk session webhook update timed out")?;
-                        // Use both keys so reply routing works for both group and private flows.
-                        webhooks.insert(chat_id.clone(), webhook.clone());
-                        webhooks.insert(sender_id.to_string(), webhook);
+                        let expires_at = data
+                            .get("sessionWebhookExpiredTime")
+                            .and_then(|v| v.as_u64())
+                            .map(|ms| ms / 1000)
+                            .filter(|secs| *secs > now_unix())
+                            .unwrap_or_else(|| now_unix() + SESSION_WEBHOOK_TTL_SECS);
+                        let conversation_type = data
+                            .get("conversationType")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                            .unwrap_or_else(|| "1".to_string());
+                        let entry = SessionWebhook {
+                            conversation_id: data
+                                .get("conversationId")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or(&chat_id)
+                                .to_string(),
+                            conversation_type,
+                            sender_staff_id: sender_id.to_string(),
+                            session_webhook: webhook.to_string(),
+                            expires_at,
+                        };
+                        {
+                            let mut webhooks =
+                                time::timeout_at(stall_deadline, self.session_webhooks.write())
+                                    .await
+                                    .context("DingTalk session webhook update timed out")?;
+                            // Use both keys so reply routing works for both group and private flows.
+                            webhooks.insert(chat_id.clone(), entry.clone());
+                            webhooks.insert(sender_id.to_string(), entry);
+                        }
                     }
 
                     // Emotion feedback: bind the raw msgId/conversationId
@@ -1233,10 +1447,18 @@ mod tests {
             "dingtalk_test_alias",
             Arc::new(Vec::new),
         );
-        ch.session_webhooks
-            .write()
-            .await
-            .insert("chat-1".to_string(), url);
+        let mut ch = ch;
+        ch.api_base = Some(format!("http://{addr}"));
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            SessionWebhook {
+                conversation_id: "cid-1".into(),
+                conversation_type: "1".into(),
+                sender_staff_id: "staff-1".into(),
+                session_webhook: url,
+                expires_at: now_unix() + 3600,
+            },
+        );
 
         let err = ch
             .send(&SendMessage::new("hello", "chat-1"))
@@ -1244,8 +1466,8 @@ mod tests {
             .expect_err("the server closes the connection");
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("error sending request"),
-            "expected a transport error, got {chain}"
+            chain.contains("dingtalk delivery failed"),
+            "expected a delivery error, got {chain}"
         );
         for rendered in [format!("{err}"), chain, format!("{err:?}")] {
             assert!(
@@ -1273,9 +1495,17 @@ mod tests {
             "dingtalk_test_alias",
             Arc::new(Vec::new),
         );
+        let mut ch = ch;
+        ch.api_base = Some("http://127.0.0.1:1".into());
         ch.session_webhooks.write().await.insert(
             "chat-1".to_string(),
-            format!("{}/robot/sendBySession?session=s", server.uri()),
+            SessionWebhook {
+                conversation_id: "cid-1".into(),
+                conversation_type: "1".into(),
+                sender_staff_id: "staff-1".into(),
+                session_webhook: format!("{}/robot/sendBySession?session=s", server.uri()),
+                expires_at: now_unix() + 3600,
+            },
         );
 
         let err = ch
@@ -1314,9 +1544,17 @@ mod tests {
             "dingtalk_test_alias",
             Arc::new(Vec::new),
         );
+        let mut ch = ch;
+        ch.api_base = Some("http://127.0.0.1:1".into());
         ch.session_webhooks.write().await.insert(
             "chat-1".to_string(),
-            format!("http://{addr}/robot/sendBySession?session={SESSION}"),
+            SessionWebhook {
+                conversation_id: "cid-1".into(),
+                conversation_type: "1".into(),
+                sender_staff_id: "staff-1".into(),
+                session_webhook: format!("http://{addr}/robot/sendBySession?session={SESSION}"),
+                expires_at: now_unix() + 3600,
+            },
         );
 
         let err = ch
@@ -1345,9 +1583,17 @@ mod tests {
             "dingtalk_test_alias",
             Arc::new(Vec::new),
         );
+        let mut ch = ch;
+        ch.api_base = Some("http://127.0.0.1:1".into());
         ch.session_webhooks.write().await.insert(
             "chat-1".to_string(),
-            format!("{}/robot/sendBySession?session=s", server.uri()),
+            SessionWebhook {
+                conversation_id: "cid-1".into(),
+                conversation_type: "1".into(),
+                sender_staff_id: "staff-1".into(),
+                session_webhook: format!("{}/robot/sendBySession?session=s", server.uri()),
+                expires_at: now_unix() + 3600,
+            },
         );
 
         ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
@@ -1370,9 +1616,17 @@ mod tests {
             "dingtalk_test_alias",
             Arc::new(Vec::new),
         );
+        let mut ch = ch;
+        ch.api_base = Some("http://127.0.0.1:1".into());
         ch.session_webhooks.write().await.insert(
             "chat-1".to_string(),
-            format!("{}/robot/sendBySession?session=s", server.uri()),
+            SessionWebhook {
+                conversation_id: "cid-1".into(),
+                conversation_type: "1".into(),
+                sender_staff_id: "staff-1".into(),
+                session_webhook: format!("{}/robot/sendBySession?session=s", server.uri()),
+                expires_at: now_unix() + 3600,
+            },
         );
 
         ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
@@ -1534,6 +1788,147 @@ client_secret = "secret"
         })
         .await
         .expect("rich text message was not forwarded");
+    }
+
+    fn fake_session(conversation_type: &str, expires_at: u64) -> SessionWebhook {
+        SessionWebhook {
+            conversation_id: "cid-9".into(),
+            conversation_type: conversation_type.into(),
+            sender_staff_id: "12345678901234567890".into(),
+            session_webhook: "https://example.invalid/hook?session=x".into(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn fallback_target_selects_oto_or_group() {
+        // Private session -> oTo by staff id; group session -> group send
+        // by conversation id, regardless of which key routed the send.
+        assert_eq!(
+            fallback_target(Some(&fake_session("1", u64::MAX)), "12345678901234567890"),
+            FallbackTarget::Oto("12345678901234567890".into())
+        );
+        assert_eq!(
+            fallback_target(Some(&fake_session("2", u64::MAX)), "cid-9"),
+            FallbackTarget::Group("cid-9".into())
+        );
+        // No session on record (cron announce first): numeric recipient
+        // is a staff id, anything else a group conversation id.
+        assert_eq!(
+            fallback_target(None, "12345678901234567890"),
+            FallbackTarget::Oto("12345678901234567890".into())
+        );
+        assert_eq!(
+            fallback_target(None, "cid-group"),
+            FallbackTarget::Group("cid-group".into())
+        );
+    }
+
+    #[test]
+    fn session_webhook_expiry_boundary() {
+        let entry = fake_session("1", 1_000);
+        assert!(!entry.is_expired(999));
+        assert!(entry.is_expired(1_000));
+        assert!(entry.is_expired(1_000 + SESSION_WEBHOOK_TTL_SECS));
+    }
+
+    /// Cron announce hours after the last inbound (session webhook long
+    /// expired): Open API oTo batchSend is the primary path and the
+    /// webhook is not touched at all.
+    #[tokio::test]
+    async fn open_api_is_primary_and_webhook_untouched() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/hook"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/oauth2/accessToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "tok", "expireIn": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path(
+                "/v1.0/robot/oToMessages/batchSend",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"processQueryKey": "k"})),
+            )
+            .mount(&server)
+            .await;
+        let mut ch = DingTalkChannel::new(
+            "robot-code".into(),
+            "secret".into(),
+            "test",
+            Arc::new(Vec::new),
+        );
+        ch.api_base = Some(server.uri());
+        let mut entry = fake_session("1", now_unix() + 3600);
+        entry.session_webhook = format!("{}/hook", server.uri());
+        ch.session_webhooks
+            .write()
+            .await
+            .insert("12345678901234567890".to_string(), entry);
+        ch.send(&SendMessage::new("cron result", "12345678901234567890"))
+            .await
+            .expect("open api delivers");
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1.0/oauth2/accessToken",
+                "/v1.0/robot/oToMessages/batchSend"
+            ]
+        );
+        let oto: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(oto["robotCode"], "robot-code");
+        assert_eq!(oto["userIds"][0], "12345678901234567890");
+        assert_eq!(oto["msgKey"], "sampleMarkdown");
+    }
+
+    /// Open API rejected (e.g. robot scope not approved): a fresh
+    /// session webhook still delivers the in-conversation reply.
+    #[tokio::test]
+    async fn open_api_failure_falls_back_to_fresh_webhook() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/oauth2/accessToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "tok", "expireIn": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/robot/groupMessages/send"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut ch = DingTalkChannel::new(
+            "robot-code".into(),
+            "secret".into(),
+            "test",
+            Arc::new(Vec::new),
+        );
+        ch.api_base = Some(server.uri());
+        let mut entry = fake_session("2", now_unix() + 3600);
+        entry.session_webhook = format!("{}/hook", server.uri());
+        ch.session_webhooks
+            .write()
+            .await
+            .insert("cid-9".to_string(), entry);
+        ch.send(&SendMessage::new("reply", "cid-9"))
+            .await
+            .expect("webhook fallback delivers");
     }
 
     #[test]
