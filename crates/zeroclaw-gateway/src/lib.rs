@@ -1003,12 +1003,19 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
                 .post(api_config::mutate_plugin_tls_credential)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/api/config/http-credentials",
+            get(api_config::list_http_credentials)
+                .post(api_config::mutate_http_credential)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/config/list", get(api_config::handle_list))
         .route("/api/config/drift", get(api_config::handle_drift))
         .route(
             "/api/config/reload-status",
             get(api_config::handle_reload_status),
         )
+        .route("/api/config/activity", get(api::handle_config_activity))
         .route("/api/config/templates", get(api_config::handle_templates))
         .route("/api/config/map-keys", get(api_config::handle_get_map_keys))
         .route(
@@ -1034,7 +1041,8 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
         .route("/api/config/catalog", get(api_sections::handle_catalog))
         .route(
             "/api/config/catalog/models",
-            get(api_sections::handle_catalog_models),
+            get(api_sections::handle_catalog_models)
+                .post(api_sections::handle_draft_catalog_models),
         )
         .route(
             "/api/config/status",
@@ -1460,6 +1468,18 @@ pub async fn run_gateway_with_authority(
         ),
     ))
     .await
+}
+
+fn oidc_enrollment_routes(
+    inbound: &Arc<principal_gate::GatewayInboundAuth>,
+    audit: Option<Arc<zeroclaw_security::security::audit::AuditLogger>>,
+    handoff: Option<Arc<oidc_refresh_handoff::RefreshHandoff>>,
+) -> Router<AppState> {
+    api_oidc::routes_for_handoff(handoff.clone()).merge(api_oidc_enroll::routes(
+        Arc::clone(inbound),
+        audit,
+        handoff,
+    ))
 }
 
 /// Run the supervised gateway with the daemon generation's channel-plugin
@@ -2772,17 +2792,24 @@ pub async fn run_gateway_with_plugin_webhooks(
     // relay-served dashboard, where the relay would see the code.
     let no_relayed_pairing = axum::middleware::from_fn(relay_ingress::no_pairing_through_a_relay);
 
+    // A supervised gateway shares the certificate audit authority with the
+    // daemon, so it may hand off an enrollment refresh to the RPC side.
+    let oidc_handoff = shared_cert_audit.as_ref().map(|_| {
+        Arc::new(oidc_refresh_handoff::RefreshHandoff::new(Arc::clone(
+            &inbound_auth,
+        )))
+    });
+
     // Build router with middleware
     let inner = Router::new()
         .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
             &inbound_auth,
             &state.config,
         )))
-        .merge(api_oidc::routes())
-        .merge(api_oidc_enroll::routes(
-            Arc::clone(&inbound_auth),
+        .merge(oidc_enrollment_routes(
+            &inbound_auth,
             shared_cert_audit,
-            None,
+            oidc_handoff.clone(),
         ))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
@@ -3199,6 +3226,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     );
     let tasks = ServeTasks::default();
     let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
+    if let Some(handoff) = oidc_handoff {
+        let stopping = shutdown_rx.clone();
+        tasks.spawn(async move { handoff.sweep_while_serving(stopping).await });
+    }
     let admission = Admission {
         stopping: shutdown_rx.clone(),
         tasks: tasks.clone(),
