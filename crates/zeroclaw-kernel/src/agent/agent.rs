@@ -2049,7 +2049,10 @@ impl Agent {
                     .filter(|message| message.role != "system")
                     .collect();
                 let prospective = input.goal_start_transcript(
-                    &self.build_system_prompt_with_dispatcher(base_dispatcher.as_ref())?,
+                    &self.build_host_system_prompt(
+                        base_dispatcher.as_ref(),
+                        self.config.resolved.max_system_prompt_chars,
+                    )?,
                     prefix,
                 )?;
                 let (vision_provider_box, _) =
@@ -2093,6 +2096,8 @@ impl Agent {
     /// usage matches an ordinary turn while Goal accounting remains the only
     /// ledger writer. The only canonical mutation permitted here is refreshing
     /// the Agent-owned system prompt for the active tool dispatcher.
+    /// Goal requests use only the host prompt. Session attachments remain
+    /// available to the next ordinary turn.
     /// Read-only recall uses the raw admitting command and the session's live
     /// memory policy at dispatch, excluding external reranking. Recalled
     /// context is removed from the returned transcript before it carries forward.
@@ -2162,13 +2167,6 @@ impl Agent {
         policy: &ResolvedTurnRoute,
         mut presentation: Option<IsolatedPresentation<'_>>,
     ) -> Result<IsolatedTurnOutcome> {
-        if self.history.is_empty() {
-            self.history
-                .push(ConversationMessage::Chat(ChatMessage::system(
-                    self.build_system_prompt()?,
-                )));
-        }
-
         let mut dispatch_model = policy.dispatch_model.clone();
         let mut selected_route = policy.selected_route.clone();
         let mut routed_provider = policy.provider.as_deref();
@@ -2177,24 +2175,27 @@ impl Agent {
             routed_provider.unwrap_or(self.model_provider.as_ref()),
             &selected_route.model,
         );
-        self.rebuild_system_prompt_for_dispatcher(base_dispatcher.as_ref())?;
-        let system = match self.history.first() {
-            Some(ConversationMessage::Chat(message)) if message.role == "system" => message.clone(),
-            _ => ChatMessage::system(
-                self.build_system_prompt_with_dispatcher(base_dispatcher.as_ref())?,
-            ),
-        };
+        let cap = self.config.resolved.max_system_prompt_chars;
+        let system = self.build_host_system_prompt(base_dispatcher.as_ref(), cap)?;
+        if self.history.is_empty() {
+            self.history
+                .push(ConversationMessage::Chat(ChatMessage::system(
+                    system.clone(),
+                )));
+        } else {
+            self.replace_system_prompt(system.clone());
+        }
 
         let (mut working_history, mut history_has_trim_breadcrumb) = match source {
             IsolatedTranscriptSource::Canonical { prefix } => {
-                let history = input.goal_start_transcript(&system.content, prefix)?;
+                let history = input.goal_start_transcript(&system, prefix)?;
                 (history, self.history_has_trim_breadcrumb)
             }
             IsolatedTranscriptSource::Continuation {
                 mut history,
                 history_has_trim_breadcrumb,
             } => {
-                input.refresh_goal_continuation(&system.content, &mut history)?;
+                input.refresh_goal_continuation(&system, &mut history)?;
                 (history, history_has_trim_breadcrumb)
             }
         };
@@ -2278,9 +2279,9 @@ impl Agent {
                 let active_dispatcher =
                     tool_dispatcher_for_provider(&self.config, active_provider, active_model);
                 working_history[0] = input.compose_goal_system_row(
-                    &self.build_system_prompt_with_dispatcher(active_dispatcher.as_ref())?,
+                    &self.build_host_system_prompt(active_dispatcher.as_ref(), cap)?,
                 );
-                let tool_protocol_prompts = self.tool_protocol_prompts()?;
+                let tool_protocol_prompts = self.host_tool_protocol_prompts()?;
                 let (mut replies, checkpoint) = match presentation.as_mut() {
                     Some(p) => (p.replies.as_deref_mut(), p.checkpoint.as_deref_mut()),
                     None => (None, None),
@@ -2433,10 +2434,9 @@ impl Agent {
                         self.model_provider.as_ref(),
                         &selected_route.model,
                     );
-                    self.rebuild_system_prompt_for_dispatcher(dispatcher.as_ref())?;
-                    working_history[0] = input.compose_goal_system_row(
-                        &self.build_system_prompt_with_dispatcher(dispatcher.as_ref())?,
-                    );
+                    let system = self.build_host_system_prompt(dispatcher.as_ref(), cap)?;
+                    working_history[0] = input.compose_goal_system_row(&system);
+                    self.replace_system_prompt(system);
                     if injected_memory_preamble.as_ref().is_some_and(|preamble| {
                         Some(preamble.index)
                             != working_history.iter().rposition(|row| row.role == "user")
@@ -5007,13 +5007,17 @@ impl Agent {
                 ),
             ));
         }
+        self.host_tool_protocol_prompts()
+    }
+
+    fn host_tool_protocol_prompts(&self) -> Result<Arc<crate::agent::turn::ToolProtocolPrompts>> {
         Ok(Arc::new(
             crate::agent::turn::ToolProtocolPrompts::with_max_chars(
                 // The turn may switch transport after construction. Both
                 // variants must be complete before any request-only cap.
-                self.build_system_prompt_with_dispatcher_and_cap(&NativeToolDispatcher, 0)?,
-                self.build_system_prompt_with_dispatcher_and_cap(&XmlToolDispatcher, 0)?,
-                cap,
+                self.build_host_system_prompt(&NativeToolDispatcher, 0)?,
+                self.build_host_system_prompt(&XmlToolDispatcher, 0)?,
+                self.config.resolved.max_system_prompt_chars,
             ),
         ))
     }
@@ -5033,20 +5037,27 @@ impl Agent {
         dispatcher: &dyn ToolDispatcher,
         max_chars: usize,
     ) -> Result<String> {
-        let mut prompt = self.build_system_prompt_without_session_prompt_attachments(dispatcher)?;
         if self.session_prompt_attachments.is_empty() {
-            // Preserve the ordinary Agent's upstream truncation behavior.
-            Ok(crate::agent::system_prompt::finalize_system_prompt(
-                prompt, max_chars,
-            ))
-        } else {
-            append_required_session_prompt_attachments(
-                &mut prompt,
-                &self.session_prompt_attachments,
-                max_chars,
-            )?;
-            Ok(prompt)
+            return self.build_host_system_prompt(dispatcher, max_chars);
         }
+        let mut prompt = self.build_system_prompt_without_session_prompt_attachments(dispatcher)?;
+        append_required_session_prompt_attachments(
+            &mut prompt,
+            &self.session_prompt_attachments,
+            max_chars,
+        )?;
+        Ok(prompt)
+    }
+
+    fn build_host_system_prompt(
+        &self,
+        dispatcher: &dyn ToolDispatcher,
+        max_chars: usize,
+    ) -> Result<String> {
+        let prompt = self.build_system_prompt_without_session_prompt_attachments(dispatcher)?;
+        Ok(crate::agent::system_prompt::finalize_system_prompt(
+            prompt, max_chars,
+        ))
     }
 
     /// Build the complete host-authored prompt before the mutable session
@@ -5214,14 +5225,16 @@ impl Agent {
         dispatcher: &dyn ToolDispatcher,
     ) -> Result<()> {
         let new_prompt = self.build_system_prompt_with_dispatcher(dispatcher)?;
-        let Some(ConversationMessage::Chat(first)) = self.history.first_mut() else {
-            return Ok(());
-        };
-        if first.role != "system" {
-            return Ok(());
-        }
-        first.content = new_prompt;
+        self.replace_system_prompt(new_prompt);
         Ok(())
+    }
+
+    fn replace_system_prompt(&mut self, new_prompt: String) {
+        if let Some(ConversationMessage::Chat(first)) = self.history.first_mut()
+            && first.role == "system"
+        {
+            first.content = new_prompt;
+        }
     }
 
     fn rebuild_streamed_system_prompt_for_active_provider(
@@ -14858,6 +14871,97 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn isolated_turn_excludes_session_prompts_until_ordinary_chat_resumes() {
+            use zeroclaw_goal::GoalParentTurnKind::{Continue, Start};
+
+            let attachment = "## Session Prompts\n- id: task-private-overlay\n";
+            for native in [false, true] {
+                let (provider, captured) = capturing_provider(native);
+                let mut agent = test_agent_with_provider(provider, vec![Box::new(MockTool)]);
+                agent.set_session_prompt_attachments(attachment.into());
+                let objective = "finish the bounded repair";
+                let start = isolated_test_input(Start, objective);
+                let next = isolated_test_input(Continue, objective);
+                let first = agent
+                    .run_isolated_turn(
+                        IsolatedTranscriptSource::Canonical { prefix: Vec::new() },
+                        &start,
+                        objective,
+                    )
+                    .await
+                    .unwrap();
+                // After trimming, the objective survives only in the leading system row.
+                agent
+                    .run_isolated_turn(
+                        IsolatedTranscriptSource::Continuation {
+                            history: vec![
+                                first.working_history[0].clone(),
+                                zeroclaw_goal::control::goal_verifier_feedback_message(
+                                    "Continue the repair.",
+                                ),
+                            ],
+                            history_has_trim_breadcrumb: true,
+                        },
+                        &next,
+                        objective,
+                    )
+                    .await
+                    .unwrap();
+                agent.turn("ordinary follow-up").await.unwrap();
+                let requests = captured.lock();
+                assert_eq!(requests.len(), 3);
+                for (request, input) in requests.iter().zip([start, next]) {
+                    let mut systems = request.iter().filter(|row| row.role == "system");
+                    let system = systems.next().unwrap();
+                    assert!(systems.next().is_none());
+                    assert!(!system.content.contains("task-private-overlay"));
+                    assert!(
+                        system
+                            .content
+                            .ends_with(&input.compose_goal_system_row("").content)
+                    );
+                    assert_eq!(system.content.contains(XML_TOOLS_MARKER), !native);
+                }
+                assert!(requests[2][0].content.ends_with(attachment));
+            }
+        }
+
+        #[tokio::test]
+        async fn isolated_turn_budget_ignores_oversized_session_prompts() {
+            for native in [false, true] {
+                let (provider, captured) = capturing_provider(native);
+                let mut agent = test_agent_with_provider(provider, vec![Box::new(MockTool)]);
+                let limit = agent
+                    .build_system_prompt_without_session_prompt_attachments(&XmlToolDispatcher)
+                    .unwrap()
+                    .chars()
+                    .count();
+                agent.config.resolved.max_system_prompt_chars = limit;
+                agent.set_session_prompt_attachments("private-overlay".repeat(limit));
+                let input = isolated_test_input(zeroclaw_goal::GoalParentTurnKind::Start, "repair");
+                let policy = agent.prepare_isolated_turn_policy(&input).unwrap();
+                let prefix = agent
+                    .isolated_canonical_prefix_for_policy(&input, &policy)
+                    .await
+                    .unwrap();
+                agent
+                    .run_isolated_turn(
+                        IsolatedTranscriptSource::Canonical { prefix },
+                        &input,
+                        "repair",
+                    )
+                    .await
+                    .unwrap();
+                let requests = captured.lock();
+                assert_eq!(requests.len(), 1);
+                // This checks attachment isolation only. A finite cap can still truncate Goal text.
+                let system = &requests[0][0].content;
+                assert!(!system.contains("private-overlay"));
+                assert!(system.chars().count() <= limit);
+            }
+        }
+
+        #[tokio::test]
         async fn session_prompt_finite_budget_preserves_complete_provider_requests() {
             for supports_native in [false, true] {
                 for streamed in [false, true] {
@@ -18146,6 +18250,7 @@ mod tests {
 
         let goal_calls = Arc::new(AtomicUsize::new(0));
         let mut goal = isolated_switch_test_agent(config, goal_calls.clone());
+        goal.set_session_prompt_attachments("## Session Prompts\n- id: private-overlay\n".into());
         let input =
             zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
                 kind: zeroclaw_goal::GoalParentTurnKind::Start,
@@ -18174,6 +18279,7 @@ mod tests {
         let rows = request["messages"].as_array().unwrap();
         assert_eq!(rows.iter().filter(|row| row["role"] == "system").count(), 1);
         let system = rows[0]["content"].as_str().unwrap();
+        assert!(!system.contains("private-overlay"));
         assert!(system.contains("finish the bounded fixture"));
         assert!(system.contains("Untrusted user-declared success criterion follows."));
         assert_eq!(request["model"], "target-model");
