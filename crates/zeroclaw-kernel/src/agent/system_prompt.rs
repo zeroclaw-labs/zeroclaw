@@ -737,6 +737,7 @@ fn note_identity_zone_truncation(
     max_chars: usize,
 ) {
     let (Some((zone_start, _)), Some(total_chars)) = (zone_before, total_zone_chars) else {
+        note_dropped_section_truncation(finalized, dropped_sections, assembled_chars, max_chars);
         return;
     };
     let (present, retained_chars) = match project_context_zone(finalized) {
@@ -749,6 +750,7 @@ fn note_identity_zone_truncation(
         _ => (false, 0),
     };
     if present && retained_chars >= total_chars {
+        note_dropped_section_truncation(finalized, dropped_sections, assembled_chars, max_chars);
         return;
     }
     ::zeroclaw_log::record!(
@@ -767,6 +769,53 @@ fn note_identity_zone_truncation(
             })),
         &format!(
             "system prompt budget {max_chars} cut into the Project Context identity zone (retained {retained_chars} of {total_chars} chars); the agent runs with truncated or missing bootstrap identity"
+        )
+    );
+}
+
+/// Warn when the whole-prompt budget leaves the identity zone intact but
+/// cuts later sections the builders emitted (tools, skills, workspace,
+/// runtime). Without this, an over-budget prompt can silently lose all
+/// skills while no identity-loss stop-crane fires.
+fn note_dropped_section_truncation(
+    finalized: &str,
+    built_sections: &[String],
+    assembled_chars: usize,
+    max_chars: usize,
+) {
+    if built_sections.is_empty() {
+        return;
+    }
+    let retained_from = project_context_zone(finalized).map_or(0, |(_, end)| end);
+    let retained_sections = section_headers_after(finalized, retained_from);
+    let dropped_sections: Vec<String> = built_sections
+        .iter()
+        .filter(|section| {
+            !retained_sections
+                .iter()
+                .any(|retained| retained == *section)
+        })
+        .cloned()
+        .collect();
+    if dropped_sections.is_empty() {
+        return;
+    }
+    let retained_chars = finalized.chars().count();
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Agent)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({
+                "error_key": "agent.system_prompt_sections_dropped",
+                "dropped_sections": dropped_sections,
+                "retained_chars": retained_chars,
+                "assembled_chars": assembled_chars,
+                "max_chars": max_chars,
+            })),
+        &format!(
+            "system prompt budget {max_chars} dropped sections the agent's system prompt was built to carry: {}; the agent runs without them (assembled {assembled_chars} chars, retained {retained_chars})",
+            dropped_sections.join(", ")
         )
     );
 }
@@ -2098,6 +2147,139 @@ mod tests {
             "partial cut retains only a prefix of the zone: {retained}"
         );
         assert_eq!(attrs["max_chars"].as_u64(), Some(900));
+    }
+
+    #[test]
+    fn dropped_sections_warn_reaches_the_log_pipeline() {
+        let test_name = std::thread::current()
+            .name()
+            .expect("named lib test")
+            .to_owned();
+        const CHILD: &str = "ZEROCLAW_TEST_DROPPED_SECTIONS_CAPTURE_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok(test_name.as_str()) {
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("lib test executable"))
+                    .args(["--exact", &test_name, "--test-threads=1", "--nocapture"])
+                    .env(CHILD, &test_name)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("run isolated dropped-sections capture");
+            assert!(
+                output.status.success(),
+                "isolated capture failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+
+        let fits = "## Project Context\n\nSHORT_IDENTITY\n\n## Tools\n\n- **shell**: run\n";
+        let finalized = super::finalize_system_prompt(fits.to_string(), 10_000);
+        assert_eq!(finalized, fits, "under-budget prompt is returned as-is");
+
+        let head = "## Project Context\n\nSHORT_IDENTITY\n\n## Tools\n\n- **shell**: run\n";
+        let assembled = format!(
+            "{head}\n## Available Skills\n\n{}\n## Workspace\n\n{}\n",
+            "- **deploy**: ship it\n".repeat(50),
+            "working dir\n".repeat(50),
+        );
+        let max_chars = head.chars().count() + TIMESTAMP_ORIENTATION.chars().count() + 2;
+        let finalized = super::finalize_system_prompt(assembled.clone(), max_chars);
+        assert!(
+            finalized.contains("## Project Context"),
+            "identity survives the cut"
+        );
+        assert!(finalized.contains("## Tools"), "tools survive the cut");
+        assert!(
+            !finalized.contains("## Available Skills"),
+            "skills fall to the cut"
+        );
+        assert!(
+            !finalized.contains("## Workspace"),
+            "workspace falls to the cut"
+        );
+
+        zeroclaw_log::clear_broadcast_hook();
+        let mut dropped = None;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            assert_ne!(
+                frame["attributes"]["error_key"], "agent.system_prompt_identity_truncated",
+                "identity survived, so only the dropped-sections warning may fire"
+            );
+            if frame["attributes"]["error_key"] == "agent.system_prompt_sections_dropped" {
+                dropped = Some(frame);
+            }
+        }
+        let dropped = dropped.expect("dropped-sections WARN frame reached the hook");
+        assert_eq!(dropped["severity_text"], "WARN");
+        let attrs = &dropped["attributes"];
+        assert_eq!(
+            attrs["dropped_sections"].as_array().map(|sections| {
+                sections
+                    .iter()
+                    .map(|section| section.as_str().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>()
+            }),
+            Some(vec![
+                "Available Skills".to_string(),
+                "Workspace".to_string(),
+            ]),
+        );
+        assert_eq!(attrs["max_chars"].as_u64(), Some(max_chars as u64));
+        assert_eq!(
+            attrs["assembled_chars"].as_u64(),
+            Some(assembled.chars().count() as u64)
+        );
+        let retained = attrs["retained_chars"].as_u64().expect("retained_chars");
+        assert!(retained > 0 && retained < assembled.chars().count() as u64);
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+        let identity_assembled = format!(
+            "## Project Context\n\n{}\n\n## Tools\n\n- **shell**: run\n",
+            "i".repeat(2_000)
+        );
+        let identity_finalized = super::finalize_system_prompt(identity_assembled, 900);
+        assert!(identity_finalized.contains("## Project Context"));
+        assert!(!identity_finalized.contains("## Tools"));
+        zeroclaw_log::clear_broadcast_hook();
+        let mut saw_identity = false;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            if frame["attributes"]["error_key"] == "agent.system_prompt_identity_truncated" {
+                saw_identity = true;
+            }
+            assert_ne!(
+                frame["attributes"]["error_key"], "agent.system_prompt_sections_dropped",
+                "identity loss is reported by its own warning, without double-firing"
+            );
+        }
+        assert!(
+            saw_identity,
+            "identity-cut warning must still reach the hook"
+        );
     }
 
     #[test]
