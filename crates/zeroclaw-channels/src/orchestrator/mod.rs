@@ -1032,10 +1032,12 @@ fn view_to_cache(
             let crumb = view.breadcrumb_present.unwrap_or(crumb);
             (view.messages, crumb)
         }
-        _ => {
+        Some(Err(_)) => {
             slot.set_seen(Seen::Lost);
             (hydrated, crumb)
         }
+        // No store, nothing a cursor could name: the sender stays untracked.
+        None => (hydrated, crumb),
     }
 }
 
@@ -5777,14 +5779,23 @@ fn rollback_orphan_user_turn(
             let message = ChatMessage::user(expected_content);
             match store.remove_identified(sender_key, row, &message) {
                 // Keeping the cache keeps its in-memory compaction. That holds
-                // only if it was current and the orphan was the last row;
-                // otherwise the next inbound message reads it back.
-                Ok(RowRemoval::Removed { cursor }) => {
-                    persist_lock.set_seen(match cursor {
-                        Some(cursor) if was_current => Seen::At(cursor),
-                        _ => Seen::Lost,
-                    });
-                }
+                // only if it was current and the orphan was the last row, so
+                // the cache's last row is the one removed. Otherwise the cache
+                // may end in another row with the same text: it is dropped, and
+                // the next load reads the store back.
+                Ok(RowRemoval::Removed { cursor }) => match cursor {
+                    Some(cursor) if was_current => {
+                        persist_lock.set_seen(Seen::At(cursor));
+                    }
+                    _ => {
+                        persist_lock.set_seen(Seen::Lost);
+                        ctx.conversation_histories
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop(sender_key);
+                        return true;
+                    }
+                },
                 Ok(RowRemoval::Unidentified) => {
                     warn_rollback_declined(sender_key);
                     return false;
@@ -5808,7 +5819,8 @@ fn rollback_orphan_user_turn(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(turns) = histories.get_mut(sender_key) else {
-        return false;
+        // The stored row is already gone; an evicted cache reloads from it.
+        return ctx.session_store.is_some() && !matches!(admitted, AdmittedRow::NotStored);
     };
     turns.pop();
     if turns.is_empty() {
@@ -30412,6 +30424,62 @@ api_key = "anthropic-key"
                 .map(|m| m.content.clone())
                 .collect();
             assert_eq!(cached, expected);
+        }
+    }
+
+    #[test]
+    fn rollback_after_a_trim_does_not_pop_another_writers_identical_row() {
+        let jsonl = tempfile::TempDir::new().unwrap();
+        let sqlite = tempfile::TempDir::new().unwrap();
+        let backends: [Arc<dyn SessionBackend>; 2] = [
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(jsonl.path()).unwrap()),
+            Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite.path()).unwrap(),
+            ),
+        ];
+        for store in backends {
+            let key = "rollback_identical_copy";
+            let ctx = test_channel_ctx_with_backend(Arc::clone(&store));
+            let mut admitted =
+                append_sender_turn_admitted(&ctx, key, ChatMessage::user("pending"), true).unwrap();
+
+            // Another writer adds a row and then the very same text, and the
+            // turn's trim keeps both after its own inbound row.
+            store
+                .append(key, &ChatMessage::assistant("between"))
+                .unwrap();
+            store.append(key, &ChatMessage::user("pending")).unwrap();
+            assert!(resync_sender_history_after_trim(
+                &ctx,
+                key,
+                &[ChatMessage::user("pending")],
+                false,
+                &admitted.history,
+                false,
+                admitted.seen,
+                &mut admitted.row,
+            ));
+            assert_eq!(contents(&store, key), ["pending", "between", "pending"]);
+
+            assert!(rollback_orphan_user_turn(
+                &ctx,
+                key,
+                "pending",
+                &admitted.row
+            ));
+
+            let stored = contents(&store, key);
+            assert_eq!(stored, ["between", "pending"]);
+            let cached: Option<Vec<String>> = ctx
+                .conversation_histories
+                .lock()
+                .unwrap()
+                .peek(key)
+                .map(|turns| turns.iter().map(|m| m.content.clone()).collect());
+            assert!(
+                cached.is_none() || cached == Some(stored),
+                "the cache must be dropped or match the store: {cached:?}"
+            );
         }
     }
 
