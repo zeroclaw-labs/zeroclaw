@@ -1701,20 +1701,26 @@ impl GeminiModelProvider {
         files_api::get_file(&client, &self.base_url, &files_auth, name_or_uri).await
     }
 
-    /// Poll an uploaded file until `ACTIVE` or `timeout` elapses.
+    /// Poll an uploaded file until `ACTIVE`, with one timeout budget for
+    /// credential resolution (including OAuth refresh), client setup, and polling.
     pub async fn wait_for_file_active(
         &self,
         name_or_uri: &str,
         timeout: Duration,
     ) -> anyhow::Result<GeminiUploadedFile> {
-        let client = self.files_http_client()?;
-        let files_auth = self.resolve_files_auth().await?;
-        files_api::wait_for_file_active(
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (client, files_auth) = tokio::time::timeout_at(deadline, async {
+            let files_auth = self.resolve_files_auth().await?;
+            Ok::<_, anyhow::Error>((self.files_http_client()?, files_auth))
+        })
+        .await
+        .map_err(|_| anyhow::Error::msg("Timed out preparing Gemini Files API polling"))??;
+        files_api::wait_for_file_active_until(
             &client,
             &self.base_url,
             &files_auth,
             name_or_uri,
-            timeout,
+            deadline,
             None,
         )
         .await
@@ -6800,6 +6806,35 @@ mod attempt_budget_tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn provider_files_polling_times_out_while_resolving_oauth() {
+        let mut provider = GeminiModelProvider::builder("fixture")
+            .api_key(Some("fixture-key"))
+            .build();
+        let state = Arc::new(tokio::sync::Mutex::new(OAuthTokenState {
+            access_token: "fixture-token".into(),
+            refresh_token: None,
+            client_id: None,
+            client_secret: None,
+            expiry_millis: Some(i64::MAX),
+        }));
+        provider.auth = Some(GeminiAuth::OAuthToken(Arc::clone(&state)));
+        // Credential resolution cannot complete while another caller holds the token lock.
+        let _refresh_in_progress = state.lock().await;
+
+        let timeout = Duration::from_secs(1);
+        let start = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.wait_for_file_active("files/example", timeout),
+        )
+        .await
+        .expect("provider polling must apply its own timeout during credential resolution")
+        .expect_err("the OAuth token lock is held past the polling deadline");
+        assert!(err.to_string().contains("Timed out preparing"));
+        assert!(start.elapsed() >= timeout);
+    }
+
     #[tokio::test]
     async fn provider_files_helpers_forward_extra_headers_and_refuse_redirects() {
         use wiremock::matchers::{header, method, path, query_param};
@@ -6885,6 +6920,12 @@ mod attempt_budget_tests {
             .await
             .expect("provider get_file must forward extra_headers");
         assert_eq!(fetched.name, "files/prov-1");
+
+        let active = provider
+            .wait_for_file_active(&uploaded.name, Duration::from_secs(1))
+            .await
+            .expect("provider wait_for_file_active must forward extra_headers");
+        assert_eq!(active.state, files_api::GeminiFileState::Active);
 
         let listed = provider
             .list_files(None, None)
