@@ -1448,7 +1448,6 @@ mod tests {
             let results = super::super::results_collect::collect_tool_results(
                 &prepared.ordered_results,
                 &[Some(prepared.executable_calls[0].clone())],
-                &mut history,
                 &mut crate::agent::loop_detector::LoopDetector::new(Default::default()),
                 &HashSet::new(),
                 10_000,
