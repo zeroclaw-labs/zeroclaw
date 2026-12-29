@@ -3697,6 +3697,21 @@ test('a fresh transcript keeps unsent follow-ups paused until explicit resume', 
   } finally { await unmount(renderer); }
 });
 
+test('an ineligible connection explains a refused resume and keeps the item paused', async () => {
+  const { renderer, socket, context, done, add } = await queueFixture();
+  try {
+    await add('hold');
+    await act(async () => { context().changeQueue({ type: 'pause' }); });
+    await done();
+    socket.acceptsFollowUps = () => false;
+    await act(async () => { assert.equal(context().changeQueue({ type: 'resume' }), false); });
+    assert.match(context().error ?? '', /reconnect to this chat/);
+    assert.equal(context().followUpQueue.paused, true);
+    assert.equal(context().followUpQueue.items[0]?.text, 'hold');
+    assert.deepEqual(socket.sent, ['start']);
+  } finally { await unmount(renderer); }
+});
+
 test('a stale connection refuses an ordinary send and retains the draft', async () => {
   const { renderer, socket, context, done } = await queueFixture();
   try {

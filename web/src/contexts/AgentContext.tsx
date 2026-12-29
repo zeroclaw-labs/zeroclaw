@@ -1805,15 +1805,23 @@ export function AgentProvider({
   [perSocket, hydrated, connected, pendingApproval, modelLoading, sessionId]);
   const changeQueue = (action: QueueChange) => {
     if (sessionId !== activeSessionIdRef.current) return false;
+    if ((action.type === 'add' || action.type === 'resume') && !perSocket
+        && wsRef.current?.acceptsFollowUps?.(sessionId) === false) {
+      setError(t('agent.send_reconnect'));
+      return false;
+    }
     if ((action.type === 'add' || action.type === 'resume') && (!queueAllowed() || ((typing || typingRef.current) && !queue.snapshot().owned))) return false;
     return queue.change(sessionId, action);
   };
   useEffect(() => {
     if (!followUpQueue.ready || followUpQueue !== queue.snapshot()) return;
-    if (typing || !queueAllowed()) {
+    if (!queueAllowed()) {
       queue.interrupt();
       return;
     }
+    // A store update can render before React commits the same frame's
+    // setTyping(false). Wait for it; live activity revokes ready in onMessage.
+    if (typing) return;
     queue.dispatch(sessionId, sendMessage);
   }, [followUpQueue, queue, queueAllowed, sessionId, sendMessage, typing]);
 
