@@ -154,6 +154,7 @@ impl RepositoryView {
         // every committed message, including turns after the last snapshot.
         let head = self.0.store().head(record.stream())?;
         let mut after = zeroclaw_api::session_events::EventCursor::beginning(*record.stream());
+        let mut content_events = Vec::new();
         let mut superseded = std::collections::HashSet::new();
         loop {
             let page = self
@@ -167,34 +168,12 @@ impl RepositoryView {
                 {
                     superseded.extend(target_event_ids.iter().cloned());
                 }
-                if superseded.contains(&event.event_id) {
-                    continue;
-                }
-                let content_ref = match &event.body.data {
-                    EventData::UserContentRecorded { content_ref, .. }
-                    | EventData::AssistantContentRecorded { content_ref, .. } => content_ref,
-                    _ => continue,
-                };
-                let payload = match self.0.store().read_payload(&content_ref.payload_id)? {
-                    zeroclaw_api::session_events::PayloadRead::Present(payload) => payload,
-                    _ => continue,
-                };
-                let content: zeroclaw_api::session_events::ContentPayload =
-                    serde_json::from_slice(&payload.body)?;
-                if !message_ids.insert(content.message_id.clone()) {
-                    continue;
-                }
-                let item = zeroclaw_api::session_events::MessageRef {
-                    message_id: content.message_id,
-                    source: zeroclaw_api::session_events::ContextMessageSource::Content {
-                        content_event_id: event.event_id.clone(),
-                        content_ref: content_ref.clone(),
-                    },
-                };
-                if let Some(message) =
-                    context_read::resolve_message(self.0.store(), record.stream(), &item)?
-                {
-                    messages.push(message);
+                if matches!(
+                    &event.body.data,
+                    EventData::UserContentRecorded { .. }
+                        | EventData::AssistantContentRecorded { .. }
+                ) {
+                    content_events.push(event.clone());
                 }
             }
             if !page.has_more {
@@ -205,6 +184,37 @@ impl RepositoryView {
                 .last()
                 .ok_or_else(|| anyhow::Error::msg("empty session event page"))?
                 .sequence;
+        }
+        for event in content_events {
+            if superseded.contains(&event.event_id) {
+                continue;
+            }
+            let content_ref = match &event.body.data {
+                EventData::UserContentRecorded { content_ref, .. }
+                | EventData::AssistantContentRecorded { content_ref, .. } => content_ref,
+                _ => continue,
+            };
+            let payload = match self.0.store().read_payload(&content_ref.payload_id)? {
+                zeroclaw_api::session_events::PayloadRead::Present(payload) => payload,
+                _ => continue,
+            };
+            let content: zeroclaw_api::session_events::ContentPayload =
+                serde_json::from_slice(&payload.body)?;
+            if !message_ids.insert(content.message_id.clone()) {
+                continue;
+            }
+            let item = zeroclaw_api::session_events::MessageRef {
+                message_id: content.message_id,
+                source: zeroclaw_api::session_events::ContextMessageSource::Content {
+                    content_event_id: event.event_id.clone(),
+                    content_ref: content_ref.clone(),
+                },
+            };
+            if let Some(message) =
+                context_read::resolve_message(self.0.store(), record.stream(), &item)?
+            {
+                messages.push(message);
+            }
         }
         Ok(SessionTranscript {
             session_uuid: id.into(),
