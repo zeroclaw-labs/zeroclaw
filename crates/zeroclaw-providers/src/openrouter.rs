@@ -1234,13 +1234,14 @@ impl ModelProvider for OpenRouterModelProvider {
 
             if !response.status().is_success() {
                 let status = response.status();
-                let error = response
+                let body = response
                     .text()
                     .await
                     .unwrap_or_else(|_| format!("HTTP error: {status}"));
+                let sanitized = super::sanitize_api_error(&body);
                 let _ = tx
                     .send(Err(StreamError::ModelProvider(format!(
-                        "{status}: {error}"
+                        "OpenRouter API error ({status}): {sanitized}"
                     ))))
                     .await;
                 return;
@@ -1612,6 +1613,80 @@ data: [DONE]
 
         let final_event = stream.next().await.expect("stream should yield Final");
         assert!(matches!(final_event, Ok(StreamEvent::Final)));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_chat_http_error_body_is_sanitized_like_non_streaming() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use futures_util::StreamExt as _;
+        use tokio::net::TcpListener;
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let secret = "sk-or-v1-0123456789abcdef0123456789abcdef";
+        let body = format!(
+            "<html><body>upstream said: invalid key {secret}</body>{}</html>",
+            "x".repeat(4000)
+        );
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let body = body.clone();
+                async move { (StatusCode::BAD_GATEWAY, body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind OpenRouter error test server");
+        let addr = listener
+            .local_addr()
+            .expect("OpenRouter error test address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve OpenRouter error test");
+        });
+
+        let provider = OpenRouterModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .test_base_url(&format!("http://{addr}"))
+            .build();
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+        }];
+        let request = crate::traits::ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        let mut stream = provider.stream_chat(
+            request,
+            "anthropic/claude-haiku-4-5",
+            Some(0.0),
+            crate::traits::StreamOptions::new(true),
+        );
+
+        let error = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream should yield the HTTP error")
+            .expect("stream should yield at least one event")
+            .expect_err("a 502 response must surface as a stream error");
+        let StreamError::ModelProvider(message) = error else {
+            panic!("expected a ModelProvider error, got {error:?}");
+        };
+        assert!(
+            message.starts_with("OpenRouter API error (502 Bad Gateway): "),
+            "unexpected error prefix: {message}"
+        );
+        assert!(!message.contains(secret), "secret leaked: {message}");
+        assert!(
+            message.chars().count() < 600,
+            "error body was not truncated ({} chars)",
+            message.chars().count()
+        );
 
         server.abort();
     }

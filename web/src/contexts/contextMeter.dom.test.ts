@@ -332,12 +332,14 @@ test('Codex usage displays the server-selected route before the first message', 
     assert.match(chat.text(), /Chat route: openai\.fixture/);
     assert.match(chat.text(), /37% used/);
     assert.equal(checks, 1);
+    const panel = document.getElementById(chat.button('Usage').getAttribute('aria-controls')!);
+    assert.equal(panel?.querySelectorAll('button').length, 1, 'one shared refresh control');
+    assert.equal(panel?.querySelector('button'), chat.button('Refresh'));
+    assert.match(chat.button('Refresh').title, /Codex subscription/);
     await chat.click('Refresh');
     await settle();
     assert.equal(costRequests.length, 2);
-    assert.equal(checks, 1, 'refreshing local totals does not check quota');
-    await chat.click('Refresh Codex usage');
-    assert.equal(checks, 2);
+    assert.equal(checks, 2, 'one click refreshes both local totals and idle quota');
     await chat.click('Usage');
     assert.equal(checks, 2, 'closing must not send a check');
     await chat.click('Usage');
@@ -496,7 +498,7 @@ test('Codex usage displays only reported windows, without hiding real zero or un
     chat.socket.usage = async () => ({
       ...usageFrame(0), weekly: { used_percent: null, resets_at: null },
     });
-    await chat.click('Refresh Codex usage');
+    await chat.click('Refresh');
     assert.match(chat.text(), /5-hour window0% used/);
     assert.match(chat.text(), /Weekly windowUnknown/);
   } finally {
@@ -521,15 +523,15 @@ test('Codex usage waits for a running turn without reporting a route error or au
     await chat.click('Refresh');
     await settle();
     assert.equal(costRequests.length, 2, 'local stats remain refreshable during a turn');
-    assert.equal(chat.button('Refresh Codex usage').disabled, true);
-    await chat.click('Refresh Codex usage');
+    assert.equal(chat.button('Refresh').disabled, false);
+    assert.equal(checks, 0, 'the shared refresh reads only the ledger during a turn');
     assert.match(chat.text(), /Quota can be refreshed when this turn finishes\./);
     assert.doesNotMatch(chat.text(), /route could not be verified/);
     await chat.receive(done());
-    assert.equal(chat.button('Refresh Codex usage').disabled, false);
+    assert.equal(chat.button('Refresh').disabled, false);
     assert.doesNotMatch(chat.text(), /Quota can be refreshed when this turn finishes/);
     assert.equal(checks, 0);
-    await chat.click('Refresh Codex usage');
+    await chat.click('Refresh');
     assert.equal(checks, 1);
     assert.match(chat.text(), /12% used/);
   } finally {
@@ -582,7 +584,7 @@ test('Codex usage clears on session change and an ambiguous model refresh; late 
       assert.equal(sessionId, 'meter-session');
       return new Promise((resolve) => { deliver = resolve; });
     };
-    await chat.click('Refresh Codex usage');
+    await chat.click('Refresh');
     await chat.switchSession();
     await act(async () => { deliver(usageFrame(87)); });
     assert.doesNotMatch(chat.text(), /87% used/);
@@ -619,7 +621,7 @@ test('Codex usage clears on same-tab credential changes and hides on loss of ope
 
     let deliver!: (usage: unknown) => void;
     chat.socket.usage = () => new Promise((resolve) => { deliver = resolve; });
-    await chat.click('Refresh Codex usage');
+    await chat.click('Refresh');
     await act(async () => {
       setOidcSession({
         kind: 'oidc', provider: 'oidc.fixture', principal_id: 'scoped', display_name: 'Scoped',
@@ -644,6 +646,8 @@ async function settle() {
 test('metered route fetches this conversation once on open and shows the estimate', async () => {
   const chat = await mountMeter();
   try {
+    let checks = 0;
+    chat.socket.usage = async () => { checks++; return usageFrame(99); };
     await chat.receive({
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: false,
@@ -663,6 +667,7 @@ test('metered route fetches this conversation once on open and shows the estimat
     await chat.click('Refresh');
     await settle();
     assert.equal(costRequests.length, 2);
+    assert.equal(checks, 0, 'a metered refresh never calls Codex');
   } finally {
     await chat.unmount();
   }
@@ -823,6 +828,7 @@ test('an open usage popover does not fetch spend during a model switch or socket
     check();
   }
   function assertNoMetered() {
+    assert.equal(chat.button('Refresh').disabled, true);
     assert.deepEqual(costRequests, []);
     assert.doesNotMatch(chat.text(), /Estimated spend/);
   }
@@ -839,7 +845,8 @@ test('an open usage popover does not fetch spend during a model switch or socket
     chat.socket.usage = lookup;
     await chat.receive(start(true));
     await settle();
-    assert.match(chat.text(), /Refresh Codex usage/);
+    assert.match(chat.text(), /Codex subscription usage/);
+    assert.equal(chat.button('Refresh').disabled, false);
     assert.doesNotMatch(chat.text(), /19% used/);
     assert.equal(checks, 1);
     assert.equal(costRequests.length, 1);
@@ -853,7 +860,8 @@ test('an open usage popover does not fetch spend during a model switch or socket
     assertNoMetered();
     await chat.receive(start(true));
     await settle();
-    assert.match(chat.text(), /Refresh Codex usage/);
+    assert.match(chat.text(), /Codex subscription usage/);
+    assert.equal(chat.button('Refresh').disabled, false);
     assert.equal(checks, 1, 'reconnecting never checks quota');
     assert.equal(costRequests.length, 1);
 
@@ -923,7 +931,8 @@ test('routeReady recovers after failed switches, older daemons, and closed-durin
     chat.socket.usage = async () => { checks++; return usageFrame(51); };
     await chat.receive(legacyStart(true));
     await settle();
-    assert.match(chat.text(), /Refresh Codex usage/);
+    assert.match(chat.text(), /Codex subscription usage/);
+    assert.equal(chat.button('Refresh').disabled, false);
     assert.equal(checks, 0);
     assert.deepEqual(costRequests, ['/api/cost?conversation=meter-session']);
   } finally {
@@ -947,9 +956,12 @@ test('opening is one quota check even under a slow reply; a closed panel drops i
     });
     await chat.click('Usage');
     await settle();
-    assert.equal(chat.button('Checking…').disabled, true);
+    assert.match(chat.text(), /Checking…/);
+    assert.equal(chat.button('Refresh').disabled, true);
     assert.match(chat.text(), /Cached input tokens500/);
-    await chat.click('Checking…');
+    const reads = costRequests.length;
+    await chat.click('Refresh');
+    assert.equal(costRequests.length, reads);
     assert.equal(checks, 1);
     await chat.click('Usage');
     chat.socket.usage = async () => usageFrame(23);
@@ -958,6 +970,43 @@ test('opening is one quota check even under a slow reply; a closed panel drops i
     assert.match(chat.text(), /23% used/);
     assert.doesNotMatch(chat.text(), /88% used/);
   } finally {
+    await chat.unmount();
+  }
+});
+
+test('a pending ledger read blocks duplicate refreshes; a failed read does not hide quota or prevent retry', async () => {
+  const chat = await mountMeter();
+  const original = globalThis.fetch;
+  try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
+    let checks = 0;
+    chat.socket.usage = async () => usageFrame(++checks);
+    let reply!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { reply = resolve; });
+    globalThis.fetch = (input, init) => String(input).includes('/api/cost?')
+      ? pending : original(input, init);
+    await chat.click('Usage');
+    assert.match(chat.text(), /1% used/);
+    assert.equal(chat.button('Refresh').disabled, true);
+    await chat.click('Refresh');
+    assert.equal(checks, 1);
+    await act(async () => { reply(new Response('{}', { status: 500 })); });
+    await settle();
+    assert.match(chat.text(), /Could not load recorded usage/);
+    assert.match(chat.text(), /1% used/);
+    assert.equal(chat.button('Refresh').disabled, false);
+    globalThis.fetch = original;
+    await chat.click('Refresh');
+    await settle();
+    assert.equal(checks, 2);
+    assert.match(chat.text(), /2% used/);
+    assert.match(chat.text(), /Cached input tokens500/);
+    assert.doesNotMatch(chat.text(), /Could not load recorded usage/);
+  } finally {
+    globalThis.fetch = original;
     await chat.unmount();
   }
 });
@@ -972,7 +1021,7 @@ test('unavailable quota leaves local numbers intact, and switching onto Codex re
     await chat.click('Usage');
     await chat.receive({ type: 'codex_usage_status', codex_usage_available: true });
     assert.equal(checks, 0);
-    await chat.click('Refresh Codex usage');
+    await chat.click('Refresh');
     await settle();
     assert.equal(checks, 1);
     assert.match(chat.text(), /sign-in has expired/);
