@@ -3999,13 +3999,13 @@ impl RpcDispatcher {
             // `commit` is owned by this task: serialization and drain
             // accounting live until the effects below finish.
             let _config_reservations = effects.config_reservations;
-            let result =
+            let mut result =
                 save_and_publish_config_detached(&commit, &ctx.auth, revision, snapshot.clone())
                     .await;
-            if let Ok(fence) = result {
+            if let Ok(fence) = &mut result {
                 let accepted = Arc::new(commit.current_config());
                 if publish_accepted_config_policy(&ctx.auth, &accepted) {
-                    finalize_device_refresh_fence(&ctx.auth, fence, &accepted);
+                    finalize_device_refresh_fence(&ctx.auth, fence.take(), &accepted);
                 }
                 // The daemon's cost tracker keeps its own copy of `[cost]`,
                 // taken when the daemon started. Hand it the accepted
