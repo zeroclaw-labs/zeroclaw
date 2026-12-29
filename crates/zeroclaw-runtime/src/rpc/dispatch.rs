@@ -18181,16 +18181,13 @@ mod tests {
             .filter(|(m, _)| m.authz() == MethodAuthz::Handshake)
             .map(|(_, wire)| *wire)
             .collect();
-        // Every ungated method is a deliberate, reviewed exemption, and there
-        // are exactly two: `initialize` opens the principal handshake, and
-        // `cert/renew` is authenticated by the presenting mTLS client
-        // certificate at the transport/device layer (handle_renew_cert fails
-        // closed without a peer_cert_fingerprint and the ledger renewal
-        // precondition gates promotion), so a principal grant cannot gate it.
+        // Every ungated method is a deliberate, reviewed exemption. Device
+        // OIDC refresh/sign-out are authenticated by the presenting mTLS
+        // certificate and device ledger before a principal grant exists.
         // Any new entry here must be a reviewed transport-authenticated method.
         assert_eq!(
             handshake,
-            vec!["initialize", "cert/renew"],
+            vec!["initialize", "cert/renew", "auth/refresh", "auth/sign_out"],
             "every ungated method must be a deliberate, reviewed exemption"
         );
     }
@@ -18203,7 +18200,10 @@ mod tests {
         for (method, wire) in Method::ALL {
             match method.authz() {
                 MethodAuthz::Handshake => assert!(
-                    matches!(*wire, "initialize" | "cert/renew"),
+                    matches!(
+                        *wire,
+                        "initialize" | "cert/renew" | "auth/refresh" | "auth/sign_out"
+                    ),
                     "unexpected ungated handshake method: {wire}"
                 ),
                 MethodAuthz::Requires(_, _) => {}
@@ -20667,6 +20667,15 @@ mod tests {
         use zeroclaw_infra::session_queue::SessionActorQueue;
         let data_dir = config.data_dir.clone();
         std::fs::create_dir_all(&data_dir).unwrap();
+        zeroclaw_infra::session_events::upgrade::upgrade_installation(
+            &data_dir,
+            zeroclaw_infra::session_events::installation::NativeBackend::parse(
+                &config.channels.session_backend,
+            )
+            .expect("test session backend"),
+            |_| "test-agent".into(),
+        )
+        .expect("initialize standard session storage");
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(
             16,
             Arc::new(SessionActorQueue::new(4, 10, 60)),
@@ -20692,6 +20701,15 @@ mod tests {
         Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
     ) {
         use zeroclaw_infra::session_queue::SessionActorQueue;
+        zeroclaw_infra::session_events::upgrade::upgrade_installation(
+            data_dir,
+            zeroclaw_infra::session_events::installation::NativeBackend::parse(
+                &config.channels.session_backend,
+            )
+            .expect("test session backend"),
+            |_| "test-agent".into(),
+        )
+        .expect("initialize standard session storage");
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(
             16,
             Arc::new(SessionActorQueue::new(4, 10, 60)),
