@@ -1,6 +1,8 @@
 //! Per-turn output routing tool (`send_via`).
 
-use crate::helpers::outbound_attachment::read_workspace_attachment;
+use crate::helpers::outbound_attachment::{
+    read_workspace_attachment, read_workspace_attachment_with_path,
+};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
@@ -280,13 +282,13 @@ impl SendViaTool {
                 !path.contains("://") && !path.to_ascii_lowercase().starts_with("data:"),
                 "inline_file_path_denied"
             );
-            let attachment = read_workspace_attachment(
+            let (resolved, attachment) = read_workspace_attachment_with_path(
                 security,
                 path,
                 limits.max_attachment_bytes.min(5 * 1024 * 1024),
             )
             .map_err(anyhow::Error::msg)?;
-            if !seen.insert(security.resolve_tool_path(path)) {
+            if !seen.insert(resolved) {
                 continue;
             }
             total += attachment.data.len();
@@ -1221,6 +1223,31 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simplex_inline_symlink_aliases_count_once_against_the_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("report.txt"), b"ready").unwrap();
+        std::os::unix::fs::symlink("report.txt", dir.path().join("latest.txt")).unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let limits = SendViaToolConfig {
+            max_total_attachment_bytes: 5,
+            ..Default::default()
+        };
+        let files = SendViaTool::prepare_inline_files(
+            &policy,
+            &["latest.txt".into(), "report.txt".into()],
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name, "report.txt");
+        assert_eq!(files[0].data, b"ready");
     }
 
     #[test]
