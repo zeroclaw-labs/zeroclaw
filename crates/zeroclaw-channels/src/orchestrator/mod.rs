@@ -30251,6 +30251,11 @@ api_key = "anthropic-key"
             sop_driver_sink: None,
         };
 
+        // A turn the channel admitted holds a cursor at the end of what it
+        // stored; without one the rollback drops the cache instead of popping it.
+        let view = store.read_conversation(&sender).unwrap();
+        acquire_persist_lock(&ctx, &sender).set_seen(Seen::At(view.cursor));
+
         assert!(rollback_orphan_user_turn(
             &ctx,
             &sender,
