@@ -310,14 +310,18 @@ Goals with an unlimited budget.
 If a pause overlaps an operation whose usage is missing, invalid, or unknown,
 the Goal fails rather than remaining paused and falsely appearing resumable.
 
-Until their Goal accounting is wired and verified, `llm_task`, model-routing
-probes, and Codex web search are refused inside a
-Goal before they send a model request. These refusals do not apply to ordinary
-turns. Foreground single-call delegation is available only through an owned
-Goal child that settles each actual attempt against the parent Goal.
-Each refused tool can be restored once its actual attempts are admitted and
-their reported usage is settled exactly once. External services and CLI agents
-may incur costs that are not represented by the Goal token budget.
+Inside a Goal, `llm_task`, model-routing probes and SOP `llm.generate`
+steps with an injected model adapter can send paid requests. Each physical
+attempt needs admission and counts against both the Goal budget and the
+ordinary spending limits. Adapters that cannot report Goal usage refuse
+before sending a request. See [Goal execution and settlement](../architecture/background-work-lifecycle.md)
+for cancellation and failure handling.
+
+Codex web search remains unavailable inside a Goal. This restriction does
+not apply to ordinary turns. Foreground single-call delegation uses an
+owned Goal child that settles each attempt against the parent Goal.
+External services and CLI agents may incur costs outside the Goal token
+budget.
 Scheduled jobs execute separately; their later spending is not automatically
 charged to the originating Goal. A manual `cron_run` can execute an agent job
 inline; receiving hosts must enforce the Goal recursive-child policy for it.
@@ -327,9 +331,7 @@ accounting scope. They may be enabled only if Goal policy permits the execution
 form and its child admission and settlement are verified. External-peer
 messaging is unchanged.
 Parallel pipelines are likewise unavailable during Goal execution; sequential
-pipelines retain their normal behavior. SOP steps that invoke a model still
-need Goal accounting or a pre-dispatch refusal in the receiving host before
-that host can enable Goal execution. A live SOP step also adds a prompt
+pipelines retain their normal behavior. A live SOP step adds a prompt
 that the Matrix checkpoint cannot distinguish from a user message. A
 subsequent budget refusal in that turn fails the Goal instead of pausing
 it. Resolve this limitation before enabling the host.
