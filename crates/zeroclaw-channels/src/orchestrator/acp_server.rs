@@ -8395,6 +8395,7 @@ mod tests {
             base.uri = Some(format!("{}/v1", endpoint.uri()));
             base.api_key = Some("test-key".into());
             base.model = Some("fixture-model".into());
+            base.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
             config
                 .agents
                 .get_mut("test-agent")
