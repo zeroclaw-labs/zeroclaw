@@ -8390,7 +8390,7 @@ mod tests {
             let base = config
                 .providers
                 .models
-                .ensure("custom", "fixture")
+                .ensure("openai", "test-provider")
                 .expect("profile");
             base.uri = Some(format!("{}/v1", endpoint.uri()));
             base.api_key = Some("test-key".into());
@@ -8399,7 +8399,7 @@ mod tests {
                 .agents
                 .get_mut("test-agent")
                 .expect("agent")
-                .model_provider = "custom.fixture".into();
+                .model_provider = "openai.test-provider".into();
             config
                 .risk_profiles
                 .get_mut("default")
@@ -8464,27 +8464,12 @@ mod tests {
             let page = native
                 .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
-            let completed_attempts: Vec<_> = page
-                .events
-                .iter()
-                .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
-                .map(|event| {
-                    (
-                        format!("{:?}", event.event_id),
-                        format!("{:?}", event.turn_id),
-                        format!("{:?}", event.invocation_id),
-                    )
-                })
-                .collect();
-            let event_kinds: Vec<_> = page
-                .events
-                .iter()
-                .map(|event| format!("{:?}", event.body.kind()))
-                .collect();
             assert_eq!(
-                completed_attempts.len(),
-                1,
-                "unexpected provider attempts: {completed_attempts:?}; events={event_kinds:?}"
+                page.events
+                    .iter()
+                    .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
+                    .count(),
+                1
             );
             let content = page
                 .events
