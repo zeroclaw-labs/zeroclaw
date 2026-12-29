@@ -604,7 +604,9 @@ export function AgentProvider({
   // another, or a restart ended it). Those messages are no longer its context,
   // so they must not look like it.
   const showStartedOver = useCallback(() => {
-    queue.clear();
+    // The server lost its transcript, not the operator's unsent work.
+    // Do not run that work in a fresh context without an explicit Resume.
+    queue.interrupt();
     localMessageMutationVersionRef.current += 1;
     setMessages([
       {
@@ -1776,7 +1778,7 @@ export function AgentProvider({
     if (!wsRef.current?.connected) return false;
     const owned = perSocket ? undefined : wsRef.current.acceptsFollowUps?.(sessionId);
     if (owned === false) {
-      setError(t('agent.send_error'));
+      setError(t('agent.send_reconnect'));
       return false;
     }
     const id = generateUUID();

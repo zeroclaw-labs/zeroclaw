@@ -3679,6 +3679,38 @@ async function queueFixture() {
   return { runtime, mounted, context, renderer, socket, add, done };
 }
 
+test('a fresh transcript keeps unsent follow-ups paused until explicit resume', async () => {
+  const { renderer, runtime, mounted, socket, context, add, done } = await queueFixture();
+  try {
+    await add('review this first');
+    await act(async () => { context().changeQueue({ type: 'pause' }); });
+    await done();
+    await act(async () => { socket.emitClose(1001); });
+    await startSocket(runtime, 0);
+    assertStartedOver(mounted);
+    assert.equal(context().followUpQueue.paused, true);
+    assert.equal(context().followUpQueue.items[0]?.text, 'review this first');
+    await done();
+    assert.deepEqual(socket.sent, ['start']);
+    await act(async () => { assert.ok(context().changeQueue({ type: 'resume' })); });
+    assert.deepEqual(socket.sent, ['start', 'review this first']);
+  } finally { await unmount(renderer); }
+});
+
+test('a stale connection refuses an ordinary send and retains the draft', async () => {
+  const { renderer, socket, context, done } = await queueFixture();
+  try {
+    await done();
+    socket.acceptsFollowUps = () => false;
+    await typeInComposer(renderer, 'not submitted');
+    const button = renderer.root.findAllByType('button').find(b => b.props['aria-label'] === 'Send')!;
+    await act(async () => { button.props.onClick(); });
+    assert.deepEqual(socket.sent, ['start']);
+    assert.match(context().error ?? '', /reconnect to this chat/);
+    assert.equal(textarea(renderer).props.value, 'not submitted');
+  } finally { await unmount(renderer); }
+});
+
 test('transports without an explicit follow-up capability still send but never own a queue', async () => {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime, true);
