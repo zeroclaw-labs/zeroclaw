@@ -918,21 +918,20 @@ impl PersistSlot {
     }
 }
 
-/// Move a sender's cursor past the rows this process just appended, and return
-/// where the appended view now ends. Anything else stored there leaves the
-/// cursor behind, so the next inbound message reloads.
-fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, written: &[ChatMessage]) -> Seen {
-    let slot = acquire_persist_lock(ctx, sender_key);
-    let (Some(store), Seen::At(cursor)) = (ctx.session_store.as_ref(), slot.seen()) else {
-        return slot.seen();
-    };
-    match store.advance_cursor(sender_key, &cursor, written) {
-        Ok(Some(next)) => {
-            slot.set_seen(Seen::At(next));
-            Seen::At(next)
-        }
-        Ok(None) => Seen::Lost,
-        Err(error) => {
+/// Where a sender's cursor stands after an append, and the storage error that
+/// kept it from moving, if there was one. A cursor that cannot move is
+/// `Lost` either way, so the next inbound message reloads; the error is kept
+/// apart so the caller can tell a failing store from a store another writer
+/// moved.
+struct CursorAdvance {
+    seen: Seen,
+    error: Option<std::io::Error>,
+}
+
+impl CursorAdvance {
+    /// Log the storage error, if any, and return where the cursor stands.
+    fn report(self, sender_key: &str) -> Seen {
+        if let Some(error) = &self.error {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -943,8 +942,42 @@ fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, written: &[ChatMe
                     })),
                 "Could not advance the transcript cursor; the next inbound message reloads"
             );
-            Seen::Lost
         }
+        self.seen
+    }
+}
+
+/// Move a sender's cursor past the rows this process just appended, and return
+/// where the appended view now ends. Anything else stored there leaves the
+/// cursor behind, so the next inbound message reloads.
+fn advance_seen(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    written: &[ChatMessage],
+) -> CursorAdvance {
+    let slot = acquire_persist_lock(ctx, sender_key);
+    let (Some(store), Seen::At(cursor)) = (ctx.session_store.as_ref(), slot.seen()) else {
+        return CursorAdvance {
+            seen: slot.seen(),
+            error: None,
+        };
+    };
+    match store.advance_cursor(sender_key, &cursor, written) {
+        Ok(Some(next)) => {
+            slot.set_seen(Seen::At(next));
+            CursorAdvance {
+                seen: Seen::At(next),
+                error: None,
+            }
+        }
+        Ok(None) => CursorAdvance {
+            seen: Seen::Lost,
+            error: None,
+        },
+        Err(error) => CursorAdvance {
+            seen: Seen::Lost,
+            error: Some(error),
+        },
     }
 }
 
@@ -4852,7 +4885,7 @@ fn append_sender_turn_admitted(
 
     // A failed append leaves the store where it was, and the cursor with it.
     let seen = if matches!(row, AdmittedRow::Stored(_)) {
-        advance_seen(ctx, sender_key, std::slice::from_ref(&turn))
+        advance_seen(ctx, sender_key, std::slice::from_ref(&turn)).report(sender_key)
     } else {
         persist_lock.seen()
     };
@@ -5069,7 +5102,7 @@ fn append_bound_exchange(
     if failure.is_some() {
         acquire_persist_lock(ctx, sender_key).set_seen(Seen::Lost);
     } else {
-        advance_seen(ctx, sender_key, &messages[..kept]);
+        advance_seen(ctx, sender_key, &messages[..kept]).report(sender_key);
     }
 
     if kept > 0 {
@@ -5421,7 +5454,7 @@ fn resync_sender_history_after_trim(
                         // new cursor is what names that row from now on.
                         *row = AdmittedRow::Stored(Some(cursor));
                         persist_lock.set_seen(Seen::At(cursor));
-                        advance_seen(ctx, sender_key, &kept);
+                        advance_seen(ctx, sender_key, &kept).report(sender_key);
                         published_turns.extend(kept);
                         true
                     }
@@ -30556,6 +30589,68 @@ api_key = "anthropic-key"
                 );
             }
         }
+    }
+
+    #[test]
+    fn advance_seen_tells_a_failing_store_from_a_store_another_writer_moved() {
+        struct Unreadable {
+            messages: std::sync::Mutex<Vec<ChatMessage>>,
+        }
+        impl SessionBackend for Unreadable {
+            fn load(&self, _key: &str) -> Vec<ChatMessage> {
+                self.messages.lock().unwrap().clone()
+            }
+            fn append(&self, _key: &str, message: &ChatMessage) -> std::io::Result<()> {
+                self.messages.lock().unwrap().push(message.clone());
+                Ok(())
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn get_session_trim_breadcrumb(&self, _key: &str) -> std::io::Result<Option<bool>> {
+                Ok(Some(false))
+            }
+            fn advance_cursor(
+                &self,
+                _key: &str,
+                _seen: &TranscriptCursor,
+                _written: &[ChatMessage],
+            ) -> std::io::Result<Option<TranscriptCursor>> {
+                Err(std::io::Error::other("store unreadable"))
+            }
+        }
+
+        let key = "advance_seen_error";
+        let failing: Arc<dyn SessionBackend> = Arc::new(Unreadable {
+            messages: std::sync::Mutex::new(vec![ChatMessage::user("first")]),
+        });
+        let ctx = test_channel_ctx_with_backend(Arc::clone(&failing));
+        let cursor = failing.read_conversation(key).unwrap().cursor;
+        acquire_persist_lock(&ctx, key).set_seen(Seen::At(cursor));
+        let advanced = advance_seen(&ctx, key, &[ChatMessage::user("mine")]);
+        assert!(matches!(advanced.seen, Seen::Lost));
+        assert_eq!(
+            advanced.error.as_ref().map(ToString::to_string).as_deref(),
+            Some("store unreadable"),
+            "a store that cannot be read is reported apart from a moved one"
+        );
+
+        let sqlite = tempfile::TempDir::new().unwrap();
+        let moved: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite.path()).unwrap(),
+        );
+        let ctx = test_channel_ctx_with_backend(Arc::clone(&moved));
+        moved.append(key, &ChatMessage::user("first")).unwrap();
+        let cursor = moved.read_conversation(key).unwrap().cursor;
+        acquire_persist_lock(&ctx, key).set_seen(Seen::At(cursor));
+        moved.append(key, &ChatMessage::user("theirs")).unwrap();
+        moved.append(key, &ChatMessage::user("mine")).unwrap();
+        let advanced = advance_seen(&ctx, key, &[ChatMessage::user("mine")]);
+        assert!(matches!(advanced.seen, Seen::Lost));
+        assert!(
+            advanced.error.is_none(),
+            "another writer's row is a moved store, not an error"
+        );
     }
 
     #[test]
