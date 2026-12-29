@@ -290,6 +290,12 @@ impl TurnCompleteExtras {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptInvocation {
+    Primary,
+    RunOnce,
+}
 type BoxRpcFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = RpcResult> + Send + 'a>>;
 
 const DEVICE_AUTH_REQUIRED: &str = "device authentication required";
@@ -436,11 +442,34 @@ fn principal_tool_ceiling(grants: &zeroclaw_api::grants::ResolvedGrants) -> Opti
     Some(grants.allowed_tools.clone())
 }
 
+/// Reject a caller-supplied session id that is not canonical.
+///
+/// Keeps the caller-facing id space identical to the WebSocket gate's. An id
+/// the gate refuses must not be creatable here instead — it would be keyed
+/// `rpc_{session_id}` and then be unresumable, since the resume path applies
+/// the same rule. It also keeps a key-folding backend from ever being handed
+/// two spellings of one session: the JSONL store sanitizes the key into a
+/// filename, so `alpha.beta` and `alpha/beta` would otherwise share one
+/// transcript and ownership record while the caller sees two ids. Every RPC
+/// method that accepts a caller id enforces this before it reads or writes
+/// state, so no probe addresses a folded key. Auto-generated UUIDs are always
+/// canonical, so only explicit ids are affected.
+fn ensure_canonical_session_id(session_id: &str) -> Result<(), JsonRpcError> {
+    if zeroclaw_api::session_keys::is_canonical_session_key(session_id) {
+        Ok(())
+    } else {
+        Err(rpc_err(
+            INVALID_PARAMS,
+            "session_id must contain only [A-Za-z0-9_-] and be non-empty",
+        ))
+    }
+}
+
 /// Project freshly resolved grants into the complete posture used by both
 /// prompts and steering. A wildcard tool or agent selector does not grant
 /// ownership of other sessions, or authority for work that runs later, on
 /// another agent or as SOP steps without the caller's principal.
-fn principal_tool_posture(
+pub fn principal_tool_posture(
     grants: &zeroclaw_api::grants::ResolvedGrants,
 ) -> crate::agent::SteeringPosture {
     crate::agent::SteeringPosture {
@@ -577,6 +606,8 @@ fn provider_scoped_refresh_selects(target_ref: &str, overrides: &SessionOverride
 enum LiveSessionRefreshScope {
     ModelProvider(String),
     Agent(String),
+    /// Only the direct config/set method can hand a binding to a busy turn.
+    DirectAgent(String),
     ModelRoutes,
     /// Transient union derived from one atomic config/set-many request.
     Batch(Vec<Self>),
@@ -642,7 +673,7 @@ impl LiveSessionRefreshScope {
                 }
                 Ok((effective_ref == Some(target_ref.as_str())).then(|| target_ref.clone()))
             }
-            Self::Agent(edited_agent) => {
+            Self::Agent(edited_agent) | Self::DirectAgent(edited_agent) => {
                 if !agent_scoped_refresh_selects(edited_agent, session_agent, overrides) {
                     return Ok(None);
                 }
@@ -704,6 +735,7 @@ struct PreparedLiveSessionRefresh {
     /// stale work cannot mutate a successor session.
     session_generation: u64,
     _model_provider_update: tokio::sync::OwnedMutexGuard<()>,
+    direct_agent_edit: bool,
     model_provider: Box<dyn zeroclaw_providers::ModelProvider>,
     model_provider_name: String,
     model_name: String,
@@ -730,6 +762,22 @@ fn memory_embeddings_use_provider(
             .embedding_routes
             .iter()
             .any(|route| route.model_provider.trim() == model_provider_ref)
+}
+
+/// Shared by the RPC writer and CLI replay check so they agree on which
+/// secret values the daemon will accept.
+pub fn secret_write_refusal(
+    info: Option<&zeroclaw_config::traits::PropFieldInfo>,
+    prop: &str,
+    value: &str,
+) -> Option<String> {
+    if info.is_some_and(|info| info.is_secret || info.derived_from_secret)
+        || Config::prop_is_secret(prop)
+    {
+        zeroclaw_config::helpers::secret_api_write_refusal(prop, value)
+    } else {
+        None
+    }
 }
 
 fn rename_error_to_rpc(
@@ -936,6 +984,20 @@ async fn save_and_publish_config_detached(
     revision: zeroclaw_config::live::ConfigRevision,
     mut snapshot: zeroclaw_config::schema::Config,
 ) -> Result<RpcGoalConfigWrite, JsonRpcError> {
+    // Generic RPC config writes must not bypass the operator credential
+    // API, its explicit grants or mutation audit. Compare canonical maps
+    // under the admitted writer guard, covering batches and map mutations.
+    if snapshot.http_request.scoped_credentials
+        != commit.current_config().http_request.scoped_credentials
+    {
+        return Err(rpc_err(
+            FORBIDDEN,
+            crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
+        ));
+    }
+    let port = commit
+        .prepare_gateway_port(&snapshot)
+        .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
     let fence = auth.prepare_device_refresh_fence(&snapshot).map_err(|error| {
         rpc_err(
             INVALID_PARAMS,
@@ -959,7 +1021,7 @@ async fn save_and_publish_config_detached(
             primary: Some(error.context("Config save failed")),
         });
     }
-    if let Err(error) = commit.publish(revision, snapshot) {
+    if let Err(error) = commit.publish_with_gateway_port(revision, snapshot, port) {
         return Ok(RpcGoalConfigWrite {
             cutover,
             published: false,
@@ -1158,6 +1220,202 @@ pub(super) struct LiveSessionEffect<'a> {
 #[error("session effect refused: {0:?}")]
 struct SessionEffectDenied(JsonRpcError);
 
+#[derive(Clone)]
+struct DurableDeletionSelection {
+    chat: Option<Arc<dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>>,
+    cross_domain: Option<Arc<CrossDomainDeletionAdmission>>,
+    acp: Option<zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
+}
+
+struct GoalRemovalOutcome {
+    durable_changed: bool,
+    live_removed: bool,
+    deferred_error: Option<JsonRpcError>,
+}
+
+struct GoalDeletion {
+    selection: DurableDeletionSelection,
+    mode: crate::rpc::types::ChatMode,
+    agent: Option<Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>>,
+    owner: Option<String>,
+}
+
+/// An unqualified, reaped deletion must keep both durable domains stable.
+/// ACP is reserved first; the Chat reservation is attempted without waiting
+/// so contention can release the first store before the caller retries.
+struct CrossDomainDeletionAdmission {
+    chat: Arc<dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>,
+    acp: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    session_id: String,
+    secondary_acp_id: Option<String>,
+    observed_acp: Option<zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
+}
+
+impl CrossDomainDeletionAdmission {
+    fn with_acp<R>(
+        &self,
+        witness: Option<&zeroclaw_infra::session_disposition::SessionDispositionWitness>,
+        operation: impl FnOnce(
+            Option<&zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
+            Option<&zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
+            &mut dyn FnMut() -> anyhow::Result<bool>,
+        ) -> anyhow::Result<R>,
+    ) -> std::io::Result<R> {
+        self.acp
+            .with_deletion_reservation_and_witness(
+                &self.session_id,
+                self.secondary_acp_id.as_deref(),
+                witness,
+                operation,
+            )
+            .map_err(|error| match error.downcast::<std::io::Error>() {
+                Ok(error) => error,
+                Err(error) => session_effect_io_error(error),
+            })
+    }
+
+    fn authorize_domains<'a>(
+        &self,
+        actual_acp: Option<&zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
+        secondary_acp: Option<&zeroclaw_infra::acp_session_store::AcpDeletionCandidate>,
+        chat: &[zeroclaw_infra::session_backend::SessionDeletionCandidate],
+        authorize: &zeroclaw_infra::session_backend::SessionDeletionAuthorization<'a>,
+    ) -> std::io::Result<Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard + 'a>> {
+        let mut candidates = chat.to_vec();
+        if let Some(acp) = actual_acp {
+            candidates.push(zeroclaw_infra::session_backend::SessionDeletionCandidate {
+                key: self.session_id.clone(),
+                principal: acp.principal_id.clone(),
+            });
+        }
+        if let (Some(id), Some(acp)) = (&self.secondary_acp_id, secondary_acp) {
+            candidates.push(zeroclaw_infra::session_backend::SessionDeletionCandidate {
+                key: id.clone(),
+                principal: acp.principal_id.clone(),
+            });
+        }
+        // Authorize all present owners before revealing replacement or
+        // ambiguity, including an unowned ACP row.
+        let authority = authorize(&candidates)?;
+        if actual_acp != self.observed_acp.as_ref() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ACP deletion target changed",
+            ));
+        }
+        if secondary_acp.is_some() || (actual_acp.is_some() && !chat.is_empty()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "session ID has ambiguous durable domains",
+            ));
+        }
+        Ok(authority)
+    }
+
+    fn delete_acp(
+        &self,
+        witness: Option<&zeroclaw_infra::session_disposition::SessionDispositionWitness>,
+        authorize: &zeroclaw_infra::session_backend::SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        self.with_acp(witness, |actual, secondary, delete| {
+            let mut deleted = false;
+            self.chat
+                .try_with_current(
+                    &|chat| self.authorize_domains(actual, secondary, chat, authorize),
+                    &mut || {
+                        deleted = delete().map_err(session_effect_io_error)?;
+                        Ok(())
+                    },
+                )
+                .map_err(anyhow::Error::new)?;
+            Ok(deleted)
+        })
+    }
+}
+
+impl zeroclaw_infra::session_backend::SessionDeletionAdmission for CrossDomainDeletionAdmission {
+    fn selected_key(&self) -> Option<&str> {
+        self.chat.selected_key()
+    }
+
+    fn principal(&self) -> Option<&str> {
+        self.chat.principal()
+    }
+
+    fn queue_identity_is_exact(&self) -> bool {
+        self.chat.queue_identity_is_exact()
+    }
+
+    fn with_current(
+        &self,
+        authorize: &zeroclaw_infra::session_backend::SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.with_acp(None, |actual, secondary, _| {
+            self.chat
+                .try_with_current(
+                    &|chat| self.authorize_domains(actual, secondary, chat, authorize),
+                    effect,
+                )
+                .map_err(anyhow::Error::new)
+        })
+    }
+
+    fn delete(
+        &self,
+        authorize: &zeroclaw_infra::session_backend::SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        self.with_acp(None, |actual, secondary, _| {
+            self.chat
+                .try_delete(&|chat| self.authorize_domains(actual, secondary, chat, authorize))
+                .map_err(anyhow::Error::new)
+        })
+    }
+
+    fn try_delete_with_disposition(
+        &self,
+        witness: &zeroclaw_infra::session_disposition::SessionDispositionWitness,
+        authorize: &zeroclaw_infra::session_backend::SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        self.with_acp(None, |actual, secondary, _| {
+            self.chat
+                .try_delete_with_disposition(witness, &|chat| {
+                    self.authorize_domains(actual, secondary, chat, authorize)
+                })
+                .map_err(anyhow::Error::new)
+        })
+    }
+}
+
+// Called on a blocking worker. A busy attempt has released all reservations
+// before this retry, allowing map-first writers to complete.
+fn retry_deletion_contention<T>(
+    mut effect: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match effect() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn deletion_storage<T: Send + 'static>(
+    context: &'static str,
+    operation: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, JsonRpcError> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| rpc_err(INTERNAL_ERROR, format!("{context}: {error}")))?
+        .map_err(|error| session_effect_error(error.into(), context))
+}
+
 fn session_effect_io_error(error: anyhow::Error) -> std::io::Error {
     // Preserve the concrete refusal across the object-safe backend's io error
     // boundary; anyhow's boxed adapter does not retain std downcast identity.
@@ -1169,6 +1427,12 @@ fn session_effect_io_error(error: anyhow::Error) -> std::io::Error {
 
 fn session_effect_error(error: anyhow::Error, context: &str) -> JsonRpcError {
     for cause in error.chain() {
+        if cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            return rpc_err(SESSION_BUSY, "Session deletion is busy; retry the request");
+        }
         if let Some(denied) = cause.downcast_ref::<SessionEffectDenied>() {
             return denied.0.clone();
         }
@@ -1292,6 +1556,7 @@ impl GoalCloseAttempt {
                 Method::SessionClose,
                 self.host.clone(),
                 &self.task,
+                None,
             )
             .map_err(|error| self.dispatcher.goal_disposition_rpc_error(&error))
     }
@@ -2031,6 +2296,7 @@ impl GoalSessionAuthorization {
             &self.session_id,
             selected_mode.as_ref(),
             scope.as_deref(),
+            None,
         )
         .await
         .map_err(|denied| {
@@ -2167,6 +2433,7 @@ async fn resolve_session_record_in_context(
     session_id: &str,
     selected_mode: Option<&crate::rpc::types::ChatMode>,
     scoped_principal_id: Option<&str>,
+    admission: Option<&dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>,
 ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
     use super::session::{DurableSession, SessionRecord};
     let mut owners: Vec<Option<String>> = Vec::new();
@@ -2176,7 +2443,14 @@ async fn resolve_session_record_in_context(
     }
     let mut chat_durable: Option<DurableSession> = None;
     let mut has_acp = false;
-    if let Some(backend) = context.session_backend.as_ref() {
+    if let Some(admission) = admission {
+        if let Some(key) = admission.selected_key() {
+            owners.push(admission.principal().map(str::to_owned));
+            chat_durable = Some(DurableSession::Chat {
+                key: key.to_owned(),
+            });
+        }
+    } else if let Some(backend) = context.session_backend.as_ref() {
         for key in [
             format!("rpc_{session_id}"),
             format!("gw_{session_id}"),
@@ -3322,7 +3596,19 @@ impl RpcDispatcher {
         selected_mode: Option<&ChatMode>,
         scope: Option<&str>,
     ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
-        resolve_session_record_in_context(&self.ctx, session_id, selected_mode, scope).await
+        self.resolve_session_record_with_deletion_admission(session_id, selected_mode, scope, None)
+            .await
+    }
+
+    async fn resolve_session_record_with_deletion_admission(
+        &self,
+        session_id: &str,
+        selected_mode: Option<&ChatMode>,
+        scope: Option<&str>,
+        admission: Option<&dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>,
+    ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
+        resolve_session_record_in_context(&self.ctx, session_id, selected_mode, scope, admission)
+            .await
     }
 
     /// Enforce principal ownership for one session-targeting operation and
@@ -3362,8 +3648,31 @@ impl RpcDispatcher {
         selected_mode: Option<&ChatMode>,
         scope: Option<&str>,
     ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
+        self.authorize_session_owner_with_deletion_admission(
+            session_id,
+            method,
+            selected_mode,
+            scope,
+            None,
+        )
+        .await
+    }
+
+    async fn authorize_session_owner_with_deletion_admission(
+        &self,
+        session_id: &str,
+        method: Method,
+        selected_mode: Option<&ChatMode>,
+        scope: Option<&str>,
+        admission: Option<&dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>,
+    ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
         let record = self
-            .resolve_session_record_for_mode(session_id, selected_mode, scope)
+            .resolve_session_record_with_deletion_admission(
+                session_id,
+                selected_mode,
+                scope,
+                admission,
+            )
             .await?;
         match scope {
             Some(mine) => match &record {
@@ -3427,15 +3736,33 @@ impl RpcDispatcher {
         authorized: Option<&super::session::SessionRecord>,
         scope: Option<&str>,
     ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
+        self.revalidate_session_with_deletion_admission(session_id, authorized, scope, None, None)
+            .await
+    }
+
+    async fn revalidate_session_with_deletion_admission(
+        &self,
+        session_id: &str,
+        authorized: Option<&super::session::SessionRecord>,
+        scope: Option<&str>,
+        admission: Option<&dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>,
+        captured_mode: Option<&ChatMode>,
+    ) -> Result<Option<super::session::SessionRecord>, JsonRpcError> {
         let selected_mode = authorized
             .filter(|record| record.live_generation.is_some())
             .and_then(|record| match record.durable.as_ref() {
                 Some(DurableSession::Acp) => Some(ChatMode::Acp),
                 Some(DurableSession::Chat { .. }) => Some(ChatMode::Chat),
                 None => None,
-            });
+            })
+            .or_else(|| captured_mode.cloned());
         let current = self
-            .resolve_session_record_for_mode(session_id, selected_mode.as_ref(), scope)
+            .resolve_session_record_with_deletion_admission(
+                session_id,
+                selected_mode.as_ref(),
+                scope,
+                admission,
+            )
             .await?;
         if let Some(mine) = scope
             && current
@@ -3559,6 +3886,12 @@ impl RpcDispatcher {
     #[cfg(test)]
     pub fn register_tui_for_test(&mut self, tui_id: &str) {
         self.bind_tui_registration(tui_id, HashMap::new());
+    }
+
+    #[cfg(test)]
+    fn register_goal_tui_for_test(&mut self, tui_id: &str) {
+        self.register_tui_for_test(tui_id);
+        self.client_goal_stream_ownership = true;
     }
 
     #[cfg(test)]
@@ -3952,7 +4285,14 @@ impl RpcDispatcher {
         let session_id = session_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _fence = fence;
-            dispatcher.commit_goal_live_removal(&session_id, generation, method, host, &target)?;
+            dispatcher.commit_goal_live_removal(
+                &session_id,
+                generation,
+                method,
+                host,
+                &target,
+                None,
+            )?;
             Ok::<_, anyhow::Error>((true, admission))
         })
         .await
@@ -4031,6 +4371,7 @@ impl RpcDispatcher {
         method: Method,
         host: super::session_disposition::DispositionHost,
         task: &zeroclaw_api::task::TaskRecord,
+        deletion: Option<&GoalDeletion>,
     ) -> anyhow::Result<()> {
         use super::session_disposition::ResolvedEffect;
         use crate::control_plane::task_store_sqlite::session_disposition::{
@@ -4053,16 +4394,21 @@ impl RpcDispatcher {
             SessionDispositionOrigin::Live,
             Some(generation),
         )?;
-        let removal =
-            self.remove_goal_generation(session_id, generation, method, || {
-                match operation
-                    .store()
-                    .commit_live_session_disposition(&operation.record)?
-                {
-                    DispositionResult::Applied => Ok(()),
-                    _ => Err(SessionEffectDenied(self.stale_goal_lifecycle_error()).into()),
-                }
-            });
+        let commit = || -> anyhow::Result<()> {
+            match operation
+                .store()
+                .commit_live_session_disposition(&operation.record)?
+            {
+                DispositionResult::Applied => Ok(()),
+                _ => Err(SessionEffectDenied(self.stale_goal_lifecycle_error()).into()),
+            }
+        };
+        let removal = match deletion {
+            Some(delete) => {
+                self.remove_live_goal_under_admission(session_id, generation, delete, commit)
+            }
+            None => self.remove_goal_generation(session_id, generation, method, commit),
+        };
         match removal {
             Ok(()) => Ok(()),
             Err(rejection) => match operation.resolve_effect()? {
@@ -4072,6 +4418,85 @@ impl RpcDispatcher {
                 }
             },
         }
+    }
+
+    /// Keep the original absence reservation through both the live disposition
+    /// commit and removal. Contended live locks release storage before retry.
+    fn remove_live_goal_under_admission(
+        &self,
+        session_id: &str,
+        generation: u64,
+        delete: &GoalDeletion,
+        commit: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use crate::rpc::types::ChatMode;
+        let owner = delete.owner.as_deref();
+        let agent = delete
+            .agent
+            .as_ref()
+            .ok_or_else(|| SessionEffectDenied(self.stale_goal_lifecycle_error()))?;
+        self.ctx.sessions.wait_test_goal_live_commit_before_map();
+        let mut remove = || -> std::io::Result<()> {
+            let removed = self.ctx.sessions.try_remove_generation_with_commit(
+                session_id,
+                generation,
+                agent,
+                owner,
+                || {
+                    if self.connection_cancel.is_cancelled() {
+                        return Err(std::io::Error::other(SessionEffectDenied(rpc_err(
+                            SESSION_BUSY,
+                            "Connection closed before session removal",
+                        ))));
+                    }
+                    commit().map_err(session_effect_io_error)
+                },
+            )?;
+            if !removed {
+                return Err(std::io::Error::other(SessionEffectDenied(
+                    self.stale_goal_lifecycle_error(),
+                )));
+            }
+            Ok(())
+        };
+        retry_deletion_contention(|| {
+            match delete.mode {
+                ChatMode::Chat => {
+                    if let Some(chat) = &delete.selection.chat {
+                        if chat.selected_key().is_some() {
+                            return Err(std::io::Error::other(SessionEffectDenied(
+                                self.stale_goal_lifecycle_error(),
+                            )));
+                        }
+                        return chat.with_current(
+                            &|rows| self.deletion_storage_guard(Some(owner), rows),
+                            &mut remove,
+                        );
+                    }
+                }
+                ChatMode::Acp => {
+                    if let Some(store) = &self.ctx.acp_session_store {
+                        return store
+                            .with_deletion_reservation(session_id, None, |actual, _, _| {
+                                if actual.is_some() || delete.selection.acp.is_some() {
+                                    return Err(SessionEffectDenied(
+                                        self.stale_goal_lifecycle_error(),
+                                    )
+                                    .into());
+                                }
+                                let _lease = self
+                                    .deletion_effect_lease(Some(owner), &[])
+                                    .map_err(SessionEffectDenied)?;
+                                Ok(remove())
+                            })
+                            .map_err(session_effect_io_error)?;
+                    }
+                }
+            }
+            let _lease = self.deletion_storage_guard(Some(owner), &[])?;
+            remove()
+        })?;
+        Ok(())
     }
 
     fn remove_goal_generation(
@@ -4125,6 +4550,82 @@ impl RpcDispatcher {
         Ok(())
     }
 
+    // Use the original alias/incarnation admission for the receipt-bearing
+    // delete too. A fresh lookup by key could delete a same-owner successor.
+    fn apply_admitted_goal_delete(
+        &self,
+        target: &super::session_disposition::durable::DurableRemoval,
+        selection: &DurableDeletionSelection,
+        witness: &zeroclaw_infra::session_disposition::SessionDispositionWitness,
+        owner: Option<&str>,
+    ) -> anyhow::Result<super::session_disposition::durable::DurableRemovalOutcome> {
+        use super::session_disposition::durable::{DurableRemoval, DurableRemovalOutcome};
+        let authorize = |rows: &[zeroclaw_infra::session_backend::SessionDeletionCandidate]| {
+            if self.connection_cancel.is_cancelled() {
+                return Err(session_effect_io_error(
+                    SessionEffectDenied(rpc_err(
+                        SESSION_BUSY,
+                        "Connection closed before durable session removal",
+                    ))
+                    .into(),
+                ));
+            }
+            self.deletion_storage_guard(Some(owner), rows)
+        };
+        let changed = match target {
+            DurableRemoval::ChatDelete { key, .. } => {
+                let Some(chat) = selection.chat.as_ref() else {
+                    anyhow::bail!("missing Chat deletion admission");
+                };
+                anyhow::ensure!(
+                    chat.selected_key() == Some(key.as_str()),
+                    "Chat deletion target changed"
+                );
+                retry_deletion_contention(|| chat.try_delete_with_disposition(witness, &authorize))?
+            }
+            DurableRemoval::AcpDelete { store, session_id } => {
+                if let Some(cross) = &selection.cross_domain {
+                    retry_deletion_contention(|| cross.delete_acp(Some(witness), &authorize))?
+                } else {
+                    store.with_deletion_reservation_and_witness(
+                        session_id,
+                        None,
+                        Some(witness),
+                        |actual, _, delete| {
+                            if self.connection_cancel.is_cancelled() {
+                                return Err(SessionEffectDenied(rpc_err(
+                                    SESSION_BUSY,
+                                    "Connection closed before durable session removal",
+                                ))
+                                .into());
+                            }
+                            let _lease = self.durable_effect_lease(
+                                Method::SessionDelete,
+                                owner,
+                                actual.and_then(|row| row.principal_id.as_deref()),
+                            )?;
+                            if actual != selection.acp.as_ref() {
+                                return Err(SessionEffectDenied(
+                                    self.stale_session_incarnation_error(),
+                                )
+                                .into());
+                            }
+                            delete()
+                        },
+                    )?
+                }
+            }
+            DurableRemoval::AcpKill { .. } => {
+                anyhow::bail!("unexpected kill in deletion admission")
+            }
+        };
+        Ok(if changed {
+            DurableRemovalOutcome::Changed
+        } else {
+            DurableRemovalOutcome::Missing
+        })
+    }
+
     /// Execute the native mutation and its Goal disposition under the same
     /// actor admission. An ordinary session takes its existing path instead.
     async fn try_witnessed_session_removal(
@@ -4134,7 +4635,8 @@ impl RpcDispatcher {
         record: Option<&super::session::SessionRecord>,
         admission: &Arc<zeroclaw_infra::session_queue::SessionGuard>,
         fence: Option<&Arc<super::session::GoalLifecycleFence>>,
-    ) -> Result<Option<(bool, bool)>, JsonRpcError> {
+        deletion: Option<GoalDeletion>,
+    ) -> Result<Option<GoalRemovalOutcome>, JsonRpcError> {
         use super::session_disposition::{
             ResolvedEffect,
             durable::{DurableRemoval, DurableRemovalOutcome},
@@ -4199,32 +4701,52 @@ impl RpcDispatcher {
                 }
                 None => None,
             };
-            let complete = |operation, applied: anyhow::Result<DurableRemovalOutcome>| {
-                if let Some(generation) = generation
-                    && let Err(error) = dispatcher.remove_goal_generation(
-                        &session_id,
-                        generation,
-                        method,
-                        || Ok(()),
-                    )
-                {
-                    dispatcher.goal_disposal_error(&error);
-                    return Err(SessionEffectDenied(rpc_err(
-                        INTERNAL_ERROR,
-                        "The durable session change committed, but live removal is pending.",
-                    ))
-                    .into());
-                }
-                dispatcher.finish_goal_removal(operation)?;
-                if let Err(error) = applied {
-                    dispatcher.goal_disposal_error(&error);
-                    return Err(SessionEffectDenied(rpc_err(
-                        INTERNAL_ERROR,
-                        "The session change committed, but its backend reported an error.",
-                    ))
-                    .into());
-                }
-                Ok::<_, anyhow::Error>((true, generation.is_some()))
+            let complete = |operation, applied: anyhow::Result<DurableRemovalOutcome>, committed_here: bool| {
+                let live_removed = match generation {
+                    None => false,
+                    // Deletion authorized this exact predecessor at the storage
+                    // commit. A disconnect or demotion cannot undo that commit.
+                    Some(generation) if committed_here && method == Method::SessionDelete => {
+                        dispatcher.ctx.sessions.remove_generation_with_commit(
+                            &session_id,
+                            generation,
+                            super::session::CancelCause::SessionRemoved,
+                            |_| Ok::<_, anyhow::Error>(()),
+                            || Ok(()),
+                        )?
+                    }
+                    // A recovered receipt grants no authority to remove live
+                    // state. Kill also retains its final authorization check.
+                    Some(generation) => {
+                        if let Err(error) = dispatcher.remove_goal_generation(
+                            &session_id, generation, method, || Ok(()),
+                        ) {
+                            dispatcher.goal_disposal_error(&error);
+                            return Err(SessionEffectDenied(rpc_err(
+                                INTERNAL_ERROR,
+                                "The durable session change committed, but live removal is pending.",
+                            )).into());
+                        }
+                        true
+                    }
+                };
+                // Let the caller invalidate queues and run end hooks before
+                // returning any cleanup error.
+                let cleanup = dispatcher.finish_goal_removal(operation).and_then(|()| {
+                    applied.map(|_| ()).map_err(|error| {
+                        dispatcher.goal_disposal_error(&error);
+                        SessionEffectDenied(rpc_err(
+                            INTERNAL_ERROR,
+                            "The session change committed, but its backend reported an error.",
+                        ))
+                        .into()
+                    })
+                });
+                Ok::<_, anyhow::Error>(GoalRemovalOutcome {
+                    durable_changed: true,
+                    live_removed,
+                    deferred_error: cleanup.err().map(|error| dispatcher.goal_disposition_rpc_error(&error)),
+                })
             };
             if let Some(operation) = resumed_effect {
                 if operation.record.kind != kind {
@@ -4234,8 +4756,9 @@ impl RpcDispatcher {
                     ))
                     .into());
                 }
-                return complete(operation, Ok(DurableRemovalOutcome::Changed));
+                return complete(operation, Ok(DurableRemovalOutcome::Changed), false);
             }
+            let selected = durable.is_some();
             if let Some(durable) = durable
                 && let Some(origin) = durable.origin()?
             {
@@ -4246,28 +4769,49 @@ impl RpcDispatcher {
                 let witness = operation
                     .witness()?
                     .ok_or_else(|| anyhow::Error::msg("missing session witness"))?;
-                let applied = durable.apply(&witness, expected_owner.as_deref(), &|actual| {
-                    if dispatcher.connection_cancel.is_cancelled() {
-                        return Err(SessionEffectDenied(rpc_err(
-                            SESSION_BUSY,
-                            "Connection closed before durable session removal",
-                        ))
-                        .into());
-                    }
-                    let lease = dispatcher.durable_effect_lease(
-                        method,
+                let applied = if let Some(selection) = deletion.as_ref() {
+                    dispatcher.apply_admitted_goal_delete(
+                        &durable,
+                        &selection.selection,
+                        &witness,
                         expected_owner.as_deref(),
-                        actual,
-                    )?;
-                    Ok(Box::new(lease))
-                });
-                if operation.resolve_applied(&applied)? == ResolvedEffect::Committed {
-                    return complete(operation, applied);
+                    )
+                } else {
+                    durable.apply(&witness, expected_owner.as_deref(), &|actual| {
+                        if dispatcher.connection_cancel.is_cancelled() {
+                            return Err(SessionEffectDenied(rpc_err(
+                                SESSION_BUSY,
+                                "Connection closed before durable session removal",
+                            ))
+                            .into());
+                        }
+                        let lease = dispatcher.durable_effect_lease(
+                            method,
+                            expected_owner.as_deref(),
+                            actual,
+                        )?;
+                        Ok(Box::new(lease))
+                    })
+                };
+                match operation.resolve_applied(&applied) {
+                    Ok(ResolvedEffect::Committed) => return complete(operation, applied, true),
+                    Err(error) if operation.commit_is_proven(&applied) => {
+                        // Keep the prepared intent and receipt for recovery.
+                        dispatcher.goal_disposal_error(&error);
+                        return complete(operation, applied, true);
+                    }
+                    Err(error) => return Err(error),
+                    Ok(ResolvedEffect::NotCommitted) => {}
                 }
                 anyhow::ensure!(
                     applied? != DurableRemovalOutcome::Changed,
                     "session removal returned without a receipt"
                 );
+            }
+            // A vanished selected row cannot turn a durable delete into a
+            // fresh live-only disposition. Committed retries completed above.
+            if selected && method == Method::SessionDelete {
+                return Err(SessionEffectDenied(dispatcher.stale_goal_lifecycle_error()).into());
             }
             if let Some(generation) = generation {
                 dispatcher.commit_goal_live_removal(
@@ -4276,14 +4820,28 @@ impl RpcDispatcher {
                     method,
                     host,
                     &task,
+                    deletion.as_ref(),
                 )?;
             }
-            Ok((false, generation.is_some()))
+            Ok(GoalRemovalOutcome {
+                durable_changed: false,
+                live_removed: generation.is_some(),
+                deferred_error: None,
+            })
         })
         .await
         .map_err(|_| rpc_err(INTERNAL_ERROR, "Could not complete session removal"))?
         .map(Some)
-        .map_err(|error| self.goal_disposition_rpc_error(&error))
+        .map_err(|error| {
+            if method == Method::SessionDelete
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                return session_effect_error(error, "Failed to delete persistent session");
+            }
+            self.goal_disposition_rpc_error(&error)
+        })
     }
 
     async fn ensure_method_session_access(
@@ -4537,9 +5095,9 @@ impl RpcDispatcher {
         }
         // Join each handle where it is stored, and remove it only once its
         // join has returned. Moving handles out first would detach whichever
-        // prompt is being awaited if this future is itself dropped: the
-        // listener force-aborts a connection that outlives its drain deadline,
-        // and `Drop` below can only abort the handles it still holds.
+        // prompt is being awaited if this future is itself dropped.
+        // The listener force-aborts a connection that outlives its drain
+        // deadline, and `Drop` below can only abort the handles it still holds.
         while !self.prompt_tasks.is_empty() {
             if let Some(task) = self.prompt_tasks.last_mut() {
                 Self::log_prompt_task_failure(task.await);
@@ -4677,6 +5235,17 @@ impl RpcDispatcher {
         snapshot: zeroclaw_config::schema::Config,
         effects: RpcConfigCommitEffects,
     ) -> Result<zeroclaw_config::live::ConfigRevision, JsonRpcError> {
+        // Generic RPC config writes must not bypass the operator credential
+        // API, its explicit grants or mutation audit. Compare canonical maps
+        // under the admitted writer guard, covering batches and map mutations.
+        if snapshot.http_request.scoped_credentials
+            != commit.current_config().http_request.scoped_credentials
+        {
+            return Err(rpc_err(
+                FORBIDDEN,
+                crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
+            ));
+        }
         snapshot.validate_auth().map_err(|e| {
             rpc_err(
                 INVALID_PARAMS,
@@ -5046,7 +5615,8 @@ impl RpcDispatcher {
 
             // Sessions
             Method::SessionNew => {
-                Box::pin(self.session_new_for_connection(params, None, &mut attach_intent)).await
+                self.boxed_session_new_for_connection(params, &mut attach_intent)
+                    .await
             }
             Method::SessionClose => self.handle_session_close(params).await,
             Method::SessionPrompt => {
@@ -5077,18 +5647,8 @@ impl RpcDispatcher {
                 // Goal commands can fence and drain a live worker. Keep the
                 // connection read loop responsive and let teardown own the
                 // spawned command exactly as it owns ordinary prompts.
-                let handle = self.spawn_handle();
-                let id_clone = req_id.clone();
-                let params_clone = params.clone();
-                let is_notif = is_notification;
                 self.reap_finished_prompt_tasks().await;
-                let task = zeroclaw_spawn::spawn!(async move {
-                    let result = handle.handle_session_goal(&params_clone).await;
-                    handle
-                        .finish_session_goal_command(id_clone, is_notif, result)
-                        .await;
-                });
-                self.prompt_tasks.push(task);
+                self.spawn_goal_command(req_id, params.clone(), is_notification);
                 return;
             }
             Method::SessionConfigure => self.handle_session_configure(params).await,
@@ -5190,9 +5750,15 @@ impl RpcDispatcher {
 
             // Config
             Method::ConfigGet => self.handle_config_get(params),
+            // Heap-pinned like `SessionNew` below: this handler's future is
+            // one of the largest in this match (see the stack-regression
+            // test in `tests`), and an exhaustive `match` sizes its state
+            // machine to the largest inline branch regardless of which arm
+            // actually runs. Boxing keeps that branch off this function's
+            // own stack frame.
             Method::ConfigSet => Box::pin(self.handle_config_set(params)).await,
             Method::ConfigSetMany => Box::pin(self.handle_config_set_many(params)).await,
-            Method::ConfigValidate => self.handle_config_validate(),
+            Method::ConfigValidate => self.handle_config_validate(params),
             Method::ConfigReload => self.handle_config_reload(),
             Method::ConfigList => self.handle_config_list(params),
             Method::ConfigDelete => Box::pin(self.handle_config_delete(params)).await,
@@ -6217,6 +6783,44 @@ impl RpcDispatcher {
         Ok(lease)
     }
 
+    fn deletion_effect_lease(
+        &self,
+        live_owner: Option<Option<&str>>,
+        candidates: &[zeroclaw_infra::session_backend::SessionDeletionCandidate],
+    ) -> Result<crate::rpc::auth::AuthorityLease<'_>, JsonRpcError> {
+        let lease = self.ctx.auth.hold_authority();
+        let grants = self
+            .auth
+            .as_ref()
+            .map(|auth| current_authority_under(&lease, auth, Method::SessionDelete))
+            .transpose()
+            .map_err(|denied| rpc_err(denied.code, denied.message))?;
+        if let Some(mine) = self.scoped_principal_id_from(grants.as_ref())
+            && (candidates
+                .iter()
+                .any(|candidate| candidate.principal.as_deref() != Some(mine.as_str()))
+                || live_owner.is_some_and(|owner| owner != Some(mine.as_str())))
+        {
+            return Err(rpc_err(
+                FORBIDDEN,
+                "Session not found or not owned by this principal",
+            ));
+        }
+        Ok(lease)
+    }
+
+    fn deletion_storage_guard<'a>(
+        &'a self,
+        owner: Option<Option<&str>>,
+        candidates: &[zeroclaw_infra::session_backend::SessionDeletionCandidate],
+    ) -> std::io::Result<Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard + 'a>> {
+        self.deletion_effect_lease(owner, candidates)
+            .map(|lease| {
+                Box::new(lease) as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+            })
+            .map_err(|error| session_effect_io_error(SessionEffectDenied(error).into()))
+    }
+
     fn durable_effect_lease(
         &self,
         method: Method,
@@ -6464,6 +7068,54 @@ impl RpcDispatcher {
         Ok(())
     }
 
+    async fn replay_session_plan_persistence_failure(
+        &self,
+        session_id: &str,
+        method: Method,
+        expected_agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
+        expected_generation: u64,
+    ) -> Result<(), JsonRpcError> {
+        let has_failure = self
+            .ctx
+            .sessions
+            .with_session_effect(session_id, |session| {
+                let session = session.ok_or_else(|| self.stale_session_incarnation_error())?;
+                if session.generation != expected_generation
+                    || !Arc::ptr_eq(&session.agent, expected_agent)
+                {
+                    return Err(self.stale_session_incarnation_error());
+                }
+                Ok(session.plan_persistence_failure.is_some())
+            })
+            .await?;
+        if has_failure && let Some(permit) = self.rpc.reserve_frame().await {
+            self.ctx
+                .sessions
+                .with_session_effect(session_id, |session| {
+                    let session = session.ok_or_else(|| self.stale_session_incarnation_error())?;
+                    if session.generation != expected_generation
+                        || !Arc::ptr_eq(&session.agent, expected_agent)
+                        || (self.access_policy == RpcAccessPolicy::RemoteSessionOwner
+                            && session.owner_tui_id() != self.tui_id.as_deref())
+                    {
+                        return Err(self.stale_session_incarnation_error());
+                    }
+                    // Map identity and current config/principal leases remain
+                    // held through synchronous enqueue, after the last await.
+                    let _authority = self.live_effect_lease(method, session)?;
+                    if let Some(operation) = session.plan_persistence_failure
+                        && let Some(notification) =
+                            plan_persistence_notification(session_id, operation)
+                    {
+                        permit.send(notification);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn finish_existing_session_resume(
         &self,
         session_id: String,
@@ -6479,6 +7131,13 @@ impl RpcDispatcher {
         drop(admission);
         if matches!(chat_mode, crate::rpc::types::ChatMode::Acp) {
             self.replay_session_plan(
+                &session_id,
+                Method::SessionNew,
+                &existing.agent,
+                existing.generation,
+            )
+            .await?;
+            self.replay_session_plan_persistence_failure(
                 &session_id,
                 Method::SessionNew,
                 &existing.agent,
@@ -6624,6 +7283,18 @@ impl RpcDispatcher {
         Box::pin(self.session_new_for_connection(params, create_only, &mut None)).await
     }
 
+    /// Construct the large `session/new` future outside the dispatcher's poll
+    /// frame. In debug builds even unrelated methods otherwise reserve stack
+    /// for the temporary created before `Box::pin` moves it to the heap.
+    #[inline(never)]
+    fn boxed_session_new_for_connection<'a>(
+        &'a self,
+        params: &'a Value,
+        attach_intent: &'a mut Option<GoalAttachIntent>,
+    ) -> BoxRpcFuture<'a> {
+        Box::pin(self.session_new_for_connection(params, None, attach_intent))
+    }
+
     async fn session_new_for_connection(
         &self,
         params: &Value,
@@ -6631,6 +7302,15 @@ impl RpcDispatcher {
         attach_intent: &mut Option<GoalAttachIntent>,
     ) -> RpcResult {
         let req: SessionNewParams = parse_params(params)?;
+        // Reject a noncanonical caller-supplied id before anything reads the
+        // store with it. It must not be possible to *create* an id that the
+        // resume path and the WebSocket gate would refuse, nor to hand a
+        // key-folding backend a second spelling of an existing session (see
+        // ensure_canonical_session_id). Auto-generated UUIDs are always
+        // canonical, so this only affects explicit ids.
+        if let Some(session_id) = req.session_id.as_deref() {
+            ensure_canonical_session_id(session_id)?;
+        }
         // A create-only call never resumes, so a supplied id that names no
         // live session yet is not a resume the caller must already own.
         let expected_generation = match req.session_id.as_deref() {
@@ -6974,9 +7654,9 @@ impl RpcDispatcher {
         // existing live incarnation and reads no durable state.
         //
         // The guard is held through the history restore after
-        // `insert_admitted` publishes the successor: a prompt cannot be
+        // `insert_admitted_if_absent` publishes the successor: a prompt cannot be
         // admitted against the successor until its restored history is in
-        // place. Publishing goes through `insert_admitted` (which does NOT
+        // place. Publishing goes through `insert_admitted_if_absent` (which does NOT
         // re-acquire the permit) rather than `insert`, so the permit-1
         // per-session semaphore is never acquired twice.
         let mut admission_guard = if let Some(guard) = retained_remote_admission {
@@ -7509,6 +8189,7 @@ impl RpcDispatcher {
             let mut message_count = 0;
             let mut seed_event = None;
             let mut plan = Vec::new();
+            let mut plan_persistence_failure = None;
             match chat_mode {
                 crate::rpc::types::ChatMode::Acp => {
                     // Reuse the data already loaded for cwd recovery on resume so the
@@ -7598,13 +8279,12 @@ impl RpcDispatcher {
                             // model round-trip. Robust against tmux detach, socket
                             // drop, suspend/resume, and daemon restart.
                             if let Some(ref store) = self.ctx.acp_session_store {
-                                let store = store.clone();
-                                let sid = session_id.clone();
-                                plan = tokio::task::spawn_blocking(move || {
-                                    store.get_plan(&sid).unwrap_or_default()
-                                })
-                                .await
-                                .unwrap_or_default();
+                                match load_plan_from_acp_store(store.clone(), session_id.clone())
+                                    .await
+                                {
+                                    Ok(entries) => plan = entries,
+                                    Err(failure) => plan_persistence_failure = Some(failure),
+                                }
                             }
                         }
                         Ok(Ok(AcpSessionNewLoad::Created)) => {}
@@ -7654,7 +8334,47 @@ impl RpcDispatcher {
                 crate::rpc::types::ChatMode::Chat => {
                     if let Some(ref backend) = self.ctx.session_backend {
                         let session_key = format!("rpc_{session_id}");
-                        let _ = backend.set_session_agent_alias(&session_key, &req.agent_alias);
+                        // Atomic ownership admission before transcript restore
+                        // or live publication: a caller-controlled session id
+                        // cannot reassign the owner of another agent's history.
+                        // Ordinary claim rejects cross-agent
+                        // conflict and ownerless-nonempty (unmigrated) sessions;
+                        // backends without ownership tracking fail closed
+                        // uniformly for WS and RPC, even for empty
+                        // sessions.
+                        match backend.claim_session_agent_alias(&session_key, &req.agent_alias) {
+                            Ok(zeroclaw_infra::session_backend::ClaimOutcome::Claimed) => {}
+                            Ok(zeroclaw_infra::session_backend::ClaimOutcome::Conflict(owner)) => {
+                                return Err(rpc_err(
+                                    INVALID_PARAMS,
+                                    format!(
+                                        "Session belongs to agent '{owner}', not '{}'",
+                                        req.agent_alias
+                                    ),
+                                ));
+                            }
+                            Ok(zeroclaw_infra::session_backend::ClaimOutcome::NeedsMigration) => {
+                                return Err(rpc_err(
+                                    INVALID_PARAMS,
+                                    "Cannot resume session: ownerless session has unowned history; run `migrate session-ownership` to adopt",
+                                ));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                                // Without a durable agent owner, even an empty
+                                // identity could later resume under another agent.
+                                return Err(rpc_err(
+                                    INTERNAL_ERROR,
+                                    "The session was not created: backend does not track agent ownership",
+                                ));
+                            }
+                            Err(e) => {
+                                return Err(rpc_err(
+                                    INTERNAL_ERROR,
+                                    format!("Failed to claim session ownership: {e}"),
+                                ));
+                            }
+                        }
+
                         // Fail closed: an unreadable transcript must not become
                         // an empty history that a later turn authoritatively
                         // persists over the existing durable session.
@@ -7708,12 +8428,19 @@ impl RpcDispatcher {
                                     // disagreeing.
                                     if seed_event.is_some() {
                                         let durable = agent.native_transcript_rows();
+                                        let session_prompts_enabled = self
+                                            .ctx
+                                            .config
+                                            .read()
+                                            .channels
+                                            .session_prompts_enabled;
                                         if replace_rpc_chat_conversation_state(
                                             backend.as_ref(),
                                             &session_id,
                                             &session_key,
                                             &durable,
                                             agent.history_has_trim_breadcrumb(),
+                                            session_prompts_enabled,
                                         )
                                         .is_err()
                                         {
@@ -7754,10 +8481,10 @@ impl RpcDispatcher {
                     .await
                     ?;
             }
-            Ok::<_, JsonRpcError>((message_count, seed_event, plan))
+            Ok::<_, JsonRpcError>((message_count, seed_event, plan, plan_persistence_failure))
         }
         .await;
-        let (message_count, seed_event, plan) = match prepared {
+        let (message_count, seed_event, plan, plan_persistence_failure) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 if unpublished.is_none() {
@@ -7772,6 +8499,8 @@ impl RpcDispatcher {
 
         if let Some(mut candidate) = unpublished {
             candidate.plan = plan;
+            candidate.plan_persistence_failure =
+                plan_persistence_failure.as_ref().map(|f| f.operation);
             if let Some((generation, fence)) = replacement_goal_fence {
                 if expected_generation != Some(generation) {
                     return Err(self.stale_goal_lifecycle_error());
@@ -7808,6 +8537,13 @@ impl RpcDispatcher {
         // Keep the admitted permit through all remaining history/owner
         // finalization, including after the blocking publication returned it.
         let _admission = admission_guard;
+        record_plan_load_outcome(
+            &self.ctx.sessions,
+            &session_id,
+            published_generation,
+            plan_persistence_failure.as_ref(),
+        )
+        .await;
         drop(config_generation_guard);
         self.forward_seed_event(&session_id, seed_event).await;
         self.replay_session_plan(
@@ -7817,6 +8553,14 @@ impl RpcDispatcher {
             published_generation,
         )
         .await?;
+        if let Some(failure) = plan_persistence_failure {
+            log_plan_persistence_failure(&session_id, &failure);
+            if let Some(notification) =
+                plan_persistence_notification(&session_id, failure.operation)
+            {
+                let _ = self.rpc.send_raw(notification).await;
+            }
+        }
 
         // Stamp the persisted chat row with the owning principal so the
         // session survives a daemon restart under the same isolation. ACP
@@ -8047,9 +8791,8 @@ impl RpcDispatcher {
         bound_generation: Option<u64>,
     ) -> RpcResult {
         let req: SessionIdParams = parse_params(params)?;
-        // Authorize the caller as the session owner before signalling
-        // cancellation or waiting on the queue: an unauthorized close must not
-        // disturb the session's lifecycle.
+        // Authorization precedes interruption, but both authorization and
+        // cancellation remain bound to the live incarnation observed here.
         let authorized = self
             .authorize_session_owner(&req.session_id, Method::SessionClose)
             .await?;
@@ -8066,10 +8809,11 @@ impl RpcDispatcher {
                 "Session is no longer the incarnation this close was bound to",
             ));
         }
-        if requested_generation
-            != authorized
-                .as_ref()
-                .and_then(|record| record.live_generation)
+        if expected_generation != requested_generation
+            || expected_generation
+                != authorized
+                    .as_ref()
+                    .and_then(|record| record.live_generation)
         {
             return Err(if self.scoped_principal_id().is_some() {
                 rpc_err(
@@ -8080,6 +8824,12 @@ impl RpcDispatcher {
                 self.stale_session_incarnation_error()
             });
         }
+        let (expected_queue_generation, _session_lifecycle_lease) = self
+            .ctx
+            .sessions
+            .session_queue
+            .capture_generation(&req.session_id)
+            .await;
         self.ctx.sessions.wait_test_removal_signal_pause().await;
         let GoalRemovalAdmission {
             reservation,
@@ -8175,9 +8925,24 @@ impl RpcDispatcher {
         let admitted = self
             .revalidate_admitted_session(&req.session_id, authorized.as_ref(), scope.as_deref())
             .await?;
-        let Some(live_generation) = admitted.as_ref().and_then(|r| r.live_generation) else {
+        let Some(live_generation) = admitted.as_ref().and_then(|record| record.live_generation)
+        else {
             return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
         };
+        if Some(live_generation) != expected_generation
+            || self
+                .ctx
+                .sessions
+                .session_queue
+                .lifecycle_generation(&req.session_id)
+                .await
+                != expected_queue_generation
+        {
+            return Err(rpc_err(
+                SESSION_NOT_FOUND,
+                "Session was replaced while close was pending",
+            ));
+        }
         let mut retiring_agent = None;
         if let Some(agent) = self.ctx.sessions.get_agent(&req.session_id).await {
             {
@@ -8250,6 +9015,11 @@ impl RpcDispatcher {
         if !removed {
             return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
         }
+        self.ctx
+            .sessions
+            .session_queue
+            .invalidate(&req.session_id)
+            .await;
         if let Some(agent) = retiring_agent {
             agent
                 .lock()
@@ -8298,16 +9068,29 @@ impl RpcDispatcher {
         let (requested_generation, requested_mode) = requested_identity
             .map(|(generation, mode)| (Some(generation), Some(mode)))
             .unwrap_or((None, None));
-        if requested_generation
-            != authorized
-                .as_ref()
-                .and_then(|record| record.live_generation)
+        if expected_generation != requested_generation
+            || requested_generation
+                != authorized
+                    .as_ref()
+                    .and_then(|record| record.live_generation)
         {
             return Err(rpc_err(
                 SESSION_NOT_FOUND,
                 "Session was replaced before kill",
             ));
         }
+        let (expected_queue_generation, _session_lifecycle_lease) = self
+            .ctx
+            .sessions
+            .session_queue
+            .capture_generation(sid)
+            .await;
+
+        // Kill is an explicit administrative interruption for either session
+        // mode: stop the observed live turn before waiting for its queue
+        // permit, then retain the incarnation fence through finalization.
+        // Session deletion likewise signals the captured turn before waiting
+        // for its queue permit.
         self.ctx.sessions.wait_test_removal_signal_pause().await;
 
         let GoalRemovalAdmission {
@@ -8324,18 +9107,38 @@ impl RpcDispatcher {
         // Preserve kill semantics by signalling the admitted prompt first,
         // then wait for its finalization before reading mode or tombstoning
         // and removing this exact session incarnation.
-        self.ctx
-            .sessions
-            .signal_cancellation_authorized(
-                sid,
-                expected_generation,
-                self.resume_access_fence(expected_generation),
-                crate::rpc::session::CancelCause::AdminKill,
-                |owner| self.session_effect_lease(Method::SessionKill, owner),
-            )
-            .await?
-            .ok_or_else(|| self.stale_session_incarnation_error())?;
-        self.ctx.sessions.notify_test_removal_signal_attempted();
+        let pending_lifecycle_cancellation =
+            if let Some(generation) = requested_generation {
+                let cancellation = self
+                    .ctx
+                    .sessions
+                    .signal_session_lifecycle_authorized(
+                        sid,
+                        generation,
+                        self.resume_access_fence(Some(generation)),
+                        crate::rpc::session::CancelCause::AdminKill,
+                        |owner| self.session_effect_lease(Method::SessionKill, owner),
+                    )
+                    .await?;
+                self.ctx.sessions.notify_test_removal_signal_attempted();
+                Some(cancellation.ok_or_else(|| {
+                    rpc_err(SESSION_NOT_FOUND, "Session was replaced before kill")
+                })?)
+            } else {
+                self.ctx
+                    .sessions
+                    .signal_cancellation_authorized(
+                        sid,
+                        None,
+                        None,
+                        crate::rpc::session::CancelCause::AdminKill,
+                        |owner| self.session_effect_lease(Method::SessionKill, owner),
+                    )
+                    .await?
+                    .ok_or_else(|| self.stale_session_incarnation_error())?;
+                self.ctx.sessions.notify_test_removal_signal_attempted();
+                None
+            };
         let reservation = match reservation {
             Some(reservation) => reservation,
             None => self.reserve_session_removal(sid).await?,
@@ -8346,6 +9149,9 @@ impl RpcDispatcher {
                 .await
                 .map_err(|error| rpc_err(SESSION_BUSY, format!("Session busy: {error}")))?,
         );
+        // Move ownership after the queue permit so every later exit releases
+        // this handler's fence share before admitting queued surviving work.
+        let lifecycle_cancellation = pending_lifecycle_cancellation;
         // For a reaped durable session, serialize Goal disposal with any
         // same-ID restoration, then prove the authorized durable row is still
         // the target. Live generations keep fence-before-drain ordering:
@@ -8420,6 +9226,22 @@ impl RpcDispatcher {
         };
         let live_generation = admitted.as_ref().and_then(|record| record.live_generation);
 
+        if let Some(generation) = live_generation
+            && (Some(generation) != expected_generation
+                || self
+                    .ctx
+                    .sessions
+                    .session_queue
+                    .lifecycle_generation(sid)
+                    .await
+                    != expected_queue_generation)
+        {
+            return Err(rpc_err(
+                SESSION_NOT_FOUND,
+                "Session was replaced while kill was pending",
+            ));
+        }
+
         let admitted_generation = self.ctx.sessions.get_generation(sid).await;
         if admitted_generation.is_some() && admitted_generation != requested_generation {
             return Err(rpc_err(SESSION_NOT_FOUND, "Session was replaced"));
@@ -8451,12 +9273,8 @@ impl RpcDispatcher {
         );
         let _guard = span.enter();
 
-        if matches!(chat_mode, ChatMode::Chat) && self.ctx.sessions.get_agent(sid).await.is_none() {
-            return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
-        }
-
-        let target_is_acp = matches!(chat_mode, ChatMode::Acp);
         let mut durable_kill = None;
+        let target_is_acp = matches!(chat_mode, ChatMode::Acp);
         if target_is_acp {
             self.ctx
                 .sessions
@@ -8470,16 +9288,22 @@ impl RpcDispatcher {
                 admitted.as_ref(),
                 &admission,
                 goal_fence.as_ref(),
+                None,
             )
             .await?;
-        if let Some((durable_changed, _)) = witnessed {
-            durable_kill = Some(durable_changed);
+        if let Some(outcome) = &witnessed {
+            durable_kill = Some(outcome.durable_changed);
         } else if target_is_acp {
-            let store = self
-                .ctx
-                .acp_session_store
-                .clone()
-                .ok_or_else(|| rpc_err(INTERNAL_ERROR, "ACP session store is not available"))?;
+            let Some(store) = self.ctx.acp_session_store.clone() else {
+                // Keep the queue permit until the failed kill releases its
+                // generation-scoped fence share. Otherwise a queued
+                // prompt could inherit the rejected administrative kill.
+                drop(lifecycle_cancellation);
+                return Err(rpc_err(
+                    INTERNAL_ERROR,
+                    "ACP session store is not available",
+                ));
+            };
             let sid_owned = sid.to_string();
             let expected_owner = admitted.as_ref().and_then(|record| record.owner.clone());
             let current = self.spawn_handle();
@@ -8516,19 +9340,23 @@ impl RpcDispatcher {
                     );
                 }
                 Ok(Err(e)) => {
+                    drop(lifecycle_cancellation);
                     return Err(session_effect_error(e, "Failed to mark ACP session killed"));
                 }
                 Err(e) => {
+                    drop(lifecycle_cancellation);
                     return Err(rpc_err(
                         INTERNAL_ERROR,
                         format!("Failed to mark ACP session killed: {e}"),
                     ));
                 }
             }
+        } else if self.ctx.sessions.get_agent(sid).await.is_none() {
+            return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
         }
 
-        let live_killed = if let Some((_, removed)) = witnessed {
-            removed
+        let live_killed = if let Some(outcome) = &witnessed {
+            outcome.live_removed
         } else {
             match live_generation {
                 Some(generation) => {
@@ -8544,6 +9372,7 @@ impl RpcDispatcher {
         };
         let killed = durable_kill.unwrap_or(false) || live_killed;
         if killed {
+            self.ctx.sessions.session_queue.invalidate(sid).await;
             if let Some(ref hooks) = self.ctx.hooks {
                 hooks.fire_session_end(sid, "rpc").await;
             }
@@ -8565,6 +9394,9 @@ impl RpcDispatcher {
             );
         }
 
+        if let Some(error) = witnessed.and_then(|outcome| outcome.deferred_error) {
+            return Err(error);
+        }
         to_result(SessionKillResult {
             session_id: req.session_id,
             killed,
@@ -8897,11 +9729,11 @@ impl RpcDispatcher {
         // construction snapshot's history policy, and no prompt can observe a
         // partially restored incarnation.
         agent.set_history_has_trim_breadcrumb(data.trim_breadcrumb);
-        let plan_sid = sid.to_string();
-        let plan =
-            tokio::task::spawn_blocking(move || store.get_plan(&plan_sid).unwrap_or_default())
-                .await
-                .unwrap_or_default();
+        let (plan, plan_persistence_failure) =
+            match load_plan_from_acp_store(store.clone(), sid.to_string()).await {
+                Ok(entries) => (entries, None),
+                Err(failure) => (Vec::new(), Some(failure)),
+            };
         let message_count = data.messages.len();
         // Contended gate means this session may be excluded from an in-flight
         // refresh transaction's `list_ids()` snapshot, so it is published with
@@ -8947,6 +9779,7 @@ impl RpcDispatcher {
             .with_owner(self.tui_id.clone())
             .with_owner_principal(durable_owner);
         session.plan = plan;
+        session.plan_persistence_failure = plan_persistence_failure.as_ref().map(|f| f.operation);
         let published_agent = Arc::clone(&session.agent);
 
         if try_lock_failed {
@@ -9030,6 +9863,12 @@ impl RpcDispatcher {
         self.forward_seed_event(sid, seed_event).await;
         self.replay_session_plan(sid, method, &published_agent, published_generation)
             .await?;
+        if let Some(failure) = plan_persistence_failure {
+            log_plan_persistence_failure(sid, &failure);
+            if let Some(notification) = plan_persistence_notification(sid, failure.operation) {
+                let _ = self.rpc.send_raw(notification).await;
+            }
+        }
         self.ctx.sessions.touch(sid).await;
 
         ::zeroclaw_log::record!(
@@ -9054,9 +9893,16 @@ impl RpcDispatcher {
         sid: &str,
         grants: Option<&zeroclaw_api::grants::ResolvedGrants>,
     ) -> Result<Option<Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>>, JsonRpcError> {
-        let Ok(_admission) = self.ctx.sessions.session_queue.acquire(sid).await else {
-            return Ok(None);
-        };
+        let _admission = self
+            .ctx
+            .sessions
+            .session_queue
+            .acquire(sid)
+            .await
+            .map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?;
+        if let Some(existing) = self.ctx.sessions.get_agent(sid).await {
+            return Ok(Some(existing));
+        }
         self.rehydrate_reaped_session_under_guard(sid, None, grants, Method::SessionPrompt)
             .await
     }
@@ -9175,7 +10021,9 @@ impl RpcDispatcher {
 
     async fn handle_session_prompt(&self, params: &Value) -> RpcResult {
         let req: SessionPromptParams = parse_params(params)?;
-        let (result, _usage) = self.run_session_prompt(req, None).await?;
+        let (result, _usage) = self
+            .run_session_prompt(req, None, PromptInvocation::Primary)
+            .await?;
         to_result(result)
     }
 
@@ -9187,6 +10035,7 @@ impl RpcDispatcher {
         &self,
         req: SessionPromptParams,
         expected_generation: Option<u64>,
+        invocation: PromptInvocation,
     ) -> Result<
         (
             SessionPromptResult,
@@ -9194,6 +10043,12 @@ impl RpcDispatcher {
         ),
         JsonRpcError,
     > {
+        // Reject a noncanonical caller-supplied id before the session key is
+        // derived, so a folded spelling cannot address a stored session. Both
+        // entry points reach the store through this shared turn body, so
+        // `session/run-once` is covered here too — it closes the transient
+        // session when this rejects, before the turn runs.
+        ensure_canonical_session_id(&req.session_id)?;
         let sid = &req.session_id;
         let authorized = self
             .authorize_session_owner(sid, Method::SessionPrompt)
@@ -9387,6 +10242,19 @@ impl RpcDispatcher {
             .get_agent_alias(sid)
             .await
             .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
+        // The session lease keeps the alias published, but an idle session is
+        // deliberately not activity. Retain the ordinary turn lease until the
+        // provider/tool future and terminal writes finish so deferred config
+        // work cannot reload the daemon under an active RPC caller.
+        let _lifecycle_turn = match self.ctx.agent_lifecycle.reserve_turn(agent_alias.clone()) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let denied = rpc_err(SESSION_BUSY, error.to_string());
+                return Err(self
+                    .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
+                    .await);
+            }
+        };
         let workspace = self.ctx.sessions.get_workspace_dir(sid).await;
         self.ensure_transport_can_use_session_agent(&agent).await?;
         let has_environment = self
@@ -9560,18 +10428,13 @@ impl RpcDispatcher {
 
         let _ = converged_generation;
 
-        // Own the live-session provider generation through this turn. A
-        // route-affecting config transaction holds the same lock while it
-        // publishes the live Config, provider box, ModelRouteResolver, and
-        // generation. Keeping the guard (rather than merely waiting for and
-        // immediately releasing it) orders both race directions: a transaction
-        // already in progress completes first, and a later transaction cannot
-        // swap the live config between this boundary and
-        // `sync_config_generation()` at the start of the turn.
+        // Keep profile, route, batch and explicit session updates excluded
+        // for the entire turn. Direct agent edits can publish while it runs:
+        // the shorter admission gate below pins the executing generation.
         //
         // A 30-second timeout surfaces a retryable error to the caller
         // rather than blocking indefinitely.
-        let _model_provider_generation = match self
+        let turn_provider_guard = match self
             .ctx
             .sessions
             .lock_model_provider_update_with_timeout(sid, std::time::Duration::from_secs(30))
@@ -9630,25 +10493,38 @@ impl RpcDispatcher {
                 .await);
         }
 
-        // Resolve the canonical Agent only after admission and reconciliation;
-        // this prevents executing through an orphaned predecessor handle.
-        let agent = self
-            .ctx
-            .sessions
-            .get_agent(sid)
-            .await
-            .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
+        // All failures after queue admission must end the client's turn.
+        // Finish this step and release its locks before sending a refusal.
+        let admitted = async {
+            // Resolve the canonical Agent only after admission and reconciliation.
+            let agent = self
+                .ctx
+                .sessions
+                .get_agent(sid)
+                .await
+                .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
 
-        // The handler Agent wait and the execution task's later Agent wait
-        // are distinct admission boundaries. Do not mutate tools/checkpoints
-        // here: the task performs preparation only after its final acquisition.
-        let (model_provider, model) = {
+            // The execution task takes the Agent again. Prepare its tools and
+            // checkpoints only after that final acquisition.
             self.ctx
                 .sessions
                 .wait_test_effect_pause("prompt-agent")
                 .await;
-            let agent_guard = self.ctx.sessions.lock_agent_for_prompt(&agent).await;
-            let checked = self
+            let mut agent_guard = self.ctx.sessions.lock_agent_for_prompt(&agent).await;
+            let admission = self
+                .ctx
+                .sessions
+                .lock_provider_admission(sid, std::time::Duration::from_secs(30))
+                .await
+                .map_err(|error| match error {
+                    crate::rpc::session::WaitForProviderUpdateError::SessionNotFound => {
+                        rpc_err(SESSION_NOT_FOUND, "Session not found")
+                    }
+                    crate::rpc::session::WaitForProviderUpdateError::Timeout => {
+                        rpc_err(SESSION_BUSY, "provider update in progress; retry shortly")
+                    }
+                })?;
+            let (session_generation, checked) = self
                 .ctx
                 .sessions
                 .with_session_effect(sid, |session| {
@@ -9658,22 +10534,133 @@ impl RpcDispatcher {
                     if self.access_policy == RpcAccessPolicy::RemoteSessionOwner {
                         self.ensure_session_agent_channel_access(&agent_guard)?;
                     }
-                    self.with_live_effect(Method::SessionPrompt, session, |_| ())
+                    let session_generation =
+                        self.with_live_effect(Method::SessionPrompt, session, |_| {
+                            session.generation
+                        })?;
+                    Ok((
+                        session_generation,
+                        session.admit_provider_turn(sid, &mut agent_guard),
+                    ))
                 })
-                .await;
+                .await?;
+            agent_guard.pin_stream_generation(&checked);
             let (_, model_provider, model) = agent_guard.attribution_fields();
+            drop(admission);
             drop(agent_guard);
-            if let Err(denied) = checked {
+            Ok((agent, model_provider, model, session_generation, checked))
+        }
+        .await;
+        let (agent, model_provider, model, session_generation, provider_turn) = match admitted {
+            Ok(turn) => turn,
+            Err(denied) => {
                 return Err(self
                     .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
                     .await);
             }
-            (model_provider, model)
         };
         self.ctx.sessions.wait_test_prompt_execution_pause().await;
         let persist_session_state = !matches!(chat_mode, crate::rpc::types::ChatMode::Acp);
         let session_key = format!("rpc_{sid}");
         let turn_id = uuid::Uuid::new_v4().to_string();
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
+                .with_category(::zeroclaw_log::EventCategory::Agent)
+                .with_attrs(::serde_json::json!({ "session_id": sid })),
+            "turn dispatch: registered cancel token, starting turn"
+        );
+        let tool_loop_session_key = if matches!(chat_mode, crate::rpc::types::ChatMode::Chat) {
+            format!("rpc_{sid}")
+        } else {
+            sid.to_string()
+        };
+        // Run-once uses Chat persistence, but is not a durable primary turn:
+        // sharing this helper must not grant the one-shot attachment capability.
+        let session_prompts_enabled = invocation == PromptInvocation::Primary
+            && matches!(chat_mode, crate::rpc::types::ChatMode::Chat)
+            && self.ctx.config.read().channels.session_prompts_enabled;
+        // Take one configuration snapshot for the entire turn. Reading the
+        // live setting again below would let a reload produce an overlay/tool
+        // policy mismatch within one request.
+        let session_prompt_backend = if session_prompts_enabled {
+            self.ctx.session_backend.clone()
+        } else {
+            None
+        };
+        let mut session_prompt_admission = None;
+        let attachments = if session_prompts_enabled {
+            let snapshot = match session_prompt_backend.as_ref() {
+                Some(backend) => backend
+                    .admit_session_prompt_owner_authorized(&tool_loop_session_key, &|actual| {
+                        self.durable_effect_lease(
+                            Method::SessionPrompt,
+                            authorized
+                                .as_ref()
+                                .and_then(|record| record.owner.as_deref()),
+                            actual,
+                        )
+                        .map(|lease| {
+                            Box::new(lease)
+                                as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+                        })
+                        .map_err(session_effect_io_error)
+                    })
+                    .and_then(|owner| {
+                        zeroclaw_infra::session_prompts::load_session_prompt_snapshot(
+                            backend.as_ref(),
+                            &owner,
+                        )
+                    })
+                    .map_err(|error| {
+                        session_effect_error(
+                            anyhow::Error::new(error),
+                            "Failed to load persistent session prompts",
+                        )
+                    })
+                    .map(|snapshot| (Arc::clone(backend), snapshot)),
+                None => Err(rpc_err(
+                    INTERNAL_ERROR,
+                    "Persistent session prompts are enabled but the chat session backend is unavailable.",
+                )),
+            };
+            let (backend, snapshot) = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    // Attachment loading precedes execution-task preparation;
+                    // no running-state write has committed on this refusal.
+                    self.emit_turn_complete(
+                        sid,
+                        crate::rpc::types::TurnCompletionOutcome::Failed,
+                        "turn cancelled by daemon: session_prompt_load_failed".to_string(),
+                        req.client_turn_generation,
+                        None,
+                        TurnCompleteExtras::default(),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            session_prompt_admission = Some(crate::rpc::turn::SessionPromptAdmission {
+                backend,
+                owner: snapshot.owner,
+            });
+            snapshot.rendered
+        } else {
+            String::new()
+        };
+        // The agent is long-lived across RPC turns. Always refresh the
+        // overlay, including after a live feature disable, so stale prompts
+        // cannot survive a configuration transition.
+        if matches!(chat_mode, crate::rpc::types::ChatMode::Chat)
+            && let Some(agent) = self.ctx.sessions.get_agent(sid).await
+        {
+            agent
+                .lock()
+                .await
+                .set_session_prompt_attachments(attachments);
+        }
+
         let checkpoint_error = Arc::new(tokio::sync::Mutex::new(None::<String>));
         let checkpoint_turn_id = (!persist_session_state).then(|| uuid::Uuid::new_v4().to_string());
         let preparation_error = Arc::new(std::sync::Mutex::new(None::<JsonRpcError>));
@@ -9805,7 +10792,8 @@ impl RpcDispatcher {
             prompt.clone(),
             cancel.clone(),
             TurnAttribution {
-                session_key: Some(sid.to_string()),
+                session_key: Some(tool_loop_session_key),
+                session_id: Some(sid.to_string()),
                 agent_alias,
                 model_provider,
                 model,
@@ -9813,6 +10801,7 @@ impl RpcDispatcher {
                 local_file_diffs,
             },
             cost_context,
+            session_prompt_admission,
             self.connection_activity.clone(),
             Some(steering_rx),
             None,
@@ -9851,8 +10840,29 @@ impl RpcDispatcher {
                         })
                         .await;
                     }
-                    persist_plan_if_any(&sessions_for_plan, acp_token_store.as_ref(), &sid, &event)
-                        .await;
+                    let plan_outcome = persist_plan_if_any(
+                        &sessions_for_plan,
+                        acp_token_store.as_ref(),
+                        &sid,
+                        &event,
+                    )
+                    .await;
+                    let should_notify = record_plan_write_failure_notice(
+                        &sessions_for_plan,
+                        &sid,
+                        session_generation,
+                        &plan_outcome,
+                    )
+                    .await;
+                    if let PlanPersistOutcome::Failed(failure) = plan_outcome {
+                        log_plan_persistence_failure(&sid, &failure);
+                        if should_notify
+                            && let Some(notification) =
+                                plan_persistence_notification(&sid, failure.operation)
+                        {
+                            let _ = rpc.send_raw(notification).await;
+                        }
+                    }
                     // Usage already carries the serving call's context limits.
                     // Keep checkpoint persistence ahead of the same projection.
                     if checkpoint_error.lock().await.is_some() {
@@ -9874,6 +10884,11 @@ impl RpcDispatcher {
                 }
             }),
         );
+        // The connection lifecycle owns prompt cancellation. `execute_turn`
+        // receives its own token so direct session cancellation and transport
+        // teardown share one cooperative-drain path; awaiting it without this
+        // bridge would leave a provider future alive after its RPC connection
+        // has closed.
         tokio::pin!(turn);
         let outcome = tokio::select! {
             biased;
@@ -10119,6 +11134,7 @@ impl RpcDispatcher {
         }
 
         let mut committed_reply_occurrence = None;
+        let session_generation = self.ctx.sessions.get_generation(sid).await;
         match chat_mode {
             crate::rpc::types::ChatMode::Acp => {
                 // Native ACP turns always own a checkpoint. Their terminal
@@ -10130,6 +11146,7 @@ impl RpcDispatcher {
                 // A refused turn never touched the Agent, so there is nothing
                 // of it to persist.
                 if !matches!(outcome, Err(crate::rpc::turn::TurnError::Refused(_)))
+                    && self.ctx.sessions.get_generation(sid).await == session_generation
                     && let Some(ref backend) = self.ctx.session_backend
                     && let Some(agent) = self.ctx.sessions.get_agent(sid).await
                 {
@@ -10147,6 +11164,7 @@ impl RpcDispatcher {
                         &key,
                         &durable,
                         agent.history_has_trim_breadcrumb(),
+                        session_prompts_enabled,
                     );
                     if matches!(write, Ok(true))
                         && self.client_reply_occurrence
@@ -10170,6 +11188,15 @@ impl RpcDispatcher {
                 }
             }
         }
+
+        // The stream has joined, including after cancellation, and its history
+        // and checkpoints have been captured on the admitted binding. A dropped
+        // handler leaves delivery to the next prompt's admission instead.
+        drop(provider_turn);
+        self.ctx
+            .sessions
+            .finish_provider_turn(sid, turn_provider_guard)
+            .await;
 
         // The turn's end is the session's latest activity: orphan retirement
         // measures idle time from here, not from the turn's start.
@@ -10507,6 +11534,17 @@ impl RpcDispatcher {
             }
         };
         Ok((result, submission))
+    }
+
+    fn spawn_goal_command(&mut self, id: Value, params: Value, is_notification: bool) {
+        let handle = self.spawn_handle();
+        // Keep large command and delivery futures out of the dispatcher's
+        // match frame and out of the tracing wrapper's inline storage.
+        let task = zeroclaw_spawn::spawn!(async move {
+            let result = Box::pin(handle.handle_session_goal(&params)).await;
+            Box::pin(handle.finish_session_goal_command(id, is_notification, result)).await;
+        });
+        self.prompt_tasks.push(task);
     }
 
     async fn finish_session_goal_command(
@@ -10898,6 +11936,7 @@ impl RpcDispatcher {
             session_id,
             expected.map(|live| &live.chat_mode),
             scope.as_deref(),
+            None,
         )
         .await?;
         let live = self.ctx.sessions.external_stop_snapshot(session_id).await;
@@ -11305,6 +12344,7 @@ impl RpcDispatcher {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         });
         // Fence the current transport owner through queue insertion. Consumption
         // checks the revocable binding too, without contending on the global map.
@@ -11574,6 +12614,14 @@ impl RpcDispatcher {
         // Admission orders the append between turns: a running turn replaces
         // the durable transcript with its own history when it finishes, which
         // would erase an append written underneath it.
+        let key = Self::rpc_chat_writer_key(sid, authorized.clone())?;
+        let append_target = Arc::clone(backend)
+            .admit_existing_append(
+                &[&key],
+                zeroclaw_infra::session_backend::AppendKeyLookup::Addressed,
+            )
+            .map_err(|error| session_effect_error(error.into(), "Failed to admit session append"))?
+            .ok_or_else(|| self.stale_session_incarnation_error())?;
         let _guard = self
             .ctx
             .sessions
@@ -11604,6 +12652,9 @@ impl RpcDispatcher {
         let grants = self.recheck_authority_after_admission(Method::SessionAppend)?;
         self.require_ownership_under(grants.as_ref(), admitted.as_ref())?;
         let key = Self::rpc_chat_writer_key(sid, admitted.clone())?;
+        if key != append_target.key() {
+            return Err(self.stale_session_incarnation_error());
+        }
         let expected_owner = admitted.as_ref().and_then(|record| record.owner.as_deref());
         let expected_generation = admitted.as_ref().and_then(|record| record.live_generation);
         let message = zeroclaw_providers::ChatMessage::assistant(&req.content);
@@ -11660,8 +12711,7 @@ impl RpcDispatcher {
                         }));
                     }
                 };
-                let mut work =
-                    || backend.append_authorized(&key, &message, &authorize, &mut committed);
+                let mut work = || append_target.append(&message, &authorize, true, &mut committed);
                 let result = if tokio::runtime::Handle::current().runtime_flavor()
                     == tokio::runtime::RuntimeFlavor::MultiThread
                 {
@@ -11670,13 +12720,21 @@ impl RpcDispatcher {
                     work()
                 };
                 result.map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        return self.stale_session_incarnation_error();
+                    }
                     session_effect_error(error.into(), "Failed to append session message")
                 })
             })
             .await?;
         to_result(SessionAppendResult {
             session_id: req.session_id.clone(),
-            message_count,
+            message_count: message_count.ok_or_else(|| {
+                rpc_err(
+                    INTERNAL_ERROR,
+                    "Session backend did not return an append count",
+                )
+            })?,
         })
     }
 
@@ -11824,6 +12882,7 @@ impl RpcDispatcher {
                     attachments: Vec::new(),
                 },
                 created_generation,
+                PromptInvocation::RunOnce,
             )
             .await;
 
@@ -12263,6 +13322,7 @@ impl RpcDispatcher {
         checked_chat_snapshot: bool,
     ) -> Result<(Value, Option<crate::rpc::session::SessionRecord>, bool), JsonRpcError> {
         let req: SessionMessagesParams = parse_params(params)?;
+        ensure_canonical_session_id(&req.session_id)?;
         let cursor_mode = params.get("cursor").is_some();
         let authorized = self
             .authorize_session_owner(&req.session_id, Method::SessionMessages)
@@ -12583,6 +13643,7 @@ impl RpcDispatcher {
 
     async fn handle_session_state(&self, params: &Value) -> RpcResult {
         let req: SessionIdParams = parse_params(params)?;
+        ensure_canonical_session_id(&req.session_id)?;
         let record = self
             .authorize_session_owner(&req.session_id, Method::SessionState)
             .await?;
@@ -12590,6 +13651,18 @@ impl RpcDispatcher {
         if self.ctx.sessions.get_agent(&req.session_id).await.is_some() {
             let turn_generation = self.ctx.sessions.inflight_turn_generation(&req.session_id);
             let plan = self.ctx.sessions.get_plan(&req.session_id).await;
+            let plan_persistence = match expected_generation {
+                Some(generation) => self
+                    .ctx
+                    .sessions
+                    .get_plan_persistence_failure(&req.session_id, generation)
+                    .await
+                    .map(|operation| PlanPersistenceState {
+                        operation,
+                        status: PlanPersistenceStatus::Unavailable,
+                    }),
+                None => None,
+            };
             let queued = self
                 .ctx
                 .sessions
@@ -12610,6 +13683,7 @@ impl RpcDispatcher {
                 turn_id: turn_generation.map(|generation| generation.to_string()),
                 turn_started_at: None,
                 plan,
+                plan_persistence,
             });
         }
 
@@ -12633,6 +13707,7 @@ impl RpcDispatcher {
                         turn_id: ss.turn_id,
                         turn_started_at: ss.turn_started_at.map(|t| t.to_rfc3339()),
                         plan: None,
+                        plan_persistence: None,
                     });
                 }
                 Ok(None) => {}
@@ -12648,50 +13723,636 @@ impl RpcDispatcher {
     }
 
     async fn handle_session_delete(&self, params: &Value) -> RpcResult {
-        let req: SessionIdParams = parse_params(params)?;
-        let authorized = self
-            .authorize_session_owner(&req.session_id, Method::SessionDelete)
-            .await?;
-        let expected_generation = self.capture_session_access(&req.session_id).await?;
-        let requested_identity = self.ctx.sessions.generation_and_mode(&req.session_id).await;
-        let requested_generation = requested_identity
+        // The transport may drop its dispatcher on disconnect while storage
+        // is committing. Keep the deletion and its lifecycle guards together
+        // until the committed predecessor has been fully fenced.
+        let dispatcher = self.spawn_handle();
+        let params = params.clone();
+        zeroclaw_spawn::spawn!(async move { dispatcher.run_session_delete(&params).await })
+            .await
+            .map_err(|error| {
+                rpc_err(
+                    INTERNAL_ERROR,
+                    format!("Session deletion task failed: {error}"),
+                )
+            })?
+    }
+
+    async fn run_session_delete(&self, params: &Value) -> RpcResult {
+        let mut req: SessionDeleteParams = parse_params(params)?;
+        let wire_session_id = req.session_id.clone();
+        // This observation is the first durable Chat admission. It is not
+        // reconstructed from key names after an asynchronous wait.
+        let gateway_candidate =
+            zeroclaw_infra::gateway_session::gateway_cancel_key(&req.session_id);
+        let gateway_normalized =
+            zeroclaw_infra::gateway_session::gateway_session_key(&req.session_id);
+        let mut candidates = vec![
+            req.session_id.clone(),
+            format!("rpc_{}", req.session_id),
+            gateway_candidate,
+        ];
+        if !candidates.contains(&gateway_normalized) {
+            candidates.push(gateway_normalized);
+        }
+        if let Some(display) = req
+            .session_id
+            .strip_prefix("rpc_")
+            .or_else(|| req.session_id.strip_prefix("gw_"))
+        {
+            for key in [
+                display.to_string(),
+                format!("rpc_{display}"),
+                zeroclaw_infra::gateway_session::gateway_cancel_key(display),
+                zeroclaw_infra::gateway_session::gateway_session_key(display),
+            ] {
+                if !candidates.contains(&key) {
+                    candidates.push(key);
+                }
+            }
+        }
+        let preliminary_identity = self.ctx.sessions.generation_and_mode(&req.session_id).await;
+        let preliminary_mode = preliminary_identity
             .as_ref()
-            .map(|(generation, _)| *generation);
-        if requested_generation
-            != authorized
-                .as_ref()
-                .and_then(|record| record.live_generation)
+            .map(|(_, mode)| mode.clone())
+            .or(req.chat_mode.clone());
+        if preliminary_mode.is_none()
+            && self.ctx.expect_both_session_stores
+            && (self.ctx.session_backend.is_none() || self.ctx.acp_session_store.is_none())
         {
             return Err(rpc_err(
-                SESSION_NOT_FOUND,
-                "Session was replaced before delete",
+                INTERNAL_ERROR,
+                "Cannot determine session identity while a configured session store is unavailable; specify chat_mode",
             ));
         }
+        let durable_admission: Option<
+            Arc<dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>,
+        > = if preliminary_mode != Some(ChatMode::Acp)
+            && let Some(backend) = self.ctx.session_backend.clone()
+        {
+            let current = self.spawn_handle();
+            let admission = deletion_storage("Failed to admit session deletion", move || {
+                let keys: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                backend.admit_session_deletion(&keys, &|rows| {
+                    current.deletion_storage_guard(None, rows)
+                })
+            })
+            .await?;
+            Some(Arc::from(admission))
+        } else {
+            None
+        };
+        // A legacy literal row can be deleted by its exact name. Never let a
+        // noncanonical wire ID target a different, normalized session.
+        if durable_admission.as_ref().and_then(|a| a.selected_key())
+            != Some(wire_session_id.as_str())
+        {
+            ensure_canonical_session_id(&wire_session_id)?;
+        }
+        let acp_candidate = if preliminary_mode != Some(ChatMode::Chat)
+            && let Some(store) = self.ctx.acp_session_store.as_ref()
+        {
+            let store = Arc::clone(store);
+            let sid = req.session_id.clone();
+            tokio::task::spawn_blocking(move || store.deletion_candidate(&sid))
+                .await
+                .map_err(|error| {
+                    rpc_err(INTERNAL_ERROR, format!("ACP lookup worker failed: {error}"))
+                })?
+                .map_err(|error| {
+                    rpc_err(
+                        INTERNAL_ERROR,
+                        format!("Failed to inspect ACP session: {error}"),
+                    )
+                })?
+        } else {
+            None
+        };
+        let mut secondary_rpc_id = None;
+        let mut raw_gateway_key = None;
+        if preliminary_mode != Some(ChatMode::Acp)
+            && durable_admission
+                .as_ref()
+                .is_some_and(|admission| admission.selected_key() == Some(wire_session_id.as_str()))
+        {
+            if let Some(display) = wire_session_id.strip_prefix("rpc_") {
+                if self
+                    .ctx
+                    .sessions
+                    .generation_and_mode(&wire_session_id)
+                    .await
+                    .is_some()
+                {
+                    let grants = self.recheck_authority_after_admission(Method::SessionDelete)?;
+                    return Err(
+                        if self.scoped_principal_id_from(grants.as_ref()).is_some() {
+                            rpc_err(
+                                FORBIDDEN,
+                                "Session not found or not owned by this principal",
+                            )
+                        } else {
+                            rpc_err(
+                                INTERNAL_ERROR,
+                                "Session deletion target has ambiguous lifecycle identity",
+                            )
+                        },
+                    );
+                }
+                secondary_rpc_id = Some(wire_session_id.clone());
+                req.session_id = display.to_string();
+            } else if wire_session_id.starts_with("gw_") {
+                if self
+                    .ctx
+                    .sessions
+                    .generation_and_mode(&wire_session_id)
+                    .await
+                    .is_some()
+                {
+                    let grants = self.recheck_authority_after_admission(Method::SessionDelete)?;
+                    return Err(
+                        if self.scoped_principal_id_from(grants.as_ref()).is_some() {
+                            rpc_err(
+                                FORBIDDEN,
+                                "Session not found or not owned by this principal",
+                            )
+                        } else {
+                            rpc_err(
+                                INTERNAL_ERROR,
+                                "Session deletion target has ambiguous lifecycle identity",
+                            )
+                        },
+                    );
+                }
+                raw_gateway_key = Some(wire_session_id.clone());
+            }
+        }
+        // A candidate found only by stripping a prefix can denote an
+        // unrelated resource. Until its lifecycle can be bound independently,
+        // do not infer that the caller meant that second interpretation.
+        if (wire_session_id.starts_with("gw_") || wire_session_id.starts_with("rpc_"))
+            && let Some(selected) = durable_admission
+                .as_ref()
+                .and_then(|admission| admission.selected_key())
+        {
+            let literal_candidates = [
+                wire_session_id.clone(),
+                format!("rpc_{wire_session_id}"),
+                zeroclaw_infra::gateway_session::gateway_cancel_key(&wire_session_id),
+                zeroclaw_infra::gateway_session::gateway_session_key(&wire_session_id),
+            ];
+            if !literal_candidates.iter().any(|key| key == selected) {
+                let grants = self.recheck_authority_after_admission(Method::SessionDelete)?;
+                return Err(
+                    if self.scoped_principal_id_from(grants.as_ref()).is_some() {
+                        rpc_err(
+                            FORBIDDEN,
+                            "Session not found or not owned by this principal",
+                        )
+                    } else {
+                        rpc_err(
+                            INTERNAL_ERROR,
+                            "Session deletion target has ambiguous lifecycle identity",
+                        )
+                    },
+                );
+            }
+        }
+        let cross_admission = if preliminary_mode.is_none() {
+            if let (Some(chat), Some(acp)) = (
+                durable_admission.as_ref(),
+                self.ctx.acp_session_store.as_ref(),
+            ) {
+                Some(Arc::new(CrossDomainDeletionAdmission {
+                    chat: Arc::clone(chat),
+                    acp: Arc::clone(acp),
+                    session_id: wire_session_id.clone(),
+                    secondary_acp_id: secondary_rpc_id.as_ref().map(|_| req.session_id.clone()),
+                    observed_acp: acp_candidate.clone(),
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let durable_admission = cross_admission
+            .as_ref()
+            .map(|admission| {
+                Arc::clone(admission)
+                    as Arc<dyn zeroclaw_infra::session_backend::SessionDeletionAdmission>
+            })
+            .or(durable_admission);
+        let authorized = self
+            .authorize_session_owner_with_deletion_admission(
+                &req.session_id,
+                Method::SessionDelete,
+                req.chat_mode.as_ref(),
+                self.scoped_principal_id().as_deref(),
+                durable_admission.as_deref(),
+            )
+            .await?;
+        if let Some(admission) = durable_admission.as_ref() {
+            let resolved_key =
+                authorized
+                    .as_ref()
+                    .and_then(|record| match record.durable.as_ref() {
+                        Some(DurableSession::Chat { key }) => Some(key.as_str()),
+                        _ => None,
+                    });
+            if admission.selected_key() != resolved_key
+                || (resolved_key.is_some()
+                    && admission.principal()
+                        != authorized
+                            .as_ref()
+                            .and_then(|record| record.owner.as_deref()))
+            {
+                return Err(self.stale_session_incarnation_error());
+            }
+        } else if authorized
+            .as_ref()
+            .is_some_and(|record| matches!(record.durable, Some(DurableSession::Chat { .. })))
+        {
+            return Err(self.stale_session_incarnation_error());
+        }
+        // Channel history keys are sanitizer-fixed and include a separator.
+        // A raw row with that shape may have an independent channel lane and
+        // cache, which this RPC lifecycle cannot drain or invalidate. Its
+        // spelling is not proof of channel ownership; it is a reason to
+        // refuse storage-only deletion when the lifecycle cannot be bound.
+        if secondary_rpc_id.is_none()
+            && raw_gateway_key.is_none()
+            && durable_admission
+                .as_ref()
+                .and_then(|admission| admission.selected_key())
+                .is_some_and(|key| {
+                    key == req.session_id
+                        && key.contains('_')
+                        && zeroclaw_api::session_keys::sanitize_session_key(key) == key
+                })
+        {
+            return Err(rpc_err(
+                INTERNAL_ERROR,
+                "Session lifecycle identity cannot be established",
+            ));
+        }
+        if authorized.is_none() {
+            #[cfg(test)]
+            self.ctx.sessions.wait_test_removal_signal_pause().await;
+            return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
+        }
+        // A session ID may be reused while this request waits for an active
+        // turn. Capture its incarnation before waiting so deletion never
+        // applies to a successor created with the same ID.
+        let expected_generation = self.capture_session_access(&req.session_id).await?;
+        let requested_identity = self.ctx.sessions.generation_and_mode(&req.session_id).await;
+        let wire_identity = if req.session_id == wire_session_id {
+            requested_identity.clone()
+        } else {
+            self.ctx
+                .sessions
+                .generation_and_mode(&wire_session_id)
+                .await
+        };
+        if wire_identity != preliminary_identity
+            || expected_generation
+                != requested_identity
+                    .as_ref()
+                    .map(|(generation, _)| *generation)
+            || expected_generation
+                != authorized
+                    .as_ref()
+                    .and_then(|record| record.live_generation)
+        {
+            return Err(self.stale_session_incarnation_error());
+        }
+        if expected_generation.is_some()
+            && durable_admission
+                .as_ref()
+                .and_then(|admission| admission.selected_key())
+                .is_some_and(|key| key != format!("rpc_{}", req.session_id))
+        {
+            return Err(rpc_err(
+                INTERNAL_ERROR,
+                "Live and durable session identities are ambiguous",
+            ));
+        }
+        let (expected_queue_generation, _session_lifecycle_lease) = self
+            .ctx
+            .sessions
+            .session_queue
+            .capture_generation(&req.session_id)
+            .await;
+        let secondary_capture = if let Some(id) = secondary_rpc_id.as_ref() {
+            Some(self.ctx.sessions.session_queue.capture_generation(id).await)
+        } else {
+            None
+        };
+        // Reject a mismatched explicit domain before any lifecycle effect.
+        // The domain is otherwise selected after admission, from the live
+        // session first and then the authorized durable record.
+        let observed_mode = self.ctx.sessions.chat_mode(&req.session_id).await;
+        if observed_mode.as_ref().is_some_and(|mode| {
+            req.chat_mode
+                .as_ref()
+                .is_some_and(|requested| requested != mode)
+        }) {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                "The requested session storage domain does not match the live session",
+            ));
+        }
+        let pre_mode = observed_mode.unwrap_or_else(|| {
+            req.chat_mode.clone().unwrap_or_else(|| {
+                if matches!(
+                    authorized
+                        .as_ref()
+                        .and_then(|record| record.durable.as_ref()),
+                    Some(DurableSession::Acp)
+                ) {
+                    ChatMode::Acp
+                } else {
+                    ChatMode::Chat
+                }
+            })
+        });
+        let gateway_key = raw_gateway_key.unwrap_or_else(|| {
+            let raw = zeroclaw_infra::gateway_session::gateway_cancel_key(&req.session_id);
+            let normalized = zeroclaw_infra::gateway_session::gateway_session_key(&req.session_id);
+            if durable_admission
+                .as_ref()
+                .and_then(|admission| admission.selected_key())
+                == Some(normalized.as_str())
+            {
+                normalized
+            } else {
+                raw
+            }
+        });
+        if durable_admission.as_ref().is_some_and(|admission| {
+            admission.selected_key().is_some() && !admission.queue_identity_is_exact()
+        }) {
+            return Err(rpc_err(
+                INTERNAL_ERROR,
+                "Session lifecycle identity is ambiguous",
+            ));
+        }
+        let gateway = self.ctx.gateway_sessions.as_ref().filter(|_| {
+            pre_mode == ChatMode::Chat
+                && durable_admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.selected_key() == Some(gateway_key.as_str()))
+        });
+        self.ctx
+            .sessions
+            .wait_test_effect_pause("deletion-preflight")
+            .await;
+        // Recheck the captured candidate set under the backend's own guard.
+        // This preflight must not expose a foreign alias via an unguarded count.
+        if (pre_mode == ChatMode::Chat || cross_admission.is_some())
+            && let Some(admission) = durable_admission.as_ref()
+        {
+            let admission = Arc::clone(admission);
+            let current = self.spawn_handle();
+            let owner = authorized.as_ref().map(|record| record.owner.clone());
+            deletion_storage("Failed to validate session deletion", move || {
+                admission.with_current(
+                    &|rows| {
+                        current.deletion_storage_guard(
+                            owner.as_ref().map(|value| value.as_deref()),
+                            rows,
+                        )
+                    },
+                    &mut || Ok(()),
+                )
+            })
+            .await?;
+        }
+        // Retain the capture lease through finalization: an idle reaper must
+        // not erase the generation while this request waits for the turn.
+        let gateway_capture = match gateway {
+            Some(coordination) => Some(coordination.queue().capture_generation(&gateway_key).await),
+            None => None,
+        };
+        // Keep the test-only race window used by the lifecycle suite: the
+        // target incarnation is captured before deletion waits for admission,
+        // and a same-ID successor must never inherit this request. This hook
+        // has no production effect; `/new` replacement semantics remain
+        // intentionally outside this PR's scope.
         self.ctx.sessions.wait_test_removal_signal_pause().await;
-        let GoalRemovalAdmission {
-            reservation,
-            fence: goal_fence,
-        } = self
+        // Acquire any lower-sorting alias before reserving the primary FIFO.
+        // A Goal drain already reserves that FIFO, so reversing this order
+        // here would deadlock two concurrent deletions through opposite aliases.
+        let _earlier_alias = if let Some(id) = secondary_rpc_id.as_deref()
+            && id < req.session_id.as_str()
+        {
+            Some(
+                self.ctx
+                    .sessions
+                    .session_queue
+                    .acquire(id)
+                    .await
+                    .map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let removal = self
             .fence_goal_for_session_removal(
                 &req.session_id,
-                requested_generation,
+                expected_generation,
                 Method::SessionDelete,
                 authorized.as_ref(),
             )
             .await?;
-        self.ctx
-            .sessions
-            .signal_cancellation_authorized(
-                &req.session_id,
-                expected_generation,
-                self.resume_access_fence(expected_generation),
-                crate::rpc::session::CancelCause::SessionRemoved,
-                |owner| self.session_effect_lease(Method::SessionDelete, owner),
+        if let Some(generation) = expected_generation {
+            let signalled = if let Some(admission) = durable_admission.as_ref() {
+                let admission = Arc::clone(admission);
+                let current = self.spawn_handle();
+                let id = req.session_id.clone();
+                let owner = authorized.as_ref().and_then(|record| record.owner.clone());
+                tokio::task::spawn_blocking(move || {
+                    retry_deletion_contention(|| {
+                        let mut signalled = false;
+                        admission.with_current(
+                            &|candidates| {
+                                current
+                                    .deletion_effect_lease(Some(owner.as_deref()), candidates)
+                                    .map(|lease| {
+                                        Box::new(lease)
+                                        as Box<
+                                            dyn zeroclaw_infra::session_backend::SessionEffectGuard,
+                                        >
+                                    })
+                                    .map_err(|error| {
+                                        session_effect_io_error(SessionEffectDenied(error).into())
+                                    })
+                            },
+                            &mut || {
+                                signalled = current.ctx.sessions.try_signal_session_deletion(
+                                    &id,
+                                    generation,
+                                    current.resume_access_fence(Some(generation)),
+                                    owner.as_deref(),
+                                )?;
+                                Ok(())
+                            },
+                        )?;
+                        Ok::<_, std::io::Error>(signalled)
+                    })
+                })
+                .await
+                .map_err(|error| {
+                    rpc_err(
+                        INTERNAL_ERROR,
+                        format!("Cancellation worker failed: {error}"),
+                    )
+                })?
+                .map_err(|error| {
+                    session_effect_error(error.into(), "Failed to validate session cancellation")
+                })?
+            } else {
+                self.ctx
+                    .sessions
+                    .signal_session_lifecycle_authorized(
+                        &req.session_id,
+                        generation,
+                        self.resume_access_fence(Some(generation)),
+                        crate::rpc::session::CancelCause::SessionRemoved,
+                        |owner| self.session_effect_lease(Method::SessionDelete, owner),
+                    )
+                    .await?
+                    .is_some()
+            };
+            self.ctx.sessions.notify_test_removal_signal_attempted();
+            if !signalled {
+                return Err(rpc_err(
+                    SESSION_NOT_FOUND,
+                    "Session was replaced before delete",
+                ));
+            }
+        } else {
+            self.ctx
+                .sessions
+                .signal_cancellation_authorized(
+                    &req.session_id,
+                    None,
+                    None,
+                    crate::rpc::session::CancelCause::SessionRemoved,
+                    |owner| self.session_effect_lease(Method::SessionDelete, owner),
+                )
+                .await?
+                .ok_or_else(|| self.stale_session_incarnation_error())?;
+            self.ctx.sessions.notify_test_removal_signal_attempted();
+        }
+        let mut gateway_cancellation = None;
+        if let (Some(coordination), Some((generation, _))) = (gateway, gateway_capture.as_ref())
+            && let Some(admission) = durable_admission.as_ref()
+            && admission.selected_key() == Some(gateway_key.as_str())
+        {
+            let admission = Arc::clone(admission);
+            let current = self.spawn_handle();
+            let owner = authorized.as_ref().map(|record| record.owner.clone());
+            let coordination = coordination.clone();
+            let key = gateway_key.clone();
+            let generation = *generation;
+            gateway_cancellation = deletion_storage(
+                "Failed to authorize gateway session cancellation",
+                move || {
+                    let mut cancellation = None;
+                    admission.with_current(
+                        &|rows| {
+                            current.deletion_storage_guard(
+                                owner.as_ref().map(|value| value.as_deref()),
+                                rows,
+                            )
+                        },
+                        &mut || {
+                            cancellation =
+                                Some(coordination.signal_deletion_at_generation(&key, generation));
+                            Ok(())
+                        },
+                    )?;
+                    Ok(cancellation)
+                },
             )
-            .await?
-            .ok_or_else(|| self.stale_session_incarnation_error())?;
-        self.ctx.sessions.notify_test_removal_signal_attempted();
-        let reservation = match reservation {
+            .await?;
+        }
+        let _gateway_cancellation = gateway_cancellation;
+        // Deletion waits for the admitted turn to finalize before mutating
+        // durable state. The cancellation guard remains live until that
+        // finalization so an in-flight prompt cannot outlive the removal.
+        let expected_mode = requested_identity
+            .as_ref()
+            .map(|(_, mode)| mode.clone())
+            .or(req.chat_mode.clone());
+        self.finalize_session_delete_at_generation(
+            req,
+            authorized,
+            removal,
+            DurableDeletionSelection {
+                chat: durable_admission,
+                cross_domain: cross_admission,
+                acp: acp_candidate,
+            },
+            wire_session_id,
+            (
+                secondary_rpc_id,
+                secondary_capture
+                    .as_ref()
+                    .map(|(generation, _)| *generation),
+            ),
+            expected_mode,
+            expected_queue_generation,
+            gateway
+                .zip(gateway_capture.as_ref())
+                .map(|(coordination, (generation, _))| {
+                    (coordination, gateway_key.as_str(), *generation, pre_mode)
+                }),
+        )
+        .await
+    }
+
+    /// Delete only the incarnation observed when the request was accepted.
+    /// `session/new` shares this queue; the generation fence also makes the
+    /// request fail safely if another lifecycle path replaced the ID first.
+    // This private finalization helper is reached only after the public RPC
+    // handler has authorized the session. It revalidates that admission after
+    // the queue wait; keeping it outside the `handle_session_*` naming family
+    // lets the architecture gate distinguish this internal second check from
+    // an independently reachable RPC method.
+    async fn finalize_session_delete_at_generation(
+        &self,
+        req: SessionDeleteParams,
+        authorized: Option<super::session::SessionRecord>,
+        removal: GoalRemovalAdmission,
+        durable: DurableDeletionSelection,
+        wire_session_id: String,
+        secondary_queue: (Option<String>, Option<u64>),
+        expected_mode: Option<ChatMode>,
+        expected_queue_generation: u64,
+        gateway: Option<(
+            &zeroclaw_infra::gateway_session::GatewaySessionCoordination,
+            &str,
+            u64,
+            ChatMode,
+        )>,
+    ) -> RpcResult {
+        // Admission matched this record to the live generation before the wait.
+        let expected_generation = authorized
+            .as_ref()
+            .and_then(|record| record.live_generation);
+        let DurableDeletionSelection {
+            chat: durable_admission,
+            cross_domain: cross_admission,
+            acp: acp_candidate,
+        } = durable.clone();
+        let durable_admission = durable_admission.as_ref();
+        let (secondary_rpc_id, secondary_queue_generation) = secondary_queue;
+        // This is the same finalization authority used by prompt turns. Wait
+        // for the captured incarnation to finish before deleting durable
+        // state, so a storage failure leaves its completed session intact.
+        let queue = &self.ctx.sessions.session_queue;
+        let reservation = match removal.reservation {
             Some(reservation) => reservation,
             None => self.reserve_session_removal(&req.session_id).await?,
         };
@@ -12699,75 +14360,68 @@ impl RpcDispatcher {
             reservation
                 .acquire()
                 .await
-                .map_err(|error| rpc_err(SESSION_BUSY, format!("Session busy: {error}")))?,
+                .map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?,
         );
-        // A reaped durable session has no generation-owned Goal lock. Take
-        // its ordinary actor permit before touching Goal state so a same-ID
-        // session/new cannot publish a successor between validation and
-        // disposal. Live generations keep the existing fence-before-drain
-        // order because their Goal worker owns this permit during a turn.
-        if requested_generation.is_none() {
-            let grants = self.recheck_authority_after_admission(Method::SessionDelete)?;
-            let scope = self.scoped_principal_id_from(grants.as_ref());
-            let current = self
-                .revalidate_admitted_session(&req.session_id, authorized.as_ref(), scope.as_deref())
-                .await?;
-            let same_durable_target = current
-                .as_ref()
-                .map(|record| (&record.owner, &record.durable))
-                == authorized
-                    .as_ref()
-                    .map(|record| (&record.owner, &record.durable));
-            if !same_durable_target
-                || current
-                    .as_ref()
-                    .and_then(|record| record.live_generation)
-                    .is_some()
-            {
-                return Err(rpc_err(
-                    SESSION_NOT_FOUND,
-                    "Session was replaced before delete",
-                ));
-            }
-            if authorized.is_none() {
-                return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
-            }
-            // A resident worker with no live session indicates an earlier
-            // lifecycle transition is still settling. Do not hold its queue
-            // permit while asking that worker to drain.
-            if self
-                .ctx
-                .goal_runtime
-                .supervisor(&req.session_id)
-                .await
-                .is_some()
-            {
-                return Err(rpc_err(
-                    SESSION_BUSY,
-                    "Session lifecycle is still settling; retry delete",
-                ));
-            }
+        let _later_alias = match secondary_rpc_id.as_deref() {
+            Some(id) if id > req.session_id.as_str() => Some(
+                queue
+                    .acquire(id)
+                    .await
+                    .map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?,
+            ),
+            _ => None,
+        };
+        if let Some(id) = secondary_rpc_id.as_deref()
+            && (self.ctx.sessions.get_generation(id).await.is_some()
+                || Some(queue.lifecycle_generation(id).await) != secondary_queue_generation)
+        {
+            return Err(self.stale_session_incarnation_error());
         }
-        // The wait can outlast the caller's authority: judge it, and the
-        // ownership scope it gives, as it stands now.
+        // Cross-surface deletion always acquires RPC before gateway. Gateway
+        // handlers never await the RPC queue while holding their permit.
+        // Dashboard notifications can also address an RPC or raw transcript.
+        // Serialize their publication without signalling a gateway turn.
+        let notification_queue = self
+            .ctx
+            .gateway_sessions
+            .as_ref()
+            .zip(durable_admission.and_then(|admission| admission.selected_key()));
+        let _gateway_guard = match notification_queue {
+            Some((coordination, key)) => Some(
+                coordination
+                    .queue()
+                    .acquire(key)
+                    .await
+                    .map_err(|error| rpc_err(SESSION_BUSY, format!("Session busy: {error}")))?,
+            ),
+            None => None,
+        };
         let grants = self.recheck_authority_after_admission(Method::SessionDelete)?;
         let scope = self.scoped_principal_id_from(grants.as_ref());
-
+        // Ownership revalidation precedes the generation fence so a scoped
+        // caller receives the same denial for an unknown or foreign successor.
         let record = match self
-            .revalidate_admitted_session(&req.session_id, authorized.as_ref(), scope.as_deref())
+            .revalidate_session_with_deletion_admission(
+                &req.session_id,
+                authorized.as_ref(),
+                scope.as_deref(),
+                durable_admission.map(Arc::as_ref),
+                expected_mode.as_ref(),
+            )
             .await
         {
             Ok(record) => record,
-            Err(error) if requested_generation.is_some() => {
-                // Hard cancellation can remove the captured live generation
+            Err(error) if expected_generation.is_some() => {
+                // Hard cancellation can reap the captured live generation
                 // before admission. Its durable row is still the authorized
                 // target only if the owner and storage domain are unchanged,
                 // and the caller still owns it under the current scope.
                 let current = self
-                    .resolve_session_record_for_mode(
+                    .resolve_session_record_with_deletion_admission(
                         &req.session_id,
-                        requested_identity.as_ref().map(|(_, mode)| mode),
+                        expected_mode.as_ref(),
                         scope.as_deref(),
+                        durable_admission.map(Arc::as_ref),
                     )
                     .await?;
                 if current.as_ref().is_some_and(|record| {
@@ -12795,144 +14449,406 @@ impl RpcDispatcher {
             || record
                 .as_ref()
                 .and_then(|record| record.live_generation)
-                .is_some_and(|generation| Some(generation) != requested_generation)
+                .is_some_and(|generation| Some(generation) != expected_generation)
         {
-            return Err(rpc_err(
-                SESSION_NOT_FOUND,
-                "Session was replaced before delete",
-            ));
+            return Err(if scope.is_some() {
+                rpc_err(
+                    FORBIDDEN,
+                    "Session not found or not owned by this principal",
+                )
+            } else {
+                rpc_err(
+                    SESSION_NOT_FOUND,
+                    "Session was replaced while deletion was pending",
+                )
+            });
         }
-
-        // Delete the durable record first. A storage failure must leave the
-        // live session available rather than silently dropping its owner.
+        let captured_generation_reaped = expected_generation.is_some()
+            && record
+                .as_ref()
+                .is_some_and(|record| record.live_generation.is_none());
+        if (!captured_generation_reaped
+            && self.ctx.sessions.get_generation(&req.session_id).await != expected_generation)
+            || self
+                .ctx
+                .sessions
+                .session_queue
+                .lifecycle_generation(&req.session_id)
+                .await
+                != expected_queue_generation
+        {
+            return Err(if scope.is_some() {
+                rpc_err(
+                    FORBIDDEN,
+                    "Session not found or not owned by this principal",
+                )
+            } else {
+                rpc_err(
+                    SESSION_NOT_FOUND,
+                    "Session was replaced while deletion was pending",
+                )
+            });
+        }
+        let live_chat_mode = self.ctx.sessions.chat_mode(&req.session_id).await;
+        let chat_mode = match live_chat_mode {
+            Some(mode) => {
+                if let Some(requested) = req.chat_mode.as_ref()
+                    && requested != &mode
+                {
+                    return Err(rpc_err(
+                        INVALID_PARAMS,
+                        "The requested session storage domain does not match the live session",
+                    ));
+                }
+                mode
+            }
+            None => req.chat_mode.clone().unwrap_or_else(|| {
+                if matches!(
+                    record.as_ref().and_then(|r| r.durable.as_ref()),
+                    Some(DurableSession::Acp)
+                ) {
+                    ChatMode::Acp
+                } else {
+                    ChatMode::Chat
+                }
+            }),
+        };
+        if let Some((coordination, key, generation, pre_mode)) = gateway.as_ref()
+            && (coordination.queue().lifecycle_generation(key).await != *generation
+                || &chat_mode != pre_mode)
+        {
+            return Err(if scope.is_some() {
+                rpc_err(
+                    FORBIDDEN,
+                    "Session not found or not owned by this principal",
+                )
+            } else {
+                rpc_err(
+                    SESSION_NOT_FOUND,
+                    "Session was replaced while deletion was pending",
+                )
+            });
+        }
+        let scoped_owner = scope;
         let expected_owner = record.as_ref().and_then(|record| record.owner.clone());
+        // Prepare any live predecessor before the irreversible storage commit.
+        // No Agent lock or session-map lock is held across the backend call.
+        let prepared_live = if let Some(generation) = expected_generation {
+            if let Some(agent) = self.ctx.sessions.get_agent(&req.session_id).await {
+                let handles = agent.lock().await.channel_handles().clone();
+                let matches = self
+                    .ctx
+                    .sessions
+                    .with_session_effect(&req.session_id, |session| {
+                        session.is_some_and(|session| {
+                            session.generation == generation
+                                && session.owner_principal_id == expected_owner
+                                && Arc::ptr_eq(&session.agent, &agent)
+                        })
+                    })
+                    .await;
+                if !matches {
+                    return Err(self.stale_session_incarnation_error());
+                }
+                Some((agent, handles))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.ctx
             .sessions
             .wait_test_effect_pause("removal-store")
             .await;
-        let retiring_agent = self.ctx.sessions.get_agent(&req.session_id).await;
-        if let Some((durable_deleted, live_removed)) = self
+        // A disconnected requester must not begin a new durable deletion.
+        // Once the backend call begins, its result and cleanup remain owned by
+        // this task even if the connection ends.
+        if self.connection_cancel.is_cancelled() {
+            return Err(rpc_err(
+                INTERNAL_ERROR,
+                "Connection closed before session deletion",
+            ));
+        }
+        // Storage is the commit point for removal and generation invalidation.
+        // Pre-admission cancellation cannot be undone if storage fails, but
+        // durable rows and their generations remain intact. Chat deletion
+        // verifies the admission under storage serialization; ACP is separate.
+        if expected_generation.is_none()
+            && self
+                .ctx
+                .goal_runtime
+                .supervisor(&req.session_id)
+                .await
+                .is_some()
+        {
+            return Err(rpc_err(
+                SESSION_BUSY,
+                "Session lifecycle is still settling; retry delete",
+            ));
+        }
+        let witnessed = self
             .try_witnessed_session_removal(
                 &req.session_id,
                 Method::SessionDelete,
                 record.as_ref(),
                 &admission,
-                goal_fence.as_ref(),
+                removal.fence.as_ref(),
+                Some(GoalDeletion {
+                    selection: durable,
+                    mode: chat_mode.clone(),
+                    agent: prepared_live.as_ref().map(|(agent, _)| Arc::clone(agent)),
+                    owner: expected_owner.clone(),
+                }),
             )
-            .await?
-        {
-            if live_removed && let Some(agent) = retiring_agent {
-                agent
-                    .lock()
-                    .await
-                    .channel_handles()
-                    .unregister_channel("rpc");
-            }
-            return self
-                .finish_session_delete(req.session_id, durable_deleted, live_removed)
-                .await;
-        }
-        drop(retiring_agent);
-        let durable_deleted =
-            match record.as_ref().and_then(|r| r.durable.clone()) {
-                Some(DurableSession::Acp) => {
-                    let store = self.ctx.acp_session_store.clone().ok_or_else(|| {
-                        rpc_err(INTERNAL_ERROR, "ACP session store is not available")
-                    })?;
-                    let sid = req.session_id.clone();
-                    let owner = expected_owner.clone();
-                    let current = self.spawn_handle();
-                    tokio::task::spawn_blocking(move || {
-                        store.delete_session_authorized(&sid, owner.as_deref(), |actual| {
-                            current.durable_effect_lease(
-                                Method::SessionDelete,
-                                owner.as_deref(),
-                                actual,
-                            )
-                        })
-                    })
-                    .await
-                    .map_err(|join| {
-                        rpc_err(
-                            INTERNAL_ERROR,
-                            format!("Failed to delete ACP session: {join}"),
-                        )
-                    })?
-                    .map_err(|e| session_effect_error(e, "Failed to delete ACP session"))?
-                }
-                Some(DurableSession::Chat { key }) => {
-                    let backend = self.ctx.session_backend.as_ref().ok_or_else(|| {
-                        rpc_err(INTERNAL_ERROR, "Session persistence is disabled")
-                    })?;
-                    backend
-                        .delete_session_authorized(&key, expected_owner.as_deref(), &|actual| {
-                            self.durable_effect_lease(
-                                Method::SessionDelete,
-                                expected_owner.as_deref(),
-                                actual,
-                            )
-                            .map(|lease| {
-                                Box::new(lease)
-                                    as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+            .await?;
+        let durable_deleted = if let Some(outcome) = &witnessed {
+            outcome.durable_changed
+        } else {
+            match chat_mode {
+                ChatMode::Chat => {
+                    if let Some(admission) = durable_admission {
+                        let admission = Arc::clone(admission);
+                        let current = self.spawn_handle();
+                        let owner = record.as_ref().map(|record| record.owner.clone());
+                        deletion_storage("Failed to delete persistent session", move || {
+                            admission.delete(&|rows| {
+                                current.deletion_storage_guard(
+                                    owner.as_ref().map(|value| value.as_deref()),
+                                    rows,
+                                )
                             })
-                            .map_err(session_effect_io_error)
                         })
-                        .map_err(|e| {
-                            session_effect_error(anyhow::Error::new(e), "Failed to delete session")
-                        })?
-                }
-                None => false,
-            };
-        let live_removed = match record.as_ref().and_then(|r| r.live_generation) {
-            Some(generation) => {
-                if let Some(agent) = self.ctx.sessions.get_agent(&req.session_id).await {
-                    {
-                        let guard = agent.lock().await;
-                        self.ctx
-                            .sessions
-                            .with_session_effect(&req.session_id, |session| {
-                                let session = session
-                                    .filter(|s| Arc::ptr_eq(&s.agent, &agent))
-                                    .ok_or_else(|| {
-                                        rpc_err(SESSION_NOT_FOUND, "Session was replaced")
-                                    })?;
-                                let _authority = self.session_effect_lease(
-                                    Method::SessionDelete,
-                                    session.owner_principal_id.as_deref(),
-                                )?;
-                                guard.channel_handles().unregister_channel("rpc");
-                                Ok::<_, JsonRpcError>(())
-                            })
-                            .await?;
+                        .await?
+                    } else {
+                        false
                     }
                 }
+                ChatMode::Acp => {
+                    if !matches!(
+                        record.as_ref().and_then(|r| r.durable.as_ref()),
+                        Some(DurableSession::Acp)
+                    ) {
+                        false
+                    } else if let Some(cross) = cross_admission {
+                        let current = self.spawn_handle();
+                        let owner = expected_owner.clone();
+                        tokio::task::spawn_blocking(move || {
+                            cross.delete_acp(None, &|candidates| {
+                                current
+                                    .deletion_effect_lease(Some(owner.as_deref()), candidates)
+                                    .map(|lease| {
+                                        Box::new(lease)
+                                        as Box<
+                                            dyn zeroclaw_infra::session_backend::SessionEffectGuard,
+                                        >
+                                    })
+                                    .map_err(|error| {
+                                        session_effect_io_error(SessionEffectDenied(error).into())
+                                    })
+                            })
+                        })
+                        .await
+                        .map_err(|error| {
+                            rpc_err(
+                                INTERNAL_ERROR,
+                                format!("Failed to delete ACP session: {error}"),
+                            )
+                        })?
+                        .map_err(|error| {
+                            session_effect_error(
+                                anyhow::Error::new(error),
+                                "Failed to delete ACP session",
+                            )
+                        })?
+                    } else {
+                        let store = self.ctx.acp_session_store.clone().ok_or_else(|| {
+                            rpc_err(INTERNAL_ERROR, "ACP session store is not available")
+                        })?;
+                        let sid = req.session_id.clone();
+                        let owner = expected_owner.clone();
+                        let current = self.spawn_handle();
+                        tokio::task::spawn_blocking(move || {
+                            store.with_deletion_reservation(&sid, None, |actual, _, delete| {
+                                let _authority = current.durable_effect_lease(
+                                    Method::SessionDelete,
+                                    owner.as_deref(),
+                                    actual.and_then(|candidate| candidate.principal_id.as_deref()),
+                                )?;
+                                if actual != acp_candidate.as_ref() {
+                                    return Err(SessionEffectDenied(
+                                        current.stale_session_incarnation_error(),
+                                    )
+                                    .into());
+                                }
+                                delete()
+                            })
+                        })
+                        .await
+                        .map_err(|join| {
+                            rpc_err(
+                                INTERNAL_ERROR,
+                                format!("Failed to delete ACP session: {join}"),
+                            )
+                        })?
+                        .map_err(|error| {
+                            session_effect_error(error, "Failed to delete ACP session")
+                        })?
+                    }
+                }
+            }
+        };
+        self.ctx
+            .sessions
+            .wait_test_effect_pause("removal-committed")
+            .await;
+        if scoped_owner.is_some()
+            && record
+                .as_ref()
+                .is_some_and(|record| record.durable.is_some())
+            && !durable_deleted
+        {
+            return Err(rpc_err(
+                FORBIDDEN,
+                "Session not found or not owned by this principal",
+            ));
+        }
+        // Storage already authorized and committed this predecessor. A later
+        // revocation cannot leave its old queue incarnations usable.
+        if durable_deleted {
+            // A resumed Goal deletion already removed its row, so the
+            // current admission may have no selected key.
+            if witnessed.is_some()
+                || durable_admission.is_some_and(|admission| {
+                    admission
+                        .selected_key()
+                        .is_some_and(|key| key == format!("rpc_{}", req.session_id))
+                })
+                || chat_mode == ChatMode::Acp
+            {
                 self.ctx
                     .sessions
-                    .remove_generation_authorized(&req.session_id, generation, |owner| {
-                        self.session_effect_lease(Method::SessionDelete, owner)
-                    })
-                    .await?
+                    .session_queue
+                    .invalidate(&req.session_id)
+                    .await;
             }
-            None => false,
-        };
-        self.finish_session_delete(req.session_id, durable_deleted, live_removed)
-            .await
-    }
-
-    async fn finish_session_delete(
-        &self,
-        session_id: String,
-        durable_deleted: bool,
-        live_removed: bool,
-    ) -> RpcResult {
-        if live_removed && let Some(ref hooks) = self.ctx.hooks {
-            hooks.fire_session_end(&session_id, "rpc").await;
+            if chat_mode == ChatMode::Chat
+                && let Some((coordination, key, _, _)) = gateway.as_ref()
+            {
+                coordination.queue().invalidate(key).await;
+                coordination.queue().advance_generation(key);
+            }
         }
+        let live_removed = if let Some(outcome) = &witnessed {
+            let removed = outcome.live_removed;
+            if removed && let Some((_, handles)) = prepared_live.as_ref() {
+                handles.unregister_channel("rpc");
+            }
+            removed
+        } else {
+            match (expected_generation, prepared_live.as_ref()) {
+                (Some(generation), Some((agent, handles)))
+                    if !durable_deleted
+                        && chat_mode == ChatMode::Chat
+                        && durable_admission.is_some() =>
+                {
+                    let admission = Arc::clone(durable_admission.expect("guarded by is_some"));
+                    let current = self.spawn_handle();
+                    let id = req.session_id.clone();
+                    let agent = Arc::clone(agent);
+                    let owner = expected_owner.clone();
+                    let removed = tokio::task::spawn_blocking(move || {
+                        retry_deletion_contention(|| {
+                            let mut removed = false;
+                            admission.with_current(
+                                &|candidates| {
+                                    current
+                                        .deletion_effect_lease(Some(owner.as_deref()), candidates)
+                                        .map(|lease| {
+                                            Box::new(lease)
+                                        as Box<
+                                            dyn zeroclaw_infra::session_backend::SessionEffectGuard,
+                                        >
+                                        })
+                                        .map_err(|error| {
+                                            session_effect_io_error(
+                                                SessionEffectDenied(error).into(),
+                                            )
+                                        })
+                                },
+                                &mut || {
+                                    removed = current.ctx.sessions.try_remove_generation_bound(
+                                        &id,
+                                        generation,
+                                        &agent,
+                                        owner.as_deref(),
+                                    )?;
+                                    Ok(())
+                                },
+                            )?;
+                            Ok::<_, std::io::Error>(removed)
+                        })
+                    })
+                    .await
+                    .map_err(|error| {
+                        rpc_err(
+                            INTERNAL_ERROR,
+                            format!("Session removal worker failed: {error}"),
+                        )
+                    })?
+                    .map_err(|error| {
+                        session_effect_error(
+                            error.into(),
+                            "Failed to validate live session removal",
+                        )
+                    })?;
+                    if removed {
+                        // Only the detached predecessor's handles are affected.
+                        // The caller still holds the session queue permit.
+                        handles.unregister_channel("rpc");
+                    }
+                    removed
+                }
+                (Some(generation), Some((agent, handles))) => {
+                    self.ctx
+                        .sessions
+                        .remove_generation_bound_authorized(
+                            &req.session_id,
+                            generation,
+                            Some((agent, expected_owner.as_deref())),
+                            |_| handles.unregister_channel("rpc"),
+                            |owner| {
+                                if durable_deleted {
+                                    Ok(None)
+                                } else {
+                                    self.session_effect_lease(Method::SessionDelete, owner)
+                                        .map(Some)
+                                }
+                            },
+                        )
+                        .await?
+                }
+                _ => false,
+            }
+        };
         if !live_removed && !durable_deleted {
             return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
         }
+        if !durable_deleted && live_removed {
+            self.ctx
+                .sessions
+                .session_queue
+                .invalidate(&req.session_id)
+                .await;
+        }
+        if live_removed && let Some(ref hooks) = self.ctx.hooks {
+            hooks.fire_session_end(&req.session_id, "rpc").await;
+        }
+        if let Some(error) = witnessed.and_then(|outcome| outcome.deferred_error) {
+            return Err(error);
+        }
         to_result(SessionDeleteResult {
-            session_id,
+            session_id: wire_session_id,
             deleted: true,
         })
     }
@@ -12942,8 +14858,9 @@ impl RpcDispatcher {
 
         // Authorize against the session the approval was RAISED for (the
         // registered binding), never the client-supplied session_id. An
-        // unknown request_id falls through to the no-op resolve below,
-        // identically for every caller.
+        // unknown request_id is unacknowledged without consuming any request,
+        // identically for every caller. Resolution also checks the supplied
+        // session binding under the pending-map lock.
         if let Some(bound_session) = self.ctx.approval_pending.session_for(&p.request_id) {
             self.authorize_session_owner(&bound_session, Method::SessionApprove)
                 .await?;
@@ -12965,15 +14882,19 @@ impl RpcDispatcher {
             }
         };
 
-        let acknowledged =
+        let resolution =
             self.ctx
                 .approval_pending
-                .resolve(&p.request_id, &p.session_id, response);
+                .resolve_status(&p.request_id, &p.session_id, response);
+        let acknowledged = matches!(resolution, super::context::ApprovalResolution::Resolved);
+        let retryable =
+            matches!(resolution, super::context::ApprovalResolution::Rejected).then_some(true);
 
         to_result(SessionApproveResult {
             session_id: p.session_id,
             request_id: p.request_id,
             acknowledged,
+            retryable,
         })
     }
 
@@ -13518,7 +15439,9 @@ impl RpcDispatcher {
                 .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
         let refresh_model_provider_ref = model_provider_ref_from_provider_profile_prop(&req.prop);
         let refresh_channel_agent = agent_alias_from_channel_auth_prop(&req.prop);
-        let refresh_scope = LiveSessionRefreshScope::for_prop(&req.prop);
+        let refresh_scope = agent_alias_from_model_provider_prop(&req.prop)
+            .map(LiveSessionRefreshScope::DirectAgent)
+            .or_else(|| LiveSessionRefreshScope::for_prop(&req.prop));
         let config_commit = self
             .ctx
             .begin_config_commit()
@@ -13526,6 +15449,24 @@ impl RpcDispatcher {
             .map_err(config_commit_admission_error)?;
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
         let old_config = self.ctx.config.read().clone();
+        if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
+            let target = req.value.as_str().ok_or_else(|| {
+                rpc_err(
+                    INVALID_PARAMS,
+                    crate::i18n::get_required_cli_string(
+                        "cli-agent-error-provider-model-not-found",
+                    ),
+                )
+            })?;
+            Box::pin(old_config.check_model_edit_base(alias, target))
+                .await
+                .map_err(|error| {
+                    rpc_err(
+                        INVALID_PARAMS,
+                        crate::i18n::get_required_cli_string(error.fluent_key()),
+                    )
+                })?;
+        }
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             is_channel_generation_prop(&req.prop),
             &old_config,
@@ -13546,7 +15487,11 @@ impl RpcDispatcher {
         // the heap rather than inflating this async fn's stack frame across the
         // awaits below.
         let mut config = Box::new(old_config.clone());
-        Self::stage_config_set(&mut config, &req.prop, &req.value)?;
+        let validation_warning =
+            Self::stage_config_set_validated(&mut config, &req.prop, &req.value, true)?;
+        if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
+            Self::validate_agent_provider(&config, alias)?;
+        }
         let effects = RpcConfigCommitEffects {
             config_reservations: _agent_config_reservation.into_iter().collect(),
             memory_provider_refs: refresh_model_provider_ref.into_iter().collect(),
@@ -13577,22 +15522,26 @@ impl RpcDispatcher {
             self.save_and_publish_config(config_commit, *config, effects)
                 .await?
         };
-        to_result(ConfigSetResult {
-            prop: req.prop,
-            set: true,
-            revision: Some(revision.into()),
+        to_result(ConfigSetAdapterResult {
+            result: ConfigSetResult {
+                prop: req.prop,
+                set: true,
+                revision: Some(revision.into()),
+            },
+            pre_existing_validation_error: validation_warning,
         })
     }
 
     /// Upper bound on entries in one `config/set-many` batch. See
-    /// [`Self::handle_config_set_many`] for why the bound exists.
-    const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
+    /// `handle_config_set_many` for why the bound exists.
+    pub const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
 
     /// `config/set-many`: stage an ordered batch of `config/set` entries on
     /// one working copy and commit it with a single `save_and_publish_config`,
     /// so fields that are only valid together (a `[users.<name>]` entry's
-    /// `uid` and `permission_profiles`) can be authored without an invalid
-    /// intermediate state ever being checked, saved, or installed. Whatever
+    /// credential, `uid` or `password_hash`, and its `permission_profiles`)
+    /// can be authored without an invalid intermediate state ever being
+    /// checked, saved, or installed. Whatever
     /// commit-time checks `save_and_publish_config` performs run once, over the
     /// final state. An entry that fails to stage aborts the whole batch
     /// before anything is saved or swapped, and the error names its index.
@@ -13697,19 +15646,20 @@ impl RpcDispatcher {
         )?;
         let mut config = old_config.clone();
         for (index, entry) in req.sets.iter().enumerate() {
-            Self::stage_config_set(&mut config, &entry.prop, &entry.value).map_err(|e| {
-                rpc_err(
-                    e.code,
-                    crate::i18n::get_required_cli_string_with_args(
-                        "rpc-config-set-many-entry-rejected",
-                        &[
-                            ("index", &index.to_string()),
-                            ("prop", &entry.prop),
-                            ("reason", &e.message),
-                        ],
-                    ),
-                )
-            })?;
+            Self::stage_config_set_validated(&mut config, &entry.prop, &entry.value, false)
+                .map_err(|e| {
+                    rpc_err(
+                        e.code,
+                        crate::i18n::get_required_cli_string_with_args(
+                            "rpc-config-set-many-entry-rejected",
+                            &[
+                                ("index", &index.to_string()),
+                                ("prop", &entry.prop),
+                                ("reason", &e.message),
+                            ],
+                        ),
+                    )
+                })?;
         }
         // The request paths describe the affected live views; the candidate
         // config remains their canonical source. Prepare all affected sessions
@@ -13753,11 +15703,12 @@ impl RpcDispatcher {
     /// coerce the polymorphic value, refuse a masked or empty secret, and
     /// apply the persistent write. Never touches the live config or disk;
     /// the caller commits the working copy, or drops it on error.
-    fn stage_config_set(
+    fn stage_config_set_validated(
         config: &mut Config,
         prop: &str,
         value: &Value,
-    ) -> Result<(), JsonRpcError> {
+        validate: bool,
+    ) -> Result<Option<String>, JsonRpcError> {
         if config.ensure_map_key_for_path(prop) {
             // Refused to vivify the reserved `default` agent: return a
             // reserved error rather than a downstream "Unknown property".
@@ -13780,19 +15731,52 @@ impl RpcDispatcher {
         // masked display value back when no real edit happened, and
         // letting that through silently clobbers the live secret with
         // the literal masked string.
-        let is_secret_prop = info
-            .as_ref()
-            .is_some_and(|i| i.is_secret || i.derived_from_secret)
-            || Config::prop_is_secret(prop);
-        if is_secret_prop
-            && let Some(refusal) =
-                zeroclaw_config::helpers::secret_api_write_refusal(prop, &value_str)
-        {
+        if let Some(refusal) = secret_write_refusal(info.as_ref(), prop, &value_str) {
             return Err(rpc_err(INVALID_PARAMS, refusal));
         }
-        config
-            .set_prop_persistent(prop, &value_str)
-            .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+        if validate {
+            config
+                .set_prop_persistent_validated(prop, &value_str)
+                .map_err(|e| {
+                    use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+
+                    // The single-write validator may reject a candidate before
+                    // save_and_publish_config reaches its INVALID_PARAMS check.
+                    // Preserve that contract for typed validation rejections;
+                    // unclassified setter and internal failures stay internal.
+                    let code = match e.downcast_ref::<ConfigApiError>().map(|err| err.code) {
+                        Some(
+                            ConfigApiCode::ValidationFailed
+                            | ConfigApiCode::ValueTypeMismatch
+                            | ConfigApiCode::RequiredFieldEmpty
+                            | ConfigApiCode::InvalidNumericRange
+                            | ConfigApiCode::InvalidFormat
+                            | ConfigApiCode::InvalidEnumVariant
+                            | ConfigApiCode::DanglingReference,
+                        ) => INVALID_PARAMS,
+                        _ => INTERNAL_ERROR,
+                    };
+                    rpc_err(code, format!("Config set failed: {e}"))
+                })
+                .map(|warning| warning.map(|w| format!("{w}")))
+        } else {
+            config
+                .set_prop_persistent(prop, &value_str)
+                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+                .map(|()| None)
+        }
+    }
+
+    /// Reject a dangling default even when the agent has no live, inheriting
+    /// session and there would be no provider construction before the save.
+    fn validate_agent_provider(config: &Config, alias: &str) -> Result<(), JsonRpcError> {
+        if config.model_provider_for_agent(alias).is_none() {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                crate::i18n::get_required_cli_string("cli-agent-error-provider-model-not-found"),
+            ));
+        }
+        Ok(())
     }
 
     fn refresh_memory_embedder_for_model_provider(
@@ -13966,14 +15950,20 @@ impl RpcDispatcher {
             // the issuing connection's dispatcher and every config writer
             // behind `config_write_lock`. Refusing drops the candidate
             // config and every guard acquired so far, so nothing commits.
-            let model_provider_update = match ctx
-                .sessions
-                .lock_model_provider_update_with_timeout(
-                    &session_id,
-                    SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT,
-                )
-                .await
-            {
+            let direct_agent_edit = matches!(scope, LiveSessionRefreshScope::DirectAgent(_));
+            let guard = if direct_agent_edit {
+                ctx.sessions
+                    .lock_provider_admission(&session_id, SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT)
+                    .await
+            } else {
+                ctx.sessions
+                    .lock_model_provider_update_with_timeout(
+                        &session_id,
+                        SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT,
+                    )
+                    .await
+            };
+            let model_provider_update = match guard {
                 Ok(guard) => guard,
                 Err(crate::rpc::session::WaitForProviderUpdateError::SessionNotFound) => continue,
                 Err(crate::rpc::session::WaitForProviderUpdateError::Timeout) => {
@@ -14105,6 +16095,7 @@ impl RpcDispatcher {
                 session_id,
                 session_generation,
                 _model_provider_update: model_provider_update,
+                direct_agent_edit,
                 model_provider,
                 model_provider_name,
                 model_name,
@@ -14136,6 +16127,7 @@ impl RpcDispatcher {
                 application_paths,
                 session_generation,
                 _model_provider_update,
+                direct_agent_edit,
                 model_provider,
                 model_provider_name,
                 model_name,
@@ -14157,24 +16149,32 @@ impl RpcDispatcher {
                     .migrate_model_provider_override(&session_id, session_generation, new_ref)
                     .await;
             }
+            let update = crate::rpc::session::ModelProviderUpdate {
+                model_provider,
+                model_provider_name,
+                model_name,
+                model_route_resolver,
+                tool_dispatcher,
+                config_generation: Arc::clone(&config_generation),
+                temperature: Some(temperature),
+                multimodal_config: config_generation.multimodal.clone(),
+            };
+            if direct_agent_edit && let Some(revision) = revision {
+                ctx.sessions
+                    .publish_agent_provider(
+                        &session_id,
+                        session_generation,
+                        update,
+                        &ctx.config_authority,
+                        revision,
+                        application_paths,
+                    )
+                    .await;
+                continue;
+            }
             let applied = ctx
                 .sessions
-                .apply_model_provider(
-                    &session_id,
-                    session_generation,
-                    crate::rpc::session::ModelProviderUpdate {
-                        model_provider,
-                        model_provider_name,
-                        model_name,
-                        model_route_resolver,
-                        tool_dispatcher,
-                        config_generation: Arc::clone(&config_generation),
-                        // Temperature travels in the same state transition as
-                        // the provider box rather than a follow-up setter.
-                        temperature: Some(temperature),
-                        multimodal_config: config_generation.multimodal.clone(),
-                    },
-                )
+                .apply_model_provider(&session_id, session_generation, update)
                 .await;
             if let Some(revision) = revision {
                 ctx.config_authority.complete_application(
@@ -14211,9 +16211,14 @@ impl RpcDispatcher {
         Ok(())
     }
 
-    fn handle_config_validate(&self) -> RpcResult {
+    fn handle_config_validate(&self, params: &Value) -> RpcResult {
         let config = self.ctx.config.read().clone();
-        match config.validate() {
+        let validation = match params.get("agent") {
+            None | Some(Value::Null) => config.validate(),
+            Some(Value::String(alias)) => config.validate_agent(alias),
+            Some(_) => return Err(rpc_err(INVALID_PARAMS, "agent must be a string")),
+        };
+        match validation {
             Ok(()) => to_result(ConfigValidateResult {
                 valid: true,
                 error: None,
@@ -17404,9 +19409,7 @@ fn response_id_key(id: &Value) -> Option<String> {
 
 impl Drop for RpcDispatcher {
     fn drop(&mut self) {
-        // Only the connection owner ends the generation. A prompt handle shares
-        // the token so it can observe teardown; cancelling here would let a
-        // prompt that simply finished close its own connection.
+        // Prompt handles share this token but do not own the connection.
         if !self.owns_connection {
             return;
         }
@@ -17740,6 +19743,7 @@ fn checkpoint_fragment_for_event(event: &TurnEvent) -> Option<ConversationMessag
             let content =
                 zeroclaw_infra::acp_session_store::AcpSessionStore::bounded_tool_output(output);
             Some(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: id.clone(),
                 content,
                 tool_name: name.clone(),
@@ -18037,38 +20041,154 @@ async fn send_after_checkpoint_write(
 /// Writes both the in-memory live cache (`sessions`) and, when an ACP
 /// durable store is present, the on-disk `plan_json` column (via
 /// `spawn_blocking`, since SQLite is synchronous). No-op for every
-/// other event. Durable-write failures are logged-and-swallowed: the
-/// in-memory cache is still authoritative for the live session.
+/// other event. Durable-write failures are returned so the caller can
+/// log and emit a deduplicated `PlanPersistence` status notice while the
+/// in-memory cache remains authoritative for the live session.
 async fn persist_plan_if_any(
     sessions: &crate::rpc::session::SessionStore,
     acp_store: Option<&std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
     session_id: &str,
     event: &TurnEvent,
-) {
+) -> PlanPersistOutcome {
     let TurnEvent::Plan { entries } = event else {
-        return;
+        return PlanPersistOutcome::Skipped;
     };
     sessions.set_plan(session_id, entries.clone()).await;
     if let Some(store) = acp_store {
-        let store = store.clone();
-        let sid = session_id.to_string();
-        let entries = entries.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = store.set_plan(&sid, &entries) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "session_id": sid,
-                            "error": e.to_string(),
-                        })),
-                    "Failed to persist TodoWrite plan to ACP session store"
-                );
-            }
-        })
-        .await;
+        return match write_plan_to_acp_store(store.clone(), session_id.to_string(), entries.clone())
+            .await
+        {
+            Ok(()) => PlanPersistOutcome::Persisted,
+            Err(failure) => PlanPersistOutcome::Failed(failure),
+        };
     }
+    PlanPersistOutcome::Skipped
+}
+
+#[derive(Debug, Clone)]
+enum PlanPersistOutcome {
+    Skipped,
+    Persisted,
+    Failed(PlanPersistenceFailure),
+}
+
+/// Records or clears the active ACP plan-load failure state on the matching
+/// live session generation.
+async fn record_plan_load_outcome(
+    sessions: &crate::rpc::session::SessionStore,
+    session_id: &str,
+    generation: u64,
+    failure: Option<&PlanPersistenceFailure>,
+) {
+    if let Some(failure) = failure {
+        let _ = sessions
+            .set_plan_persistence_failure(session_id, generation, failure.operation)
+            .await;
+    } else {
+        let _ = sessions
+            .clear_plan_persistence_failure(session_id, generation)
+            .await;
+    }
+}
+
+/// Updates active ACP plan-persistence failure state on the matching live
+/// session generation and deduplicates consecutive durable plan-write failure
+/// notices. Returns `true` when entering a write-failure episode for that
+/// generation (from healthy or from a prior load failure); any intervening
+/// successful durable write clears the state so a later failure notifies again
+/// and `session/state` omits it.
+async fn record_plan_write_failure_notice(
+    sessions: &crate::rpc::session::SessionStore,
+    session_id: &str,
+    generation: u64,
+    outcome: &PlanPersistOutcome,
+) -> bool {
+    match outcome {
+        PlanPersistOutcome::Skipped => false,
+        PlanPersistOutcome::Persisted => {
+            let _ = sessions
+                .clear_plan_persistence_failure(session_id, generation)
+                .await;
+            false
+        }
+        PlanPersistOutcome::Failed(failure) => {
+            sessions
+                .set_plan_persistence_failure(session_id, generation, failure.operation)
+                .await
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlanPersistenceFailure {
+    operation: PlanPersistenceOperation,
+    error: String,
+}
+
+fn map_plan_task_result<T>(
+    operation: PlanPersistenceOperation,
+    result: Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> Result<T, PlanPersistenceFailure> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(PlanPersistenceFailure {
+            operation,
+            error: error.to_string(),
+        }),
+        Err(join) => Err(PlanPersistenceFailure {
+            operation,
+            error: join.to_string(),
+        }),
+    }
+}
+
+async fn load_plan_from_acp_store(
+    store: std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    session_id: String,
+) -> Result<Vec<zeroclaw_api::plan::PlanEntry>, PlanPersistenceFailure> {
+    let result = tokio::task::spawn_blocking(move || store.get_plan(&session_id)).await;
+    map_plan_task_result(PlanPersistenceOperation::Load, result)
+}
+
+async fn write_plan_to_acp_store(
+    store: std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    session_id: String,
+    entries: Vec<zeroclaw_api::plan::PlanEntry>,
+) -> Result<(), PlanPersistenceFailure> {
+    let result = tokio::task::spawn_blocking(move || store.set_plan(&session_id, &entries)).await;
+    map_plan_task_result(PlanPersistenceOperation::Write, result)
+}
+
+fn log_plan_persistence_failure(session_id: &str, failure: &PlanPersistenceFailure) {
+    let action = match failure.operation {
+        PlanPersistenceOperation::Load => ::zeroclaw_log::Action::Read,
+        PlanPersistenceOperation::Write => ::zeroclaw_log::Action::Write,
+    };
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), action)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "session_id": session_id,
+                "operation": failure.operation,
+                "error": failure.error,
+            })),
+        "TodoWrite plan persistence unavailable"
+    );
+}
+
+fn plan_persistence_notification(
+    session_id: &str,
+    operation: PlanPersistenceOperation,
+) -> Option<String> {
+    let update = SessionUpdateEvent::PlanPersistence {
+        session_id: session_id.to_string(),
+        operation,
+        status: PlanPersistenceStatus::Unavailable,
+    };
+    let params = serde_json::to_value(update).ok()?;
+    let n = JsonRpcNotification::new(notification::SESSION_UPDATE, params);
+    serde_json::to_string(&n).ok()
 }
 
 fn plan_replay_notification(
@@ -18145,6 +20265,7 @@ pub(super) fn notification_for_turn_event_with_occurrence(
             tool_name: tool_name.clone(),
             arguments_summary: arguments_summary.clone(),
             timeout_secs: *timeout_secs,
+            allow_always: None,
         },
         TurnEvent::HistoryTrimmed {
             dropped_messages,
@@ -18386,13 +20507,45 @@ fn replace_rpc_chat_conversation_state(
     session_key: &str,
     durable: &[zeroclaw_infra::session_backend::SessionTranscriptRow],
     breadcrumb_present: bool,
+    session_prompts_enabled: bool,
 ) -> std::io::Result<bool> {
+    // RPC Chat is also a non-provider export boundary: its durable transcript
+    // is exposed through session-history APIs and searchable SQLite storage.
+    // Host-marked exchanges stay private across live disablement. Only
+    // unmarked invocation inference is feature-gated; provider history stays private.
+    let messages: Vec<_> = durable.iter().map(|row| row.message.clone()).collect();
+    let redacted = crate::agent::prompt::redact_session_prompt_history_for_export(
+        &messages,
+        session_prompts_enabled,
+    );
+    // The projection is one-to-one. Never pair a changed reply with its
+    // original occurrence, or overwrite history if that contract changes.
+    if redacted.len() != durable.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected RPC export length",
+        ));
+    }
+    let export: Vec<_> = redacted
+        .into_iter()
+        .zip(durable)
+        .map(|(message, row)| {
+            let mut exported = zeroclaw_infra::session_backend::SessionTranscriptRow::from(message);
+            if exported.message.role == row.message.role
+                && exported.message.content == row.message.content
+            {
+                exported.reply_occurrence.clone_from(&row.reply_occurrence);
+            }
+            exported
+        })
+        .collect();
+
     // Guarded replacement, not check-then-act: a delete committing between a
     // separate existence probe and the write would be silently undone by the
     // replace recreating the session row/files. When deletion already won
     // (`Ok(false)`) there is nothing left to persist, so skip quietly.
     backend
-        .replace_transcript_rows_if_exists(session_key, durable, breadcrumb_present)
+        .replace_transcript_rows_if_exists(session_key, &export, breadcrumb_present)
         .inspect_err(|e| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -18779,6 +20932,7 @@ pub(crate) mod connection_test_support {
         release: Notify,
         claimed: AtomicBool,
         fail_terminal_reason_once: AtomicBool,
+        park_drainer: AtomicBool,
     }
 
     #[derive(Clone, Copy)]
@@ -18821,6 +20975,15 @@ pub(crate) mod connection_test_support {
         FreeQueue,
     }
 
+    impl FailedPublicationGate {
+        async fn park_once(&self) {
+            if !self.claimed.swap(true, Ordering::AcqRel) {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
     struct GatedFailureRegistry {
         registry: Arc<dyn zeroclaw_goal::GoalTaskRegistry>,
         gate: Arc<FailedPublicationGate>,
@@ -18839,10 +21002,9 @@ pub(crate) mod connection_test_support {
                 ) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>> {
                     let task = self.registry.current_goal_for_session(session_id).await?;
                     if task.as_ref().is_some_and(|task| task.status == zeroclaw_api::task::TaskStatus::Failed)
-                        && !self.gate.claimed.swap(true, Ordering::AcqRel)
+                        && !self.gate.park_drainer.load(Ordering::Acquire)
                     {
-                        self.gate.reached.notify_one();
-                        self.gate.release.notified().await;
+                        self.gate.park_once().await;
                     }
                     Ok(task)
                 }
@@ -18853,7 +21015,11 @@ pub(crate) mod connection_test_support {
                     if self.gate.fail_terminal_reason_once.swap(false, Ordering::AcqRel) {
                         anyhow::bail!("scripted terminal reason read failure");
                     }
-                    self.registry.terminal_reason_for_session_goal(task_id, session_id).await
+                    let reason = self.registry.terminal_reason_for_session_goal(task_id, session_id).await?;
+                    if self.gate.park_drainer.load(Ordering::Acquire) {
+                        self.gate.park_once().await;
+                    }
+                    Ok(reason)
                 }
             }
         };
@@ -18997,10 +21163,24 @@ pub(crate) mod connection_test_support {
     }
 
     /// Await the test-only registry read before the failure enters the FIFO.
-    pub(crate) async fn await_unlaunched_failure_publication(gate: &FailedPublicationGate) {
+    pub(crate) async fn await_unlaunched_failure_publication(
+        gate: &FailedPublicationGate,
+        path: &Path,
+    ) {
         tokio::time::timeout(std::time::Duration::from_secs(2), gate.reached.notified())
             .await
             .expect("unlaunched audit failure must reach publication");
+        // Resume committed before the audit failed. Let the guard retry
+        // the actual decision when publication releases the control.
+        let database = path.join("control_plane.db");
+        tokio::task::spawn_blocking(move || {
+            rusqlite::Connection::open(database)
+                .unwrap()
+                .execute_batch("DROP TRIGGER fixture_refuse_goal_audit;")
+                .unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     /// Release the test-only publication read after the competing acknowledgement.
@@ -19168,9 +21348,9 @@ pub(crate) mod connection_test_support {
     ) -> Arc<FailedPublicationGate> {
         let gate =
             gate_failed_predecessor_publication(ctx, path, session_id, registry, parent).await;
-        // This case parks the drainer only to prove that the real ordinary
-        // cancellation registration is live before the signal. Unlike W1 it
-        // needs no store refusal: the pause fence produces the Goal-only error.
+        // The worker reads the failed row before releasing the session lane.
+        // Wait for the drainer's reason lookup so the ordinary prompt can run.
+        gate.park_drainer.store(true, Ordering::Release);
         let db = path.join("control_plane.db");
         tokio::task::spawn_blocking(move || {
             rusqlite::Connection::open(db)
@@ -19301,8 +21481,7 @@ pub(crate) mod connection_test_support {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let mut driver =
             super::RpcDispatcher::new(Arc::clone(&ctx), tx, "native-stop-fixture".into());
-        driver.register_tui_for_test("native-stop-client");
-        driver.client_goal_stream_ownership = true;
+        driver.register_goal_tui_for_test("native-stop-client");
         let (_, resume) = driver
             .handle_session_goal(&serde_json::json!({"session_id": sid, "command": "/goal resume"}))
             .await
@@ -20329,7 +22508,6 @@ pub(crate) mod connection_test_support {
         }
 
         let mut host_originals = 0;
-        let mut parked_originals = 0;
         let mut notices = 0;
         let mut ordinary_ack = false;
         let mut ordinary_cancelled = false;
@@ -20492,7 +22670,7 @@ pub(crate) mod connection_test_support {
         drop(held);
         let mut started = false;
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !ordinary_ack || if start_successor { !started } else { !ordinary_cancelled || parked_originals != 1 || notices != 1 } {
+            while !ordinary_ack || if start_successor { !started } else { !ordinary_cancelled || notices != 1 } {
                 let frame = receive().await;
                 assert!(frame["error"].is_null(), "{frame}");
                 if notification { assert_ne!(frame["id"], 42, "a notification has no acknowledgement: {frame}"); }
@@ -20508,7 +22686,6 @@ pub(crate) mod connection_test_support {
                         "cancelled" => {
                             assert!(ordinary.exited.load(Ordering::Acquire));
                             assert!(!ordinary_cancelled, "{frame}");
-                            assert_eq!(parked_originals, 0, "{frame}");
                             assert_eq!(notices, 0, "{frame}");
                             assert_eq!(
                                 frame["params"]["content"],
@@ -20517,20 +22694,7 @@ pub(crate) mod connection_test_support {
                             );
                             ordinary_cancelled = true;
                         }
-                        "failed" => {
-                            assert!(ordinary_cancelled, "{frame}");
-                            assert_eq!(parked_originals, 0, "{frame}");
-                            assert_eq!(notices, 0, "{frame}");
-                            let content = frame["params"]["content"].as_str().unwrap();
-                            assert!(content.starts_with("turn failed: Agent turn failed:"), "{frame}");
-                            assert!(content.contains("Goal failure lost its execution fence"), "{frame}");
-                            assert!(content.contains(if outcome_unknown {
-                                "fixture pending settlement unavailable"
-                            } else {
-                                "scripted failed predecessor"
-                            }), "{frame}");
-                            parked_originals += 1;
-                        }
+                        "failed" => panic!("host failure was already delivered: {frame}"),
                         other => panic!("unexpected completion {other}: {frame}"),
                     }
                 }
@@ -20542,13 +22706,11 @@ pub(crate) mod connection_test_support {
                             assert_eq!(actual, session_id, "{frame}");
                             assert_eq!(reason, expected_reason, "{frame}");
                             assert!(ordinary_cancelled, "{frame}");
-                            assert_eq!(parked_originals, 1, "{frame}");
                             notices += 1;
                             assert_eq!(notices, 1, "{frame}");
                         }
                         SessionGoalUpdate::Lifecycle { response: GoalResponse::Started(_), .. } if start_successor => {
                             assert_eq!(notices, 1, "VT112 cancellation RED point: Started must follow the failure notice: {frame}");
-                            assert_eq!(parked_originals, 1, "{frame}");
                             assert!(ordinary_cancelled, "{frame}");
                             assert!(!started, "{frame}");
                             started = true;
@@ -20562,7 +22724,7 @@ pub(crate) mod connection_test_support {
         .is_ok();
         assert!(
             delivered,
-            "VT110 RED point: cancelled={ordinary_cancelled} ack={ordinary_ack} parked={parked_originals} notices={notices}"
+            "VT110 RED point: cancelled={ordinary_cancelled} ack={ordinary_ack} notices={notices}"
         );
         assert!(ordinary.exited.load(Ordering::Acquire));
         assert!(!ordinary.completed.load(Ordering::Acquire));
@@ -20926,7 +23088,7 @@ pub(crate) mod connection_test_support {
             parent.turn.release.notify_one();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 let (mut busy, mut notice, mut retried) = (false, false, false);
-                let (mut host_errors, mut parked_errors) = (0, 0);
+                let mut host_errors = 0;
                 loop {
                     let frame = receive().await;
                     if frame["id"] == 41 {
@@ -20941,13 +23103,8 @@ pub(crate) mod connection_test_support {
                     {
                         assert!(!notice, "original error must precede the notice");
                         let content = frame["params"]["content"].as_str().unwrap();
-                        if content.contains("Goal failure lost its execution fence") {
-                            assert!(content.contains("scripted failed predecessor"));
-                            parked_errors += 1;
-                        } else {
-                            assert_provider_error_host_original(content);
-                            host_errors += 1;
-                        }
+                        assert_provider_error_host_original(content);
+                        host_errors += 1;
                     }
                     if frame["method"] == "session/goal_update" {
                         assert!(!notice);
@@ -20955,7 +23112,7 @@ pub(crate) mod connection_test_support {
                         assert!(matches!(update, SessionGoalUpdate::Failed {
                             session_id: ref id, reason: GoalFailureReasonWire::OperationOutcomeUnknown,
                         } if id == session_id), "{update:?}");
-                        assert_eq!((host_errors, parked_errors), (1, 1));
+                        assert_eq!(host_errors, 1);
                         notice = true;
                     }
                     if busy && notice && !retried {
@@ -21055,7 +23212,6 @@ pub(crate) mod connection_test_support {
         ordinary.release.notify_one();
         let mut ordinary_complete = false;
         let mut text = String::new();
-        let mut parked_originals = 0;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let frame = receive().await;
@@ -21067,22 +23223,7 @@ pub(crate) mod connection_test_support {
                 if frame["params"]["type"] == "turn_complete"
                     && frame["params"]["outcome"] == "failed"
                 {
-                    assert!(ordinary_complete, "{frame}");
-                    assert!(
-                        frame["params"]["content"]
-                            .as_str()
-                            .unwrap()
-                            .contains("Goal failure lost its execution fence"),
-                        "{frame}"
-                    );
-                    assert!(
-                        frame["params"]["content"]
-                            .as_str()
-                            .unwrap()
-                            .contains("scripted failed predecessor"),
-                        "{frame}"
-                    );
-                    parked_originals += 1;
+                    panic!("host failure was already delivered: {frame}");
                 } else if frame["method"] == "session/update" {
                     ordinary_complete |=
                         observe_ordinary_turn_update(&frame, session_id, &mut text);
@@ -21107,7 +23248,6 @@ pub(crate) mod connection_test_support {
         })
         .await
         .expect("native failure publication must follow ordinary output");
-        assert_eq!(parked_originals, 1);
         assert_eq!(text, "ordinary answer");
         assert_eq!(successor.calls.load(Ordering::Acquire), 0);
         let failed = registry
@@ -21422,34 +23562,23 @@ pub(crate) mod connection_test_support {
                 if frame["params"]["type"] == "turn_complete"
                     && frame["params"]["outcome"] == "failed"
                 {
-                    // BR32(d)/BR33: the epoch's one handed Goal-only original
-                    // follows ordinary output and precedes the failure notice.
-                    // The gated W1 variants park the scripted store refusal; the
-                    // plain pause-now W2 parks the fenced unknown provider error.
-                    // The independently owed Goal-only
-                    // original retains the operation's complete cause chain;
-                    // it is not another host-rendered frame.
-                    let parked = if publication_gate.is_some() {
-                        "scripted Goal finish failure"
-                    } else {
-                        "Goal failure lost its execution fence"
-                    };
+                    // Only a separate store refusal warrants a second error.
+                    assert!(
+                        publication_gate.is_some(),
+                        "duplicate host failure: {frame}"
+                    );
                     let content = frame["params"]["content"].as_str().unwrap();
                     assert_eq!(originals, 1, "{frame}");
                     assert_eq!(failures, 0, "{frame}");
                     assert!(ordinary_complete, "{frame}");
-                    assert!(content.contains(parked), "{frame}");
-                    if provider_error {
-                        assert!(content.contains("scripted failed predecessor"), "{frame}");
-                    } else {
-                        assert!(content.contains("Goal parent operation failed"), "{frame}");
-                        assert!(
-                            content.contains(
-                                "completed Goal parent transcript has no final assistant response"
-                            ),
-                            "{frame}"
-                        );
-                    }
+                    assert!(content.contains("scripted Goal finish failure"), "{frame}");
+                    assert!(content.contains("Goal parent operation failed"), "{frame}");
+                    assert!(
+                        content.contains(
+                            "completed Goal parent transcript has no final assistant response"
+                        ),
+                        "{frame}"
+                    );
                     originals += 1;
                 } else if frame["method"] == "session/update" {
                     ordinary_complete |=
@@ -21483,7 +23612,7 @@ pub(crate) mod connection_test_support {
                                 failures, 1,
                                 "the original failure notice must precede successor Started"
                             );
-                            assert_eq!(originals, 2);
+                            assert_eq!(originals, 1 + usize::from(publication_gate.is_some()));
                             break;
                         }
                         SessionGoalUpdate::Lifecycle {
@@ -23472,6 +25601,8 @@ pub(crate) mod connection_test_support {
 
     pub(crate) const REATTACH_SID: &str = "goal-stream-reattach";
     pub(crate) const REATTACH_OWNER: &str = "goal-stream-owner";
+    const BUDGET_REFUSAL: &str = "turn failed: Agent turn failed: Goal ordinary spend admission refused \
+        with a checked clean tool phase: Goal budget is exhausted: Goal usage has reached its effective budget";
     const QUESTION: &str = "Which option should I use?";
 
     pub(crate) const OCCURRENCE_SID: &str = "ordinary-reply-occurrence";
@@ -23609,6 +25740,7 @@ pub(crate) mod connection_test_support {
             ConversationMessage::ToolResults(vec![ToolResultMessage {
                 tool_call_id: REBUILD_TOOL_ID.into(),
                 content: REBUILD_TOOL_RESULT.into(),
+                session_prompt_tool_result: false,
                 tool_name: "fixture_control".into(),
             }]),
         ]);
@@ -24324,10 +26456,11 @@ pub(crate) mod connection_test_support {
             )
             .await
             .expect("round one must be held");
+            // The stream normalizer holds the trailing space until the next word.
             let mut prefix = NativeBurstEvents::default();
             while prefix.results.is_empty()
                 || (self.mode == NativeBurstMode::SplitFinal
-                    && !prefix.text.ends_with("Which option "))
+                    && !prefix.text.ends_with("Which option"))
             {
                 let frame = original.next_frame().await;
                 assert!(!prefix.observe(&frame, REATTACH_SID, GoalParentEnding::EventBurstSuccess));
@@ -24338,7 +26471,7 @@ pub(crate) mod connection_test_support {
             assert_eq!(
                 prefix.text,
                 if self.mode == NativeBurstMode::SplitFinal {
-                    "draft before child\nWhich option "
+                    "draft before child\nWhich option"
                 } else {
                     "draft before child\n"
                 }
@@ -24442,7 +26575,7 @@ pub(crate) mod connection_test_support {
                 .map(|(kind, text)| (*kind, text.as_str()))
                 .collect();
             let mut expected = if split {
-                vec![("text", "should I use?")]
+                vec![("text", " should I use?")]
             } else {
                 vec![
                     ("thought", "native-buffered-tail-thought\n"),
@@ -25317,10 +27450,7 @@ pub(crate) mod connection_test_support {
                         } => {
                             assert_eq!(actual, session_id);
                             assert_eq!(outcome, TurnCompletionOutcome::Failed);
-                            assert_eq!(
-                                content,
-                                "turn failed: Agent turn failed: Goal budget is exhausted"
-                            );
+                            assert_eq!(content, BUDGET_REFUSAL);
                             assert_eq!(self.candidates, 1);
                             assert!(!self.core_error, "core refusal must be delivered once");
                             self.core_error = true;
@@ -25396,7 +27526,7 @@ pub(crate) mod connection_test_support {
             "method": "session/update",
             "params": SessionUpdateEvent::TurnComplete {
                 session_id: SID.into(), outcome: TurnCompletionOutcome::Failed,
-                content: "turn failed: Agent turn failed: Goal budget is exhausted".into(),
+                content: BUDGET_REFUSAL.into(),
                 client_turn_generation: None, message_count: None,
                 goal_owned: true,
                 safeguard_fallback: None, usage: None,
@@ -25759,14 +27889,23 @@ pub(crate) mod connection_test_support {
     }
 
     pub(crate) async fn assert_goal_control_abandoned_on_shutdown(path: &Path, session_id: &str) {
-        assert_goal_control_abandoned(path, session_id, "connection_closed").await;
+        assert_goal_control_settled(path, session_id, "abandoned", Some("connection_closed")).await;
     }
 
     pub(crate) async fn assert_goal_control_dropped(path: &Path, session_id: &str) {
-        assert_goal_control_abandoned(path, session_id, "control_dropped").await;
+        assert_goal_control_settled(path, session_id, "abandoned", Some("control_dropped")).await;
     }
 
-    async fn assert_goal_control_abandoned(path: &Path, session_id: &str, reason: &str) {
+    pub(crate) async fn assert_goal_control_applied(path: &Path, session_id: &str) {
+        assert_goal_control_settled(path, session_id, "applied", None).await;
+    }
+
+    async fn assert_goal_control_settled(
+        path: &Path,
+        session_id: &str,
+        state: &str,
+        reason: Option<&str>,
+    ) {
         let connection = rusqlite::Connection::open_with_flags(
             path.join("control_plane.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -25774,12 +27913,12 @@ pub(crate) mod connection_test_support {
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                let (count, abandoned): (i64, i64) = connection
+                let (count, settled): (i64, i64) = connection
                     .query_row(
-                        "SELECT count(*), coalesce(sum(state = 'abandoned' AND
-                         outcome_reason = ?2), 0)
+                        "SELECT count(*), coalesce(sum(state = ?2 AND
+                         outcome_reason IS ?3), 0)
                          FROM goal_control_intents WHERE session_id = ?1",
-                        [session_id, reason],
+                        rusqlite::params![session_id, state, reason],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .unwrap();
@@ -25787,14 +27926,14 @@ pub(crate) mod connection_test_support {
                     count, 1,
                     "the queued control must have exactly one audit row"
                 );
-                if abandoned == 1 {
+                if settled == 1 {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the pending control must be abandoned in the canonical ledger");
+        .unwrap_or_else(|_| panic!("the canonical ledger must record {state} with {reason:?}"));
     }
 
     pub(crate) async fn assert_budget_intent_state(
@@ -26108,13 +28247,18 @@ pub(crate) mod connection_test_support {
         }
         let backend = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(path).unwrap();
         use zeroclaw_infra::session_backend::SessionBackend;
+        let session_key = format!("rpc_{session_id}");
+        assert_eq!(
+            backend
+                .claim_session_agent_alias(&session_key, "test-agent")
+                .unwrap(),
+            zeroclaw_infra::session_backend::ClaimOutcome::Claimed
+        );
         for message in [
             ChatMessage::user("Choose a bounded repair."),
             ChatMessage::assistant("Which option should I use?"),
         ] {
-            backend
-                .append(&format!("rpc_{session_id}"), &message)
-                .unwrap();
+            backend.append(&session_key, &message).unwrap();
         }
     }
 
@@ -27013,6 +29157,61 @@ mod tests {
         assert_local_session_channels(&agent);
     }
 
+    /// `config/set` refuses a placeholder only for a secret: a prop whose
+    /// field info marks it secret or derived from a secret, or whose path
+    /// names a secret. A real value always goes through.
+    #[test]
+    fn refuses_secret_placeholder_only_for_a_secret() {
+        use super::secret_write_refusal;
+        use zeroclaw_config::traits::MASKED_SECRET;
+
+        let fields = zeroclaw_config::schema::Config::default().prop_fields();
+        let secret = fields
+            .iter()
+            .find(|field| field.is_secret)
+            .expect("the default config has a secret field");
+        let plain = fields
+            .iter()
+            .find(|field| field.name == "gateway.host")
+            .expect("gateway.host is a field");
+        let mut derived = plain.clone();
+        derived.derived_from_secret = true;
+        let placeholders = [MASKED_SECRET, "****", "[****, ****]", ""];
+
+        for (info, prop, what) in [
+            (Some(secret), secret.name.as_str(), "a field marked secret"),
+            (
+                Some(&derived),
+                "gateway.host",
+                "a field derived from a secret",
+            ),
+            (
+                None,
+                "providers.models.openrouter.default.api_key",
+                "a path that names a secret",
+            ),
+        ] {
+            for placeholder in placeholders {
+                assert!(
+                    secret_write_refusal(info, prop, placeholder).is_some(),
+                    "{what} refuses {placeholder:?}"
+                );
+            }
+            assert!(
+                secret_write_refusal(info, prop, "rotated").is_none(),
+                "{what} takes a real value"
+            );
+        }
+        for info in [Some(plain), None] {
+            for value in placeholders.into_iter().chain(["127.0.0.1"]) {
+                assert!(
+                    secret_write_refusal(info, "gateway.host", value).is_none(),
+                    "a plain field takes {value:?}"
+                );
+            }
+        }
+    }
+
     /// A Code-pane ACP session whose live incarnation was dropped by a failed
     /// turn, with a second provider profile `openai.provider-b` available to
     /// `/model-provider`. The durable row still exists in the ACP store.
@@ -27826,9 +30025,187 @@ mod tests {
         let durable = vec![zeroclaw_providers::ChatMessage::user("hi").into()];
 
         assert!(
-            replace_rpc_chat_conversation_state(&backend, "sess-1", "rpc_sess-1", &durable, false)
-                .is_err()
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "sess-1",
+                "rpc_sess-1",
+                &durable,
+                false,
+                false
+            )
+            .is_err()
         );
+    }
+
+    struct RecordingReplaceBackend {
+        rewritten: std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>,
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for RecordingReplaceBackend {
+        fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            Vec::new()
+        }
+        fn append(
+            &self,
+            _session_key: &str,
+            _message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn session_exists(&self, _session_key: &str) -> bool {
+            true
+        }
+        fn rewrite_messages(
+            &self,
+            _session_key: &str,
+            messages: &[zeroclaw_providers::ChatMessage],
+        ) -> std::io::Result<()> {
+            *self.rewritten.lock().unwrap() = messages.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rpc_prompt_history_stays_private_after_live_disable() {
+        use zeroclaw_infra::session_backend::{SessionBackend, SessionQuery};
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        let temp = tempfile::tempdir().expect("isolated session storage");
+        let backend = SqliteSessionBackend::new(temp.path()).expect("SQLite backend");
+        let key = "rpc_disable_privacy";
+        let secret = "privatepromptmarker";
+        let ordinary =
+            "documentation <tool_call>session_prompt_set ordinarypromptmarker</tool_call>";
+        let mut history = vec![
+            ChatMessage::user("set task"),
+            ChatMessage::assistant(format!(
+                "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{secret}\"}}}}</tool_call>"
+            )),
+            ChatMessage::user(format!(
+                "[Tool results]\n[Tool attachments: 0]\n\n[Session-prompt tool result]\nstored {secret}"
+            )),
+            ChatMessage::assistant("first turn complete"),
+        ];
+        backend.append(key, &history[0]).expect("existing session");
+        backend
+            .set_session_prompt(key, "task", secret)
+            .expect("attachment");
+        let mut rows: Vec<zeroclaw_infra::session_backend::SessionTranscriptRow> =
+            history.iter().cloned().map(Into::into).collect();
+        rows[1].reply_occurrence = Some("private-call".into());
+        rows[3].reply_occurrence = Some("visible-reply".into());
+        assert!(
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "disable_privacy",
+                key,
+                &rows,
+                false,
+                true,
+            )
+            .unwrap()
+        );
+        let stored = backend.try_load_transcript_rows(key).unwrap();
+        assert_eq!(stored[1].reply_occurrence, None);
+        assert_eq!(stored[3].reply_occurrence.as_deref(), Some("visible-reply"));
+        assert!(
+            backend
+                .load(key)
+                .iter()
+                .all(|message| !message.content.contains(secret))
+        );
+
+        // The provider retains its private working copy across the live toggle.
+        history.push(ChatMessage::user(ordinary));
+        history.push(ChatMessage::assistant("next turn complete"));
+        assert!(
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "disable_privacy",
+                key,
+                &history.iter().cloned().map(Into::into).collect::<Vec<_>>(),
+                false,
+                false,
+            )
+            .unwrap()
+        );
+        drop(backend);
+
+        let reopened = SqliteSessionBackend::new(temp.path()).expect("reopen session storage");
+        let saved = reopened.load(key);
+        assert_eq!(saved.len(), history.len());
+        assert_eq!(saved[4].content, ordinary);
+        assert_eq!(
+            reopened
+                .list_session_prompts(key)
+                .expect("retained attachment")[0]
+                .content,
+            secret
+        );
+        assert!(
+            saved
+                .iter()
+                .all(|message| !message.content.contains(secret)),
+            "a disabled next-turn save must not reintroduce private tool exchanges"
+        );
+        assert!(
+            reopened
+                .search(&SessionQuery {
+                    keyword: Some(secret.into()),
+                    limit: None,
+                })
+                .is_empty(),
+            "private history must remain absent from FTS after reopen"
+        );
+        assert!(
+            !reopened
+                .search(&SessionQuery {
+                    keyword: Some("ordinarypromptmarker".into()),
+                    limit: None,
+                })
+                .is_empty(),
+            "ordinary history remains searchable"
+        );
+        assert!(
+            history[1].content.contains(secret),
+            "provider history remains unchanged"
+        );
+    }
+
+    #[test]
+    fn replace_rpc_chat_conversation_state_preserves_prompt_like_content_when_disabled() {
+        use zeroclaw_providers::ChatMessage;
+
+        let marker = "rpc-session-prompt-disabled-marker";
+        let backend = RecordingReplaceBackend {
+            rewritten: std::sync::Mutex::new(Vec::new()),
+        };
+        let durable = [ChatMessage::assistant(format!(
+            "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"
+        ))];
+
+        assert!(
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "sess-disabled",
+                "rpc_sess-disabled",
+                &durable.iter().cloned().map(Into::into).collect::<Vec<_>>(),
+                false,
+                false,
+            )
+            .unwrap()
+        );
+
+        let rewritten = backend.rewritten.lock().unwrap();
+        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten[0].role, durable[0].role);
+        assert_eq!(rewritten[0].content, durable[0].content);
     }
 
     #[test]
@@ -27878,6 +30255,7 @@ mod tests {
             "sess-gone",
             "rpc_sess-gone",
             &durable,
+            false,
             false,
         )
         .unwrap();
@@ -27957,6 +30335,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["reader".into()],
             },
         );
@@ -28231,6 +30610,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wss_bound_token_binds_its_roster_principal_and_revocation_bites_live() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        let mut config = roster_config(4242);
+        config.gateway.paired_token_users.insert(
+            zeroclaw_config::pairing::PairingGuard::token_hash("zc_bound"),
+            "alice".into(),
+        );
+        let ctx = enforcement_ctx(config);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(Arc::clone(&ctx), tx, "wss:test".into())
+            .with_transport(
+                crate::rpc::transport::TransportKind::Wss,
+                crate::security::auth_provider::Credential::None,
+            );
+        let result = dispatcher
+            .handle_initialize(&json!({"auth_token": "zc_bound"}))
+            .await
+            .expect("a bound pairing token authenticates over wss");
+        assert_eq!(result["principal_id"].as_str(), Some("user:alice"));
+        assert!(
+            dispatcher
+                .authorize(Method::SessionList, Resource::Sessions, Verb::Read)
+                .is_ok(),
+            "the roster user's profile grant applies"
+        );
+        let denied = dispatcher
+            .authorize(Method::ConfigSet, Resource::Config, Verb::Update)
+            .expect_err("a bound token carries only its roster user's grants");
+        assert_eq!(denied.code, zeroclaw_api::jsonrpc::error_codes::FORBIDDEN);
+
+        assert!(ctx.auth.pairing().revoke_token("zc_bound"));
+        let denied = dispatcher
+            .authorize(Method::SessionList, Resource::Sessions, Verb::Read)
+            .expect_err("a revoked bound token invalidates the connection");
+        assert_eq!(denied.code, AUTH_REQUIRED);
+    }
+
+    #[tokio::test]
     async fn selectors_gate_agents_config_paths_and_constrained_tools() {
         use zeroclaw_config::schema::{PermissionProfileConfig, UserConfig};
         let mut config = roster_config(4242);
@@ -28252,6 +30669,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4343),
+                password_hash: None,
                 permission_profiles: vec!["operator".into()],
             },
         );
@@ -28386,6 +30804,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(4343),
+                    password_hash: None,
                     permission_profiles: vec!["operator".into()],
                 },
             );
@@ -28714,6 +31133,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["cron-alpha".into()],
             },
         );
@@ -29889,6 +32309,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["session-scoped".into()],
             },
         );
@@ -30630,6 +33051,48 @@ mod tests {
 
         let (response, notifications) = response_and_notifications(&mut rx, 7).await;
         assert_eq!(response["error"]["code"], json!(FORBIDDEN), "{response}");
+        assert_turn_refused(&notifications, sid, 3);
+        assert!(
+            started_rx.try_recv().is_err(),
+            "a refused prompt must never reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_generation_closing_after_admission_ends_the_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = session_cwd_config(&tmp, 4242, None);
+        let agent_workspace = config.agent_workspace_dir("test-agent");
+        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
+        let (provider, mut started_rx, _release_tx) = gated_provider();
+        let sid = "s-prompt-closing";
+        install_state_test_session_owned_at(
+            &ctx.sessions,
+            &chat_backend,
+            sid,
+            provider,
+            None,
+            Some("user:alice"),
+            &agent_workspace,
+        )
+        .await;
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+        let (admitted, release_admitted) = ctx.sessions.set_test_prompt_registration_pause();
+
+        send_prompt(&mut alice, 7, sid, 3).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), admitted.notified())
+            .await
+            .expect("the prompt must pass the gate and be admitted");
+        ctx.agent_lifecycle.close_generation();
+        release_admitted.notify_one();
+
+        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
+        assert_eq!(response["error"]["code"], json!(SESSION_BUSY), "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "agent lifecycle generation is closing"
+        );
+        assert_eq!(ctx.agent_lifecycle.active_turn_count("test-agent"), 0);
         assert_turn_refused(&notifications, sid, 3);
         assert!(
             started_rx.try_recv().is_err(),
@@ -32016,6 +34479,7 @@ mod tests {
                     zeroclaw_config::schema::UserConfig {
                         principal_id: None,
                         uid: Some(4343),
+                        password_hash: None,
                         permission_profiles: vec!["session-scoped".into()],
                     },
                 );
@@ -34848,16 +37312,17 @@ mod tests {
                 zeroclaw_config::autonomy::AutonomyLevel::Full;
         });
 
-        let params = json!({"agent_alias": "test-agent", "session_id": "env-fresh"});
+        let sid = "rpc_alpha";
+        let params = json!({"agent_alias": "test-agent", "session_id": sid});
         dispatcher
             .handle_session_new_for_test(&params)
             .await
             .unwrap();
         assert_eq!(
-            ctx.sessions.has_forwarded_environment("env-fresh").await,
+            ctx.sessions.has_forwarded_environment(sid).await,
             Some(false)
         );
-        let agent = ctx.sessions.get_agent("env-fresh").await.unwrap();
+        let agent = ctx.sessions.get_agent(sid).await.unwrap();
         let observed = Arc::new(std::sync::Mutex::new(None));
         agent
             .lock()
@@ -34870,12 +37335,12 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(
             &agent,
-            &ctx.sessions.get_agent("env-fresh").await.unwrap()
+            &ctx.sessions.get_agent(sid).await.unwrap()
         ));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             dispatcher.handle_session_prompt(&json!({
-                "session_id": "env-fresh", "prompt": "Inspect the environment"
+                "session_id": sid, "prompt": "Inspect the environment"
             })),
         )
         .await
@@ -34886,16 +37351,23 @@ mod tests {
             .unwrap()
             .clone()
             .expect("the prompt executed shell env");
+        let shell_environment: serde_json::Value =
+            serde_json::from_str(&tool_result).expect("shell result must be valid JSON");
+        let shell_environment = shell_environment["content"]
+            .as_str()
+            .expect("shell result must contain its output");
         assert!(
-            tool_result.contains("ZEROCLAW_SESSION_ID=env-fresh"),
-            "the probe must observe a real shell run: {tool_result}"
+            shell_environment
+                .lines()
+                .any(|line| line == "ZEROCLAW_SESSION_ID=rpc_alpha"),
+            "the real shell must receive the raw caller ID, not its namespaced storage key: {shell_environment}"
         );
         assert!(
-            !tool_result.contains("ZEROCLAW_ENV_SENTINEL"),
-            "demoted owner recovered forwarded values: {tool_result}"
+            !shell_environment.contains("ZEROCLAW_ENV_SENTINEL"),
+            "demoted owner recovered forwarded values: {shell_environment}"
         );
         assert!(
-            !session_shell_env(&ctx, "env-fresh")
+            !session_shell_env(&ctx, sid)
                 .await
                 .contains("ZEROCLAW_ENV_SENTINEL")
         );
@@ -35159,6 +37631,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["narrow".into()],
             },
         );
@@ -35222,6 +37695,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["selector-only".into()],
             },
         );
@@ -35334,6 +37808,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["principal-test".into()],
             },
         );
@@ -36364,6 +38839,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(uid),
+                    password_hash: None,
                     permission_profiles: vec!["member".into()],
                 },
             );
@@ -36572,7 +39048,7 @@ mod tests {
     ) -> u64 {
         let session = owned_test_session(owner, chat_mode);
         sessions
-            .insert_admitted(admission, sid.to_string(), session)
+            .insert_admitted_if_absent(admission, sid.to_string(), session)
             .await
             .unwrap();
         sessions.get_generation(sid).await.unwrap()
@@ -36931,6 +39407,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_delete_finishes_fencing_after_administrator_demotion() {
+        check_committed_removal(RemovalInterruption::Demote).await;
+    }
+
+    #[tokio::test]
+    async fn committed_delete_finishes_fencing_after_request_drop() {
+        check_committed_removal(RemovalInterruption::DropRequest).await;
+    }
+
+    #[tokio::test]
+    async fn committed_goal_delete_finishes_fencing_after_demotion() {
+        check_committed_removal(RemovalInterruption::GoalDemote).await;
+    }
+
+    #[tokio::test]
+    async fn committed_goal_delete_finishes_fencing_after_disconnect() {
+        check_committed_removal(RemovalInterruption::GoalDisconnect).await;
+    }
+
+    #[tokio::test]
+    async fn committed_goal_kill_requires_authority_before_live_removal() {
+        check_committed_removal(RemovalInterruption::GoalKillDemote).await;
+    }
+
+    enum RemovalInterruption {
+        GoalKillDemote,
+        Demote,
+        DropRequest,
+        GoalDemote,
+        GoalDisconnect,
+    }
+
+    async fn check_committed_removal(interruption: RemovalInterruption) {
+        use zeroclaw_infra::gateway_session::GatewaySessionCoordination;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config_with_administrator_alice(&tmp);
+        let data_dir = config.data_dir.clone();
+        let kill = matches!(interruption, RemovalInterruption::GoalKillDemote);
+        let mode = if kill { "acp" } else { "chat" };
+        let (mut fixture, sessions, backend, acp) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let coordination = GatewaySessionCoordination::for_gateway();
+        Arc::get_mut(&mut fixture.ctx).unwrap().gateway_sessions = Some(coordination.clone());
+        let ctx = Arc::clone(&fixture.ctx);
+        scoped_dispatcher(&ctx, 4343)
+            .await
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"victim", "chat_mode":mode}),
+            )
+            .await
+            .unwrap();
+        let agent = sessions.get_agent("victim").await.unwrap();
+        let handles = agent.lock().await.channel_handles().clone();
+        assert!(handles.get_channel("rpc").is_some());
+        if !kill {
+            assert!(backend.session_exists("rpc_victim"));
+        }
+        let rpc_before = sessions.session_queue.lifecycle_generation("victim").await;
+        let gateway_before = coordination.queue().lifecycle_generation("gw_victim").await;
+        // Goal deletion retires the live generation in a blocking worker,
+        // before the ordinary async removal checkpoint.
+        let (arrived, release): (_, Box<dyn FnOnce() + Send>) = match interruption {
+            RemovalInterruption::GoalKillDemote
+            | RemovalInterruption::GoalDemote
+            | RemovalInterruption::GoalDisconnect => {
+                connection_test_support::install_paused_goal_control_fixture(
+                    &ctx, &data_dir, "victim",
+                )
+                .await;
+                let (arrived, release) = sessions.install_test_goal_live_commit_before_map_pause();
+                (arrived, Box::new(move || release.send(()).unwrap()))
+            }
+            _ => {
+                let (arrived, release) = sessions.set_test_effect_pause("removal-committed");
+                (arrived, Box::new(move || release.notify_one()))
+            }
+        };
+        let alice = scoped_dispatcher(&ctx, 4242).await;
+        let disconnect = alice.connection_cancel.clone();
+        let operation = zeroclaw_spawn::spawn!(async move {
+            let params = json!({"session_id":"victim"});
+            if kill {
+                alice.handle_session_kill(&params).await
+            } else {
+                alice.handle_session_delete(&params).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        if kill {
+            assert!(acp.is_session_killed("victim").unwrap());
+        } else {
+            assert!(!backend.session_exists("rpc_victim"));
+        }
+        if matches!(interruption, RemovalInterruption::DropRequest) {
+            operation.abort();
+            assert!(operation.await.unwrap_err().is_cancelled());
+            release();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while sessions.get_agent("victim").await.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("committed deletion must finish after its requester is dropped");
+        } else {
+            if matches!(interruption, RemovalInterruption::GoalDisconnect) {
+                disconnect.cancel();
+            } else {
+                set_alice_administrator(&ctx, false);
+            }
+            release();
+            if kill {
+                assert_eq!(operation.await.unwrap().unwrap_err().code, INTERNAL_ERROR);
+                assert!(sessions.get_agent("victim").await.is_some());
+                assert!(handles.get_channel("rpc").is_some());
+                assert_eq!(
+                    sessions.session_queue.lifecycle_generation("victim").await,
+                    rpc_before
+                );
+                return;
+            }
+            let result = operation
+                .await
+                .unwrap()
+                .expect("committed delete must finish");
+            assert_eq!(result["deleted"], true);
+        }
+        assert!(sessions.get_agent("victim").await.is_none());
+        assert!(handles.get_channel("rpc").is_none());
+        assert_ne!(
+            sessions.session_queue.lifecycle_generation("victim").await,
+            rpc_before
+        );
+        assert_eq!(
+            coordination.queue().lifecycle_generation("gw_victim").await,
+            gateway_before
+        );
+    }
+
+    #[tokio::test]
     async fn immediate_approval_install_refusal_fails_session_resume() {
         for chat_mode in ["chat", "acp"] {
             for (own, demoted) in [(false, true), (true, true), (false, false)] {
@@ -37108,6 +39727,8 @@ mod tests {
                             arguments_summary: "private-approval".into(),
                             raw_arguments: None,
                             position: None,
+                            thread_ts: None,
+                            strict_session_prompt_approval: false,
                         },
                     )
                     .await
@@ -38541,6 +41162,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -38609,6 +41231,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -38753,6 +41376,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -38961,15 +41585,38 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(chat_backend.get_session_metadata("rpc_c-del").is_some());
+        chat_backend
+            .set_session_prompt("rpc_c-del", "task", "owned context")
+            .unwrap();
         alice
             .handle_session_delete(&json!({"session_id": "c-del"}))
             .await
-            .expect("the owner deletes her chat session");
+            .expect("the owner deletes her unambiguous chat session");
+        assert!(chat_backend.get_session_metadata("rpc_c-del").is_none());
         assert!(
-            chat_backend.get_session_metadata("rpc_c-del").is_none(),
-            "the chat row is gone"
+            chat_backend
+                .list_session_prompts("rpc_c-del")
+                .unwrap()
+                .is_empty()
         );
+
+        for key in ["c-del", "rpc_c-del", "gw_c-del"] {
+            chat_backend
+                .set_session_prompt(key, "task", "owned context")
+                .unwrap();
+            chat_backend
+                .set_session_principal(key, "user:alice")
+                .unwrap();
+        }
+        let error = alice
+            .handle_session_delete(&json!({"session_id": "c-del"}))
+            .await
+            .expect_err("multiple distinct candidates must be preserved");
+        assert_eq!(error.code, INTERNAL_ERROR);
+        for key in ["c-del", "rpc_c-del", "gw_c-del"] {
+            assert!(chat_backend.get_session_metadata(key).is_some());
+            assert_eq!(chat_backend.list_session_prompts(key).unwrap().len(), 1);
+        }
     }
 
     /// A chat backend that keeps transcripts but cannot record an owner.
@@ -38994,12 +41641,10 @@ mod tests {
         }
     }
 
-    /// For a scoped creator the owner stamp is the isolation boundary: a
-    /// backend that cannot record it fails the creation and leaves no live
-    /// entry, instead of a session that reappears ownerless after a restart.
-    /// An unscoped creator's stamp is attribution only, so creation proceeds.
+    /// A backend without ownership claims cannot create a Chat session for
+    /// either a scoped creator or the shared operator.
     #[tokio::test]
-    async fn scoped_creation_fails_closed_when_the_owner_cannot_be_recorded() {
+    async fn unsupported_claim_fails_closed_for_scoped_and_operator_creators() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = two_user_config(&tmp);
         use zeroclaw_infra::session_queue::SessionActorQueue;
@@ -39029,13 +41674,15 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let mut operator = RpcDispatcher::new(Arc::clone(&ctx), tx, "test-peer".into());
         operator.set_authenticated_for_test();
-        operator
+        let err = operator
             .handle_session_new_for_test(
                 &json!({"agent_alias": "test-agent", "session_id": "operator-ok"}),
             )
             .await
-            .expect("an unscoped creator is not blocked by a missing attribution stamp");
-        assert!(sessions.get_agent("operator-ok").await.is_some());
+            .expect_err("an operator also needs a durable agent owner");
+        assert_eq!(err.code, INTERNAL_ERROR, "{}", err.message);
+        assert!(err.message.contains("not created"), "{}", err.message);
+        assert!(sessions.get_agent("operator-ok").await.is_none());
     }
 
     /// The ownership boundary through the real request path: the coarse gate
@@ -39266,6 +41913,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -39560,16 +42208,50 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(stored["stored"], true);
+                // A canonical id is untouched by sanitization and matches
+                // as-is before and after the reopen.
+                let stored = rpc
+                    .handle_memory_store(
+                        &json!({"key":"plain","content":"fixture","session_id":"project_2"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stored["stored"], true);
             }
-            let listed = rpc
-                .handle_memory_list(&json!({"session_id":"project.1"}))
+            // Both the original dotted id and the sanitized form hit the same
+            // entry: that is the documented folding of `sanitize_session_key`.
+            for session_id in ["project.1", "project_1"] {
+                let listed = rpc
+                    .handle_memory_list(&json!({"session_id": session_id}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    listed["count"], 1,
+                    "memory/list {session_id:?} must find the dotted entry (first={first})"
+                );
+                assert_eq!(listed["entries"][0]["key"], "example");
+            }
+            let canonical = rpc
+                .handle_memory_list(&json!({"session_id": "project_2"}))
                 .await
                 .unwrap();
             assert_eq!(
-                listed["count"], 1,
-                "the dotted id must keep finding the entry (first={first})"
+                canonical["count"], 1,
+                "a canonical id must not change (first={first})"
             );
-            assert_eq!(listed["entries"][0]["key"], "example");
+            assert_eq!(canonical["entries"][0]["key"], "plain");
+            // memory/search takes the same session filter and must agree.
+            for session_id in ["project.1", "project_1"] {
+                let hits = rpc
+                    .handle_memory_search(&json!({"query": "fixture", "session_id": session_id}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    hits["count"], 1,
+                    "memory/search {session_id:?} must see the dotted entry (first={first})"
+                );
+                assert_eq!(hits["entries"][0]["key"], "example");
+            }
         }
     }
 
@@ -41264,6 +43946,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(uid),
+                    password_hash: None,
                     permission_profiles: vec![name.into()],
                 },
             );
@@ -41454,6 +44137,26 @@ mod tests {
             .expect_err("an invalid RFC3339 bound must be rejected");
         assert_eq!(err.code, INVALID_PARAMS);
         assert!(err.message.contains("invalid date"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn cost_query_caps_bounded_token_totals_without_wrapping() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = make_cost_query_test_dispatcher(tmp.path());
+        let tracker = d.ctx.cost_tracker.as_ref().unwrap();
+        for tokens in [7, u64::MAX] {
+            tracker
+                .record_usage(zeroclaw_config::cost::types::TokenUsage::new(
+                    "model", tokens, 0, 0, 0.0, 0.0, 0.0,
+                ))
+                .unwrap();
+        }
+        let summary = d
+            .handle_cost_query(&serde_json::json!({"from":"2000-01-01T00:00:00Z"}))
+            .unwrap();
+        assert_eq!(summary["total_tokens"].as_u64(), Some(u64::MAX));
+        assert_eq!(summary["request_count"], 2);
+        assert_eq!(summary["session_cost_usd"], 0.0);
     }
 
     #[test]
@@ -43583,6 +46286,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4343),
+                password_hash: None,
                 permission_profiles: vec!["session-scoped".into()],
             },
         );
@@ -43832,8 +46536,7 @@ mod tests {
                 None,
             );
             dispatcher.set_authenticated_for_test();
-            dispatcher.register_tui_for_test(Self::OWNER);
-            dispatcher.client_goal_stream_ownership = true;
+            dispatcher.register_goal_tui_for_test(Self::OWNER);
             Self {
                 _directory: directory,
                 dispatcher,
@@ -43868,7 +46571,7 @@ mod tests {
             let (mut ctx, backend, _acp) = persistence_enforcement_ctx(config);
             let data_dir = ctx.config.read().data_dir.clone();
             let control_plane = Self::install_runtime(&mut ctx, &data_dir);
-            install_state_test_session_owned_with_tools_at(
+            install_state_test_session_with_tools_and_admission(
                 &ctx.sessions,
                 &backend,
                 Self::SESSION,
@@ -43877,11 +46580,11 @@ mod tests {
                 Some(Self::OWNER),
                 Some("user:alice"),
                 &workspace,
+                None,
             )
             .await;
             let (mut dispatcher, receiver) = roster_peer(&ctx, 4242).await;
-            dispatcher.register_tui_for_test(Self::OWNER);
-            dispatcher.client_goal_stream_ownership = true;
+            dispatcher.register_goal_tui_for_test(Self::OWNER);
             Self {
                 _directory: directory,
                 dispatcher,
@@ -45161,6 +47864,30 @@ mod tests {
             GoalDeferredFixtureFailure::UnusedDefaults,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn session_goal_completion_futures_fit_the_rpc_worker_stack() {
+        let fixture = GoalAdmissionFixture::new(RpcAccessPolicy::TrustedLocal).await;
+        let params = json!({
+            "session_id": GoalAdmissionFixture::SESSION,
+            "command": "/goal status",
+        });
+        let submit = || fixture.dispatcher.handle_session_goal(&params);
+        let (_, delivered) = submit().await.unwrap();
+        let completion = delivered.after_response();
+        let delivered_size = std::mem::size_of_val(&completion);
+        completion.await.unwrap();
+
+        let (_, failed) = submit().await.unwrap();
+        let completion = failed.response_delivery_failed();
+        let failed_size = std::mem::size_of_val(&completion);
+        completion.await.unwrap();
+
+        assert!(
+            delivered_size.max(failed_size) < 16 * 1024,
+            "Goal completion futures use {delivered_size} and {failed_size} bytes"
+        );
     }
 
     #[tokio::test]
@@ -47261,8 +49988,7 @@ mod tests {
         let mut dispatcher =
             RpcDispatcher::new(Arc::clone(&context), sender, "goal-cancel-test".into());
         dispatcher.set_authenticated_for_test();
-        dispatcher.register_tui_for_test(GoalAdmissionFixture::OWNER);
-        dispatcher.client_goal_stream_ownership = true;
+        dispatcher.register_goal_tui_for_test(GoalAdmissionFixture::OWNER);
         let (value, resume) = dispatcher
             .handle_session_goal(&json!({
                 "session_id": GoalAdmissionFixture::SESSION,
@@ -47366,6 +50092,7 @@ mod tests {
             let closed = error
                 .downcast_ref::<zeroclaw_goal::control::GoalDeferredClosed>()
                 .unwrap();
+            // A closed checkpoint has no fresh host settings for a projection.
             assert_eq!(closed.response(), &GoalResponse::Stale);
             let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
             assert_eq!(frame["method"], "session/goal_update");
@@ -50404,7 +53131,54 @@ mod tests {
         assert_eq!(result["session_id"], "sess-1");
         assert_eq!(result["request_id"], "timed-out-req");
         assert_eq!(result["acknowledged"], false);
+        assert!(result.get("retryable").is_none());
         assert!(!dispatcher.ctx.approval_pending.contains("timed-out-req"));
+    }
+
+    #[tokio::test]
+    async fn strict_approval_only_reports_retry_for_its_bound_live_request() {
+        let dispatcher = make_approval_test_dispatcher();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        dispatcher.ctx.approval_pending.insert_with_policy(
+            "strict".into(),
+            "owner".into(),
+            tx,
+            true,
+        );
+        let answer = |session: &str, decision: &str| {
+            json!({
+                "session_id": session, "request_id": "strict", "decision": decision
+            })
+        };
+        let foreign = dispatcher
+            .handle_session_approve(&answer("other", "allow_always"))
+            .await
+            .unwrap();
+        assert_eq!(foreign["acknowledged"], false);
+        assert!(foreign.get("retryable").is_none());
+        let refused = dispatcher
+            .handle_session_approve(&answer("owner", "allow_always"))
+            .await
+            .unwrap();
+        assert_eq!(refused["acknowledged"], false);
+        assert_eq!(refused["retryable"], true);
+        assert!(rx.try_recv().is_err());
+        let accepted = dispatcher
+            .handle_session_approve(&answer("owner", "allow_once"))
+            .await
+            .unwrap();
+        assert_eq!(accepted["acknowledged"], true);
+        assert!(accepted.get("retryable").is_none());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            zeroclaw_api::channel::ChannelApprovalResponse::Approve
+        );
+        let expired = dispatcher
+            .handle_session_approve(&answer("owner", "allow_always"))
+            .await
+            .unwrap();
+        assert_eq!(expired["acknowledged"], false);
+        assert!(expired.get("retryable").is_none());
     }
 
     #[tokio::test]
@@ -50707,6 +53481,18 @@ mod tests {
         assert!(plan_replay_notification("sess-9", &[]).is_none());
     }
 
+    #[test]
+    fn plan_persistence_notification_has_stable_status_shape() {
+        let json =
+            plan_persistence_notification("sess-10", PlanPersistenceOperation::Write).unwrap();
+        let v = parse(&json);
+        assert_eq!(v["method"], "session/update");
+        assert_eq!(v["params"]["type"], "plan_persistence");
+        assert_eq!(v["params"]["session_id"], "sess-10");
+        assert_eq!(v["params"]["operation"], "write");
+        assert_eq!(v["params"]["status"], "unavailable");
+    }
+
     async fn store_with_one_session(sid: &str) -> Arc<crate::rpc::session::SessionStore> {
         use zeroclaw_infra::session_queue::SessionActorQueue;
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
@@ -50747,7 +53533,10 @@ mod tests {
         let event = TurnEvent::Plan {
             entries: entries.clone(),
         };
-        persist_plan_if_any(&store, None, sid, &event).await;
+        assert!(matches!(
+            persist_plan_if_any(&store, None, sid, &event).await,
+            PlanPersistOutcome::Skipped
+        ));
         assert_eq!(store.get_plan(sid).await.unwrap(), entries);
     }
 
@@ -50755,7 +53544,10 @@ mod tests {
     async fn non_plan_event_does_not_touch_stored_plan() {
         let sid = "no-touch-sess";
         let store = store_with_one_session(sid).await;
-        persist_plan_if_any(&store, None, sid, &TurnEvent::Chunk { delta: "hi".into() }).await;
+        assert!(matches!(
+            persist_plan_if_any(&store, None, sid, &TurnEvent::Chunk { delta: "hi".into() }).await,
+            PlanPersistOutcome::Skipped
+        ));
         assert!(store.get_plan(sid).await.unwrap().is_empty());
     }
 
@@ -50780,12 +53572,704 @@ mod tests {
         let event = TurnEvent::Plan {
             entries: entries.clone(),
         };
-        persist_plan_if_any(&sessions, Some(&acp), sid, &event).await;
+        assert!(matches!(
+            persist_plan_if_any(&sessions, Some(&acp), sid, &event).await,
+            PlanPersistOutcome::Persisted
+        ));
 
         // In-memory cache updated…
         assert_eq!(sessions.get_plan(sid).await.unwrap(), entries);
         // …and durable store updated (survives daemon restart / eviction).
         assert_eq!(acp.get_plan(sid).unwrap(), entries);
+    }
+
+    #[tokio::test]
+    async fn plan_event_reports_durable_write_failure_but_keeps_memory_plan() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let sid = "durable-plan-write-failure";
+        let sessions = store_with_one_session(sid).await;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        acp.create_session(sid, "alpha", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let entries = vec![PlanEntry {
+            content: "Still visible".to_string(),
+            status: PlanStatus::InProgress,
+            priority: PlanPriority::High,
+            active_form: None,
+        }];
+        let event = TurnEvent::Plan {
+            entries: entries.clone(),
+        };
+        let PlanPersistOutcome::Failed(failure) =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &event).await
+        else {
+            panic!("durable write failure should be reported");
+        };
+
+        assert_eq!(failure.operation, PlanPersistenceOperation::Write);
+        assert_eq!(sessions.get_plan(sid).await.unwrap(), entries);
+
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let refreshed = vec![PlanEntry {
+            content: "Persist after recovery".to_string(),
+            status: PlanStatus::Completed,
+            priority: PlanPriority::High,
+            active_form: None,
+        }];
+        let event = TurnEvent::Plan {
+            entries: refreshed.clone(),
+        };
+        assert!(matches!(
+            persist_plan_if_any(&sessions, Some(&acp), sid, &event).await,
+            PlanPersistOutcome::Persisted
+        ));
+        assert_eq!(sessions.get_plan(sid).await.unwrap(), refreshed);
+        assert_eq!(acp.get_plan(sid).unwrap(), refreshed);
+    }
+
+    #[tokio::test]
+    async fn plan_write_failure_notifications_dedup_and_reset_after_recovery() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let sid = "durable-plan-dedup";
+        let other_sid = "durable-plan-dedup-other";
+        let sessions = store_with_one_session(sid).await;
+        let make_rpc_session = || {
+            let agent = crate::agent::agent::Agent::builder()
+                .model_provider(Box::new(DummyModelProvider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(crate::observability::noop::NoopObserver))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(std::env::temp_dir())
+                .build()
+                .expect("minimal Agent should build");
+            crate::rpc::session::RpcSession::new(
+                agent,
+                "test-agent",
+                std::env::temp_dir().to_str().unwrap(),
+                crate::rpc::types::ChatMode::Acp,
+            )
+        };
+        let sid_gen1 = sessions.get_generation(sid).await.unwrap();
+        let other_gen = sessions
+            .insert(other_sid.to_string(), make_rpc_session())
+            .await
+            .unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        acp.create_session(sid, "alpha", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let make_event = |content: &str| TurnEvent::Plan {
+            entries: vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }],
+        };
+
+        // First write failure notifies.
+        let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 1")).await;
+        assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
+        assert!(record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
+
+        // Consecutive write failure is deduplicated.
+        let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 2")).await;
+        assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
+
+        // Non-plan events do not notify and do not reset dedup state.
+        let skipped = persist_plan_if_any(
+            &sessions,
+            Some(&acp),
+            sid,
+            &TurnEvent::Chunk { delta: "x".into() },
+        )
+        .await;
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &skipped).await);
+        let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 3")).await;
+        assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
+
+        // Another session is tracked independently.
+        assert!(record_plan_write_failure_notice(&sessions, other_sid, other_gen, &outcome).await);
+
+        // A newer generation enters a fresh failure episode, and an older
+        // generation cannot overwrite or clear it.
+        assert!(sessions.remove(sid).await);
+        let sid_gen2 = sessions
+            .insert(sid.to_string(), make_rpc_session())
+            .await
+            .unwrap();
+        assert!(sid_gen2 > sid_gen1);
+        assert!(record_plan_write_failure_notice(&sessions, sid, sid_gen2, &outcome).await);
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
+
+        // Storage recovers: durable write succeeds and resets dedup state.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let recovered =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("recovered")).await;
+        assert!(matches!(recovered, PlanPersistOutcome::Persisted));
+        // Stale older-generation recovery must not clear generation 2.
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &recovered).await);
+        assert_eq!(
+            sessions.get_plan_persistence_failure(sid, sid_gen2).await,
+            Some(PlanPersistenceOperation::Write)
+        );
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen2, &recovered).await);
+        assert_eq!(
+            sessions.get_plan_persistence_failure(sid, sid_gen2).await,
+            None
+        );
+
+        // Subsequent failure after recovery notifies again, then deduplicates.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+        let failed_again =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("broken again")).await;
+        assert!(matches!(failed_again, PlanPersistOutcome::Failed(_)));
+        assert!(record_plan_write_failure_notice(&sessions, sid, sid_gen2, &failed_again).await);
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen2, &failed_again).await);
+    }
+
+    #[tokio::test]
+    async fn plan_load_and_blocking_task_failures_are_classified() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        let sid = "durable-plan-load-failure";
+        acp.create_session(sid, "alpha", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let failure = load_plan_from_acp_store(acp, sid.to_string())
+            .await
+            .expect_err("missing plan_json should be surfaced");
+        assert_eq!(failure.operation, PlanPersistenceOperation::Load);
+
+        let joined = tokio::task::spawn_blocking(|| -> anyhow::Result<()> {
+            panic!("plan task panic");
+        })
+        .await;
+        let failure = map_plan_task_result(PlanPersistenceOperation::Write, joined)
+            .expect_err("join failure should be mapped");
+        assert_eq!(failure.operation, PlanPersistenceOperation::Write);
+    }
+
+    #[tokio::test]
+    async fn session_state_projects_plan_persistence_failures_and_clears_on_recovery_or_teardown() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+
+        let sid = "state-plan-persistence-1";
+        let other_sid = "state-plan-persistence-2";
+        let kill_sid = "state-plan-persistence-3";
+        for id in [sid, other_sid, kill_sid] {
+            acp.create_session(id, "test-agent", tmp.path().to_str().unwrap(), None)
+                .unwrap();
+            let agent = crate::agent::agent::Agent::builder()
+                .model_provider(Box::new(DummyModelProvider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(crate::observability::noop::NoopObserver))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(tmp.path().to_path_buf())
+                .agent_alias("test-agent".to_string())
+                .build()
+                .expect("test agent should build");
+            let rpc_session = crate::rpc::session::RpcSession::new(
+                agent,
+                "test-agent",
+                tmp.path().to_str().unwrap(),
+                crate::rpc::types::ChatMode::Acp,
+            );
+            sessions.insert(id.to_string(), rpc_session).await.unwrap();
+        }
+
+        let ctx = RpcContext::for_persistence_tests(
+            zeroclaw_config::schema::Config::default(),
+            Arc::clone(&sessions),
+            None,
+            Some(Arc::clone(&acp)),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-plan-state:pid=1".into());
+
+        // Healthy session omits `plan_persistence`.
+        let initial = dispatcher
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            initial.get("plan_persistence").is_none(),
+            "healthy session/state must omit plan_persistence: {initial}"
+        );
+
+        // Break plan_json to exercise load failure, load -> write transition,
+        // write deduplication, and `spawn_handle()` visibility.
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let sid_generation = sessions.get_generation(sid).await.unwrap();
+        let other_generation = sessions.get_generation(other_sid).await.unwrap();
+        let kill_generation = sessions.get_generation(kill_sid).await.unwrap();
+
+        let load_err = load_plan_from_acp_store(Arc::clone(&acp), sid.to_string())
+            .await
+            .expect_err("broken plan_json must fail load");
+        record_plan_load_outcome(&sessions, sid, sid_generation, Some(&load_err)).await;
+        let after_load_err = dispatcher
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert_eq!(
+            after_load_err["plan_persistence"],
+            json!({ "operation": "load", "status": "unavailable" })
+        );
+        let other_state = dispatcher
+            .handle_session_state(&json!({ "session_id": other_sid }))
+            .await
+            .unwrap();
+        assert!(
+            other_state.get("plan_persistence").is_none(),
+            "unrelated session must stay unaffected: {other_state}"
+        );
+
+        let make_event = |content: &str| TurnEvent::Plan {
+            entries: vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }],
+        };
+
+        // Transitioning from Load failure to Write failure updates the state
+        // and emits a write-failure notice; consecutive write failures dedup.
+        let write_fail_1 =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 1")).await;
+        assert!(
+            record_plan_write_failure_notice(&sessions, sid, sid_generation, &write_fail_1).await
+        );
+        let write_fail_2 =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 2")).await;
+        assert!(
+            !record_plan_write_failure_notice(&sessions, sid, sid_generation, &write_fail_2).await
+        );
+        let after_write_err = dispatcher
+            .spawn_handle()
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert_eq!(
+            after_write_err["plan_persistence"],
+            json!({ "operation": "write", "status": "unavailable" })
+        );
+
+        // Storage recovers: a durable write clears the active failure state.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let persisted =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("recovered")).await;
+        assert!(matches!(persisted, PlanPersistOutcome::Persisted));
+        assert!(
+            !record_plan_write_failure_notice(&sessions, sid, sid_generation, &persisted).await
+        );
+        let after_recovery = dispatcher
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            after_recovery.get("plan_persistence").is_none(),
+            "successful write must clear plan_persistence from session/state: {after_recovery}"
+        );
+
+        // Clean load also clears any prior recorded failure for the session.
+        record_plan_load_outcome(&sessions, sid, sid_generation, Some(&load_err)).await;
+        assert!(
+            dispatcher
+                .handle_session_state(&json!({ "session_id": sid }))
+                .await
+                .unwrap()
+                .get("plan_persistence")
+                .is_some()
+        );
+        record_plan_load_outcome(&sessions, sid, sid_generation, None).await;
+        assert!(
+            dispatcher
+                .handle_session_state(&json!({ "session_id": sid }))
+                .await
+                .unwrap()
+                .get("plan_persistence")
+                .is_none()
+        );
+
+        // Session close, delete, and kill each retire the live session (and its
+        // failure state) without disturbing remaining sessions.
+        for (id, generation) in [
+            (sid, sid_generation),
+            (other_sid, other_generation),
+            (kill_sid, kill_generation),
+        ] {
+            record_plan_load_outcome(&sessions, id, generation, Some(&load_err)).await;
+        }
+
+        dispatcher
+            .handle_session_close(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(sid, sid_generation)
+                .await,
+            None
+        );
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(other_sid, other_generation)
+                .await,
+            Some(PlanPersistenceOperation::Load)
+        );
+
+        dispatcher
+            .handle_session_delete(&json!({ "session_id": other_sid, "chat_mode": "acp" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(other_sid, other_generation)
+                .await,
+            None
+        );
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(kill_sid, kill_generation)
+                .await,
+            Some(PlanPersistenceOperation::Load)
+        );
+
+        dispatcher
+            .handle_session_kill(&json!({ "session_id": kill_sid }))
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(kill_sid, kill_generation)
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_failure_survives_reconnect_and_stays_generation_and_store_scoped() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let (dispatcher_1, sessions, _, acp) = make_persistence_test_dispatcher(config, tmp.path());
+        let ctx = Arc::clone(&dispatcher_1.ctx);
+        let sid = "reconnect-plan-persistence";
+
+        // Connection 1 opens a live ACP session.
+        dispatcher_1
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let gen1 = sessions.get_generation(sid).await.unwrap();
+
+        // Break durable plan storage and record a write failure on connection 1.
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let make_plan = |content: &str| {
+            vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }]
+        };
+        let unsaved_entries = make_plan("Unsaved across reconnect");
+        let write_fail = persist_plan_if_any(
+            &sessions,
+            Some(&acp),
+            sid,
+            &TurnEvent::Plan {
+                entries: unsaved_entries.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(write_fail, PlanPersistOutcome::Failed(_)));
+        assert!(record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+
+        // Drop connection 1 while the live session and its unsaved plan survive.
+        drop(dispatcher_1);
+
+        // Connection 2 connects against the same RpcContext / Arc<SessionStore>.
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher_2 =
+            RpcDispatcher::new(Arc::clone(&ctx), tx2, "test-peer-reconnect-2".into());
+        dispatcher_2.set_authenticated_for_test();
+        dispatcher_2.register_tui_for_test("plan-reconnect");
+
+        // 1. `session/state` on connection 2 preserves `plan_persistence`.
+        let state_after_reconnect = dispatcher_2
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert_eq!(
+            state_after_reconnect["plan_persistence"],
+            json!({ "operation": "write", "status": "unavailable" })
+        );
+        assert_eq!(
+            state_after_reconnect["plan"][0]["content"],
+            "Unsaved across reconnect"
+        );
+
+        // 2. Live ACP resume (`finish_existing_session_resume`) replays both the
+        //    unsaved plan and the active `PlanPersistence` warning to connection 2.
+        dispatcher_2
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let mut resumed_updates = Vec::new();
+        while let Ok(frame) = rx2.try_recv() {
+            resumed_updates.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
+        assert!(
+            resumed_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan"
+                    && frame["params"]["entries"][0]["content"] == "Unsaved across reconnect"
+            }),
+            "live resume must replay the in-memory plan: {resumed_updates:?}"
+        );
+        let plan_persistence_frames: Vec<_> = resumed_updates
+            .iter()
+            .filter(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan_persistence"
+            })
+            .collect();
+        assert_eq!(
+            plan_persistence_frames.len(),
+            1,
+            "live resume must replay one plan_persistence notice: {resumed_updates:?}"
+        );
+        assert_eq!(plan_persistence_frames[0]["params"]["session_id"], sid);
+        assert_eq!(plan_persistence_frames[0]["params"]["operation"], "write");
+        assert_eq!(
+            plan_persistence_frames[0]["params"]["status"],
+            "unavailable"
+        );
+
+        // A consecutive write failure before recovery stays deduplicated on the
+        // live session while `session/state` continues reporting the failure.
+        assert!(!record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+
+        // 3. Another independent `Arc<SessionStore>` using the exact same
+        //    `(session_id, generation)` remains completely isolated.
+        let other_tmp = tempfile::TempDir::new().unwrap();
+        let other_config = make_acp_test_config(&other_tmp);
+        let (other_dispatcher, other_sessions, _, _) =
+            make_persistence_test_dispatcher(other_config, other_tmp.path());
+        other_dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            other_sessions.get_generation(sid).await.unwrap(),
+            gen1,
+            "second SessionStore should independently start at the same generation"
+        );
+        let isolated_state = other_dispatcher
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            isolated_state.get("plan_persistence").is_none(),
+            "different Arc<SessionStore> must not observe another store's failures: {isolated_state}"
+        );
+
+        // 4. Subsequent durable write recovery clears `plan_persistence` across
+        //    `session/state` and future live resumes.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let recovered = persist_plan_if_any(
+            &sessions,
+            Some(&acp),
+            sid,
+            &TurnEvent::Plan {
+                entries: make_plan("Saved after recovery"),
+            },
+        )
+        .await;
+        assert!(matches!(recovered, PlanPersistOutcome::Persisted));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, gen1, &recovered).await);
+        let state_after_recovery = dispatcher_2
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            state_after_recovery.get("plan_persistence").is_none(),
+            "recovered session/state must omit plan_persistence: {state_after_recovery}"
+        );
+
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher_3 =
+            RpcDispatcher::new(Arc::clone(&ctx), tx3, "test-peer-reconnect-3".into());
+        dispatcher_3.set_authenticated_for_test();
+        dispatcher_3.register_tui_for_test("plan-reconnect");
+        dispatcher_3
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let mut recovered_updates = Vec::new();
+        while let Ok(frame) = rx3.try_recv() {
+            recovered_updates.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
+        assert!(
+            recovered_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan"
+                    && frame["params"]["entries"][0]["content"] == "Saved after recovery"
+            }),
+            "live resume after recovery still replays the plan: {recovered_updates:?}"
+        );
+        assert!(
+            !recovered_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan_persistence"
+            }),
+            "live resume after recovery must not emit stale plan_persistence: {recovered_updates:?}"
+        );
+
+        // 5. Session retirement (e.g. background orphan reap followed by recreate
+        //    under the same session_id without going through close/kill/delete)
+        //    drops the prior failure with the retired RpcSession and ignores
+        //    stale older-generation writes.
+        assert!(record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+        assert!(sessions.remove(sid).await);
+        let fresh_agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(DummyModelProvider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+            .workspace_dir(tmp.path().join("workspace"))
+            .agent_alias("test-agent".to_string())
+            .build()
+            .expect("test agent should build");
+        let fresh_session = crate::rpc::session::RpcSession::new(
+            fresh_agent,
+            "test-agent",
+            tmp.path().join("workspace").to_str().unwrap(),
+            crate::rpc::types::ChatMode::Acp,
+        );
+        sessions
+            .insert(sid.to_string(), fresh_session)
+            .await
+            .unwrap();
+        let gen2 = sessions.get_generation(sid).await.unwrap();
+        assert!(gen2 > gen1, "recreated session must advance generation");
+
+        let state_new_gen = dispatcher_3
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            state_new_gen.get("plan_persistence").is_none(),
+            "stale generation failure must not project onto new generation: {state_new_gen}"
+        );
+
+        // Stale older-generation write must be ignored and must not taint gen2.
+        assert!(!record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+        let (tx4, mut rx4) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher_4 =
+            RpcDispatcher::new(Arc::clone(&ctx), tx4, "test-peer-reconnect-4".into());
+        dispatcher_4.set_authenticated_for_test();
+        dispatcher_4.register_tui_for_test("plan-reconnect");
+        dispatcher_4
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let mut new_gen_updates = Vec::new();
+        while let Ok(frame) = rx4.try_recv() {
+            new_gen_updates.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
+        assert!(
+            !new_gen_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan_persistence"
+            }),
+            "live resume on new generation must ignore stale older-generation failure: {new_gen_updates:?}"
+        );
     }
 
     #[test]
@@ -51008,6 +54492,7 @@ mod tests {
             provider_ref: String::new(),
             model: String::new(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -51099,6 +54584,7 @@ mod tests {
             provider_ref: String::new(),
             model: String::new(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         if let TurnEvent::Usage {
@@ -51256,6 +54742,7 @@ mod tests {
             provider_ref: String::new(),
             model: String::new(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let max_ctx = context_usage_max_tokens(&cfg, "test-agent");
@@ -51347,6 +54834,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-b".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let model_ctx_window = if let TurnEvent::Usage {
@@ -51400,6 +54888,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         // budget = trim budget (fills toward), window = full model capacity.
@@ -51433,6 +54922,7 @@ mod tests {
             provider_ref: "llamacpp.default".to_string(),
             model: "local-model".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: Some(4_200),
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51463,6 +54953,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51489,6 +54980,7 @@ mod tests {
             accepted: true,
             // What `record_accepted_chat_response` actually produces for this
             // response: the history estimate floored at the cached subset.
+            accepted_route_model: None,
             estimated_input_tokens: Some(80_000),
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51518,6 +55010,7 @@ mod tests {
             provider_ref: "anthropic.default".to_string(),
             model: "model-c".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51544,6 +55037,7 @@ mod tests {
             provider_ref: "openai.fallback".to_string(),
             model: "model-b".to_string(),
             accepted: false,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
 
@@ -51698,6 +55192,7 @@ mod tests {
             provider_ref: "custom.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51726,6 +55221,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51750,6 +55246,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -51775,6 +55272,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -52182,6 +55680,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: workspace_dir,
             config_path: tmp.path().join("config.toml"),
@@ -53159,7 +56658,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -53191,6 +56690,8 @@ mod tests {
                 to: Some("123456".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             true,
         )
@@ -53365,6 +56866,1543 @@ mod tests {
     ) {
         use zeroclaw_infra::session_queue::SessionActorQueue;
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        make_persistence_test_dispatcher_with_queue(config, data_dir, queue)
+    }
+
+    async fn rpc_delete_drains_gateway_turn(register_before_delete: bool, storage_failure: bool) {
+        use zeroclaw_infra::gateway_session::{
+            GatewaySessionCoordination, register_cancel_token, remove_cancel_token_if_current,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let sid = "cross-surface-drain";
+        let gw_key = format!("gw_{sid}");
+        backend
+            .append(&gw_key, &ChatMessage::user("predecessor"))
+            .unwrap();
+        backend
+            .set_session_prompt(&gw_key, "task", "retain this task")
+            .unwrap();
+        let db = rusqlite::Connection::open(tmp.path().join("sessions/sessions.db")).unwrap();
+        if storage_failure {
+            db.execute_batch(
+                "CREATE TRIGGER reject_gateway_delete BEFORE DELETE ON session_metadata
+                WHEN OLD.session_key = 'gw_cross-surface-drain'
+                BEGIN SELECT RAISE(ABORT, 'injected gateway delete failure'); END;",
+            )
+            .unwrap();
+        }
+        let coordination = GatewaySessionCoordination::for_gateway();
+        let authority = crate::LiveConfigAuthority::new(config);
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(
+            16,
+            Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                32, 30, 600,
+            )),
+        ));
+        let ctx = RpcContext::for_authority_with_session_backend(
+            &authority,
+            sessions,
+            backend.clone(),
+            Some(coordination.clone()),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
+        dispatcher.set_authenticated_for_test();
+        let (generation, _socket_lease) = coordination.queue().capture_generation(&gw_key).await;
+        let transcript_generation = coordination.queue().transcript_generation(&gw_key);
+        let permit = coordination.queue().acquire(&gw_key).await.unwrap();
+        let token = Arc::new(CancellationToken::new());
+        if register_before_delete {
+            register_cancel_token(
+                coordination.cancellations(),
+                &gw_key,
+                &gw_key,
+                generation,
+                token.clone(),
+            );
+        }
+        let params = json!({"session_id": sid});
+        let deletion = dispatcher.handle_session_delete(&params);
+        tokio::pin!(deletion);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut deletion)
+                .await
+                .is_err(),
+            "RPC deletion must wait for the admitted gateway turn",
+        );
+        if !register_before_delete {
+            assert!(
+                coordination
+                    .cancellations()
+                    .lock()
+                    .unwrap()
+                    .pending_deletions()
+                    .get(&gw_key)
+                    .is_some_and(|generations| generations.contains_key(&generation))
+            );
+            register_cancel_token(
+                coordination.cancellations(),
+                &gw_key,
+                &gw_key,
+                generation,
+                token.clone(),
+            );
+        }
+        assert!(
+            token.is_cancelled(),
+            "an admitted gateway turn must observe RPC deletion"
+        );
+        coordination.queue().evict_idle().await;
+        assert_eq!(
+            coordination.queue().lifecycle_generation(&gw_key).await,
+            generation
+        );
+        remove_cancel_token_if_current(coordination.cancellations(), &gw_key, &token);
+        drop(permit);
+        let result = deletion.await;
+        if storage_failure {
+            assert_eq!(result.unwrap_err().code, INTERNAL_ERROR);
+        } else {
+            assert_eq!(result.unwrap()["deleted"], true);
+        }
+        assert_eq!(backend.session_exists(&gw_key), storage_failure);
+        if storage_failure {
+            assert_eq!(backend.load(&gw_key)[0].content, "predecessor");
+            assert_eq!(backend.list_session_prompts(&gw_key).unwrap().len(), 1);
+        }
+        if storage_failure {
+            assert_eq!(
+                coordination.queue().lifecycle_generation(&gw_key).await,
+                generation
+            );
+            assert_eq!(
+                coordination.queue().transcript_generation(&gw_key),
+                transcript_generation
+            );
+            assert!(
+                token.is_cancelled(),
+                "rollback cannot undo an observed cancellation"
+            );
+        } else {
+            assert_ne!(
+                coordination.queue().lifecycle_generation(&gw_key).await,
+                generation
+            );
+            assert!(coordination.queue().transcript_generation(&gw_key) > transcript_generation);
+        }
+        assert!(
+            coordination
+                .cancellations()
+                .lock()
+                .unwrap()
+                .pending_deletions()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_cancels_and_drains_registered_gateway_turn() {
+        rpc_delete_drains_gateway_turn(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_normalized_gateway_queue_or_refuses_distinct_rows() {
+        use zeroclaw_infra::gateway_session::{GatewaySessionCoordination, register_cancel_token};
+        for ambiguous in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = make_acp_test_config(&tmp);
+            let data_dir = config.data_dir.clone();
+            let (mut dispatcher, _, backend, _) =
+                make_persistence_test_dispatcher(config, &data_dir);
+            let coordination = GatewaySessionCoordination::for_gateway();
+            Arc::get_mut(&mut dispatcher.ctx).unwrap().gateway_sessions =
+                Some(coordination.clone());
+            backend
+                .append("gw_team_alpha", &ChatMessage::user("SSE history"))
+                .unwrap();
+            if ambiguous {
+                backend
+                    .append("gw_team.alpha", &ChatMessage::user("distinct WS history"))
+                    .unwrap();
+            }
+            let (generation, _lease) = coordination
+                .queue()
+                .capture_generation("gw_team_alpha")
+                .await;
+            let token = Arc::new(CancellationToken::new());
+            register_cancel_token(
+                coordination.cancellations(),
+                "gw_team.alpha",
+                "gw_team_alpha",
+                generation,
+                token.clone(),
+            );
+            let error = dispatcher
+                .handle_session_delete(&json!({"session_id":"team.alpha"}))
+                .await
+                .expect_err("a dotted display ID must never delete the normalized queue");
+            assert!(!token.is_cancelled());
+            assert!(backend.session_exists("gw_team_alpha"));
+            if ambiguous {
+                assert!(backend.session_exists("gw_team.alpha"));
+            } else {
+                assert_eq!(error.code, INVALID_PARAMS);
+                let result = dispatcher
+                    .handle_session_delete(&json!({"session_id":"team_alpha"}))
+                    .await;
+                assert_eq!(result.unwrap()["deleted"], true);
+                assert!(token.is_cancelled());
+                assert!(!backend.session_exists("gw_team_alpha"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_refuses_unbound_channel_shaped_raw_row() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let key = "matrix_room_sender";
+        backend
+            .append(key, &ChatMessage::user("channel history"))
+            .unwrap();
+        backend
+            .set_session_prompt(key, "task", "retain attached prompt")
+            .unwrap();
+
+        let result = dispatcher
+            .handle_session_delete(&json!({"session_id": key}))
+            .await;
+        assert!(
+            result.is_err(),
+            "an unbound channel-shaped target must be refused"
+        );
+        assert_eq!(backend.load(key)[0].content, "channel history");
+        assert_eq!(backend.list_session_prompts(key).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_dotted_key_preserves_different_admitted_gateway_queue() {
+        use zeroclaw_infra::gateway_session::{
+            GatewaySessionCoordination, gateway_cancel_key, gateway_session_key,
+            register_cancel_token,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut dispatcher, _, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let coordination = GatewaySessionCoordination::for_gateway();
+        Arc::get_mut(&mut dispatcher.ctx).unwrap().gateway_sessions = Some(coordination.clone());
+        let sid = "team.alpha";
+        backend
+            .append(sid, &ChatMessage::user("owned session"))
+            .unwrap();
+        let sse_key = gateway_cancel_key(sid);
+        let queue_key = gateway_session_key(sid);
+        let ws_key = gateway_cancel_key("team_alpha");
+        let generation = coordination.queue().lifecycle_generation(&queue_key).await;
+        let sse_token = Arc::new(CancellationToken::new());
+        let ws_token = Arc::new(CancellationToken::new());
+        register_cancel_token(
+            coordination.cancellations(),
+            &sse_key,
+            &queue_key,
+            generation,
+            sse_token.clone(),
+        );
+        register_cancel_token(
+            coordination.cancellations(),
+            &ws_key,
+            &ws_key,
+            generation,
+            ws_token.clone(),
+        );
+        let result = dispatcher
+            .handle_session_delete(&json!({"session_id": sid}))
+            .await;
+        assert!(result.is_ok(), "delete failed: {result:?}");
+        assert!(
+            !sse_token.is_cancelled(),
+            "the SSE turn belongs to the distinct normalized queue"
+        );
+        assert!(
+            !ws_token.is_cancelled(),
+            "a different WebSocket must survive"
+        );
+        assert!(!backend.session_exists(sid));
+        assert_eq!(
+            coordination.queue().lifecycle_generation(&queue_key).await,
+            generation
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_latches_gateway_turn_before_token_registration() {
+        rpc_delete_drains_gateway_turn(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_gateway_storage_failure_preserves_aliases_and_generations() {
+        rpc_delete_drains_gateway_turn(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_acp_does_not_cancel_or_fence_same_id_gateway() {
+        use zeroclaw_infra::gateway_session::{GatewaySessionCoordination, register_cancel_token};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut dispatcher, _, backend, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let coordination = GatewaySessionCoordination::for_gateway();
+        Arc::get_mut(&mut dispatcher.ctx).unwrap().gateway_sessions = Some(coordination.clone());
+        let sid = "acp-gateway-isolation";
+        let key = format!("gw_{sid}");
+        acp_store
+            .create_session(sid, "test-agent", "/tmp", None)
+            .unwrap();
+        // A live ACP admission disambiguates an ID that later also acquires
+        // Chat history. Without it, existing RPC policy refuses mutation.
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent", "session_id": sid, "chat_mode": "acp"
+            }))
+            .await
+            .unwrap();
+        backend
+            .append(&key, &ChatMessage::user("gateway predecessor"))
+            .unwrap();
+        let (generation, _lease) = coordination.queue().capture_generation(&key).await;
+        let transcript_generation = coordination.queue().transcript_generation(&key);
+        let token = Arc::new(CancellationToken::new());
+        register_cancel_token(
+            coordination.cancellations(),
+            &key,
+            &key,
+            generation,
+            token.clone(),
+        );
+        let _permit = coordination.queue().acquire(&key).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            dispatcher.handle_session_delete(&json!({"session_id": sid, "chat_mode": "acp"})),
+        )
+        .await
+        .expect("ACP deletion must not wait on a Chat permit")
+        .unwrap();
+        assert_eq!(result["deleted"], true);
+        assert!(!token.is_cancelled());
+        assert!(backend.session_exists(&key));
+        assert!(acp_store.session_principal(sid).unwrap().is_none());
+        assert_eq!(
+            coordination.queue().lifecycle_generation(&key).await,
+            generation
+        );
+        assert_eq!(
+            coordination.queue().transcript_generation(&key),
+            transcript_generation
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_scoped_gateway_alias_requires_its_own_owner() {
+        use zeroclaw_infra::gateway_session::{GatewaySessionCoordination, register_cancel_token};
+        for gateway_owner in [Some("user:user_a"), Some("user:user_b"), None] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = two_user_config(&tmp);
+            for (_, user) in std::mem::take(&mut config.users) {
+                let name = if user.uid == Some(4242) {
+                    "user_a"
+                } else {
+                    "user_b"
+                };
+                config.users.insert(name.into(), user);
+            }
+            let data_dir = config.data_dir.clone();
+            let (mut fixture, _, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+            let coordination = GatewaySessionCoordination::for_gateway();
+            Arc::get_mut(&mut fixture.ctx).unwrap().gateway_sessions = Some(coordination.clone());
+            let sid = "scoped-gateway-delete";
+            let key = format!("gw_{sid}");
+            backend.append(sid, &ChatMessage::user("user_a")).unwrap();
+            backend.set_session_principal(sid, "user:user_a").unwrap();
+            backend.append(&key, &ChatMessage::user("gateway")).unwrap();
+            if let Some(owner) = gateway_owner {
+                backend.set_session_principal(&key, owner).unwrap();
+            }
+            let (generation, _lease) = coordination.queue().capture_generation(&key).await;
+            let transcript_generation = coordination.queue().transcript_generation(&key);
+            let token = Arc::new(CancellationToken::new());
+            register_cancel_token(
+                coordination.cancellations(),
+                &key,
+                &key,
+                generation,
+                token.clone(),
+            );
+            let permit = coordination.queue().acquire(&key).await.unwrap();
+            let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+            let params = json!({"session_id": sid});
+            let owned = gateway_owner == Some("user:user_a");
+            if !owned {
+                // Existing alias resolution rejects mixed or legacy-NULL
+                // ownership before any cross-surface cancellation or wait.
+                let error = scoped.handle_session_delete(&params).await.unwrap_err();
+                assert_eq!(error.code, FORBIDDEN);
+                assert!(!token.is_cancelled());
+                assert!(backend.session_exists(sid));
+                assert!(backend.session_exists(&key));
+                assert_eq!(
+                    coordination.queue().lifecycle_generation(&key).await,
+                    generation
+                );
+                assert_eq!(
+                    coordination.queue().transcript_generation(&key),
+                    transcript_generation
+                );
+                continue;
+            }
+            let error = scoped.handle_session_delete(&params).await.unwrap_err();
+            assert_eq!(error.code, INTERNAL_ERROR);
+            assert!(!token.is_cancelled());
+            assert!(backend.session_exists(sid));
+            assert!(backend.session_exists(&key));
+            assert_eq!(
+                coordination.queue().lifecycle_generation(&key).await,
+                generation
+            );
+            assert_eq!(
+                coordination.queue().transcript_generation(&key),
+                transcript_generation
+            );
+            drop(permit);
+        }
+    }
+
+    // Without a durable identity linking the two surfaces, deleting an owned
+    // live RPC session must not signal a separately registered gateway turn.
+    #[tokio::test]
+    async fn rpc_delete_scoped_live_session_without_backend() {
+        use zeroclaw_infra::gateway_session::{GatewaySessionCoordination, register_cancel_token};
+
+        for administrator in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = if administrator {
+                two_user_config_with_administrator_alice(&tmp)
+            } else {
+                two_user_config(&tmp)
+            };
+            let data_dir = config.data_dir.clone();
+            let (mut fixture, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+            let coordination = GatewaySessionCoordination::for_gateway();
+            let ctx = Arc::get_mut(&mut fixture.ctx).unwrap();
+            ctx.session_backend = None;
+            ctx.gateway_sessions = Some(coordination.clone());
+            let owner = scoped_dispatcher(&fixture.ctx, 4242).await;
+            let sid = "live-without-store";
+            owner
+                .handle_session_new_for_test(&json!({
+                    "agent_alias": "test-agent", "session_id": sid, "chat_mode": "chat"
+                }))
+                .await
+                .unwrap();
+            let key = zeroclaw_infra::gateway_session::gateway_cancel_key(sid);
+            let (generation, _lease) = coordination.queue().capture_generation(&key).await;
+            let transcript_generation = coordination.queue().transcript_generation(&key);
+            let token = Arc::new(CancellationToken::new());
+            register_cancel_token(
+                coordination.cancellations(),
+                &key,
+                &key,
+                generation,
+                token.clone(),
+            );
+            let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+            let params = json!({"session_id": sid});
+            let deletion = owner.handle_session_delete(&params);
+            tokio::pin!(deletion);
+            tokio::select! {
+                reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => {
+                    reached.expect("deletion must reach finalization");
+                }
+                result = &mut deletion => panic!("optional cancellation rejected before finalization: {result:?}"),
+            }
+            assert!(!token.is_cancelled());
+            release.notify_one();
+            let result = deletion.await;
+            assert_eq!(result.unwrap()["deleted"], true);
+            assert!(sessions.get_agent(sid).await.is_none());
+            assert!(!token.is_cancelled());
+            assert_eq!(
+                coordination.queue().lifecycle_generation(&key).await,
+                generation
+            );
+            assert_eq!(
+                coordination.queue().transcript_generation(&key),
+                transcript_generation
+            );
+        }
+    }
+
+    // Similar JSONL filenames can also identify distinct sessions.
+    #[tokio::test]
+    async fn rpc_delete_jsonl_session_refuses_ambiguous_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        assert!(!config.channels.session_prompts_enabled);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, _, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let backend = Arc::new(
+            zeroclaw_infra::session_store::SessionStore::new(&tmp.path().join("jsonl")).unwrap(),
+        );
+        for key in ["plain", "rpc_plain", "gw_plain"] {
+            backend
+                .append(key, &ChatMessage::user("saved history"))
+                .unwrap();
+        }
+        Arc::get_mut(&mut fixture.ctx).unwrap().session_backend = Some(backend.clone());
+        let error = fixture
+            .handle_session_delete(&json!({"session_id": "plain"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, INTERNAL_ERROR);
+        for key in ["plain", "rpc_plain", "gw_plain"] {
+            assert_eq!(backend.try_load(key).unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_refuses_same_owner_overlapping_canonical_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        for sid in ["rpc_alpha", "alpha"] {
+            scoped
+                .handle_session_new_for_test(&json!({
+                    "agent_alias":"test-agent", "session_id":sid, "chat_mode":"chat"
+                }))
+                .await
+                .unwrap();
+        }
+        for key in ["rpc_rpc_alpha", "rpc_alpha"] {
+            backend
+                .append(key, &ChatMessage::user("preserve this session"))
+                .unwrap();
+            backend
+                .set_session_prompt(key, "task", "preserve this prompt")
+                .unwrap();
+        }
+        let first_generation = sessions.get_generation("rpc_alpha").await;
+        let second_generation = sessions.get_generation("alpha").await;
+        let error = scoped
+            .handle_session_delete(&json!({"session_id":"rpc_alpha"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, INTERNAL_ERROR);
+        for key in ["rpc_rpc_alpha", "rpc_alpha"] {
+            assert_eq!(backend.load(key).len(), 1);
+            assert_eq!(backend.list_session_prompts(key).unwrap().len(), 1);
+        }
+        assert_eq!(sessions.get_generation("rpc_alpha").await, first_generation);
+        assert_eq!(sessions.get_generation("alpha").await, second_generation);
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_refuses_row_appearing_after_live_only_admission() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        sessions
+            .publish_prepared(
+                "rpc_alpha".into(),
+                owned_test_session(None, ChatMode::Chat),
+                None,
+            )
+            .await
+            .unwrap();
+        let before = sessions.get_generation("rpc_alpha").await;
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let operation = zeroclaw_spawn::spawn!(async move {
+            fixture
+                .handle_session_delete(&json!({"session_id":"rpc_alpha"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        backend
+            .append("rpc_alpha", &ChatMessage::user("different session"))
+            .unwrap();
+        backend
+            .set_session_prompt("rpc_alpha", "task", "different prompt")
+            .unwrap();
+        release.notify_one();
+        assert!(operation.await.unwrap().is_err());
+        assert_eq!(backend.load("rpc_alpha")[0].content, "different session");
+        assert_eq!(backend.list_session_prompts("rpc_alpha").unwrap().len(), 1);
+        assert_eq!(sessions.get_generation("rpc_alpha").await, before);
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_refuses_acp_arrival_after_reaped_chat_admission() {
+        for boundary in ["deletion-preflight", "removal-store"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = make_acp_test_config(&tmp);
+            let data_dir = config.data_dir.clone();
+            let (dispatcher, sessions, backend, acp_store) =
+                make_persistence_test_dispatcher(config, &data_dir);
+            let sid = "cross-domain-arrival";
+            let key = format!("rpc_{sid}");
+            backend
+                .append(&key, &ChatMessage::user("chat predecessor"))
+                .unwrap();
+            let (arrived, release) = sessions.set_test_effect_pause(boundary);
+            let operation = zeroclaw_spawn::spawn!(async move {
+                dispatcher
+                    .handle_session_delete(&json!({"session_id": sid}))
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+                .await
+                .unwrap();
+            acp_store
+                .create_session(sid, "test-agent", "/tmp/test-agent", None)
+                .unwrap();
+            release.notify_one();
+            assert!(operation.await.unwrap().is_err());
+            assert_eq!(backend.load(&key)[0].content, "chat predecessor");
+            assert!(acp_store.load_session(sid).unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_refuses_chat_arrival_after_reaped_acp_admission() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, backend, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let sid = "acp-domain-arrival";
+        acp_store
+            .create_session(sid, "test-agent", "/tmp/test-agent", None)
+            .unwrap();
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let operation = zeroclaw_spawn::spawn!(async move {
+            dispatcher
+                .handle_session_delete(&json!({"session_id": sid}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        let key = format!("gw_{sid}");
+        backend
+            .append(&key, &ChatMessage::user("chat arrival"))
+            .unwrap();
+        release.notify_one();
+        assert!(operation.await.unwrap().is_err());
+        assert_eq!(backend.load(&key)[0].content, "chat arrival");
+        assert!(acp_store.load_session(sid).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_refuses_same_key_reset_after_admission() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let owner = scoped_dispatcher(&fixture.ctx, 4242).await;
+        owner
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"reset-race", "chat_mode":"chat"}),
+            )
+            .await
+            .unwrap();
+        let key = "rpc_reset-race";
+        backend
+            .append(key, &ChatMessage::user("predecessor"))
+            .unwrap();
+        let before = sessions.get_generation("reset-race").await;
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let operation = zeroclaw_spawn::spawn!(async move {
+            owner
+                .handle_session_delete(&json!({"session_id":"reset-race"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        backend.reset_session(key).unwrap();
+        backend
+            .append(key, &ChatMessage::user("successor"))
+            .unwrap();
+        backend
+            .set_session_prompt(key, "task", "successor prompt")
+            .unwrap();
+        release.notify_one();
+        assert!(operation.await.unwrap().is_err());
+        assert_eq!(sessions.get_generation("reset-race").await, before);
+        let reopened =
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap();
+        assert_eq!(reopened.load(key)[0].content, "successor");
+        assert_eq!(reopened.list_session_prompts(key).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_absent_admission_preserves_foreign_and_unowned_arrivals() {
+        for pause in ["deletion-preflight", "deletion-signal", "removal-committed"] {
+            for foreign in [false, true] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let config = two_user_config(&tmp);
+                let data_dir = config.data_dir.clone();
+                let (fixture, sessions, backend, _) =
+                    make_persistence_test_dispatcher(config, &data_dir);
+                let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+                scoped.handle_session_new_for_test(&json!({"agent_alias":"test-agent", "session_id":"alpha", "chat_mode":"chat"})).await.unwrap();
+                assert!(backend.delete_session("rpc_alpha").unwrap());
+                let (arrived, release) = if pause == "deletion-signal" {
+                    let (arrived, release, _) = sessions.set_test_removal_signal_pause();
+                    (arrived, release)
+                } else {
+                    sessions.set_test_effect_pause(pause)
+                };
+                let params = json!({"session_id":"alpha"});
+                let deletion = scoped.handle_session_delete(&params);
+                tokio::pin!(deletion);
+                tokio::select! {
+                    reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => { reached.unwrap(); }
+                    result = &mut deletion => panic!("deletion completed before {pause}: {result:?}"),
+                }
+                backend
+                    .append("gw_alpha", &ChatMessage::user("new owner"))
+                    .unwrap();
+                if foreign {
+                    backend
+                        .set_session_principal("gw_alpha", "user:bob")
+                        .unwrap();
+                }
+                release.notify_one();
+                assert_eq!(deletion.await.unwrap_err().code, FORBIDDEN);
+                assert!(sessions.get_agent("alpha").await.is_some());
+                assert!(backend.session_exists("gw_alpha"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_delete_committed_before_cleanup_error_fences_the_predecessor() {
+        assert_goal_removal_recovery(RemovalFailure::Receipt).await;
+    }
+
+    #[tokio::test]
+    async fn goal_delete_confirmation_failure_fences_the_predecessor_and_preserves_proof() {
+        for mode in ["chat", "acp"] {
+            assert_goal_removal_recovery(RemovalFailure::Confirmation(mode)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_delete_retry_fences_the_live_generation_after_the_row_is_gone() {
+        assert_goal_removal_recovery(RemovalFailure::Retry).await;
+    }
+
+    #[tokio::test]
+    async fn goal_kill_cleanup_failure_still_invalidates_the_queue_and_ends_the_session() {
+        assert_goal_removal_recovery(RemovalFailure::KillCleanup).await;
+    }
+
+    enum RemovalFailure {
+        Receipt,
+        Confirmation(&'static str),
+        Retry,
+        KillCleanup,
+    }
+
+    async fn assert_goal_removal_recovery(failure: RemovalFailure) {
+        use crate::control_plane::task_store_sqlite::session_disposition::SessionDispositionKind;
+        use crate::rpc::session_disposition::{DispositionHost, durable::DurableRemoval};
+        let mode = match failure {
+            RemovalFailure::Confirmation(mode) => mode,
+            RemovalFailure::KillCleanup => "acp",
+            _ => "chat",
+        };
+        const SID: &str = "goal-delete-receipt";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let dir = config.data_dir.clone();
+        let (mut dispatcher, sessions, chat, acp) = make_persistence_test_dispatcher(config, &dir);
+        let (hook, ends) = EndCountingHook::new();
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(hook));
+        Arc::get_mut(&mut dispatcher.ctx).unwrap().hooks = Some(Arc::new(runner));
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias":"test-agent", "session_id": SID, "chat_mode":mode
+            }))
+            .await
+            .unwrap();
+        let registry = connection_test_support::install_paused_goal_control_fixture(
+            &dispatcher.ctx,
+            &dir,
+            SID,
+        )
+        .await;
+        let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SID)
+            .unwrap()
+            .durable_id();
+        let task = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let handles = sessions
+            .get_agent(SID)
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .channel_handles()
+            .clone();
+        assert!(handles.get_channel("rpc").is_some());
+        let (epoch, _lease) = sessions.session_queue.capture_generation(SID).await;
+        let params = json!({"session_id":SID,"chat_mode":mode});
+        let trigger = match failure {
+            RemovalFailure::Retry => None,
+            RemovalFailure::Confirmation(_) => Some((
+                dir.join("control_plane.db"),
+                "UPDATE OF phase ON goal_session_dispositions WHEN NEW.phase = 'session_committed'",
+            )),
+            RemovalFailure::Receipt => Some((
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::db_path(&dir),
+                "DELETE ON session_disposition_receipts",
+            )),
+            RemovalFailure::KillCleanup => Some((
+                dir.join("control_plane.db"),
+                "DELETE ON goal_session_dispositions",
+            )),
+        };
+        let trigger = trigger.map(|(path, event)| {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER fail_disposition BEFORE {event}
+                 BEGIN SELECT RAISE(ABORT, 'fixture receipt detail'); END;"
+            ))
+            .unwrap();
+            db
+        });
+        let kill = matches!(failure, RemovalFailure::KillCleanup);
+        if matches!(failure, RemovalFailure::Retry) {
+            // Simulate an interrupted owner after the receipt committed.
+            let target = DurableRemoval::ChatDelete {
+                backend: chat.clone(),
+                key: key.clone(),
+            };
+            let host = DispositionHost::for_context(&dispatcher.ctx)
+                .unwrap()
+                .unwrap();
+            let operation = host
+                .prepare(
+                    SID,
+                    &task,
+                    SessionDispositionKind::Delete,
+                    target.origin().unwrap().unwrap(),
+                    sessions.get_generation(SID).await,
+                )
+                .unwrap();
+            target
+                .apply(&operation.witness().unwrap().unwrap(), None, &|_| {
+                    Ok(Box::new(()))
+                })
+                .unwrap();
+            drop(operation);
+            assert!(!chat.session_exists(&key));
+            dispatcher.handle_session_delete(&params).await.unwrap();
+        } else {
+            let error = if kill {
+                dispatcher
+                    .handle_session_kill(&json!({"session_id":SID}))
+                    .await
+            } else {
+                dispatcher.handle_session_delete(&params).await
+            }
+            .unwrap_err();
+            assert_eq!(error.code, INTERNAL_ERROR);
+            assert!(!error.message.contains("fixture receipt detail"));
+        }
+        if kill {
+            assert!(acp.is_session_killed(SID).unwrap());
+        } else if mode == "acp" {
+            assert!(!acp.contains_session(SID).unwrap());
+        } else {
+            assert!(!chat.session_exists(&key));
+        }
+        assert!(sessions.get_agent(SID).await.is_none());
+        assert_ne!(
+            sessions.session_queue.lifecycle_generation(SID).await,
+            epoch
+        );
+        if !kill {
+            assert!(handles.get_channel("rpc").is_none());
+        }
+        assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let Some(db) = trigger else {
+            assert!(registry.get_goal_task(&task.id).await.unwrap().is_none());
+            return;
+        };
+        assert!(registry.get_goal_task(&task.id).await.unwrap().is_some());
+        let receipt_db = rusqlite::Connection::open(if mode == "chat" {
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::db_path(&dir)
+        } else {
+            dir.join("sessions/acp-sessions.db")
+        })
+        .unwrap();
+        let receipt_count = || {
+            receipt_db
+                .query_row(
+                    "SELECT COUNT(*) FROM session_disposition_receipts",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(receipt_count(), i64::from(!kill));
+        db.execute_batch("DROP TRIGGER fail_disposition").unwrap();
+        chat.append(&key, &ChatMessage::user("successor")).unwrap();
+        assert!(
+            crate::rpc::session_disposition::reconcile_session(&dispatcher.ctx, SID)
+                .await
+                .unwrap()
+        );
+        assert!(registry.get_goal_task(&task.id).await.unwrap().is_none());
+        assert_eq!(receipt_count(), 0);
+        assert_eq!(chat.load(&key)[0].content, "successor");
+        assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn goal_delete_missing_or_replaced_selection_preserves_the_binding() {
+        for reaped in [false, true] {
+            for mode in ["acp", "chat"] {
+                for replace in [false, true] {
+                    check_goal_delete_selection(mode, reaped, true, replace).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_delete_live_acp_requires_stable_absence_and_preserves_chat() {
+        for arrival in [false, true] {
+            check_goal_delete_selection("acp", false, false, arrival).await;
+        }
+    }
+
+    async fn check_goal_delete_selection(mode: &str, reaped: bool, selected: bool, arrival: bool) {
+        use zeroclaw_api::task::TaskStatus;
+        use zeroclaw_goal::GoalTransitionResult;
+        const SID: &str = "goal-delete-selection";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, chat, acp) = make_persistence_test_dispatcher(config, &data_dir);
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent", "session_id": SID, "chat_mode": mode
+            }))
+            .await
+            .unwrap();
+        let registry = connection_test_support::install_paused_goal_control_fixture(
+            &dispatcher.ctx,
+            &data_dir,
+            SID,
+        )
+        .await;
+        let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SID)
+            .unwrap()
+            .durable_id();
+        if reaped {
+            let paused = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                registry
+                    .finish_session_goal(
+                        &paused.id,
+                        &key,
+                        paused.execution_epoch,
+                        TaskStatus::Completed,
+                        None
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+            assert!(
+                dispatcher
+                    .ctx
+                    .goal_runtime
+                    .can_retire_session_goal(SID)
+                    .await
+                    .unwrap()
+            );
+            assert!(sessions.remove(SID).await);
+        }
+        if mode == "acp" {
+            chat.append(&key, &ChatMessage::user("unrelated chat"))
+                .unwrap();
+            if !selected {
+                assert!(acp.delete_session(SID).unwrap());
+            }
+        }
+        let before = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let extension = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+        let generation = sessions.get_generation(SID).await;
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let params = json!({"session_id": SID, "chat_mode": mode});
+        let deletion = dispatcher.handle_session_delete(&params);
+        tokio::pin!(deletion);
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => { reached.unwrap(); }
+            result = &mut deletion => panic!("unexpected {mode} preflight result: {result:?}"),
+        }
+        if mode == "acp" {
+            if selected {
+                assert!(acp.delete_session(SID).unwrap());
+            }
+            if arrival {
+                acp.create_session(SID, "test-agent", "/tmp/test-agent", None)
+                    .unwrap();
+            }
+        } else {
+            assert!(chat.delete_session(&key).unwrap());
+            if arrival {
+                chat.append(&key, &ChatMessage::user("replacement"))
+                    .unwrap();
+            }
+        }
+        let current_acp = acp.deletion_candidate(SID).unwrap();
+        release.notify_one();
+        let result = deletion.await;
+        assert_eq!(acp.deletion_candidate(SID).unwrap(), current_acp);
+        if mode == "acp" {
+            assert_eq!(chat.load(&key)[0].content, "unrelated chat");
+        } else if arrival {
+            assert_eq!(chat.load(&key)[0].content, "replacement");
+        }
+        let store = dispatcher
+            .ctx
+            .goal_runtime
+            .current_control_plane()
+            .unwrap()
+            .session_dispositions()
+            .unwrap();
+        assert!(store.session_disposition(&key).unwrap().is_none());
+        if !selected && !arrival {
+            assert_eq!(result.unwrap()["deleted"], true);
+            assert!(sessions.get_agent(SID).await.is_none());
+            assert!(
+                registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get_goal_task(&before.id).await.unwrap().is_none());
+            return;
+        }
+        assert!(
+            result.is_err(),
+            "{mode} reaped={reaped} selected={selected} arrival={arrival}: {result:?}"
+        );
+        assert_eq!(sessions.get_generation(SID).await, generation);
+        let after = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert_eq!(
+            registry.get_goal_task(&before.id).await.unwrap(),
+            Some(extension)
+        );
+    }
+
+    async fn goal_live_only_delete(arrival: Option<(&str, Option<&str>)>) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, sessions, backend, _) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let mut runner = crate::hooks::HookRunner::new();
+        let (hook, ends) = EndCountingHook::new();
+        runner.register(Box::new(hook));
+        Arc::get_mut(&mut fixture.ctx).unwrap().hooks = Some(Arc::new(runner));
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        scoped
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"alpha", "chat_mode":"chat"}),
+            )
+            .await
+            .unwrap();
+        let registry = connection_test_support::install_paused_goal_control_fixture(
+            &fixture.ctx,
+            &data_dir,
+            "alpha",
+        )
+        .await;
+        let key = zeroclaw_goal::control::GoalSessionKey::zero_code("alpha")
+            .unwrap()
+            .durable_id();
+        let before = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let extension = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+        let store = fixture
+            .ctx
+            .goal_runtime
+            .current_control_plane()
+            .unwrap()
+            .session_dispositions()
+            .unwrap();
+        let agent = sessions.get_agent("alpha").await.unwrap();
+        let generation = sessions.get_generation("alpha").await.unwrap();
+        let (epoch, _lease) = sessions.session_queue.capture_generation("alpha").await;
+        assert!(backend.delete_session("rpc_alpha").unwrap());
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let params = json!({"session_id":"alpha"});
+        let deletion = scoped.handle_session_delete(&params);
+        tokio::pin!(deletion);
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => { reached.unwrap(); }
+            result = &mut deletion => panic!("deletion completed before storage: {result:?}"),
+        }
+        if let Some((row, owner)) = arrival {
+            backend
+                .append(row, &ChatMessage::user("successor history"))
+                .unwrap();
+            if let Some(owner) = owner {
+                backend.set_session_principal(row, owner).unwrap();
+            }
+            backend
+                .set_session_prompt(row, "task", "successor prompt")
+                .unwrap();
+        }
+        release.notify_one();
+        let result = deletion.await;
+        assert!(store.session_disposition(&key).unwrap().is_none());
+        if let Some((row, owner)) = arrival {
+            let reopened =
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap();
+            assert_eq!(reopened.load(row)[0].content, "successor history");
+            let prompts = reopened.list_session_prompts(row).unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0].id, "task");
+            assert_eq!(prompts[0].content, "successor prompt");
+            reopened
+                .with_session_owner(row, &mut |actual| {
+                    assert_eq!(actual, owner);
+                    Ok(())
+                })
+                .unwrap();
+            let error = result.expect_err("late durable row must prevent live Goal removal");
+            if owner != Some("user:alice") {
+                assert_eq!(error.code, FORBIDDEN);
+            }
+            assert_eq!(sessions.get_generation("alpha").await, Some(generation));
+            assert!(Arc::ptr_eq(
+                &sessions.get_agent("alpha").await.unwrap(),
+                &agent
+            ));
+            assert_eq!(
+                sessions.session_queue.lifecycle_generation("alpha").await,
+                epoch
+            );
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let after = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert_eq!(
+                registry.get_goal_task(&before.id).await.unwrap(),
+                Some(extension)
+            );
+        } else {
+            assert_eq!(result.unwrap()["deleted"], true);
+            assert!(sessions.get_agent("alpha").await.is_none());
+            assert!(
+                registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get_goal_task(&before.id).await.unwrap().is_none());
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_preserves_same_owner_arrival() {
+        goal_live_only_delete(Some(("rpc_alpha", Some("user:alice")))).await;
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_preserves_foreign_arrival() {
+        goal_live_only_delete(Some(("gw_alpha", Some("user:bob")))).await;
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_preserves_unowned_arrival() {
+        goal_live_only_delete(Some(("gw_alpha", None))).await;
+    }
+
+    #[tokio::test]
+    async fn goal_live_only_delete_accepts_unchanged_absence() {
+        goal_live_only_delete(None).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_scoped_live_only_with_sqlite_absence() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        scoped
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"alpha", "chat_mode":"chat"}),
+            )
+            .await
+            .unwrap();
+        assert!(backend.delete_session("rpc_alpha").unwrap());
+        assert_eq!(
+            scoped
+                .handle_session_delete(&json!({"session_id":"alpha"}))
+                .await
+                .unwrap()["deleted"],
+            true
+        );
+        assert!(sessions.get_agent("alpha").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_scoped_foreign_candidate_appearing_before_preflight_is_denied() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        scoped
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"alpha", "chat_mode":"chat"}),
+            )
+            .await
+            .unwrap();
+        let (arrived, release) = sessions.set_test_effect_pause("deletion-preflight");
+        let params = json!({"session_id":"alpha"});
+        let deletion = scoped.handle_session_delete(&params);
+        tokio::pin!(deletion);
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) => { reached.unwrap(); }
+            result = &mut deletion => panic!("deletion completed before preflight: {result:?}"),
+        }
+        backend
+            .append("gw_alpha", &ChatMessage::user("foreign"))
+            .unwrap();
+        backend
+            .set_session_principal("gw_alpha", "user:bob")
+            .unwrap();
+        release.notify_one();
+        assert_eq!(deletion.await.unwrap_err().code, FORBIDDEN);
+        assert!(sessions.get_agent("alpha").await.is_some());
+        assert!(backend.session_exists("rpc_alpha"));
+        assert!(backend.session_exists("gw_alpha"));
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_requires_configured_stores_for_unqualified_durable_lookup() {
+        for missing_chat in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = make_acp_test_config(&tmp);
+            let data_dir = config.data_dir.clone();
+            let (mut dispatcher, _, chat, acp) =
+                make_persistence_test_dispatcher(config, &data_dir);
+            let sid = "stored";
+            let mode = if missing_chat {
+                acp.create_session(sid, "test-agent", "/tmp/test-agent", None)
+                    .unwrap();
+                "acp"
+            } else {
+                chat.append("rpc_stored", &ChatMessage::user("history"))
+                    .unwrap();
+                "chat"
+            };
+            let context = Arc::get_mut(&mut dispatcher.ctx).unwrap();
+            context.expect_both_session_stores = true;
+            if missing_chat {
+                context.session_backend = None;
+            } else {
+                context.acp_session_store = None;
+            }
+
+            let error = dispatcher
+                .handle_session_delete(&json!({"session_id": sid}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, INTERNAL_ERROR);
+            let exists = || {
+                if missing_chat {
+                    acp.load_session(sid).unwrap().is_some()
+                } else {
+                    chat.session_exists("rpc_stored")
+                }
+            };
+            assert!(exists());
+            let result = dispatcher
+                .handle_session_delete(&json!({"session_id": sid, "chat_mode": mode}))
+                .await
+                .unwrap();
+            assert_eq!(result["deleted"], true);
+            assert!(!exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_full_rpc_key_after_restart() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        backend
+            .append("rpc_alpha", &ChatMessage::user("history"))
+            .unwrap();
+        backend
+            .set_session_principal("rpc_alpha", "user:alice")
+            .unwrap();
+        assert!(sessions.get_agent("alpha").await.is_none());
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        let result = scoped
+            .handle_session_delete(&json!({"session_id":"rpc_alpha"}))
+            .await
+            .unwrap();
+        assert_eq!(result["session_id"], "rpc_alpha");
+        assert!(!backend.session_exists("rpc_alpha"));
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_cleared_jsonl_file_respects_filesystem_proof() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, _, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let backend =
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append("legacy", &ChatMessage::user("history"))
+            .unwrap();
+        backend.clear_messages("legacy").unwrap();
+        assert!(backend.session_exists("legacy"));
+        let authorize = |_: &[zeroclaw_infra::session_backend::SessionDeletionCandidate]| -> std::io::Result<
+            Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>,
+        > { Ok(Box::new(())) };
+        let proof = backend
+            .clone()
+            .admit_session_deletion(&["legacy"], &authorize);
+        let supported = match proof {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+                false
+            }
+        };
+        Arc::get_mut(&mut fixture.ctx).unwrap().session_backend = Some(backend.clone());
+        let result = fixture
+            .handle_session_delete(&json!({"session_id":"legacy"}))
+            .await;
+        if supported {
+            assert_eq!(result.unwrap()["deleted"], true);
+            assert!(!backend.session_exists("legacy"));
+        } else {
+            assert!(result.is_err());
+            assert!(backend.session_exists("legacy"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_jsonl_live_only_named_administrator() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config_with_administrator_alice(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let backend =
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+        Arc::get_mut(&mut fixture.ctx).unwrap().session_backend = Some(backend);
+        let admin = scoped_dispatcher(&fixture.ctx, 4242).await;
+        // JSONL cannot claim new Chat sessions. Seed the live-only state
+        // directly so this test exercises the administrator's deletion path.
+        install_live_session_owned_by(&sessions, "liveonly", Some("user:alice"), ChatMode::Chat)
+            .await;
+        assert!(sessions.get_agent("liveonly").await.is_some());
+        assert_eq!(
+            admin
+                .handle_session_delete(&json!({"session_id":"liveonly"}))
+                .await
+                .unwrap()["deleted"],
+            true
+        );
+        assert!(sessions.get_agent("liveonly").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_jsonl_lossy_name_preserves_session_and_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let backend =
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+        Arc::get_mut(&mut fixture.ctx).unwrap().session_backend = Some(backend.clone());
+        // Model a legacy live ID that session/new no longer admits.
+        install_live_session_owned_by(&sessions, "team.alpha", None, ChatMode::Chat).await;
+        backend
+            .append("rpc_team.alpha", &ChatMessage::user("history"))
+            .unwrap();
+        assert!(
+            fixture
+                .handle_session_delete(&json!({"session_id":"team_alpha"}))
+                .await
+                .is_err()
+        );
+        assert!(sessions.get_agent("team.alpha").await.is_some());
+        assert!(backend.session_exists("rpc_team_alpha"));
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_full_rpc_key_fences_its_live_display_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        scoped
+            .handle_session_new_for_test(
+                &json!({"agent_alias":"test-agent", "session_id":"alpha", "chat_mode":"chat"}),
+            )
+            .await
+            .unwrap();
+        backend
+            .append("rpc_alpha", &ChatMessage::user("predecessor"))
+            .unwrap();
+        let before = sessions.session_queue.lifecycle_generation("alpha").await;
+        let result = scoped
+            .handle_session_delete(&json!({"session_id":"rpc_alpha"}))
+            .await
+            .unwrap();
+        assert_eq!(result["session_id"], "rpc_alpha");
+        assert!(sessions.get_agent("alpha").await.is_none());
+        assert!(!backend.session_exists("rpc_alpha"));
+        assert_ne!(
+            sessions.session_queue.lifecycle_generation("alpha").await,
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_full_gateway_key_fences_its_actual_queue() {
+        use zeroclaw_infra::gateway_session::{GatewaySessionCoordination, register_cancel_token};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, _, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let coordination = GatewaySessionCoordination::for_gateway();
+        Arc::get_mut(&mut fixture.ctx).unwrap().gateway_sessions = Some(coordination.clone());
+        backend
+            .append("gw_alpha", &ChatMessage::user("predecessor"))
+            .unwrap();
+        let (before, _lease) = coordination.queue().capture_generation("gw_alpha").await;
+        let token = Arc::new(CancellationToken::new());
+        register_cancel_token(
+            coordination.cancellations(),
+            "gw_alpha",
+            "gw_alpha",
+            before,
+            token.clone(),
+        );
+        let result = fixture
+            .handle_session_delete(&json!({"session_id":"gw_alpha"}))
+            .await
+            .unwrap();
+        assert_eq!(result["session_id"], "gw_alpha");
+        assert!(token.is_cancelled());
+        assert!(!backend.session_exists("gw_alpha"));
+        assert_ne!(
+            coordination.queue().lifecycle_generation("gw_alpha").await,
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_delete_scoped_session_succeeds_without_a_gateway_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_user_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (mut fixture, _, backend, _) = make_persistence_test_dispatcher(config, &data_dir);
+        Arc::get_mut(&mut fixture.ctx).unwrap().gateway_sessions =
+            Some(zeroclaw_infra::gateway_session::GatewaySessionCoordination::for_gateway());
+        backend
+            .append("rpc_only", &ChatMessage::user("owned history"))
+            .unwrap();
+        backend
+            .set_session_principal("rpc_only", "user:alice")
+            .unwrap();
+        backend
+            .set_session_prompt("rpc_only", "task", "owned context")
+            .unwrap();
+        let scoped = scoped_dispatcher(&fixture.ctx, 4242).await;
+        let result = scoped
+            .handle_session_delete(&json!({"session_id": "only"}))
+            .await
+            .unwrap();
+        assert_eq!(result["deleted"], true);
+        assert!(!backend.session_exists("rpc_only"));
+        assert!(backend.list_session_prompts("rpc_only").unwrap().is_empty());
+    }
+
+    fn make_persistence_test_dispatcher_with_queue(
+        config: zeroclaw_config::schema::Config,
+        data_dir: &std::path::Path,
+        queue: Arc<zeroclaw_infra::session_queue::SessionActorQueue>,
+    ) -> (
+        RpcDispatcher,
+        Arc<crate::rpc::session::SessionStore>,
+        Arc<zeroclaw_infra::session_sqlite::SqliteSessionBackend>,
+        Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    ) {
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
         let chat_backend =
             Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(data_dir).unwrap());
@@ -53576,6 +58614,15 @@ mod tests {
         chat_backend
             .replace_conversation_state(&session_key, &over_cap, false)
             .unwrap();
+        {
+            use zeroclaw_infra::session_backend::{AdoptOutcome, SessionBackend};
+            assert!(matches!(
+                chat_backend
+                    .adopt_session_agent_alias(&session_key, "test-agent")
+                    .unwrap(),
+                AdoptOutcome::Adopted
+            ));
+        }
 
         dispatcher
             .handle_session_new_for_test(&json!({
@@ -53652,6 +58699,15 @@ mod tests {
             .map(|row| (row.message.content, row.created_at.expect("seeded time")))
             .collect();
         assert_eq!(seeded.len(), over_cap.len());
+        {
+            use zeroclaw_infra::session_backend::{AdoptOutcome, SessionBackend};
+            assert!(matches!(
+                chat_backend
+                    .adopt_session_agent_alias(&session_key, "test-agent")
+                    .unwrap(),
+                AdoptOutcome::Adopted
+            ));
+        }
 
         dispatcher
             .handle_session_new_for_test(&json!({
@@ -54776,11 +59832,13 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "shared".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "shared".into(),
                     content: "duplicate result".into(),
                     tool_name: "shell".into(),
@@ -54803,16 +59861,19 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "solo".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
                 },
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "shared".into(),
                     content: "second fold".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
@@ -55173,6 +60234,15 @@ mod tests {
                 &ChatMessage::assistant("Chat history"),
             )
             .unwrap();
+        {
+            use zeroclaw_infra::session_backend::{AdoptOutcome, SessionBackend};
+            assert!(matches!(
+                chat_backend
+                    .adopt_session_agent_alias(&format!("rpc_{sid}"), "test-agent")
+                    .unwrap(),
+                AdoptOutcome::Adopted
+            ));
+        }
         let mut previous = None;
         for (mode, expected_history) in [
             ("chat", "Chat history"),
@@ -56136,6 +61206,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "call-1".into(),
                 tool_name: "shell".into(),
                 content: "/tmp".into(),
@@ -56799,6 +61870,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_new_rejects_non_empty_ownerless_session() {
+        // Boundary regression: a non-empty ownerless session must not be
+        // adopted through the ordinary `claim` path. The first agent to
+        // resume such a key would otherwise silently read another
+        // agent's transcript. The handler must refuse, clean up the
+        // just-inserted live session, and point the operator at the
+        // migration CLI.
+        use zeroclaw_api::model_provider::ChatMessage;
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let (dispatcher, sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, tmp.path());
+
+        // Pre-seed: transcript history exists, but no recorded owner.
+        // The RPC chat-mode path keys claims under `rpc_<session_id>`,
+        // so the fixture must use the same prefix the dispatcher will
+        // look up.
+        let sid = "restored-non-empty";
+        let key = format!("rpc_{sid}");
+        chat_backend
+            .append(&key, &ChatMessage::user("historical message"))
+            .unwrap();
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            None,
+            "fixture: session must start ownerless"
+        );
+
+        let params = serde_json::json!({
+            "agent_alias": "test-agent",
+            "chat_mode": "chat",
+            "session_id": sid,
+        });
+        let result = dispatcher.handle_session_new_for_test(&params).await;
+        let err = result.expect_err("session/new must refuse a non-empty ownerless session");
+        let msg = err.message.clone();
+        assert!(
+            msg.contains("ownerless") || msg.contains("migrate"),
+            "error must point the operator at the migration CLI, got: {msg}"
+        );
+
+        // The just-inserted RpcSession must be cleaned up so a failed
+        // candidate cannot leak or remove an existing live session.
+        assert!(
+            sessions.get_agent(sid).await.is_none(),
+            "failed candidate must be removed from the live session map"
+        );
+
+        // The original ownerless transcript must still be there, untouched.
+        let history = chat_backend.load(&key);
+        assert_eq!(
+            history.len(),
+            1,
+            "transcript must not be deleted by refusal"
+        );
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            None,
+            "session must remain ownerless after refusal"
+        );
+    }
+
     fn make_agent_rename_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
         use zeroclaw_config::multi_agent::{AccessMode, AgentAlias, PeerGroupConfig};
         use zeroclaw_config::schema::{AliasedAgentConfig, DelegateTargetConfig};
@@ -57410,6 +62546,7 @@ mod tests {
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
+                session_prompt_tool_result: false,
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -57472,16 +62609,19 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "call-2".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
                 },
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "call-1".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
@@ -57543,11 +62683,13 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "duplicate".into(),
                     content: "first result".into(),
                     tool_name: "first".into(),
                 },
                 ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "duplicate".into(),
                     content: "second result".into(),
                     tool_name: "second".into(),
@@ -57579,6 +62721,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "old-call".into(),
                 content: "/tmp".into(),
                 tool_name: "shell".into(),
@@ -57665,6 +62808,7 @@ mod tests {
                         reasoning_content: None,
                     },
                     ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        session_prompt_tool_result: false,
                         tool_call_id: "tc-1".into(),
                         content: "log contents".into(),
                         tool_name: String::new(),
@@ -57680,6 +62824,7 @@ mod tests {
                         reasoning_content: None,
                     },
                     ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        session_prompt_tool_result: false,
                         tool_call_id: "tc-2".into(),
                         content: "no errors".into(),
                         tool_name: String::new(),
@@ -58031,6 +63176,7 @@ mod tests {
     #[tokio::test]
     async fn session_messages_rejects_queued_chat_replacement_before_reaped_acp_read() {
         use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+        use zeroclaw_infra::session_backend::AdoptOutcome;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -58084,12 +63230,22 @@ mod tests {
         // Keep the reader's initial owner lookup unambiguous. The queued
         // Chat replacement then installs the second durable domain before
         // either operation is admitted, exercising the post-wait recheck.
+        let chat_key = format!("rpc_{sid}");
         chat_backend
-            .append(
-                &format!("rpc_{sid}"),
-                &ChatMessage::assistant("queued Chat history"),
-            )
+            .append(&chat_key, &ChatMessage::assistant("queued Chat history"))
             .unwrap();
+        // Record the durable owner for this pre-existing history the way the
+        // trusted `migrate session-ownership` CLI does. Ordinary claim refuses
+        // to adopt an ownerless session that already carries history
+        // (`ClaimOutcome::NeedsMigration`), so without the adoption the queued
+        // Chat `session/new` below is rejected before it can install the
+        // second durable domain this test asserts on.
+        assert!(matches!(
+            chat_backend
+                .adopt_session_agent_alias(&chat_key, "test-agent")
+                .unwrap(),
+            AdoptOutcome::Adopted
+        ));
         drop(queue_guard);
         chat_task.await.unwrap().expect("queued Chat session/new");
         let error = messages_task
@@ -58244,16 +63400,19 @@ mod tests {
                     },
                     ConversationMessage::ToolResults(vec![
                         ToolResultMessage {
+                            session_prompt_tool_result: false,
                             tool_call_id: "duplicate".into(),
                             content: "first result".into(),
                             tool_name: "first".into(),
                         },
                         ToolResultMessage {
+                            session_prompt_tool_result: false,
                             tool_call_id: "orphan".into(),
                             content: "orphan result".into(),
                             tool_name: "shell".into(),
                         },
                         ToolResultMessage {
+                            session_prompt_tool_result: false,
                             tool_call_id: "duplicate".into(),
                             content: "second result".into(),
                             tool_name: "second".into(),
@@ -58412,11 +63571,10 @@ mod tests {
         let data_dir = config.data_dir.clone();
         let (dispatcher, sessions, _chat_backend, acp_store) =
             make_persistence_test_dispatcher(config, &data_dir);
-        let sid = "acp-live-messages";
+        let sid = "live-acp-delete";
         dispatcher
             .handle_session_new_for_test(&json!({
                 "agent_alias": "test-agent",
-                "exclude_memory": true,
                 "chat_mode": "acp",
                 "session_id": sid,
             }))
@@ -59249,6 +64407,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_session_delete_rejects_normalized_gateway_collision() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _sessions, chat_backend, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let sid = "team.alpha";
+        let chat_key = zeroclaw_infra::gateway_session::gateway_session_key(sid);
+        chat_backend
+            .append(&chat_key, &ChatMessage::user("gateway history"))
+            .unwrap();
+        acp_store
+            .create_session(sid, "test-agent", "/tmp/test-agent", None)
+            .unwrap();
+
+        let error = dispatcher
+            .handle_session_delete(&json!({ "session_id": sid }))
+            .await
+            .expect_err("unqualified reaped deletion must reject both domains");
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(acp_store.load_session(sid).unwrap().is_some());
+        assert_eq!(chat_backend.load(&chat_key)[0].content, "gateway history");
+    }
+
+    #[tokio::test]
+    async fn acp_session_delete_preserves_same_owner_replacement_before_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, _, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let sid = "acp-same-owner-replacement";
+        acp_store
+            .create_session(sid, "test-agent", "/tmp/test-agent", None)
+            .unwrap();
+        let (arrived, release) = sessions.set_test_effect_pause("removal-store");
+        let operation = zeroclaw_spawn::spawn!(async move {
+            dispatcher
+                .handle_session_delete(&json!({"session_id": sid, "chat_mode": "acp"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        assert!(acp_store.delete_session(sid).unwrap());
+        let successor = acp_store
+            .create_session(sid, "test-agent", "/tmp/test-agent", None)
+            .unwrap();
+        release.notify_one();
+        assert!(operation.await.unwrap().is_err());
+        assert_eq!(
+            acp_store.deletion_candidate(sid).unwrap().unwrap().row_id,
+            successor
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_session_delete_explicit_reaped_mode_preserves_chat_collision() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _, chat_backend, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let sid = "explicit-reaped";
+        let chat_key = format!("rpc_{sid}");
+        chat_backend
+            .append(&chat_key, &ChatMessage::user("chat history"))
+            .unwrap();
+        acp_store
+            .create_session(sid, "test-agent", "/tmp/test-agent", None)
+            .unwrap();
+
+        let result = dispatcher
+            .handle_session_delete(&json!({"session_id": sid, "chat_mode": "acp"}))
+            .await
+            .expect("explicit ACP mode should select the ACP session");
+        assert_eq!(result["deleted"], true);
+        assert!(acp_store.load_session(sid).unwrap().is_none());
+        assert_eq!(chat_backend.load(&chat_key)[0].content, "chat history");
+    }
+
+    #[tokio::test]
     async fn acp_session_kill_rejects_ambiguous_reaped_durable_owner() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -59865,7 +65105,22 @@ mod tests {
             json!({"agent_alias": "test-agent", "chat_mode": "chat", "session_id": SID}),
         )
         .await;
-        assert!(created.get("result").is_some(), "{created}");
+        // New sessions require durable agent ownership. Seed an already-live
+        // legacy session instead; never teach JSONL to claim an agent.
+        assert_eq!(created["error"]["code"], INTERNAL_ERROR, "{created}");
+        assert_eq!(
+            created["error"]["message"],
+            "The session was not created: backend does not track agent ownership"
+        );
+        assert!(sessions.get_generation(SID).await.is_none());
+        connection_test_support::insert_session_with_owner(
+            &context,
+            dir.path(),
+            SID,
+            Box::new(DummyModelProvider),
+            Some("jsonl-delete-fixture"),
+        )
+        .await;
         let generation = sessions.get_generation(SID).await.unwrap();
         chat.append(KEY, &ChatMessage::user("fixture question"))
             .unwrap();
@@ -59901,6 +65156,20 @@ mod tests {
         assert_eq!(rejected["error"]["code"], INTERNAL_ERROR, "{rejected}");
         assert_eq!(
             rejected["error"]["message"],
+            "Failed to admit session deletion: JSONL session identity cannot be established"
+        );
+        // Alias admission now rejects rpc_ keys before the Goal receipt path.
+        // Exercise that path's independent strict preflight and redaction too.
+        let target = crate::rpc::session_disposition::durable::DurableRemoval::ChatDelete {
+            backend: chat.clone(),
+            key: KEY.to_string(),
+        };
+        let origin = target.origin().unwrap().unwrap();
+        let invalid = target.validate_before_prepare(&origin).unwrap_err();
+        let refusal = owner.goal_disposition_rpc_error(&invalid);
+        assert_eq!(refusal.code, INTERNAL_ERROR);
+        assert_eq!(
+            refusal.message,
             "Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs."
         );
         let dispositions = host.store.list_session_dispositions().unwrap();
@@ -59975,7 +65244,32 @@ mod tests {
 
         chat.rewrite_messages(KEY, &[ChatMessage::user("fixture question")])
             .unwrap();
+        target.validate_before_prepare(&origin).unwrap();
+        // Only an ownership-capable store can service this RPC identity.
+        let sqlite =
+            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap());
+        assert_eq!(sqlite.migrate_from_jsonl(&data_dir).unwrap(), 1);
+        assert_eq!(sqlite.try_load(KEY).unwrap()[0].content, "fixture question");
+        assert!(matches!(
+            sqlite.adopt_session_agent_alias(KEY, "test-agent").unwrap(),
+            zeroclaw_infra::session_backend::AdoptOutcome::Adopted
+        ));
+        let migrated = RpcContext::for_persistence_tests(
+            context.config.snapshot(),
+            sessions.clone(),
+            Some(sqlite.clone()),
+            None,
+        );
+        migrated
+            .goal_runtime
+            .install_test_control_plane(ControlPlaneHandle::open(&data_dir).unwrap());
+        let (tx, mut replies) = tokio::sync::mpsc::channel(64);
+        let mut owner = RpcDispatcher::new(migrated, tx, "unix:fixture".into());
+        owner.set_authenticated_for_test();
+        owner.register_tui_for_test("jsonl-delete-fixture");
+        owner.client_goal_stream_ownership = true;
         let deleted = request(&mut owner, &mut replies, "session/delete", params).await;
+        assert!(!sqlite.session_exists(KEY));
         assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
         assert!(sessions.get_generation(SID).await.is_none());
         assert!(!transcript.exists());
@@ -61356,7 +66650,7 @@ mod tests {
         );
         assert!(
             sessions.get_agent(sid).await.is_none(),
-            "failed rehydrate must leave the session absent from memory"
+            "failed rehydrate must leave the killed session absent from memory"
         );
     }
 
@@ -61398,6 +66692,72 @@ mod tests {
             json!(false),
             "an already-killed durable row is not a new kill"
         );
+    }
+
+    #[tokio::test]
+    async fn rehydrate_queue_admission_failure_is_reported_as_session_busy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            0, 10, 60,
+        ));
+        let (dispatcher, _sessions, _chat_backend, acp_store) =
+            make_persistence_test_dispatcher_with_queue(config, &data_dir, queue);
+        let sid = "acp-rehydrate-queue-full";
+        acp_store
+            .create_session(sid, "test-agent", "/tmp/acp-workspace", None)
+            .expect("durable ACP session must exist before rehydration");
+
+        let err = match dispatcher
+            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("queue admission failure must not masquerade as a missing session"),
+        };
+        assert_eq!(err.code, SESSION_BUSY);
+        assert!(
+            err.message.contains("queue full"),
+            "busy error must preserve the queue-admission cause: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn rehydrate_never_replaces_an_existing_same_id_live_successor() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, _chat_backend, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let sid = "rehydrate-successor";
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect("Chat successor should be live");
+        let successor = sessions.get_agent(sid).await.expect("live successor");
+        acp_store
+            .create_session(sid, "test-agent", "/tmp/acp-workspace", None)
+            .expect("colliding ACP durable row");
+
+        let recovered = dispatcher
+            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
+            .await
+            .expect("rehydration admission should not be busy")
+            .expect("existing live session should win rehydration admission");
+
+        assert!(
+            Arc::ptr_eq(&recovered, &successor),
+            "rehydration must not replace a same-ID live successor"
+        );
+        assert!(matches!(
+            sessions.chat_mode(sid).await,
+            Some(crate::rpc::types::ChatMode::Chat)
+        ));
     }
 
     #[tokio::test]
@@ -61543,6 +66903,540 @@ mod tests {
         );
     }
 
+    /// A caller-controlled RPC session id must not reassign an existing chat
+    /// session's owner. Pre-own `rpc_{sid}` for one agent, then resume with a
+    /// different alias: the atomic claim must Conflict → INVALID_PARAMS, and
+    /// the prior transcript must NOT be loaded into a live session for the
+    /// second agent.
+    #[tokio::test]
+    async fn chat_session_new_resume_rejects_agent_alias_mismatch() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        // The Chat resume path constructs the agent BEFORE the ownership claim,
+        // so the second alias must be a real, constructible agent — otherwise
+        // the test would fail at agent construction (INTERNAL_ERROR) instead of
+        // the claim conflict (INVALID_PARAMS) we mean to exercise.
+        let second = zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            model_provider: "openai.test-provider".into(),
+            risk_profile: "test-profile".into(),
+            ..Default::default()
+        };
+        config.agents.insert("other-agent".to_string(), second);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "chat-alias-mismatch-001";
+        let key = format!("rpc_{sid}");
+        // Pre-existing owner + transcript recorded by the first agent.
+        chat_backend
+            .set_session_agent_alias(&key, "test-agent")
+            .expect("seed owner");
+        chat_backend
+            .append(
+                &key,
+                &zeroclaw_providers::ChatMessage::user("secret history"),
+            )
+            .expect("seed history");
+
+        let resumed = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "other-agent",
+                "session_id": sid,
+            }))
+            .await;
+
+        let err = resumed.expect_err("chat session/new must reject a cross-agent resume");
+        assert_eq!(
+            err.code, INVALID_PARAMS,
+            "cross-agent resume must be rejected at the ownership claim, not elsewhere"
+        );
+        // Ownership is unchanged and the transcript is preserved for the owner.
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            Some("test-agent".to_string()),
+            "a rejected resume must not reassign ownership"
+        );
+        assert!(
+            !chat_backend.load(&key).is_empty(),
+            "the original transcript must be preserved"
+        );
+        // The rejected resume must not leave a live session bound to the
+        // second agent (the claim fires before history is seeded).
+        assert!(
+            sessions.get_agent(sid).await.is_none()
+                || sessions.get_agent_alias(sid).await.as_deref() != Some("other-agent"),
+            "a rejected mismatched resume must not expose the transcript to the second agent"
+        );
+    }
+
+    /// RPC `session/new` must admit Chat ownership BEFORE installing the
+    /// session: a caller-controlled id colliding with a LIVE session owned
+    /// by another agent is rejected at the claim and must never replace
+    /// (thus dropping) the live predecessor.
+    #[tokio::test]
+    async fn chat_session_new_same_id_does_not_evict_live_predecessor() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        // The colliding alias must be a real, constructible agent — the claim
+        // runs after agent construction, so an unbuildable agent would fail
+        // earlier (INTERNAL_ERROR) than the ownership conflict we target.
+        let second = zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            model_provider: "openai.test-provider".into(),
+            risk_profile: "test-profile".into(),
+            ..Default::default()
+        };
+        config.agents.insert("other-agent".to_string(), second);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "live-predecessor-001";
+        let key = format!("rpc_{sid}");
+
+        // First agent opens a LIVE session under sid.
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect("first agent must be able to open a live session");
+
+        let gen_before = sessions
+            .get_generation(sid)
+            .await
+            .expect("live session must exist after the first open");
+
+        // Second agent colliding on the SAME id must be rejected at the claim.
+        let err = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "other-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect_err("same-id cross-agent session/new must be rejected");
+        assert_eq!(err.code, INVALID_PARAMS);
+
+        // The live predecessor must survive UNTOUCHED — same generation in the
+        // map (not replaced, not dropped) and the backend owner unchanged.
+        assert_eq!(
+            sessions.get_generation(sid).await,
+            Some(gen_before),
+            "a rejected same-id session/new must not replace or evict the live predecessor"
+        );
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            Some("test-agent".to_string()),
+            "the rejected session/new must not reassign ownership"
+        );
+    }
+
+    /// A same-id collision must not disturb the live predecessor's in-flight
+    /// turn: after another agent's `session/new` on the same id is rejected at
+    /// the claim, the predecessor's generation and ownership are untouched AND
+    /// its cancel token survives (nothing cleared by the rejection path).
+    #[tokio::test]
+    async fn chat_session_new_same_id_preserves_live_inflight_cancel_token() {
+        use tokio_util::sync::CancellationToken;
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        // The colliding alias must be a real, constructible agent — the claim
+        // runs after agent construction, so an unbuildable agent would fail
+        // earlier (INTERNAL_ERROR) than the ownership conflict we target.
+        let second = zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            model_provider: "openai.test-provider".into(),
+            risk_profile: "test-profile".into(),
+            ..Default::default()
+        };
+        config.agents.insert("other-agent".to_string(), second);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "live-inflight-002";
+        let key = format!("rpc_{sid}");
+
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect("first agent must be able to open a live session");
+
+        let gen_before = sessions
+            .get_generation(sid)
+            .await
+            .expect("live session must exist after the first open");
+
+        // Simulate a turn in flight on the live predecessor.
+        let inflight = CancellationToken::new();
+        sessions.register_cancel_token(sid, inflight.clone());
+        assert!(sessions.has_inflight_turn(sid));
+
+        // Second agent colliding on the SAME id must be rejected at the claim.
+        let err = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "other-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect_err("same-id cross-agent session/new must be rejected");
+        assert_eq!(err.code, INVALID_PARAMS);
+
+        // The predecessor survives with its generation, ownership, and in-flight
+        // turn token all intact — the collision must not cancel a live turn.
+        assert_eq!(
+            sessions.get_generation(sid).await,
+            Some(gen_before),
+            "a rejected same-id session/new must not replace or evict the live predecessor"
+        );
+        assert!(
+            sessions.has_inflight_turn(sid),
+            "a same-id collision must not clear the live predecessor's turn token"
+        );
+        assert!(
+            !inflight.is_cancelled(),
+            "the live predecessor's turn token must not be cancelled"
+        );
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            Some("test-agent".to_string()),
+            "the rejected session/new must not reassign ownership"
+        );
+    }
+
+    /// An ownerless session that already carries transcript history must be
+    /// refused by the ordinary claim (`NeedsMigration`): adopting it here would
+    /// let the first claimant read another agent's history. The refusal must
+    /// name the operator path, and must not persist an owner on the way.
+    #[tokio::test]
+    async fn chat_session_new_refuses_ownerless_history_until_migrated() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "ownerless-history-001";
+        let key = format!("rpc_{sid}");
+        // History recorded with no owner: the shape a pre-upgrade deployment
+        // leaves behind.
+        chat_backend
+            .append(&key, &ChatMessage::user("pre-upgrade turn"))
+            .unwrap();
+
+        let err = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect_err("an ownerless non-empty session must not be adopted by a plain claim");
+
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(
+            err.message
+                .contains("run `migrate session-ownership` to adopt"),
+            "the refusal must point at the migration path, got: {}",
+            err.message
+        );
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            None,
+            "a NeedsMigration refusal must not persist an owner"
+        );
+        assert_eq!(
+            sessions.get_generation(sid).await,
+            None,
+            "a NeedsMigration refusal must not install a live session"
+        );
+    }
+
+    /// The capacity pre-check runs *before* the ownership claim. With the live
+    /// store full and the target key durably owned by another agent, the
+    /// request must come back as `SESSION_LIMIT_REACHED`; if the claim ran
+    /// first it would surface the claim's `INVALID_PARAMS` conflict instead.
+    /// The two paths are distinguishable precisely because the owner is held
+    /// by someone else, so this pins the documented ordering rather than just
+    /// the rejection code.
+    #[tokio::test]
+    async fn chat_session_new_capacity_pre_check_precedes_ownership_claim() {
+        use zeroclaw_infra::session_backend::{ClaimOutcome, SessionBackend};
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        // One slot, so a single live session fills the store.
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(1, queue));
+        let chat_backend =
+            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap());
+        let ctx = RpcContext::for_persistence_tests(
+            config,
+            Arc::clone(&sessions),
+            Some(Arc::clone(&chat_backend) as Arc<dyn SessionBackend>),
+            None,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
+        dispatcher.set_authenticated_for_test();
+
+        let occupant = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(DummyModelProvider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .build()
+            .unwrap();
+        sessions
+            .insert(
+                "occupant".to_string(),
+                crate::rpc::session::RpcSession::new(
+                    occupant,
+                    "test-agent",
+                    tmp.path().to_str().unwrap(),
+                    crate::rpc::types::ChatMode::Chat,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let sid = "capacity-probe";
+        let key = format!("rpc_{sid}");
+        assert!(matches!(
+            chat_backend
+                .claim_session_agent_alias(&key, "other-agent")
+                .unwrap(),
+            ClaimOutcome::Claimed
+        ));
+
+        let err = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+            }))
+            .await
+            .expect_err("a full live store must be rejected before the claim runs");
+
+        assert_eq!(
+            err.code, SESSION_LIMIT_REACHED,
+            "capacity must be checked before the claim, got: {}",
+            err.message
+        );
+        assert_eq!(
+            chat_backend.get_session_agent_alias(&key).unwrap(),
+            Some("other-agent".to_string()),
+            "the rejected request must leave the durable owner untouched"
+        );
+    }
+
+    /// A non-empty session cannot be restored when the backend cannot
+    /// durably claim its agent owner, even for an unscoped creator.
+    #[tokio::test]
+    async fn rpc_refuses_unscoped_nonempty_session_when_claim_unsupported() {
+        use std::sync::Arc;
+        use zeroclaw_infra::session_backend::{ClaimOutcome, SessionBackend};
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        struct MockBackend {
+            messages: Vec<ChatMessage>,
+        }
+
+        impl SessionBackend for MockBackend {
+            fn load(&self, _session_key: &str) -> Vec<ChatMessage> {
+                self.messages.clone()
+            }
+            fn append(&self, _session_key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn claim_session_agent_alias(
+                &self,
+                _session_key: &str,
+                _agent_alias: &str,
+            ) -> std::io::Result<ClaimOutcome> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "claim not supported by mock",
+                ))
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let mock = Arc::new(MockBackend {
+            messages: vec![ChatMessage::user("hi")],
+        });
+        let ctx = RpcContext::for_persistence_tests(
+            config,
+            Arc::clone(&sessions),
+            Some(mock as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            None,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
+        dispatcher.set_authenticated_for_test();
+
+        let result = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": "test-session",
+                "chat_mode": "chat",
+            }))
+            .await;
+
+        let err = result.expect_err("an unsupported owner claim must refuse restored history");
+        assert_eq!(err.code, INTERNAL_ERROR);
+        assert!(
+            err.message
+                .contains("backend does not track agent ownership")
+        );
+        assert!(sessions.get_agent("test-session").await.is_none());
+    }
+
+    /// An empty session cannot acquire an ownerless identity that might later
+    /// be resumed under a different agent.
+    #[tokio::test]
+    async fn rpc_refuses_unscoped_empty_session_when_claim_unsupported() {
+        use std::sync::Arc;
+        use zeroclaw_infra::session_backend::{ClaimOutcome, SessionBackend};
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        struct MockBackend {
+            messages: Vec<ChatMessage>,
+        }
+
+        impl SessionBackend for MockBackend {
+            fn load(&self, _session_key: &str) -> Vec<ChatMessage> {
+                self.messages.clone()
+            }
+            fn append(&self, _session_key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn claim_session_agent_alias(
+                &self,
+                _session_key: &str,
+                _agent_alias: &str,
+            ) -> std::io::Result<ClaimOutcome> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "claim not supported by mock",
+                ))
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let mock = Arc::new(MockBackend {
+            messages: Vec::new(),
+        });
+        let ctx = RpcContext::for_persistence_tests(
+            config,
+            Arc::clone(&sessions),
+            Some(mock as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            None,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
+        dispatcher.set_authenticated_for_test();
+
+        let result = dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": "test-session",
+                "chat_mode": "chat",
+            }))
+            .await;
+
+        let err = result.expect_err("an unsupported owner claim must refuse a new identity");
+        assert_eq!(err.code, INTERNAL_ERROR);
+        assert!(
+            err.message
+                .contains("backend does not track agent ownership")
+        );
+        assert!(sessions.get_agent("test-session").await.is_none());
+    }
+
+    /// Noncanonical caller-supplied session ids must be rejected before any
+    /// backend keying, mirroring the WebSocket canonical gate — otherwise
+    /// `alpha.beta` and `alpha/beta` would collapse to the same `rpc_*`
+    /// transcript once the JSONL store sanitizes the filename.
+    #[tokio::test]
+    async fn chat_session_new_rejects_noncanonical_session_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        for bad in ["alpha.beta", "alpha/beta", "has space", ""] {
+            let result = dispatcher
+                .handle_session_new_for_test(&json!({
+                    "agent_alias": "test-agent",
+                    "session_id": bad,
+                }))
+                .await;
+            let err = result.expect_err(&format!(
+                "noncanonical session_id {bad:?} must be rejected, not accepted"
+            ));
+            assert_eq!(
+                err.code, INVALID_PARAMS,
+                "noncanonical session_id {bad:?} must be rejected"
+            );
+        }
+        // No ghost transcripts were created for the rejected ids.
+        assert!(
+            chat_backend.list_sessions().is_empty(),
+            "rejected noncanonical ids must not create any session rows"
+        );
+
+        // The read path (session/messages) must reject the same ids, so a
+        // caller cannot probe a collided key even though no such session can
+        // be created — closing the injectivity surface on both sides.
+        for bad in ["alpha.beta", "alpha/beta"] {
+            let result = dispatcher
+                .handle_session_messages_for_test(&json!({ "session_id": bad }))
+                .await;
+            let err = result.expect_err(&format!(
+                "session/messages must reject noncanonical id {bad:?}"
+            ));
+            assert_eq!(err.code, INVALID_PARAMS);
+        }
+    }
+
     // ── config/set secret-routing ────────────────────────────────
 
     /// Test stand-in for the raw handle write the RPC context no longer
@@ -61639,6 +67533,7 @@ mod tests {
             sessions,
             goal_runtime: Arc::new(crate::rpc::goal::RpcGoalRuntime::default()),
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -61649,6 +67544,7 @@ mod tests {
             approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
             tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
             acp_session_store,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -61751,6 +67647,29 @@ mod tests {
         false
     }
 
+    // Construct large test futures outside the caller's poll frame so Goal
+    // workers on the same thread still have room to run on the default stack.
+    #[inline(never)]
+    fn phase<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+        Box::pin(make())
+    }
+
+    fn start_policy_drain_goal(
+        dispatcher: &RpcDispatcher,
+        session_id: &'static str,
+    ) -> impl std::future::Future<Output = ()> {
+        phase(|| async move {
+            let (_, start) = dispatcher
+                .handle_session_goal(&json!({
+                    "session_id": session_id,
+                    "command": "/goal start --unlimited settle this one admitted call",
+                }))
+                .await
+                .unwrap();
+            start.after_response().await.unwrap();
+        })
+    }
+
     /// Restore only this fixture's directory mode and SQLite table, including when
     /// an assertion unwinds while the retained native writer is being tested.
     #[cfg(unix)]
@@ -61818,7 +67737,7 @@ mod tests {
         inject_drain_fault: bool,
         restart_quiesce: bool,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), phase(move || async move {
             zeroclaw_log::try_install_capture_subscriber();
             let mut logs = zeroclaw_log::subscribe_or_install();
             let directory = tempfile::tempdir().unwrap();
@@ -61840,10 +67759,7 @@ mod tests {
             install_state_test_session_at(&sessions, &backend, "retained-policy-goal",
                 PolicyUsageGatedProvider { inner: provider, calls: calls.clone() },
                 Some("retained-policy-owner"), &data_dir).await;
-            let (_, start) = driver.handle_session_goal(&json!({
-                "session_id": "retained-policy-goal", "command": "/goal start --unlimited settle this one admitted call",
-            })).await.unwrap();
-            start.after_response().await.unwrap();
+            start_policy_drain_goal(&driver, "retained-policy-goal").await;
             started.recv().await.unwrap();
             let before = registry.current_goal_for_session("rpc_retained-policy-goal").await.unwrap().unwrap();
             let mut gate = zeroclaw_config::comment_writer::test_post_read_pause::arm(config_path.clone());
@@ -61862,7 +67778,7 @@ mod tests {
                     writer.recheck_config_write_authority(Method::ConfigSet, Some("goal.enabled"), &commit).unwrap();
                     writer.recheck_config_write_authority(Method::ConfigSet, Some(ANNOTATED_PROP), &commit).unwrap();
                     let mut candidate = writer.ctx.config.snapshot();
-                    RpcDispatcher::stage_config_set(&mut candidate, "goal.enabled", &json!("false")).unwrap();
+                    RpcDispatcher::stage_config_set_validated(&mut candidate, "goal.enabled", &json!("false"), true).unwrap();
                     let effects = RpcConfigCommitEffects {
                         comments: Some((candidate.config_path.clone(), vec![(ANNOTATED_PROP.into(), COMMENT.into())])),
                         ..RpcConfigCommitEffects::default()
@@ -61956,7 +67872,9 @@ mod tests {
                 .collect();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].usage.total_tokens, 6);
-        }).await.expect("retained native config completion must settle without replay or lost errors");
+        }))
+        .await
+        .expect("retained native config completion must settle without replay or lost errors");
     }
 
     #[cfg(unix)]
@@ -62002,7 +67920,7 @@ mod tests {
             return;
         }
 
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let scenario = phase(move || async move {
             let directory = tempfile::tempdir().unwrap();
             let mut config = make_acp_test_config(&directory);
             config.goal.enabled = true;
@@ -62031,14 +67949,7 @@ mod tests {
                 &data_dir,
             )
             .await;
-            let (_, start) = dispatcher
-                .handle_session_goal(&json!({
-                    "session_id": "destructive-drain-goal",
-                    "command": "/goal start --unlimited settle this one admitted call",
-                }))
-                .await
-                .unwrap();
-            start.after_response().await.unwrap();
+            start_policy_drain_goal(&dispatcher, "destructive-drain-goal").await;
             started.recv().await.unwrap();
             let goal = plane
                 .goal_store()
@@ -62090,9 +68001,10 @@ mod tests {
                 vec!["fixture cleanup warning".to_owned()]
             );
             assert!(cleanup_started.get());
-        })
-        .await
-        .expect("destructive completion must settle after the admitted Goal drains");
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), scenario)
+            .await
+            .expect("destructive completion must settle after the admitted Goal drains");
     }
 
     /// The real destructive handlers reject live RPC sessions for their alias.
@@ -63041,11 +68953,6 @@ mod tests {
             return;
         }
 
-        #[inline(never)]
-        fn phase<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
-            Box::pin(make())
-        }
-
         // Boxing before spawn keeps driver construction out of the spawn wrapper,
         // not the temporaries used while polling it. Construct each sibling phase
         // inside the factory and finish it before proceeding to the next one.
@@ -63437,6 +69344,35 @@ mod tests {
             .expect("live Goal policy RPC scenario task must not panic");
     }
 
+    #[test]
+    fn config_validate_scopes_to_requested_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("risk_profiles", "standard").unwrap();
+        config.agents.insert(
+            "alpha".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        config.agents.insert(
+            "worker".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.default".into(),
+                risk_profile: "standard".into(),
+                ..Default::default()
+            },
+        );
+        let dispatcher = make_config_set_test_dispatcher(config);
+
+        let scoped = dispatcher
+            .handle_config_validate(&json!({ "agent": "worker" }))
+            .unwrap();
+        assert_eq!(scoped["valid"], true);
+
+        let whole = dispatcher.handle_config_validate(&json!({})).unwrap();
+        assert_eq!(whole["valid"], false);
+        assert!(whole["error"].as_str().unwrap().contains("agents.alpha"));
+    }
+
     #[tokio::test]
     async fn config_delete_refuses_agent_alias_under_destructive_lease_without_live_or_disk_mutation()
      {
@@ -63803,11 +69739,17 @@ mod tests {
     async fn agent_routing_config_edits_retire_the_old_channel_generation() {
         for (prop, value) in [
             ("agents.route_owner.enabled", json!(false)),
-            ("agents.route_owner.channels", json!(["cli"])),
+            (
+                "agents.route_owner.channels",
+                json!(["telegram.route_test"]),
+            ),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut config = make_secret_test_config(&tmp);
             config.create_map_key("agents", "route_owner").unwrap();
+            config
+                .create_map_key("channels.telegram", "route_test")
+                .unwrap();
             config.save().await.unwrap();
             let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
 
@@ -63822,6 +69764,36 @@ mod tests {
                 "{prop} must retire the fixed inbound AgentRouter generation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_routing_edit_does_not_retire_the_channel_generation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("agents", "route_owner").unwrap();
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let before = std::fs::read(&config_path).unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+        let err = dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.route_owner.channels",
+                "value": ["cli"],
+            }))
+            .await
+            .expect_err("a bare CLI flag is not a configured channel alias");
+
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(err.message.contains("[invalid_format]"));
+        assert!(err.message.contains("agents.route_owner.channels[0]"));
+        assert!(
+            dispatcher.ctx.config.read().agents["route_owner"]
+                .channels
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -64290,6 +70262,53 @@ mod tests {
                 .agents
                 .contains_key("referenced")
         );
+    }
+
+    #[tokio::test]
+    async fn config_set_allows_staged_agent_completion() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let mut cfg = make_secret_test_config(&tmp);
+        cfg.create_map_key("providers.models.openai", "primary")
+            .expect("create openai.primary");
+        cfg.create_map_key("risk_profiles", "standard")
+            .expect("create standard risk profile");
+        cfg.save().await.expect("seed config");
+        let dispatcher = make_config_set_test_dispatcher(cfg);
+
+        dispatcher
+            .handle_config_map_key_create(&json!({
+                "path": "agents",
+                "key": "worker"
+            }))
+            .await
+            .unwrap();
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.model_provider",
+                "value": "openai.primary"
+            }))
+            .await
+            .unwrap();
+
+        let staged = dispatcher.ctx.config.read().clone();
+        assert_eq!(staged.agents["worker"].model_provider, "openai.primary");
+        assert!(staged.validate().is_err());
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.risk_profile",
+                "value": "standard"
+            }))
+            .await
+            .unwrap();
+        dispatcher.ctx.config.read().validate().unwrap();
+
+        let disk = std::fs::read_to_string(config_path).unwrap();
+        let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
+        assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
+        assert_eq!(reloaded.agents["worker"].risk_profile, "standard");
     }
 
     #[tokio::test]
@@ -65805,6 +71824,350 @@ mod tests {
                 .iter()
                 .all(|record| record["target"]["id"] != session_id)
         );
+    }
+
+    fn direct_edit_config(tmp: &tempfile::TempDir, endpoint: &str) -> Config {
+        let mut config = make_model_refresh_test_config(tmp);
+        config.reliability.provider_retries = 0;
+        for alias in ["test-provider", "blue", "green"] {
+            let profile = config.providers.models.ensure("openai", alias).unwrap();
+            profile.uri = Some(endpoint.to_owned());
+            if alias != "test-provider" {
+                profile.api_key = Some("test-key".into());
+                profile.model = Some(format!("{alias}-model"));
+                profile.temperature = Some(0.7);
+            }
+        }
+        config
+    }
+
+    async fn edit_agent(dispatcher: &RpcDispatcher, provider: &str) -> RpcResult {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            dispatcher.handle_config_set(&json!({
+                "prop": "agents.test-agent.model_provider",
+                "value": provider
+            })),
+        )
+        .await
+        .expect("a direct edit must not wait for an active stream")
+    }
+
+    async fn agent_receipt(dispatcher: &RpcDispatcher, sid: &str) -> Option<Value> {
+        dispatcher.handle_config_status().await.unwrap()["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| {
+                record["target"]["id"] == sid
+                    && record["path"] == json!(["agents", "test-agent", "model_provider"])
+            })
+            .cloned()
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_rejects_dangling_profiles_without_live_sessions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_model_refresh_test_config(&tmp);
+        let path = config.config_path.clone();
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let revision = dispatcher.ctx.config_authority.published_revision();
+        assert_eq!(
+            edit_agent(&dispatcher, "openai.missing")
+                .await
+                .unwrap_err()
+                .code,
+            INVALID_PARAMS
+        );
+        assert_eq!(
+            dispatcher.ctx.config_authority.published_revision(),
+            revision
+        );
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_localizes_model_edit_parse_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_model_refresh_test_config(&tmp);
+        let path = config.config_path.clone();
+        std::fs::write(&path, "api_key = \"broken-fixture").unwrap();
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let err = edit_agent(&dispatcher, "openai.test-provider")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(
+            err.message,
+            crate::i18n::get_required_cli_string("rpc-model-edit-parse-disk")
+        );
+        assert!(!err.message.contains("broken-fixture"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "api_key = \"broken-fixture"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_between_admission_and_execution_pins_the_entire_turn() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let config = direct_edit_config(&tmp, &server.uri());
+        let path = config.config_path.clone();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let (entered, release) = dispatcher.ctx.sessions.set_test_prompt_execution_pause();
+        let params = json!({"session_id": sid, "prompt": "one"});
+        let handle = dispatcher.spawn_handle();
+        let prompt =
+            zeroclaw_spawn::spawn!(async move { handle.handle_session_prompt(&params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+
+        let first = edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        let repeated = edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        assert_ne!(first["revision"], repeated["revision"]);
+        let receipt = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(receipt["outcome"], "pending");
+        assert_eq!(receipt["revision"], first["revision"]);
+        let agent = dispatcher.ctx.sessions.get_agent(&sid).await.unwrap();
+        let old = agent.lock().await;
+        let latest = edit_agent(&dispatcher, "openai.green").await.unwrap();
+        assert_eq!(old.attribution_fields().2, "old-model");
+        assert_eq!(old.temperature_for_test(), Some(0.2));
+        let disk = std::fs::read_to_string(&path).unwrap();
+        let saved: toml::Value = toml::from_str(&disk).unwrap();
+        assert_eq!(
+            saved["agents"]["test-agent"]["model_provider"].as_str(),
+            Some("openai.green")
+        );
+        let receipt = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(receipt["outcome"], "pending");
+        assert_eq!(receipt["revision"], latest["revision"]);
+        assert!(edit_agent(&dispatcher, "openai.missing").await.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), disk);
+        assert_eq!(agent_receipt(&dispatcher, &sid).await.unwrap(), receipt);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(old);
+        release.notify_one();
+
+        // The mock rejects each request. Even on failure all attempts use the
+        // admitted provider, and the next prompt sees the last committed edit.
+        assert!(prompt.await.unwrap().is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in &requests {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
+                "old-model"
+            );
+        }
+        let receipt = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(receipt["outcome"], "applied_live");
+        assert_eq!(receipt["revision"], latest["revision"]);
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.7));
+        let second = dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "two"}))
+            .await;
+        assert!(second.is_err());
+        let all = server.received_requests().await.unwrap();
+        assert!(all.len() > requests.len());
+        for request in &all[requests.len()..] {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
+                "green-model"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_survives_aborted_prompt_and_respects_session_choice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher =
+            make_config_set_test_dispatcher(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let (pause, entered, _release) = crate::agent::agent::TestTurnEntryPause::new();
+        let agent = dispatcher.ctx.sessions.get_agent(&sid).await.unwrap();
+        agent.lock().await.pause_stream_for_test(pause);
+        let params = json!({"session_id": sid, "prompt": "one"});
+        let handle = dispatcher.spawn_handle();
+        let prompt =
+            zeroclaw_spawn::spawn!(async move { handle.handle_session_prompt(&params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        assert!(agent.try_lock().is_err(), "stream task must hold the Agent");
+        let saved = edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        prompt.abort();
+        assert!(prompt.await.unwrap_err().is_cancelled());
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+        assert_eq!(
+            agent_receipt(&dispatcher, &sid).await.unwrap()["outcome"],
+            "pending"
+        );
+
+        let (entered, _release) = dispatcher.ctx.sessions.set_test_prompt_execution_pause();
+        let params = json!({"session_id": sid, "prompt": "two"});
+        let handle = dispatcher.spawn_handle();
+        let next =
+            zeroclaw_spawn::spawn!(async move { handle.handle_session_prompt(&params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "blue-model"
+        );
+        let applied = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(applied["outcome"], "applied_live");
+        assert_eq!(applied["revision"], saved["revision"]);
+        edit_agent(&dispatcher, "openai.green").await.unwrap();
+        next.abort();
+        assert!(next.await.unwrap_err().is_cancelled());
+
+        dispatcher
+            .handle_session_configure(&json!({
+                "session_id": sid, "overrides": {"model_provider": "openai.test-provider"}
+            }))
+            .await
+            .unwrap();
+        assert!(agent_receipt(&dispatcher, &sid).await.is_none());
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        assert!(agent_receipt(&dispatcher, &sid).await.is_none());
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_yields_to_in_turn_selection_without_claiming_adoption() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher =
+            make_config_set_test_dispatcher(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let sessions = &dispatcher.ctx.sessions;
+        let turn = sessions.lock_model_provider_update(&sid).await.unwrap();
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let mut active = agent.lock().await;
+        let lifetime = sessions
+            .with_session_effect(&sid, |session| {
+                session.unwrap().admit_provider_turn(&sid, &mut active)
+            })
+            .await;
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        assert_eq!(
+            agent_receipt(&dispatcher, &sid).await.unwrap()["outcome"],
+            "pending"
+        );
+        active.switch_during_turn_for_test("openai.green", "green-model");
+        drop(active);
+        drop(lifetime);
+        sessions.finish_provider_turn(&sid, turn).await;
+        assert!(agent_receipt(&dispatcher, &sid).await.is_none());
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "green-model"
+        );
+
+        // The switch defeated only the edit competing with its own turn.
+        let fresh = edit_agent(&dispatcher, "openai.test-provider")
+            .await
+            .unwrap();
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+        let adopted = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(adopted["revision"], fresh["revision"]);
+        assert_eq!(adopted["outcome"], "applied_live");
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_after_aborted_tool_switch_precedes_new_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher =
+            make_config_set_test_dispatcher(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let sessions = &dispatcher.ctx.sessions;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let turn = sessions.lock_model_provider_update(&sid).await.unwrap();
+        let mut active = agent.lock().await;
+        let lifetime = sessions
+            .with_session_effect(&sid, |session| {
+                session.unwrap().admit_provider_turn(&sid, &mut active)
+            })
+            .await;
+        active.switch_during_turn_for_test("openai.green", "green-model");
+        // The handler disappears before reaching finish_provider_turn.
+        drop(lifetime);
+        drop(active);
+        drop(turn);
+
+        // The next prompt has the long-lived guard and agent but has not
+        // been admitted. The old tool choice must not veto this newer edit.
+        let _waiting = sessions.lock_model_provider_update(&sid).await.unwrap();
+        let mut waiting = agent.lock().await;
+        let saved = edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        assert_eq!(
+            agent_receipt(&dispatcher, &sid).await.unwrap()["outcome"],
+            "pending"
+        );
+        let _admission = sessions
+            .lock_provider_admission(&sid, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        let _lifetime = sessions
+            .with_session_effect(&sid, |session| {
+                session.unwrap().admit_provider_turn(&sid, &mut waiting)
+            })
+            .await;
+        assert_eq!(waiting.attribution_fields().2, "blue-model");
+        let installed = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(installed["revision"], saved["revision"]);
+        assert_eq!(installed["outcome"], "applied_live");
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_does_not_cross_a_same_id_replacement() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pause = Arc::new(crate::rpc::context::ConfigCommitPause::default());
+        let dispatcher = make_config_set_test_dispatcher_with_commit_pause(
+            direct_edit_config(&tmp, "http://127.0.0.1:1"),
+            Arc::clone(&pause),
+        );
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = dispatcher.spawn_handle();
+        let writer =
+            zeroclaw_spawn::spawn!(async move { edit_agent(&handle, "openai.blue").await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), pause.arrived.notified())
+            .await
+            .unwrap();
+        dispatcher.ctx.sessions.remove(&sid).await;
+        let mut successor = minimal_test_agent();
+        successor.set_model_name("successor-model".to_owned());
+        dispatcher
+            .ctx
+            .sessions
+            .insert(
+                sid.clone(),
+                crate::rpc::session::RpcSession::new(
+                    successor,
+                    "test-agent",
+                    "workspace",
+                    crate::rpc::types::ChatMode::Chat,
+                ),
+            )
+            .await
+            .unwrap();
+        pause.release.notify_one();
+        writer.await.unwrap().unwrap();
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "successor-model"
+        );
+        assert!(agent_receipt(&dispatcher, &sid).await.is_none());
     }
 
     #[tokio::test]
@@ -67711,6 +74074,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -68177,6 +74541,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -68190,10 +74555,15 @@ mod tests {
             ),
             (
                 json!({"prop": "users.bob.permission_profiles", "value": ["operator"]}),
-                "users.bob.uid is required",
+                "users.bob has no credential",
             ),
         ] {
             let response = rpc_roundtrip(&mut dispatcher, &mut rx, "config/set", entry).await;
+            assert_eq!(
+                response["error"]["code"],
+                json!(INVALID_PARAMS),
+                "{response}"
+            );
             let message = response["error"]["message"]
                 .as_str()
                 .unwrap_or_else(|| panic!("a lone write must be refused: {response}"));
@@ -68447,6 +74817,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_admission_timeout_completes_the_prompt_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, mut rx, sessions) =
+            make_dispatcher_with_capture(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        while rx.try_recv().is_ok() {}
+        let gate = sessions
+            .lock_provider_admission(&sid, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let denied = dispatcher
+            .handle_session_prompt(&json!({
+                "session_id": sid, "prompt": "never sent", "client_turn_generation": 34,
+            }))
+            .await
+            .unwrap_err();
+        tokio::time::resume();
+        assert_eq!(denied.code, SESSION_BUSY);
+        assert!(!sessions.has_inflight_turn(&sid));
+        drop(gate);
+        let raw = rx.try_recv().expect("missing terminal notification");
+        assert_turn_refused(&[serde_json::from_str(&raw).unwrap()], &sid, 34);
+        assert!(rx.try_recv().is_err(), "expected one termination event");
+        assert!(sessions.get_agent(&sid).await.unwrap().try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn provider_admission_completes_when_the_session_disappears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, mut rx, sessions) =
+            make_dispatcher_with_capture(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        while rx.try_recv().is_ok() {}
+        let (arrived, release) = sessions.set_test_effect_pause("prompt-agent");
+        let params = json!({"session_id":sid, "prompt":"never sent","client_turn_generation":35});
+        let handle = dispatcher.spawn_handle();
+        let prompt =
+            zeroclaw_spawn::spawn!(async move { handle.handle_session_prompt(&params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        sessions.remove(&sid).await;
+        release.notify_one();
+        let error = prompt.await.unwrap().unwrap_err();
+        assert_eq!(error.code, SESSION_NOT_FOUND);
+        let raw = rx.try_recv().expect("missing terminal notification");
+        assert_turn_refused(&[serde_json::from_str(&raw).unwrap()], &sid, 35);
+        assert!(rx.try_recv().is_err(), "expected one termination event");
+    }
+
+    #[tokio::test]
     async fn session_prompt_on_missing_session_emits_turn_complete_failed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -68484,6 +74906,154 @@ mod tests {
             "missing-session is not Completed and not Cancelled — it is a \
              distinct Failed verdict. Folding it into Cancelled would lie \
              about whether the user pressed Esc."
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_attachment_load_failure_emits_turn_complete_failed() {
+        struct PromptLoadFailingBackend {
+            inner: zeroclaw_infra::session_sqlite::SqliteSessionBackend,
+        }
+
+        impl zeroclaw_infra::session_backend::SessionBackend for PromptLoadFailingBackend {
+            fn supports_atomic_claim(&self) -> bool {
+                self.inner.supports_atomic_claim()
+            }
+
+            fn claim_session_agent_alias(
+                &self,
+                session_key: &str,
+                agent_alias: &str,
+            ) -> std::io::Result<zeroclaw_infra::session_backend::ClaimOutcome> {
+                self.inner
+                    .claim_session_agent_alias(session_key, agent_alias)
+            }
+
+            fn admit_session_prompt_owner(
+                &self,
+                session_key: &str,
+            ) -> std::io::Result<zeroclaw_infra::session_backend::SessionPromptOwner> {
+                self.inner.admit_session_prompt_owner(session_key)
+            }
+
+            fn admit_session_prompt_owner_authorized(
+                &self,
+                key: &str,
+                authorize: &zeroclaw_infra::session_backend::SessionEffectAuthorization<'_>,
+            ) -> std::io::Result<zeroclaw_infra::session_backend::SessionPromptOwner> {
+                self.inner
+                    .admit_session_prompt_owner_authorized(key, authorize)
+            }
+
+            fn list_session_prompts_for_owner(
+                &self,
+                _owner: &zeroclaw_infra::session_backend::SessionPromptOwner,
+            ) -> std::io::Result<Vec<zeroclaw_infra::session_prompts::SessionPrompt>> {
+                Err(std::io::Error::other("injected prompt-load failure"))
+            }
+
+            fn list_session_prompts(
+                &self,
+                _session_key: &str,
+            ) -> std::io::Result<Vec<zeroclaw_infra::session_prompts::SessionPrompt>> {
+                Err(std::io::Error::other("injected prompt-load failure"))
+            }
+
+            fn load(&self, session_key: &str) -> Vec<zeroclaw_api::model_provider::ChatMessage> {
+                self.inner.load(session_key)
+            }
+
+            fn append(
+                &self,
+                session_key: &str,
+                message: &zeroclaw_api::model_provider::ChatMessage,
+            ) -> std::io::Result<()> {
+                self.inner.append(session_key, message)
+            }
+
+            fn remove_last(&self, session_key: &str) -> std::io::Result<bool> {
+                self.inner.remove_last(session_key)
+            }
+
+            fn list_sessions(&self) -> Vec<String> {
+                self.inner.list_sessions()
+            }
+
+            fn set_session_state(
+                &self,
+                session_key: &str,
+                state: &str,
+                turn_id: Option<&str>,
+            ) -> std::io::Result<()> {
+                self.inner.set_session_state(session_key, state, turn_id)
+            }
+
+            fn get_session_state(
+                &self,
+                session_key: &str,
+            ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>>
+            {
+                self.inner.get_session_state(session_key)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        config.channels.session_prompts_enabled = true;
+        config.channels.session_persistence = true;
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            4, 10, 60,
+        ));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        // Keep real SQLite state tracking while making attachment loading fail
+        // deterministically before provider work.
+        let backend = Arc::new(PromptLoadFailingBackend {
+            inner: zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        });
+        let backend_for_assertion = Arc::clone(&backend);
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = backend;
+        let ctx =
+            RpcContext::for_persistence_tests(config, Arc::clone(&sessions), Some(backend), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-cap:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": "prompt-load-failure",
+            }))
+            .await
+            .expect("session/new should succeed");
+        backend_for_assertion
+            .inner
+            .append(
+                "rpc_prompt-load-failure",
+                &zeroclaw_api::model_provider::ChatMessage::user("existing durable history"),
+            )
+            .expect("fixture must create the durable Chat row whose state is tracked");
+
+        let result = dispatcher
+            .handle_session_prompt(&json!({
+                "session_id": "prompt-load-failure",
+                "prompt": "hello",
+            }))
+            .await;
+        assert!(result.is_err(), "attachment load must fail the turn");
+        let raw = rx
+            .try_recv()
+            .expect("failed attachment load must complete the client turn");
+        let notification: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(notification["method"], notification::SESSION_UPDATE);
+        assert_eq!(notification["params"]["session_id"], "prompt-load-failure");
+        assert_eq!(notification["params"]["outcome"], "failed");
+        let state = backend_for_assertion
+            .get_session_state("rpc_prompt-load-failure")
+            .unwrap()
+            .expect("the durable Chat row should remain available");
+        assert_eq!(state.state, "idle");
+        assert!(
+            state.turn_id.is_none(),
+            "a prompt-load failure precedes execution admission and must not mark the session running"
         );
     }
 
@@ -69129,6 +75699,7 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -69139,6 +75710,7 @@ mod tests {
             approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
             tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -69183,6 +75755,7 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -69193,6 +75766,7 @@ mod tests {
             approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
             tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -69373,6 +75947,7 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -69383,6 +75958,7 @@ mod tests {
             approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
             tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -69832,6 +76408,11 @@ mod tests {
             response.get("error").is_some(),
             "config/set must fail on the blocked path"
         );
+        assert_eq!(
+            response["error"]["code"],
+            json!(INTERNAL_ERROR),
+            "{response}"
+        );
         assert!(
             response["error"]["message"]
                 .as_str()
@@ -69961,6 +76542,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rpc_config_cannot_bypass_managed_credentials_with_single_or_batch_writes() {
+        run_on_a_large_stack(|| async move {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            let ctx = enforcement_ctx(config_write_roster_config(&tmp, 4242, &["http_request.*"]));
+            let (writer, _rx) = roster_peer(&ctx, 4242).await;
+            let before = std::fs::read(&config_path).unwrap_or_default();
+            let record = json!({"origin":"https://api.example.test","http_use_allowed":true,
+                "auth":{"kind":"api_key","value":"synthetic-api-secret","header":"bearer"}})
+            .to_string();
+            let entry = json!({"prop":"http_request.scoped_credentials.TEST","value":record});
+            let single = writer.handle_config_set(&entry).await.unwrap_err();
+            assert_eq!(single.code, FORBIDDEN);
+            let batch = writer
+                .handle_config_set_many(&json!({"sets":[
+                    {"prop":"http_request.timeout_secs","value":45}, entry
+                ]}))
+                .await
+                .unwrap_err();
+            assert_eq!(batch.code, FORBIDDEN);
+            assert!(ctx.config.read().http_request.scoped_credentials.is_empty());
+            assert_eq!(std::fs::read(&config_path).unwrap_or_default(), before);
+        });
+    }
+
     // ── Config authority is rechecked after write-lock admission ─────
     //
     // The path selector runs before the handler queues for the config write
@@ -69993,6 +76600,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["config-writer".into()],
             },
         );
@@ -70062,6 +76670,48 @@ mod tests {
         if let Err(panic) = handle.join() {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn codex_search_billing_change_needs_an_explicit_config_grant() {
+        run_on_a_large_stack(|| async move {
+            const BINDING: &str = "web_search.codex_auth_profile";
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = config_write_roster_config(&tmp, 4242, &["web_search.*"]);
+            config.set_prop_persistent(BINDING, "research").unwrap();
+            config.save_dirty().await.unwrap();
+            let ctx = enforcement_ctx(config);
+            let (writer, _rx) = roster_peer(&ctx, 4242).await;
+            let before = std::fs::read(tmp.path().join("config.toml")).unwrap();
+            let change = json!({"prop": BINDING, "value": "other"});
+            assert_eq!(
+                writer.handle_config_set(&change).await.unwrap_err().code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                writer
+                    .handle_config_set_many(&json!({"sets": [
+                        {"prop": "web_search.max_results", "value": 3}, change
+                    ]}))
+                    .await
+                    .unwrap_err()
+                    .code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                ctx.config.read().web_search.codex_auth_profile.as_deref(),
+                Some("research")
+            );
+            assert_eq!(
+                std::fs::read(tmp.path().join("config.toml")).unwrap(),
+                before
+            );
+            writer
+                .handle_config_set(&json!({"prop": "web_search.max_results", "value": 3}))
+                .await
+                .unwrap();
+            assert_eq!(ctx.config.read().web_search.max_results, 3);
+        });
     }
 
     #[test]
@@ -70251,6 +76901,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["session-alpha".into()],
             },
         );
@@ -71120,7 +77771,7 @@ mod tests {
         owner_principal: Option<&str>,
         workspace: &std::path::Path,
     ) -> String {
-        install_state_test_session_owned_with_tools_at(
+        install_state_test_session_with_tools_and_admission(
             sessions,
             chat_backend,
             sid,
@@ -71129,12 +77780,13 @@ mod tests {
             owner_tui_id,
             owner_principal,
             workspace,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn install_state_test_session_owned_with_tools_at(
+    async fn install_state_test_session_with_tools_and_admission(
         sessions: &Arc<crate::rpc::session::SessionStore>,
         chat_backend: &Arc<zeroclaw_infra::session_sqlite::SqliteSessionBackend>,
         sid: &str,
@@ -71143,6 +77795,7 @@ mod tests {
         owner_tui_id: Option<&str>,
         owner_principal: Option<&str>,
         workspace: &std::path::Path,
+        admission: Option<&zeroclaw_infra::session_queue::SessionGuard>,
     ) -> String {
         let agent = crate::agent::agent::Agent::builder()
             .model_provider(Box::new(provider))
@@ -71165,7 +77818,14 @@ mod tests {
         )
         .with_owner(owner_tui_id.map(str::to_string))
         .with_owner_principal(owner_principal.map(str::to_string));
-        sessions.insert(sid.to_string(), rpc_session).await.unwrap();
+        if let Some(admission) = admission {
+            sessions
+                .insert_admitted_if_absent(admission, sid.to_string(), rpc_session)
+                .await
+                .unwrap();
+        } else {
+            sessions.insert(sid.to_string(), rpc_session).await.unwrap();
+        }
 
         let session_key = format!("rpc_{sid}");
         chat_backend
@@ -71179,6 +77839,262 @@ mod tests {
                 .unwrap();
         }
         session_key
+    }
+
+    /// A real dispatcher-path provider that records each composed request and
+    /// returns a scripted XML tool call followed by terminal responses.
+    struct PromptAttachmentRpcProvider {
+        requests: Arc<std::sync::Mutex<Vec<Vec<zeroclaw_api::model_provider::ChatMessage>>>>,
+        responses: std::sync::Mutex<Vec<zeroclaw_providers::ChatResponse>>,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::model_provider::ModelProvider for PromptAttachmentRpcProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("unused".to_string())
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.messages.to_vec());
+            Ok(self.responses.lock().unwrap().remove(0))
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for PromptAttachmentRpcProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "prompt-attachment-rpc-test"
+        }
+    }
+
+    #[tokio::test]
+    async fn session_prompt_tool_registration_follows_mode_not_memory_exclusion() {
+        for mode in ["chat", "acp"] {
+            for exclude_memory in [false, true] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = make_acp_test_config(&tmp);
+                config.channels.session_prompts_enabled = true;
+                config.channels.session_persistence = true;
+                config.tools.optional.extend(
+                    zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+                        .iter()
+                        .map(|name| (*name).to_string()),
+                );
+                let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                    4, 10, 60,
+                ));
+                let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+                let backend = Arc::new(
+                    zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+                );
+                let acp_store = Arc::new(
+                    zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap(),
+                );
+                let ctx = RpcContext::for_persistence_tests(
+                    config,
+                    Arc::clone(&sessions),
+                    Some(backend),
+                    Some(acp_store),
+                );
+                let (tx, _rx) = tokio::sync::mpsc::channel(64);
+                let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-mode:pid=1".into());
+                dispatcher.set_authenticated_for_test();
+                let response = dispatcher
+                    .handle_session_new_for_test(&json!({
+                        "agent_alias": "test-agent",
+                        "chat_mode": mode,
+                        "exclude_memory": exclude_memory,
+                    }))
+                    .await
+                    .expect("session/new should construct either supported session mode");
+                let agent = sessions
+                    .get_agent(response["session_id"].as_str().unwrap())
+                    .await
+                    .unwrap();
+                let agent = agent.lock().await;
+                let names = agent.tool_names();
+                for name in zeroclaw_api::SESSION_PROMPT_TOOL_NAMES {
+                    assert_eq!(
+                        names.contains(&name),
+                        mode == "chat",
+                        "{mode}, exclude_memory={exclude_memory}: {name}"
+                    );
+                }
+                if exclude_memory || mode == "acp" {
+                    assert!(
+                        names
+                            .iter()
+                            .all(|name| !zeroclaw_tools::MEMORY_TOOL_NAMES.contains(name)),
+                        "ordinary memory tools must remain excluded"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_chat_session_prompt_mutation_is_persisted_and_injected_on_next_turn() {
+        assert_rpc_chat_prompt_mutation_and_next_turn(false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_memory_free_chat_prompt_mutation_is_persisted_and_injected_on_next_turn() {
+        assert_rpc_chat_prompt_mutation_and_next_turn(true).await;
+    }
+
+    async fn assert_rpc_chat_prompt_mutation_and_next_turn(exclude_memory: bool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            4, 10, 60,
+        ));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = PromptAttachmentRpcProvider {
+            requests: Arc::clone(&requests),
+            responses: std::sync::Mutex::new(vec![
+                zeroclaw_providers::ChatResponse {
+                    text: Some(
+                        r#"<tool_call>
+{"name":"session_prompt_set","arguments":{"id":"task","content":"persisted RPC marker"}}
+</tool_call>"#
+                            .into(),
+                    ),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+                zeroclaw_providers::ChatResponse {
+                    text: Some("first turn complete".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+                zeroclaw_providers::ChatResponse {
+                    text: Some("second turn complete".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]),
+        };
+        let agent_config = zeroclaw_config::schema::Config {
+            session_prompt_approval: zeroclaw_config::schema::SessionPromptApproval::Disabled,
+            ..Default::default()
+        };
+        let agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(provider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![Box::new(crate::tools::SessionPromptSetTool::new(Arc::new(
+                    zeroclaw_config::policy::SecurityPolicy::default(),
+                )))],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::XmlToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .agent_alias("test-agent".to_string())
+            .exclude_memory(exclude_memory)
+            .provider_switch_config(crate::agent::agent::ProviderSwitchConfig {
+                config: Some(Arc::new(agent_config)),
+                live_config: None,
+                live: None,
+            })
+            .build()
+            .expect("test agent should build");
+
+        let sid = "rpc-prompt-attachment-mutation";
+        sessions
+            .insert(
+                sid.to_string(),
+                crate::rpc::session::RpcSession::new(
+                    agent,
+                    "test-agent",
+                    tmp.path().to_str().unwrap(),
+                    crate::rpc::types::ChatMode::Chat,
+                ),
+            )
+            .await
+            .unwrap();
+        let session_key = format!("rpc_{sid}");
+        backend
+            .set_session_agent_alias(&session_key, "test-agent")
+            .unwrap();
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.session_prompts_enabled = true;
+        let ctx = RpcContext::for_persistence_tests(
+            config,
+            Arc::clone(&sessions),
+            Some(backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            None,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-rpc-prompt:pid=1".into());
+
+        dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "first turn"}))
+            .await
+            .expect("the dispatcher must complete the mutation turn");
+        let prompts = backend.list_session_prompts(&session_key).unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].id, "task");
+        assert_eq!(prompts[0].content, "persisted RPC marker");
+
+        let durable = backend.load(&session_key);
+        assert!(
+            durable
+                .iter()
+                .all(|message| !message.content.contains("persisted RPC marker")),
+            "RPC durable history must not retain opaque session-prompt bodies"
+        );
+        assert!(
+            durable.iter().any(|message| {
+                message.content == "[Session-prompt tool exchange omitted from export]"
+            }),
+            "RPC durable history must retain an explicit redaction marker"
+        );
+
+        dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "second turn"}))
+            .await
+            .expect("the dispatcher must complete the follow-up turn");
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "two calls for the tool turn, one for the follow-up"
+        );
+        assert!(
+            requests[2]
+                .iter()
+                .filter(|message| message.role == "system")
+                .any(|message| message.content.contains("persisted RPC marker")),
+            "the next top-level RPC Chat turn must inject the attachment into provider context"
+        );
     }
 
     /// [`install_state_test_session_owned_at`] for a session with no principal
@@ -72504,7 +79420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_persistence_removals_cancel_after_admission_before_fallible_setup() {
+    async fn lifecycle_requests_preserve_their_pre_registration_turn_policy() {
         #[derive(Clone, Copy, Debug)]
         enum Removal {
             Close,
@@ -72512,13 +79428,18 @@ mod tests {
             Delete,
         }
 
+        // The prompt owns the queue permit and has registered its cancellation
+        // token, but is paused before provider execution. Every lifecycle
+        // removal interrupts that admitted turn before finalization; a queued
+        // prompt that has not registered yet is covered separately by the ACP
+        // kill-fence test.
         for removal in [Removal::Close, Removal::Kill, Removal::Delete] {
             let tmp = tempfile::TempDir::new().unwrap();
             let chat_backend = Arc::new(
                 zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
             );
             let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-                4, 2, 60,
+                4, 10, 60,
             ));
             let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
             let (provider_started_tx, mut provider_started_rx) =
@@ -72562,8 +79483,11 @@ mod tests {
                 prompt_admitted.notified(),
             )
             .await
-            .expect("prompt must own admission with its cancel token registered");
-            assert!(sessions.has_inflight_turn(&sid));
+            .expect("prompt must publish admission before provider execution");
+            assert!(
+                sessions.has_inflight_turn(&sid),
+                "the test must hold the registered prompt before provider execution"
+            );
 
             let removal_handle = dispatcher.spawn_handle();
             let sid_for_removal = sid.clone();
@@ -72592,29 +79516,127 @@ mod tests {
                 }
             })
             .await
-            .expect("removal must signal cancellation before waiting on prompt admission");
+            .expect("removal must wait behind the admitted prompt");
 
             release_prompt.notify_one();
             let prompt_result =
                 tokio::time::timeout(std::time::Duration::from_secs(2), prompt_task)
                     .await
-                    .expect("the pre-setup removal signal must cancel the admitted prompt")
-                    .expect("prompt task must not panic");
-            let prompt_result = prompt_result.expect("prompt should settle as cancelled");
+                    .expect("lifecycle removal must cancel the admitted prompt")
+                    .expect("prompt task must not panic")
+                    .expect("prompt should settle as cancelled");
             assert_eq!(prompt_result["stop_reason"], "cancelled");
-            let removal_result =
-                tokio::time::timeout(std::time::Duration::from_secs(2), removal_task)
-                    .await
-                    .expect("removal must complete instead of timing out behind the prompt")
-                    .expect("removal task must not panic");
-            assert!(
-                removal_result.is_ok(),
-                "{removal:?} should complete after cancelling setup: {removal_result:?}"
-            );
-            assert!(sessions.chat_mode(&sid).await.is_none());
             assert!(
                 provider_started_rx.try_recv().is_err(),
                 "{removal:?} must cancel before provider execution begins"
+            );
+            let removal_result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), removal_task)
+                    .await
+                    .expect("removal must complete after the prompt finalizes")
+                    .expect("removal task must not panic");
+            assert!(
+                removal_result.is_ok(),
+                "{removal:?} should complete after finalizing setup: {removal_result:?}"
+            );
+            assert!(sessions.chat_mode(&sid).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_lifecycle_requests_do_not_remove_same_id_successor() {
+        #[derive(Clone, Copy, Debug)]
+        enum Lifecycle {
+            Close,
+            Kill,
+            Delete,
+        }
+
+        for lifecycle in [Lifecycle::Close, Lifecycle::Kill, Lifecycle::Delete] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let chat_backend = Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+            );
+            let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                4, 2, 60,
+            ));
+            let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+            let sid = format!("stale-{lifecycle:?}").to_ascii_lowercase();
+            install_state_test_session(&sessions, &chat_backend, &sid, FailingProvider).await;
+            let predecessor_generation = sessions.get_generation(&sid).await.unwrap();
+            let ctx = RpcContext::for_persistence_tests(
+                zeroclaw_config::schema::Config::default(),
+                Arc::clone(&sessions),
+                Some(chat_backend.clone()
+                    as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+                None,
+            );
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let dispatcher = Arc::new(RpcDispatcher::new(
+                ctx,
+                tx,
+                "test-peer-stale-lifecycle".into(),
+            ));
+
+            // Hold the lifecycle request after it captures the predecessor.
+            // A direct store replacement models another authority completing a
+            // same-ID replacement before this request obtains finalization.
+            let admission_guard = sessions.session_queue.acquire(&sid).await.unwrap();
+            let lifecycle_dispatcher = Arc::clone(&dispatcher);
+            let lifecycle_sid = sid.clone();
+            let lifecycle_task = zeroclaw_spawn::spawn!(async move {
+                match lifecycle {
+                    Lifecycle::Close => {
+                        lifecycle_dispatcher
+                            .handle_session_close(&json!({"session_id": lifecycle_sid}))
+                            .await
+                    }
+                    Lifecycle::Kill => {
+                        lifecycle_dispatcher
+                            .handle_session_kill(&json!({"session_id": lifecycle_sid}))
+                            .await
+                    }
+                    Lifecycle::Delete => {
+                        lifecycle_dispatcher
+                            .handle_session_delete(&json!({"session_id": lifecycle_sid}))
+                            .await
+                    }
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while sessions.session_queue.queue_depth(&sid).await < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("lifecycle request must wait behind the held admission");
+
+            assert!(sessions.remove(&sid).await, "test must remove predecessor");
+            install_state_test_session_with_tools_and_admission(
+                &sessions,
+                &chat_backend,
+                &sid,
+                FailingProvider,
+                vec![],
+                None,
+                None,
+                &std::env::temp_dir(),
+                Some(&admission_guard),
+            )
+            .await;
+            let successor_generation = sessions.get_generation(&sid).await.unwrap();
+            assert_ne!(predecessor_generation, successor_generation);
+            drop(admission_guard);
+
+            let error = lifecycle_task
+                .await
+                .expect("lifecycle task must not panic")
+                .expect_err("stale lifecycle request must reject its successor");
+            assert_eq!(error.code, SESSION_NOT_FOUND);
+            assert_eq!(
+                sessions.get_generation(&sid).await,
+                Some(successor_generation),
+                "{lifecycle:?} must leave the same-ID successor live"
             );
         }
     }
@@ -72675,10 +79697,20 @@ mod tests {
             let (dispatcher, sessions, chat_backend, acp_store) =
                 make_persistence_test_dispatcher(config, &data_dir);
 
+            // ACP deletion owns its durable row, while prompt attachments in
+            // this slice remain Chat-only. Both domains share the queue fence.
+            let chat_mode = crate::rpc::types::ChatMode::Acp;
             let sid = format!("acp-removal-{removal:?}").to_ascii_lowercase();
             acp_store
                 .create_session(&sid, "test-agent", tmp.path().to_str().unwrap(), None)
                 .unwrap();
+            let prior_turn = [
+                ConversationMessage::Chat(ChatMessage::user("previous completed request")),
+                ConversationMessage::Chat(ChatMessage::assistant("previous completed response")),
+            ];
+            if matches!(removal, Removal::Kill) {
+                acp_store.append_turn(&sid, &prior_turn).unwrap();
+            }
             let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
             let agent = crate::agent::agent::Agent::builder()
@@ -72703,15 +79735,15 @@ mod tests {
                         agent,
                         "test-agent",
                         tmp.path().to_str().unwrap(),
-                        crate::rpc::types::ChatMode::Acp,
+                        chat_mode.clone(),
                     ),
                 )
                 .await
                 .unwrap();
 
-            // Hold admission so both operations queue deterministically. The
-            // prompt registers first; the removal must remain behind it until
-            // that ACP incarnation has finalized all durable work.
+            // Hold admission so both operations queue deterministically. Close
+            // and delete let the earlier prompt run before finalization; the
+            // terminal administrative Kill instead fences that queued prompt.
             let admission_guard = sessions.session_queue.acquire(&sid).await.unwrap();
             let prompt_handle = dispatcher.spawn_handle();
             let sid_for_prompt = sid.clone();
@@ -72719,7 +79751,7 @@ mod tests {
                 prompt_handle
                     .handle_session_prompt(&json!({
                         "session_id": sid_for_prompt,
-                        "prompt": "blocked ACP turn",
+                        "prompt": "blocked session turn",
                     }))
                     .await
             });
@@ -72763,26 +79795,43 @@ mod tests {
                 !removal_task.is_finished(),
                 "{removal:?} must not remove an incarnation that still owns admission"
             );
-            assert_eq!(
-                sessions.chat_mode(&sid).await,
-                Some(crate::rpc::types::ChatMode::Acp)
-            );
+            assert_eq!(sessions.chat_mode(&sid).await, Some(chat_mode));
 
             drop(admission_guard);
-            started_rx
-                .recv()
-                .await
-                .expect("the queued ACP prompt must run before removal");
-            assert!(
-                !removal_task.is_finished(),
-                "{removal:?} must wait while the ACP provider is blocked"
-            );
-            release_tx.send(()).unwrap();
 
-            let prompt_result = prompt_task.await.expect("prompt task must not panic");
+            let prompt_result = match removal {
+                Removal::Kill => {
+                    let prompt_result = prompt_task.await.expect("prompt task must not panic");
+                    let prompt_result = prompt_result
+                        .expect("queued prompt should settle as cancelled before Kill finalizes");
+                    assert_eq!(prompt_result["stop_reason"], "cancelled");
+                    assert!(
+                        started_rx.try_recv().is_err(),
+                        "Kill must prevent the queued prompt from entering the provider"
+                    );
+                    prompt_result
+                }
+                Removal::Close | Removal::Delete => {
+                    started_rx
+                        .recv()
+                        .await
+                        .expect("the queued prompt must run before removal");
+                    assert!(
+                        !removal_task.is_finished(),
+                        "{removal:?} must wait while the provider is blocked"
+                    );
+                    release_tx.send(()).unwrap();
+                    let prompt_result = prompt_task.await.expect("prompt task must not panic");
+                    assert!(
+                        prompt_result.is_ok(),
+                        "prompt should finalize before {removal:?}: {prompt_result:?}"
+                    );
+                    prompt_result.expect("the queued prompt should complete normally")
+                }
+            };
             assert!(
-                prompt_result.is_ok(),
-                "ACP prompt should finalize before {removal:?}: {prompt_result:?}"
+                prompt_result.is_object(),
+                "prompt must return a structured RPC result before {removal:?} finalizes"
             );
             let removal_result = removal_task.await.expect("removal task must not panic");
             assert!(
@@ -72796,7 +79845,17 @@ mod tests {
                     .unwrap(),
                 "{removal:?} must not leave a promotable checkpoint"
             );
-            if !matches!(removal, Removal::Delete) {
+            if matches!(removal, Removal::Kill) {
+                // A queued cancellation returns before checkpoint creation.
+                // Kill must retain completed history, not invent a turn for
+                // the prompt that never entered execution.
+                let durable = acp_store.load_session(&sid).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::to_value(&durable.messages).unwrap(),
+                    serde_json::to_value(&prior_turn).unwrap(),
+                    "Kill must preserve completed history without recording the queued prompt"
+                );
+            } else if matches!(removal, Removal::Close) {
                 assert!(
                     !acp_store
                         .load_session(&sid)
@@ -72828,7 +79887,7 @@ mod tests {
             assert!(replacement_state.turn_id.is_none());
             assert!(
                 chat_backend.load(&key).is_empty(),
-                "old ACP turn must not contaminate Chat transcript after {removal:?}"
+                "old session turn must not contaminate its replacement after {removal:?}"
             );
         }
     }
@@ -73573,18 +80632,16 @@ mod tests {
                 .model = Some("old-model".into());
         });
 
-        // Replace the session via ACP rehydration while the stale refresh is
-        // paused. Rehydration is only allowed after the live owner is removed,
-        // and the queue guard covers the final publication check.
+        // Model a genuinely reaped RPC session before rehydrating it. A live
+        // session must win rehydration admission; removing this instance makes
+        // the following ACP restoration a real same-ID successor instead.
         assert!(sessions.remove(&session_id).await);
-        let _session_guard = sessions.session_queue.acquire(&session_id).await.unwrap();
+
+        // Replace the reaped session via ACP rehydration while the stale
+        // refresh is paused. This installs a same-ID successor via
+        // SessionStore admission.
         let rehydrated = dispatcher
-            .rehydrate_reaped_session_under_guard(
-                &session_id,
-                None,
-                dispatcher.stamped_grants(),
-                Method::SessionPrompt,
-            )
+            .rehydrate_reaped_session(&session_id, dispatcher.stamped_grants())
             .await
             .expect("an operator's rehydration is never refused");
         assert!(
@@ -74128,6 +81185,7 @@ mod tests {
             Some("openai.test-provider".to_string())
         );
     }
+
     /// A listener force-aborts a connection task that outlives its drain
     /// deadline, so the dispatcher can be dropped while `shutdown` is joining a
     /// prompt. The prompt has to end with the connection: had `shutdown` moved
@@ -74896,8 +81954,7 @@ mod tests {
                     .set_test_stop_principal(sid, Some("user:alice".into()))
                     .await;
                 let (mut driver, _driver_rx) = local_operator(&ctx).await;
-                driver.set_tui_id_for_test(Some("fixture-goal-client".into()));
-                driver.client_goal_stream_ownership = true;
+                driver.register_goal_tui_for_test("fixture-goal-client");
                 let (_, resume) = driver
                     .handle_session_goal(&json!({
                         "session_id": sid, "command": "/goal resume",
@@ -75168,8 +82225,7 @@ mod tests {
             .durable_id();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let mut driver = RpcDispatcher::new(Arc::clone(&ctx), tx, "provider-error-fixture".into());
-        driver.register_tui_for_test(owner);
-        driver.client_goal_stream_ownership = true;
+        driver.register_goal_tui_for_test(owner);
         let (_, resume) = driver
             .handle_session_goal(&json!({"session_id": sid, "command": "/goal resume"}))
             .await
@@ -75997,6 +83053,151 @@ mod tests {
                     Some("user:alice")
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_run_once_excludes_prompt_tools_even_when_provider_forces_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let responder_calls = calls.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let output = if responder_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!([
+                        {"type":"function_call", "call_id":"forced-set",
+                         "name":"session_prompt_set",
+                         "arguments":"{\"id\":\"task\",\"content\":\"one-shot private marker\"}"},
+                        {"type":"function_call", "call_id":"forced-list",
+                         "name":"session_prompt_list", "arguments":"{}"},
+                        {"type":"function_call", "call_id":"forced-delete",
+                         "name":"session_prompt_delete", "arguments":"{\"id\":\"task\"}"}
+                    ])
+                } else {
+                    json!([])
+                };
+                let response = json!({
+                    "output_text": if output.as_array().unwrap().is_empty() { "pong" } else { "" },
+                    "output": output,
+                    "usage": {"input_tokens":5,"output_tokens":2}
+                });
+                let request: Value = serde_json::from_slice(&request.body).unwrap();
+                if request["stream"] == true {
+                    let mut events = String::new();
+                    for item in response["output"].as_array().unwrap() {
+                        events.push_str(&format!(
+                            "data: {}\n\n",
+                            json!({
+                                "type":"response.output_item.done", "item":item
+                            })
+                        ));
+                    }
+                    if response["output_text"] == "pong" {
+                        events.push_str(&format!(
+                            "data: {}\n\n",
+                            json!({
+                                "type":"response.output_text.delta", "delta":"pong"
+                            })
+                        ));
+                    }
+                    events.push_str(&format!(
+                        "data: {}\n\n",
+                        json!({
+                            "type":"response.completed", "response":response
+                        })
+                    ));
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(events)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(response)
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = session_cwd_config(&tmp, 4242, None);
+        config.channels.session_prompts_enabled = true;
+        config.session_prompt_approval = zeroclaw_config::schema::SessionPromptApproval::Disabled;
+        // The shared fixture selects named extras. Include these tools so the
+        // forced calls reach auxiliary-context refusal, not unknown-tool lookup.
+        config
+            .tools
+            .optional
+            .extend(zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.map(str::to_owned));
+        // Remove ordinary approval as a competing refusal/wait boundary: this
+        // fixture must prove capability exclusion even under full autonomy.
+        config.risk_profiles.get_mut("test-profile").unwrap().level =
+            zeroclaw_config::autonomy::AutonomyLevel::Full;
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .expect("the fixture provider exists")
+            .uri = Some(server.uri());
+        let (ctx, backend, _acp_store) = persistence_enforcement_ctx(config);
+        let (mut operator, mut rx) = local_operator(&ctx).await;
+        operator
+            .process_line(
+                &json!({
+                    "jsonrpc":"2.0", "id":1, "method":"session/run-once",
+                    "params":{"agent_alias":"test-agent", "prompt":"ping",
+                              "session_id":"s-once-no-prompts"}
+                })
+                .to_string(),
+            )
+            .await;
+        let (response, notifications) = response_and_notifications(&mut rx, 1).await;
+        assert_eq!(response["result"]["content"], json!("pong"), "{response}");
+        assert_eq!(
+            turn_complete_for(&notifications, "s-once-no-prompts")["params"]["outcome"],
+            json!("completed")
+        );
+        assert!(ctx.sessions.get_agent("s-once-no-prompts").await.is_none());
+        assert!(
+            backend
+                .list_session_prompts("rpc_s-once-no-prompts")
+                .unwrap()
+                .is_empty()
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the forced calls must receive refusal results"
+        );
+        for request in &requests {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            for tool in body["tools"].as_array().into_iter().flatten() {
+                let name = tool["name"]
+                    .as_str()
+                    .or_else(|| tool["function"]["name"].as_str())
+                    .unwrap_or_default();
+                assert!(!name.starts_with("session_prompt_"), "{body}");
+            }
+        }
+        let follow_up: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let outputs: Vec<_> = follow_up["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 3, "{follow_up}");
+        for output in outputs {
+            assert_eq!(
+                output["output"],
+                json!(
+                    "Error: No active chat-session context. This tool is unavailable to auxiliary calls."
+                ),
+                "{output}"
+            );
         }
     }
 
@@ -76981,6 +84182,7 @@ mod tests {
                     attachments: Vec::new(),
                 },
                 bound,
+                PromptInvocation::RunOnce,
             )
             .await;
         assert!(prompt.is_err());
@@ -79445,6 +86647,65 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn redacted_prompt_history_retires_only_when_complete() {
+            use zeroclaw_api::model_provider::ChatMessage;
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = make_acp_test_config(&tmp);
+            config.channels.session_prompts_enabled = true;
+            let (ctx, backend, _acp) = persistence_enforcement_ctx(config);
+            let mut client = remote(&ctx, "tui_private");
+            let session = open(&client).await;
+            let key = format!("rpc_{session}");
+            let history = vec![
+                ChatMessage::user("remember this task"),
+                ChatMessage::assistant(
+                    r#"<tool_call>{"name":"session_prompt_set","arguments":{"id":"task","content":"PRIVATE_MARKER"}}</tool_call>"#,
+                ),
+                ChatMessage::user(
+                    "[Tool results]\n<tool_result name=\"session_prompt_set\">ok</tool_result>",
+                ),
+                ChatMessage::assistant("Done."),
+            ];
+            ctx.sessions.seed_history(&session, &history).await;
+            assert!(
+                replace_rpc_chat_conversation_state(
+                    backend.as_ref(),
+                    &session,
+                    &key,
+                    &history[..3]
+                        .iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect::<Vec<_>>(),
+                    false,
+                    true,
+                )
+                .unwrap()
+            );
+            disconnect(&ctx, &mut client).await;
+            let later = Instant::now() + TIMEOUT;
+            assert!(retire_orphaned_sessions(&ctx, later).await.is_empty());
+            assert!(
+                replace_rpc_chat_conversation_state(
+                    backend.as_ref(),
+                    &session,
+                    &key,
+                    &history.iter().cloned().map(Into::into).collect::<Vec<_>>(),
+                    false,
+                    true,
+                )
+                .unwrap()
+            );
+            assert!(
+                stored_contents(&backend, &key)
+                    .iter()
+                    .all(|s| !s.contains("PRIVATE_MARKER"))
+            );
+            assert_eq!(retire_orphaned_sessions(&ctx, later).await, vec![session]);
+        }
+
+        #[tokio::test]
         async fn a_history_its_store_lacks_keeps_the_session_until_it_is_stored() {
             let tmp = tempfile::TempDir::new().unwrap();
             let (ctx, backend, _acp) = persistence_enforcement_ctx(make_acp_test_config(&tmp));
@@ -79656,6 +86917,12 @@ mod tests {
             delete_after_next_read: std::sync::atomic::AtomicBool,
             deleted: std::sync::atomic::AtomicBool,
             writes: std::sync::atomic::AtomicUsize,
+            /// Ownership claims held by this fixture. The retirement scenarios
+            /// create sessions through RPC Chat, whose admission requires a
+            /// backend with the atomic agent-ownership contract; the inner
+            /// JSONL store does not implement it, so the fixture records the
+            /// claim here instead of weakening the production gate.
+            claims: std::sync::Mutex<std::collections::HashMap<String, String>>,
         }
 
         impl DeletedAfterReadBackend {
@@ -79720,6 +86987,25 @@ mod tests {
                 self.wrote();
                 self.inner.set_session_agent_alias(session_key, agent_alias)
             }
+
+            fn claim_session_agent_alias(
+                &self,
+                session_key: &str,
+                agent_alias: &str,
+            ) -> std::io::Result<zeroclaw_infra::session_backend::ClaimOutcome> {
+                use zeroclaw_infra::session_backend::ClaimOutcome;
+                let mut claims = self.claims.lock().expect("claim map poisoned");
+                match claims.get(session_key) {
+                    Some(owner) if owner != agent_alias => {
+                        Ok(ClaimOutcome::Conflict(owner.clone()))
+                    }
+                    Some(_) => Ok(ClaimOutcome::Claimed),
+                    None => {
+                        claims.insert(session_key.to_string(), agent_alias.to_string());
+                        Ok(ClaimOutcome::Claimed)
+                    }
+                }
+            }
             fn rewrite_messages(
                 &self,
                 session_key: &str,
@@ -79759,6 +87045,7 @@ mod tests {
                         delete_after_next_read: std::sync::atomic::AtomicBool::new(false),
                         deleted: std::sync::atomic::AtomicBool::new(false),
                         writes: std::sync::atomic::AtomicUsize::new(0),
+                        claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                     });
                     let queue = Arc::new(SessionActorQueue::new(32, 30, 600));
                     let sessions = Arc::new(SessionStore::new(64, queue));
@@ -80443,7 +87730,18 @@ mod tests {
         }
 
         impl RefreshHarness {
+            /// Boxed: a harness and the future that builds it each hold a
+            /// whole `Config`, which an unoptimized build would otherwise
+            /// carry in the frame of every test that makes one.
             async fn new(
+                issuer: &str,
+                client_auth: ClientAuthentication,
+                initial_rt: &str,
+            ) -> Box<Self> {
+                Box::new(Box::pin(Self::build(issuer, client_auth, initial_rt)).await)
+            }
+
+            async fn build(
                 issuer: &str,
                 client_auth: ClientAuthentication,
                 initial_rt: &str,
@@ -80605,7 +87903,11 @@ mod tests {
             rx: &mut tokio::sync::mpsc::Receiver<String>,
             payload: serde_json::Value,
         ) -> serde_json::Value {
-            disp.process_line(&payload.to_string()).await;
+            // Heap-pin so this helper does not keep `process_line` on the
+            // test-thread stack. After earlier dispatch tests install the
+            // process-global subscriber, the unpinned future overflows the
+            // default 2 MiB stack in the OIDC refresh race test.
+            Box::pin(disp.process_line(&payload.to_string())).await;
             let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .expect("response arrives")
@@ -81651,8 +88953,12 @@ mod tests {
             assert_eq!(idp.token_calls(), 0);
         }
 
-        #[tokio::test]
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+        #[test]
+        fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            run_on_a_large_stack(oidc_refresh_in_flight_races);
+        }
+
+        async fn oidc_refresh_in_flight_races() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;

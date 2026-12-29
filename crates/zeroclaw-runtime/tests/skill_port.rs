@@ -241,13 +241,14 @@ fn skill_port_registration_is_first_wins_and_routes_kernel_callers() {
     let section_out = SkillsSection.build(&ctx).expect("skills section renders");
     assert_eq!(section_out, "<custom_skills_prompt count=1 mode=Full>");
 
-    let suggestion = skill_port().render_missing_skill_install_suggestion(
+    // The channel-aware entry point must still reach a port implementing only the original method.
+    let suggestion = skill_port().render_install_suggestion_with_channels(
         "need foo",
         &skills,
         &[],
         Path::new("/tmp"),
         &[],
-        true,
+        &|_| false,
     );
     assert_eq!(suggestion.as_deref(), Some("install-suggestion:need foo"));
 

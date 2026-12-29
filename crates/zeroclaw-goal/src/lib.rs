@@ -20,8 +20,8 @@ pub mod task;
 pub mod tool_pairing;
 
 pub use checkpoint::{
-    GoalCheckpointClosed, GoalDeferredControlTicket, GoalParentTurnCheckpoint,
-    GoalParentTurnOperation, GoalParentTurnTicketId,
+    GoalCheckpointClosed, GoalCheckpointRegistrationError, GoalDeferredControlTicket,
+    GoalParentTurnCheckpoint, GoalParentTurnOperation, GoalParentTurnTicketId,
 };
 pub use control::{
     GoalControlAbandonReason, GoalControlAdmission, GoalControlClass, GoalController,

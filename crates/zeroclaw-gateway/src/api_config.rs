@@ -354,7 +354,8 @@ fn lookup_prop_field(
 /// Only diagnostics already present in the baseline and safely unrelated to
 /// the candidate's mutation set are returned as warnings. The config crate
 /// owns the fail-closed classification; this adapter preserves one gateway
-/// warning log per retained diagnostic.
+/// warning log per retained diagnostic. Paths and messages can contain
+/// configuration values and belong only in authorized responses.
 fn scoped_validate(
     working: &zeroclaw_config::schema::Config,
     baseline: &zeroclaw_config::schema::Config,
@@ -370,17 +371,15 @@ fn scoped_validate(
             )
         }
     })?;
-    for warning in &warnings {
+    for _ in &warnings {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"path": warning.path.as_str()})),
-            &format!(
-                "pre-existing validation error outside this edit's mutation set is retained; \
-                 saving and surfacing it as a warning: {}",
-                warning.message
-            )
+                .with_attrs(::serde_json::json!({
+                    "warning_code": zeroclaw_config::validation_warnings::PRE_EXISTING_VALIDATION_ERROR
+                })),
+            "Configuration edit validation retained a pre-existing error"
         );
     }
     Ok(warnings)
@@ -602,6 +601,7 @@ pub(crate) async fn persist_and_swap(
         guard,
         Vec::new(),
         Vec::new(),
+        None,
     )
     .await
 }
@@ -620,6 +620,7 @@ async fn persist_and_swap_retaining(
     guard: ConfigWriteGuard,
     agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
     annotations: Vec<(String, String)>,
+    credential_audit: Option<ScopedCredentialAudit>,
 ) -> Result<RetainedConfigWrite, Response> {
     let config_path = new_config.config_path.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
@@ -632,8 +633,12 @@ async fn persist_and_swap_retaining(
                 controls,
                 new_config,
                 authorization,
+                credential_audit.is_some(),
             )
             .await;
+            if let Some(audit) = credential_audit {
+                audit.record(prepared_write.is_ok());
+            }
             let (prepared, mut cutover) = match prepared_write {
                 Ok(value) => value,
                 Err(error) => return Err(finish_prepared_write_error(error, guard).await),
@@ -689,7 +694,7 @@ async fn persist_and_swap_retaining(
 }
 
 #[cfg(test)]
-mod test_pre_save_pause_gate {
+pub(crate) mod test_pre_save_pause_gate {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -716,16 +721,16 @@ mod test_pre_save_pause_gate {
             .retain(|registered| !Arc::ptr_eq(registered, gate));
     }
 
-    pub(super) struct GateHandle {
+    pub(crate) struct GateHandle {
         gate: Arc<Gate>,
     }
 
     impl GateHandle {
-        pub(super) async fn wait_paused(&self) {
+        pub(crate) async fn wait_paused(&self) {
             self.gate.reached.notified().await;
         }
 
-        pub(super) fn release(&self) {
+        pub(crate) fn release(&self) {
             disarm(&self.gate);
         }
     }
@@ -736,7 +741,7 @@ mod test_pre_save_pause_gate {
         }
     }
 
-    pub(super) fn arm(target: PathBuf) -> GateHandle {
+    pub(crate) fn arm(target: PathBuf) -> GateHandle {
         arm_stage(target, false)
     }
 
@@ -814,6 +819,7 @@ async fn persist_and_swap_prepared(
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     mut new_config: zeroclaw_config::schema::Config,
     authorization: ConfigWriteAuthorization,
+    scoped_credential_mutation: bool,
 ) -> Result<
     (
         Option<(
@@ -827,6 +833,19 @@ async fn persist_and_swap_prepared(
     authorization
         .covers_all(new_config.dirty_paths.iter().map(String::as_str))
         .map_err(|error| PreparedWriteError::Before(error.into_response()))?;
+    // The catalog route authenticates an operator, validates grants, and audits
+    // the mutation. A generic property or section write cannot bypass it.
+    if !scoped_credential_mutation
+        && new_config.http_request.scoped_credentials
+            != commit.current_config().http_request.scoped_credentials
+    {
+        return Err(PreparedWriteError::Before(error_response(
+            ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "use the scoped credential API to change credential records",
+            ),
+        )));
+    }
     if let Err(e) = zeroclaw_runtime::rpc::auth::validate_accepted_auth_config(&new_config) {
         return Err(PreparedWriteError::Before(error_response(
             ConfigApiError::new(
@@ -861,6 +880,12 @@ async fn persist_and_swap_prepared(
         PreparedWriteError::Before(error_response(config_commit_admission_error(e)))
     })?;
     let config_path = new_config.config_path.clone();
+    let port = commit.prepare_gateway_port(&new_config).map_err(|error| {
+        PreparedWriteError::Before(error_response(ConfigApiError::new(
+            ConfigApiCode::ValidationFailed,
+            error.to_string(),
+        )))
+    })?;
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
@@ -869,6 +894,15 @@ async fn persist_and_swap_prepared(
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(|error| PreparedWriteError::Before(error_response(error)))?;
+    let credential_check = if scoped_credential_mutation {
+        let expected = scoped_credential_expectations(commit, &new_config.dirty_paths);
+        ensure_scoped_credential_disk_unchanged(&expected, snapshot.as_deref())
+            .map_err(|error| PreparedWriteError::Before(error_response(error)))?;
+        Some(expected)
+    } else {
+        None
+    };
+
     let refresh_fence = authorization
         .prepare_device_refresh_fence(&new_config)
         .map_err(|e| {
@@ -896,10 +930,45 @@ async fn persist_and_swap_prepared(
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
-    if let Err(e) = new_config.save_dirty().await {
+    let saved = if let Some(expected) = &credential_check {
+        // The incremental writer may read a newer file after our snapshot.
+        // Check the same original document it will use to materialize the save.
+        new_config
+            .save_dirty_with_validation(&[], |original, _| {
+                ensure_scoped_credential_disk_unchanged(expected, original.map(str::as_bytes))
+                    .map_err(Into::into)
+            })
+            .await
+    } else {
+        new_config.save_dirty().await
+    };
+    if let Err(e) = saved {
         abort_config_refresh_fence(&authorization, refresh_fence);
-        let mut primary: anyhow::Error = e.context("save failed");
-        if let Some(prev) = snapshot
+        let mut code = ConfigApiCode::ReloadFailed;
+        let mut primary = e.context("save failed");
+        if let Some(expected) = &credential_check {
+            // The atomic writer reports visible replacement as success. A
+            // failed write must not restore a snapshot over a concurrent edit.
+            let conflict = primary
+                .downcast_ref::<ConfigApiError>()
+                .filter(|error| error.code == ConfigApiCode::ConfigChangedExternally)
+                .cloned();
+            let disk_error = match conflict {
+                Some(error) => Some(error),
+                None => read_config_snapshot(&config_path)
+                    .await
+                    .and_then(|actual| {
+                        ensure_scoped_credential_disk_unchanged(expected, actual.as_deref())
+                    })
+                    .err(),
+            };
+            if let Some(error) = disk_error {
+                if cutover.cancelled_goal_count().is_none() {
+                    return Err(PreparedWriteError::Before(error_response(error)));
+                }
+                code = error.code;
+            }
+        } else if let Some(prev) = snapshot
             && let Err(restore) = tokio::fs::write(&config_path, prev).await
         {
             primary = primary.context(restore);
@@ -910,7 +979,7 @@ async fn persist_and_swap_prepared(
         return Err(PreparedWriteError::After {
             cutover,
             primary,
-            code: ConfigApiCode::ReloadFailed,
+            code,
         });
     }
 
@@ -930,14 +999,19 @@ async fn persist_and_swap_prepared(
             "device refresh fence could not be finalized; affected refresh stays unavailable"
         );
     }
-    if let Err(e) = commit.publish(revision, new_config) {
-        return Err(PreparedWriteError::After {
-            cutover,
-            primary: e.into(),
-            code: ConfigApiCode::ReloadFailed,
-        });
+    let port_applied = match commit.publish_with_gateway_port(revision, new_config, port) {
+        Ok(applied) => applied,
+        Err(e) => {
+            return Err(PreparedWriteError::After {
+                cutover,
+                primary: e.into(),
+                code: ConfigApiCode::ReloadFailed,
+            });
+        }
+    };
+    if !port_applied {
+        pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok((prepared_channel_generation, cutover))
 }
 
@@ -1264,6 +1338,18 @@ pub async fn compute_drift(in_memory: &zeroclaw_config::schema::Config) -> Vec<D
 pub(crate) async fn try_compute_drift(
     in_memory: &zeroclaw_config::schema::Config,
 ) -> Result<Vec<DriftEntry>, ConfigApiError> {
+    compare_drift(in_memory, DriftPurpose::Reload).await
+}
+
+enum DriftPurpose {
+    Reload,
+    ProtectWrite,
+}
+
+async fn compare_drift(
+    in_memory: &zeroclaw_config::schema::Config,
+    purpose: DriftPurpose,
+) -> Result<Vec<DriftEntry>, ConfigApiError> {
     let path = &in_memory.config_path;
     let raw = match tokio::fs::read_to_string(path).await {
         Ok(s) => s,
@@ -1319,6 +1405,20 @@ pub(crate) async fn try_compute_drift(
             .unwrap_or(zeroclaw_config::traits::UNSET_DISPLAY);
         if mem_display == disk_display {
             continue;
+        }
+        // Boot fills in built-ins on an existing default profile only. Suppress
+        // just that difference for reload notices. Keep the original disk
+        // values for real differences and the PATCH conflict check. List order
+        // matters here: a reload must reproduce the exact live list.
+        if matches!(purpose, DriftPurpose::Reload)
+            && name == "risk_profiles.default.auto_approve"
+            && let Some(disk_profile) = on_disk.risk_profiles.get_mut("default")
+            && let Some(live_profile) = in_memory.risk_profiles.get("default")
+        {
+            disk_profile.ensure_default_auto_approve();
+            if disk_profile.auto_approve == live_profile.auto_approve {
+                continue;
+            }
         }
         let is_sensitive = mem
             .or(disk)
@@ -1532,13 +1632,13 @@ pub async fn list_plugin_tls_credentials(
 struct PluginTlsCredentialMutation {
     instance: String,
     property: String,
-    operation: PluginTlsCredentialOperation,
+    operation: CredentialOperation,
     value: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum PluginTlsCredentialOperation {
+enum CredentialOperation {
     Create,
     Replace,
     Delete,
@@ -1612,17 +1712,15 @@ async fn mutate_plugin_tls_credential_inner(
         .get(&mutation.property)
         .is_some_and(|value| !value.is_empty());
     let (operation, value, configured, verb) = match (mutation.operation, mutation.value) {
-        (PluginTlsCredentialOperation::Create, Some(value)) if !present => {
+        (CredentialOperation::Create, Some(value)) if !present => {
             ("create", Some(value), true, Verb::Create)
         }
-        (PluginTlsCredentialOperation::Replace, Some(value)) if present => {
+        (CredentialOperation::Replace, Some(value)) if present => {
             ("replace", Some(value), true, Verb::Update)
         }
-        (PluginTlsCredentialOperation::Delete, None) if present => {
-            ("delete", None, false, Verb::Delete)
-        }
-        (PluginTlsCredentialOperation::Delete, Some(_))
-        | (PluginTlsCredentialOperation::Create | PluginTlsCredentialOperation::Replace, None) => {
+        (CredentialOperation::Delete, None) if present => ("delete", None, false, Verb::Delete),
+        (CredentialOperation::Delete, Some(_))
+        | (CredentialOperation::Create | CredentialOperation::Replace, None) => {
             return StatusCode::BAD_REQUEST.into_response();
         }
         _ => return StatusCode::CONFLICT.into_response(),
@@ -1696,6 +1794,368 @@ async fn mutate_plugin_tls_credential_inner(
     } else {
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpCredentialMutation {
+    name: String,
+    operation: CredentialOperation,
+    credential: Option<zeroclaw_config::schema::ScopedHttpCredential>,
+    permissions: Option<HttpCredentialGrant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpCredentialGrant {
+    expected_revision: Option<String>,
+    http_use_allowed: bool,
+}
+
+struct ScopedCredentialAudit {
+    actor: Option<String>,
+    name: String,
+    kind: Option<&'static str>,
+    operation: &'static str,
+    grant: Option<serde_json::Value>,
+}
+
+impl ScopedCredentialAudit {
+    fn record(self, saved: bool) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                serde_json::json!({
+                    "actor": self.actor,
+                    "credential": self.name,
+                    "kind": self.kind,
+                    "operation": self.operation,
+                    "grant": self.grant,
+                    "saved": saved
+                })
+            ),
+            "Scoped credential mutation"
+        );
+    }
+}
+
+fn scoped_credential_expectations(
+    commit: &ConfigWriteGuard,
+    dirty_paths: &std::collections::HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    // Retain only the targeted alias values across the persistence await.
+    // Keeping a whole Config in that shared future enlarges the stack even
+    // for ordinary configuration writes that never edit credentials.
+    let current = commit.current_config();
+    dirty_paths
+        .iter()
+        // Overrides have their own source and cannot be edited by this route.
+        .filter(|path| !current.prop_is_env_overridden(path))
+        .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
+        .map(|name| {
+            (
+                name.to_owned(),
+                current.http_request.scoped_credentials.get(name).cloned(),
+            )
+        })
+        .collect()
+}
+
+fn ensure_scoped_credential_disk_unchanged(
+    expected: &[(String, Option<String>)],
+    snapshot: Option<&[u8]>,
+) -> Result<(), ConfigApiError> {
+    let conflict = || {
+        ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "Credential configuration changed on disk. Reload the daemon configuration before editing; no credential change was saved.",
+        )
+    };
+    let disk = snapshot
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| conflict())?
+        .map(toml::from_str::<toml::Value>)
+        .transpose()
+        .map_err(|_| conflict())?;
+    if let Some(http) = disk.as_ref().and_then(|value| value.get("http_request"))
+        && (!http.is_table()
+            || http
+                .get("scoped_credentials")
+                .is_some_and(|credentials| !credentials.is_table()))
+    {
+        return Err(conflict());
+    }
+    for (name, expected_value) in expected {
+        let stored = disk
+            .as_ref()
+            .and_then(|value| value.get("http_request"))
+            .and_then(|value| value.get("scoped_credentials"))
+            .and_then(|value| value.get(name.as_str()));
+        if stored.is_some_and(|value| value.as_str().is_none())
+            || stored.and_then(toml::Value::as_str) != expected_value.as_deref()
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
+    format!("v1:{}:{}", revision.epoch(), revision.sequence())
+}
+
+pub async fn list_http_credentials(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+) -> Response {
+    credential_no_store(
+        async {
+            use zeroclaw_config::{
+                schema::{ScopedHttpAuth, ScopedHttpCredential},
+                secrets::SecretStore,
+            };
+            let Ok(guard) = state.begin_config_commit().await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard)
+            {
+                return denied.into_response();
+            }
+            let config = guard.current_config();
+            let Some(dir) = config.config_path.parent() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let store = SecretStore::new(dir, config.secrets.encrypt);
+            let mut rows = Vec::new();
+            let mut unavailable = Vec::new();
+            for (name, stored) in &config.http_request.scoped_credentials {
+                let decoded = if stored.starts_with("enc2:") {
+                    store.decrypt(stored)
+                } else {
+                    // The live config loader may already have decrypted secret fields.
+                    Ok(stored.clone())
+                };
+                let Ok(record) = decoded.and_then(|value| {
+                    serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
+                }) else {
+                    // Report only the alias: never expose ciphertext or parser errors.
+                    // The operator can delete it without decoding the stored record.
+                    unavailable.push(name);
+                    continue;
+                };
+                let kind = match &record.auth {
+                    ScopedHttpAuth::ApiKey { .. } => "api_key",
+                    ScopedHttpAuth::UserPassword { .. } => "user_password",
+                };
+                let header = match &record.auth {
+                    ScopedHttpAuth::ApiKey { header, .. } => Some(header),
+                    ScopedHttpAuth::UserPassword { .. } => None,
+                };
+                rows.push((
+                    name,
+                    serde_json::json!({
+                        "name": name, "origin": record.origin, "kind": kind,
+                        "header": header, "http_use_allowed": record.http_use_allowed,
+                        "revision": credential_revision_token(guard.published_revision())
+                    }),
+                ));
+            }
+            rows.sort_by_key(|(name, _)| *name);
+            unavailable.sort();
+            Json(serde_json::json!({
+                "encryption_enabled": config.secrets.encrypt,
+                "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                "unavailable_credentials": unavailable
+            }))
+            .into_response()
+        }
+        .await,
+    )
+}
+
+pub async fn mutate_http_credential(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    body: axum::body::Bytes,
+) -> Response {
+    credential_no_store(
+        async {
+            use zeroclaw_config::{
+                schema::{ScopedHttpAuth, ScopedHttpCredential},
+                secrets::SecretStore,
+            };
+            let Ok(guard) = state.begin_config_commit().await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard)
+            {
+                return denied.into_response();
+            }
+            let Ok(mutation) = serde_json::from_slice::<HttpCredentialMutation>(&body) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let mut config = guard.current_config();
+            let credential_path = format!("http_request.scoped_credentials.{}", mutation.name);
+            if config.env_overridden_paths.iter().any(|path| {
+                credential_path == *path
+                    || credential_path
+                        .strip_prefix(path.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+            }) {
+                return (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "error": "Credential is controlled by an environment override. Change or remove the corresponding ZEROCLAW_http_request__scoped_credentials__ variable in the daemon environment and restart before editing this alias."
+                    })),
+                )
+                    .into_response();
+            }
+            let Some(dir) = config.config_path.parent() else {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            };
+            if !matches!(mutation.operation, CredentialOperation::Delete)
+                && (!config.secrets.encrypt
+                    || SecretStore::new(dir, true)
+                        .keyed_digest(b"http-credential-editor-readiness", b"")
+                        .is_err())
+            {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            if !ScopedHttpCredential::valid_name(&mutation.name)
+                || (matches!(mutation.operation, CredentialOperation::Create)
+                    && config.http_request.secrets.contains_key(&mutation.name))
+            {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let credentials = &mut config.http_request.scoped_credentials;
+            let present = credentials.contains_key(&mutation.name);
+            let edit = match (mutation.operation, present) {
+                (CredentialOperation::Create, false) => (Verb::Create, "create"),
+                (CredentialOperation::Replace, true) => (Verb::Update, "replace"),
+                (CredentialOperation::Delete, true) => (Verb::Delete, "delete"),
+                _ => return StatusCode::CONFLICT.into_response(),
+            };
+            let store = SecretStore::new(dir, true);
+            let existing = || {
+                let stored = credentials.get(&mutation.name)?;
+                let decoded = if stored.starts_with("enc2:") {
+                    store.decrypt(stored).ok()?
+                } else {
+                    stored.clone()
+                };
+                serde_json::from_str::<ScopedHttpCredential>(&decoded).ok()
+            };
+            let (record, operation, grant) = match (mutation.credential, mutation.permissions) {
+                (None, Some(permissions)) if edit.1 == "replace" => {
+                    let Some(mut record) = existing() else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    if permissions.expected_revision.as_deref()
+                        != Some(credential_revision_token(guard.published_revision()).as_str())
+                    {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    record.http_use_allowed = permissions.http_use_allowed;
+                    (
+                        Some(record),
+                        "update_grant",
+                        Some(serde_json::json!(permissions.http_use_allowed)),
+                    )
+                }
+                (Some(mut record), None) if edit.1 != "delete" => {
+                    // Creation always starts denied. Rotation preserves the prior grant.
+                    record.http_use_allowed = if present {
+                        let Some(prior) = existing() else {
+                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                        };
+                        ScopedHttpCredential::https_origin(&record.origin).as_deref()
+                            == Some(prior.origin.as_str())
+                            && std::mem::discriminant(&record.auth)
+                                == std::mem::discriminant(&prior.auth)
+                            && prior.http_use_allowed
+                    } else {
+                        false
+                    };
+                    (Some(record), edit.1, None)
+                }
+                (None, None) if edit.1 == "delete" => (None, edit.1, None),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let prior = if record.is_none() { existing() } else { None };
+            let kind = record
+                .as_ref()
+                .or(prior.as_ref())
+                .map(|record| match &record.auth {
+                    ScopedHttpAuth::ApiKey { .. } => "api_key",
+                    ScopedHttpAuth::UserPassword { .. } => "user_password",
+                });
+            if let Some(mut credential) = record {
+                let Some(origin) =
+                    ScopedHttpCredential::configured_https_origin(&credential.origin)
+                else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                credential.origin = origin;
+                let valid = |value: &str| {
+                    !value.trim().is_empty()
+                        && value.len() <= 4096
+                        && !value.chars().any(char::is_control)
+                        && reject_masked_secret_value("", true, value).is_ok()
+                };
+                let valid_auth = match &credential.auth {
+                    ScopedHttpAuth::ApiKey { value, .. } => valid(value) && value.is_ascii(),
+                    ScopedHttpAuth::UserPassword { username, password } => {
+                        valid(username) && !username.contains(':') && valid(password)
+                    }
+                };
+                if !valid_auth {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let Ok(ciphertext) = serde_json::to_string(&credential)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|value| SecretStore::new(dir, true).encrypt(&value))
+                else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                credentials.insert(mutation.name.clone(), ciphertext);
+            } else {
+                credentials.remove(&mutation.name);
+            }
+            let path = credential_path;
+            config.mark_dirty(&path);
+            let authorization = match authorize_config_write(
+                &principal,
+                ConfigWriteSet::default().with(path, edit.0),
+                &guard,
+            ) {
+                Ok(authorization) => authorization,
+                Err(denied) => return denied.into_response(),
+            };
+            let audit = ScopedCredentialAudit {
+                actor: crate::principal_gate::request_principal_id(&principal).map(str::to_owned),
+                name: mutation.name,
+                kind,
+                operation,
+                grant,
+            };
+            if let Err(response) = persist_and_swap_retaining(
+                &state,
+                authorization,
+                config,
+                guard,
+                Vec::new(),
+                Vec::new(),
+                Some(audit),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        .await,
+    )
 }
 
 pub async fn handle_prop_get(
@@ -1825,6 +2285,7 @@ pub async fn handle_prop_put(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         annotations,
+        None,
     )
     .await
     {
@@ -1913,6 +2374,7 @@ pub async fn handle_prop_delete(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         Vec::new(),
+        None,
     )
     .await
     {
@@ -1990,11 +2452,24 @@ pub struct DriftResponse {
     pub drifted: Vec<DriftEntry>,
 }
 
-/// `GET /api/config/drift` — explicit drift summary for clients that want just
-/// the diff. Same `DriftEntry` shape used in `ListResponse.drifted`.
-pub async fn handle_drift(State(state): State<AppState>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub struct DriftQuery {
+    #[serde(default)]
+    pub for_write: bool,
+}
+
+/// `GET /api/config/drift` — reload notices by default. For inspecting a
+/// PATCH conflict, compare the stored list before boot fills in defaults.
+pub async fn handle_drift(State(state): State<AppState>, Query(q): Query<DriftQuery>) -> Response {
     let config = state.config.read().clone();
-    let drifted = compute_drift(&config).await;
+    let drifted = if q.for_write {
+        match compare_drift(&config, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        }
+    } else {
+        compute_drift(&config).await
+    };
     axum::Json(DriftResponse { drifted }).into_response()
 }
 
@@ -2323,6 +2798,7 @@ async fn delete_agent_cascade(
                 reload_controls,
                 working.clone(),
                 authorization,
+                false,
             )
             .await;
             let (prepared, mut cutover) = match prepared_write {
@@ -2552,6 +3028,7 @@ pub async fn handle_map_key(
             _cfg_guard,
             agent_config_reservation.into_iter().collect(),
             Vec::new(),
+            None,
         )
         .await
         {
@@ -3081,6 +3558,7 @@ async fn rename_agent_cascade(
                 reload_controls,
                 working.clone(),
                 authorization.expect("persisting rename was authorized"),
+                false,
             )
             .await;
             let (prepared, cutover) = match prepared_write {
@@ -3329,7 +3807,10 @@ pub async fn handle_patch(
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if !override_drift {
-        let drifted = compute_drift(&working).await;
+        let drifted = match compare_drift(&working, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        };
         if !drifted.is_empty() {
             let touched: std::collections::HashSet<String> = ops
                 .iter()
@@ -3347,7 +3828,7 @@ pub async fn handle_patch(
                     format!(
                         "on-disk config has drifted from in-memory state on \
                          {} path(s) being patched: {}. Send `X-ZeroClaw-Override-Drift: true` \
-                         to overwrite, or GET /api/config/drift to inspect first.",
+                         to overwrite, or GET /api/config/drift?for_write=true to inspect first.",
                         conflicts.len(),
                         conflict_paths.join(", "),
                     ),
@@ -3605,6 +4086,7 @@ pub async fn handle_patch(
         _cfg_guard,
         agent_config_reservations,
         annotations,
+        None,
     )
     .await
     {
@@ -3729,6 +4211,14 @@ pub struct MigrateResponse {
     pub notices: Vec<String>,
 }
 
+// Build each large future outside the handler's poll frame. Validation
+// can then deserialize nested rates without reserving the replacement job
+// on the same stack, and callers only carry a pointer across preparation.
+#[inline(never)]
+fn migration_phase<F: std::future::Future>(build: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(build())
+}
+
 pub async fn handle_migrate(
     State(state): State<AppState>,
     principal: RequestPrincipal,
@@ -3804,11 +4294,13 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
-                &new_content,
-                &config_path,
-                &data_dir,
-            )
+            let mut prepared = match migration_phase(|| {
+                zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+                    &new_content,
+                    &config_path,
+                    &data_dir,
+                )
+            })
             .await
             {
                 Ok(config) => config,
@@ -3853,7 +4345,7 @@ pub async fn handle_migrate(
             let response_backup_path = backup_path.display().to_string();
             let pending_reload = Arc::clone(&state.pending_reload);
             let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(
-                Box::pin(async move {
+                migration_phase(move || async move {
                     let mut refresh_fence = refresh_fence;
                     let mut cutover =
                         match zeroclaw_runtime::daemon::begin_live_goal_policy_cutover(
@@ -4278,6 +4770,10 @@ mod tests {
             linq: std::collections::HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -4302,7 +4798,9 @@ mod tests {
             canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
             #[cfg(feature = "webauthn")]
             webauthn: None,
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(
+                crate::GatewayCancellationRegistry::default(),
+            )),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -5915,8 +6413,28 @@ mod tests {
         original: std::fs::Permissions,
     }
 
+    // Saving omits the default goal.enabled = false. Annotate a persisted
+    // sibling in the same request so the writer must replace the file.
+    #[cfg(unix)]
+    fn goal_policy_annotated_disable() -> serde_json::Value {
+        serde_json::json!([
+            {"op": "replace", "path": "/goal/enabled", "value": false},
+            {
+                "op": "comment",
+                "path": "/goal/verifier/model_provider",
+                "comment": "post-publication comment"
+            }
+        ])
+    }
+
     #[cfg(unix)]
     impl GatewayPolicyDirectoryModeGuard {
+        // Atomic annotation creates an adjacent temporary file. Changing
+        // the destination file's permissions cannot block its replacement.
+        fn block_annotation(config_path: &std::path::Path) -> Self {
+            Self::read_only(config_path.parent().unwrap().to_owned())
+        }
+
         fn read_only(path: std::path::PathBuf) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
@@ -5990,10 +6508,10 @@ mod tests {
             ))
             .with_state(fixture.state.clone());
             let http_request = axum::http::Request::builder()
-                .method("PUT").uri("/api/config/prop")
+                .method("PATCH").uri("/api/config")
                 .header("authorization", "Bearer zc_paired")
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"path":"goal.enabled","value":false,"comment":"post-publication comment"}"#)).unwrap();
+                .body(axum::body::Body::from(goal_policy_annotated_disable().to_string())).unwrap();
             let request = zeroclaw_spawn::spawn!(async move { router.oneshot(http_request).await.unwrap() });
             tokio::time::timeout(Duration::from_secs(5), gate.wait_paused()).await
                 .expect("writer must reach the published config's comment boundary");
@@ -6002,7 +6520,7 @@ mod tests {
             let hidden = GatewayPolicyHiddenTasksTable::hide(&config.data_dir.join("control_plane.db"));
             assert!(registry.current_goal_for_session("rpc_gateway-goal").await.is_err(),
                 "the real store must exhibit the injected read failure");
-            let mode = GatewayPolicyDirectoryModeGuard::read_only(config.config_path.clone());
+            let mode = GatewayPolicyDirectoryModeGuard::block_annotation(&config.config_path);
             gate.release();
             let later = tokio::time::timeout(Duration::from_secs(5), fixture.state.begin_config_commit()).await
                 .expect("serialized work must finish before waiting for the parent").unwrap();
@@ -6076,21 +6594,16 @@ mod tests {
             let path = fixture.authority.snapshot_config().config_path;
             let mut gate = zeroclaw_config::comment_writer::test_post_read_pause::arm(path.clone());
             let state = fixture.state.clone();
-            let request = zeroclaw_spawn::spawn!(handle_prop_put(
-                State(state), None,
-                axum::Json(PropPutBody {
-                    path: "goal.enabled".into(),
-                    value: serde_json::json!(false),
-                    comment: Some("disabled for this test".into()),
-                }),
-            ));
+            let request = zeroclaw_spawn::spawn!(async move {
+                goal_test_patch(&state, goal_policy_annotated_disable()).await
+            });
             tokio::time::timeout(Duration::from_secs(5), gate.wait_paused()).await
                 .expect("comment update must reach its existing post-read boundary");
             assert_gateway_goal_cancelled(&before).await;
             assert!(!fixture.authority.snapshot_config().goal.enabled);
-            let mode = GatewayPolicyDirectoryModeGuard::read_only(path);
+            let mode = GatewayPolicyDirectoryModeGuard::block_annotation(&path);
             gate.release();
-            let (status, body) = response_json(request.await.unwrap()).await;
+            let (status, body) = request.await.unwrap();
             drop(mode);
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert!(body["message"].as_str().unwrap().starts_with(
@@ -6142,7 +6655,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), gate.wait_paused())
                 .await
                 .expect("inert comment update must reach its post-read boundary");
-            let mode = GatewayPolicyDirectoryModeGuard::read_only(path);
+            let mode = GatewayPolicyDirectoryModeGuard::block_annotation(&path);
             gate.release();
             let (status, body) = response_json(request.await.unwrap()).await;
             drop(mode);
@@ -7186,78 +7699,111 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn migration_preserves_runtime_paths_and_publishes_schema_version() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config_path = tmp.path().join("selected-config.toml");
-        let data_dir = tmp.path().join("selected-data");
-        let legacy = zeroclaw_config::migration::generate(
-            2,
+    fn legacy_migration_fixture(version: u32, input_rate: Option<f64>) -> String {
+        let mut legacy = zeroclaw_config::migration::generate(
+            version,
             &zeroclaw_config::migration::GenerateOptions::default(),
         )
         .unwrap();
-        tokio::fs::write(&config_path, legacy).await.unwrap();
-        let state = test_state(zeroclaw_config::schema::Config {
-            config_path: config_path.clone(),
-            data_dir: data_dir.clone(),
-            ..Default::default()
-        });
+        if let Some(rate) = input_rate {
+            legacy.push_str(&format!(
+                "\n[cost.rates.providers.models.openrouter.default]\ninput_per_mtok = {rate:?}\n"
+            ));
+        }
+        legacy
+    }
 
-        let original = tokio::fs::read_to_string(&config_path).await.unwrap();
-        let commit = state.begin_config_commit().await.unwrap();
-        let next_revision = commit.next_revision().unwrap();
-        commit.release_serialization();
-        let (status, json) = response_json(handle_migrate(State(state.clone()), None).await).await;
+    #[tokio::test]
+    async fn migration_preserves_runtime_paths_and_publishes_schema_version() {
+        for (version, input_rate) in [(2, None), (1, Some(1.0))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config_path = tmp.path().join("selected-config.toml");
+            let data_dir = tmp.path().join("selected-data");
+            let legacy = legacy_migration_fixture(version, input_rate);
+            tokio::fs::write(&config_path, legacy).await.unwrap();
+            let state = test_state(zeroclaw_config::schema::Config {
+                config_path: config_path.clone(),
+                data_dir: data_dir.clone(),
+                ..Default::default()
+            });
 
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["migrated"], true);
-        assert_eq!(
-            tokio::fs::read_to_string(tmp.path().join("selected-config.toml.v2.backup"))
+            let original = tokio::fs::read_to_string(&config_path).await.unwrap();
+            let commit = state.begin_config_commit().await.unwrap();
+            let next_revision = commit.next_revision().unwrap();
+            commit.release_serialization();
+            let (status, json) =
+                response_json(handle_migrate(State(state.clone()), None).await).await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json["migrated"], true);
+            assert_eq!(
+                tokio::fs::read_to_string(
+                    tmp.path()
+                        .join(format!("selected-config.toml.v{version}.backup"))
+                )
                 .await
                 .unwrap(),
-            original,
-            "the pre-upgrade original is kept where the next save cannot replace it"
-        );
-        assert_eq!(
-            tokio::fs::read_to_string(config_path.with_extension("toml.bak"))
-                .await
-                .unwrap(),
-            original,
-            "the separate restore backup also precedes the replacement"
-        );
-        assert_eq!(state.config.revision(), next_revision);
-        assert_eq!(
-            state.config.read().config_path,
-            config_path,
-            "migration must retain the runtime-selected config path"
-        );
-        assert_eq!(
-            state.config.read().data_dir,
-            data_dir,
-            "migration must retain the runtime-selected data directory"
-        );
-        assert!(
-            state
-                .pending_reload
-                .load(std::sync::atomic::Ordering::Relaxed)
-        );
+                original,
+                "the pre-upgrade original is kept where the next save cannot replace it"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(config_path.with_extension("toml.bak"))
+                    .await
+                    .unwrap(),
+                original,
+                "the separate restore backup also precedes the replacement"
+            );
+            assert_eq!(state.config.revision(), next_revision);
+            assert_eq!(
+                state.config.read().config_path,
+                config_path,
+                "migration must retain the runtime-selected config path"
+            );
+            assert_eq!(
+                state.config.read().data_dir,
+                data_dir,
+                "migration must retain the runtime-selected data directory"
+            );
+            assert!(
+                state
+                    .pending_reload
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
 
-        let raw = tokio::fs::read_to_string(&config_path).await.unwrap();
-        let disk_value: toml::Value = toml::from_str(&raw).unwrap();
-        let live_schema_version = state.config.read().schema_version;
-        assert_eq!(
-            live_schema_version,
-            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION,
-            "migration must publish the upgraded schema version live"
-        );
-        assert_eq!(
-            disk_value
-                .get("schema_version")
-                .and_then(toml::Value::as_integer),
-            Some(i64::from(
-                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
-            ))
-        );
+            let raw = tokio::fs::read_to_string(&config_path).await.unwrap();
+            let disk_value: toml::Value = toml::from_str(&raw).unwrap();
+            if let Some(rate) = input_rate {
+                assert_eq!(
+                    state
+                        .config
+                        .read()
+                        .cost
+                        .rates
+                        .model_rates("openrouter", "default")
+                        .unwrap()
+                        .input_per_mtok,
+                    Some(rate)
+                );
+                assert_eq!(
+                disk_value["cost"]["rates"]["providers"]["models"]["openrouter"]["default"]["input_per_mtok"].as_float(),
+                Some(rate)
+            );
+            }
+            let live_schema_version = state.config.read().schema_version;
+            assert_eq!(
+                live_schema_version,
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION,
+                "migration must publish the upgraded schema version live"
+            );
+            assert_eq!(
+                disk_value
+                    .get("schema_version")
+                    .and_then(toml::Value::as_integer),
+                Some(i64::from(
+                    zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+                ))
+            );
+        }
     }
 
     #[tokio::test]
@@ -7841,21 +8387,8 @@ mod tests {
     /// pair must all remain unchanged.
     #[tokio::test]
     async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
-        // A valid, unencrypted v1 body; migration acceptance is tested,
-        // not secret hydration.
-        let v1 = zeroclaw_config::migration::generate(
-            1,
-            &zeroclaw_config::migration::GenerateOptions::default(),
-        )
-        .expect("v1 fixture generation must succeed");
-
-        // Append an insane model cost rate under a known provider slot.
-        // The migration chain leaves `cost.rates.*` untouched, so the
-        // migrated content parses cleanly and only strict validation
-        // rejects it.
-        let v1 = format!(
-            "{v1}\n[cost.rates.providers.models.openrouter.default]\ninput_per_mtok = -1.0\n"
-        );
+        // Migration preserves cost rates, so only strict validation rejects this input.
+        let v1 = legacy_migration_fixture(1, Some(-1.0));
 
         let install = tempfile::TempDir::new().unwrap();
         let config_path = install.path().join("config.toml");
@@ -9001,6 +9534,128 @@ mod tests {
             Some("delegate.timeout_secs"),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_log_excludes_retained_paths_and_values() {
+        const AGENT: &str = "warning_probe_agent";
+        const PROVIDER: &str = "invalid-provider-warning-probe-7183";
+        const CASE: &str = "editor-validation-retained";
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let installed = zeroclaw_log::current_broadcast_hook().is_none();
+        let mut receiver = zeroclaw_log::subscribe_or_install();
+
+        for (baseline_error, reject) in [(false, false), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = temp_config(&tmp);
+            if baseline_error {
+                config.gateway.host.clear();
+                config.risk_profiles.entry("default".into()).or_default();
+                config.agents.insert(
+                    AGENT.into(),
+                    zeroclaw_config::schema::AliasedAgentConfig {
+                        risk_profile: "default".into(),
+                        model_provider: PROVIDER.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            config.save().await.unwrap();
+            let path = config.config_path.clone();
+            let before = std::fs::read_to_string(&path).unwrap();
+            let state = test_state(config);
+            let revision = state.config.revision();
+            let mut edits = vec![serde_json::json!({
+                "op":"replace", "path":"/gateway/websocket_ping_interval_secs", "value":45
+            })];
+            if reject {
+                edits.push(
+                    serde_json::json!({"op":"replace","path":"/delegate/timeout_secs","value":0}),
+                );
+            }
+            let response = ::zeroclaw_log::scope!(test_case: CASE, => async {
+                handle_patch(State(state.clone()), None, HeaderMap::new(), axum::Json(serde_json::Value::Array(edits))).await
+            }).await;
+            let (status, json) = response_json(response).await;
+            let after = std::fs::read_to_string(&path).unwrap();
+            if reject {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+                assert_eq!(state.config.revision(), revision);
+                assert_eq!(after, before);
+                assert_ne!(state.config.read().gateway.websocket_ping_interval_secs, 45);
+            } else {
+                assert_eq!(status, StatusCode::OK, "{json}");
+                let persisted = zeroclaw_config::migration::migrate_to_current(&after).unwrap();
+                for saved in [&*state.config.read(), &persisted] {
+                    assert_eq!(saved.gateway.websocket_ping_interval_secs, 45);
+                    if baseline_error {
+                        assert!(saved.gateway.host.is_empty());
+                        assert_eq!(saved.agents[AGENT].model_provider.to_string(), PROVIDER);
+                    }
+                }
+                if baseline_error {
+                    let warnings: Vec<_> = json["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w["code"] == "pre_existing_validation_error")
+                        .collect();
+                    assert_eq!(warnings.len(), 2, "{json}");
+                    assert_eq!(warnings[0]["path"], "gateway.host");
+                    assert!(
+                        warnings[0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("gateway.host must not be empty")
+                    );
+                    assert_eq!(
+                        warnings[1]["path"],
+                        "agents.warning_probe_agent.model_provider"
+                    );
+                    assert!(warnings[1]["message"].as_str().unwrap().contains(PROVIDER));
+                }
+            }
+            let mut retained = 0;
+            let mut captured = String::new();
+            loop {
+                let event = match receiver.try_recv() {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(error) => panic!("incomplete capture: {error}"),
+                };
+                if event["attributes"]["test_case"] != CASE {
+                    continue;
+                }
+                captured.push_str(&event.to_string());
+                if event["attributes"]["warning_code"] == "pre_existing_validation_error" {
+                    retained += 1;
+                    assert_eq!(event["severity_text"], "WARN");
+                    assert_eq!(event["event"]["action"], "note");
+                    assert_eq!(
+                        event["message"],
+                        "Configuration edit validation retained a pre-existing error"
+                    );
+                    assert!(event.pointer("/attributes/path").is_none());
+                }
+            }
+            for marker in [
+                PROVIDER,
+                AGENT,
+                "gateway.host",
+                "agents.warning_probe_agent.model_provider",
+            ] {
+                assert!(
+                    !captured.contains(marker),
+                    "configuration leaked into event: {marker}"
+                );
+            }
+            assert_eq!(retained, if baseline_error && !reject { 2 } else { 0 });
+        }
+        if installed {
+            zeroclaw_log::clear_broadcast_hook();
+        }
     }
 
     #[tokio::test]
@@ -11549,6 +12204,212 @@ mod tests {
         );
     }
 
+    fn drift_test_router(state: &AppState) -> axum::Router {
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &state.config.read(),
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state.clone())
+    }
+
+    #[tokio::test]
+    async fn drift_comparison_error_blocks_patch_and_inspection_but_not_reload_notices() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let router = drift_test_router(&state);
+        let revision = state.config.revision();
+        let raw = "[gateway]\nhost = \"unterminated-sentinel\n";
+        tokio::fs::write(&path, raw).await.unwrap();
+
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let reload = router
+            .clone()
+            .oneshot(get("/api/config/drift"))
+            .await
+            .unwrap();
+        let (status, body) = response_json(reload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["drifted"], serde_json::json!([]));
+        let invalid = router
+            .clone()
+            .oneshot(get("/api/config/drift?for_write=bad"))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            invalid.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+
+        let patch = Request::patch("/api/config")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"[{"op":"replace","path":"/gateway/port","value":8181}]"#,
+            ))
+            .unwrap();
+        for request in [get("/api/config/drift?for_write=true"), patch] {
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            assert!(body["message"].as_str().unwrap().contains("malformed"));
+            assert!(!body.to_string().contains("unterminated-sentinel"));
+        }
+        assert_eq!(state.config.revision(), revision);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn drift_reports_effective_defaults_but_patch_protects_external_edits() {
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = temp_config(&tmp);
+        let path = setup.config_path;
+        let raw = format!(
+            "schema_version = {}\n[risk_profiles.default]\nauto_approve = [\"custom_tool\"]\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        tokio::fs::write(&path, &raw).await.unwrap();
+        let config = Box::pin(zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            &raw,
+            &path,
+            &setup.data_dir,
+        ))
+        .await
+        .unwrap();
+        let tools = &config.risk_profiles["default"].auto_approve;
+        assert!(tools.iter().any(|tool| tool == "custom_tool"));
+        assert!(tools.iter().any(|tool| tool == "read_image"));
+        let state = test_state(config.clone());
+        let router = drift_test_router(&state);
+        for uri in [
+            "/api/config/drift",
+            "/api/config/list?prefix=risk_profiles.default",
+        ] {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            if uri == "/api/config/drift" {
+                assert_eq!(body["drifted"], serde_json::json!([]));
+            } else {
+                assert!(body.get("drifted").is_none(), "{:?}", body["drifted"]);
+            }
+        }
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+
+        // PATCH remains conservative both before and after a real external
+        // edit that doesn't change the list after the boot merge.
+        let edited = raw.replace("\"custom_tool\"", "\"custom_tool\", \"file_read\"");
+        for saved in [&raw, &edited] {
+            if saved == &edited {
+                tokio::fs::write(&path, saved).await.unwrap();
+            }
+            assert!(compute_drift(&config).await.is_empty());
+            let patch = axum::http::Request::builder()
+                .method("PATCH")
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"[{"op":"replace","path":"/risk_profiles/default/auto_approve","value":[]}]"#,
+                ))
+                .unwrap();
+            let (status, body) = response_json(router.clone().oneshot(patch).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            let inspect = "/api/config/drift?for_write=true";
+            assert!(body["message"].as_str().unwrap().contains(inspect));
+            let request = axum::http::Request::builder()
+                .uri(inspect)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            let rows = body["drifted"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["path"], "risk_profiles.default.auto_approve");
+            let disk = rows[0]["on_disk_value"].as_str().unwrap();
+            assert!(disk.contains("custom_tool"));
+            assert_eq!(disk.contains("file_read"), saved == &edited);
+            assert!(!disk.contains("read_image"));
+            assert!(
+                rows[0]["in_memory_value"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_image")
+            );
+            assert_eq!(&tokio::fs::read_to_string(&path).await.unwrap(), saved);
+            assert_eq!(
+                state.config.read().risk_profiles["default"].auto_approve,
+                *tools
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_drift_still_reports_custom_approvals_always_ask_and_named_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = temp_config(&tmp).config_path;
+        let raw = format!(
+            "schema_version = {}\n[risk_profiles.default]\nauto_approve = [\"custom_tool\"]\n\
+             [risk_profiles.worker]\nauto_approve = []\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        config.config_path = path.clone();
+        config
+            .risk_profiles
+            .get_mut("default")
+            .unwrap()
+            .ensure_default_auto_approve();
+        for (edited, expected) in [
+            (
+                raw.replace("\"custom_tool\"", ""),
+                "risk_profiles.default.auto_approve",
+            ),
+            (
+                raw.replace("\"custom_tool\"", "\"custom_tool\", \"extra_tool\""),
+                "risk_profiles.default.auto_approve",
+            ),
+            (
+                raw.replace(
+                    "[risk_profiles.worker]",
+                    "always_ask = [\"read_image\"]\n[risk_profiles.worker]",
+                ),
+                "risk_profiles.default.always_ask",
+            ),
+            (
+                raw.replace("auto_approve = []", "auto_approve = [\"file_read\"]"),
+                "risk_profiles.worker.auto_approve",
+            ),
+        ] {
+            tokio::fs::write(&path, edited).await.unwrap();
+            let drift = try_compute_drift(&config).await.unwrap();
+            assert_eq!(
+                drift.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+                [expected]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn compute_drift_surfaces_mismatched_non_secret_field() {
         let (_tmp, path) = temp_config_path();
@@ -13198,8 +14059,9 @@ mod tests {
                         // The entry the pairing caller writes for a new group.
                         let on_disk: toml::Table = toml::from_str(&written).unwrap();
                         let expected: toml::Table = toml::from_str(
-                            "admin_for_agent_scope = false\nchannel = \"telegram.default\"\n\
-                             external_peers = [\"444\"]\noutput_modality = \"mirror\"\n",
+                            "admin_for_agent_scope = false\nattachments_enabled = false\n\
+                             channel = \"telegram.default\"\nexternal_peers = [\"444\"]\n\
+                             output_modality = \"mirror\"\n",
                         )
                         .unwrap();
                         assert_eq!(

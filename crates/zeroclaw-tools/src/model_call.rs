@@ -33,6 +33,13 @@ pub enum ToolModelCallDisposition {
 /// Admits a tool model call before polling its complete dispatch future.
 #[async_trait]
 pub trait ToolModelCallGate: Send + Sync {
+    /// Check before building a provider, since construction may refresh credentials.
+    /// A gate that installs its own collector can admit a complete Goal scope here.
+    /// Dispatch still checks for the collector when the call is polled.
+    fn check_provider_construction(&self) -> anyhow::Result<()> {
+        zeroclaw_providers::dispatch::require_goal_tool_collector()
+    }
+
     async fn run(
         &self,
         provider_ref: &str,

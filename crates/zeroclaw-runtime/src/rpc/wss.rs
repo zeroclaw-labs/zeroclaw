@@ -1883,6 +1883,11 @@ mod accept_error_tests {
         tokio::time::timeout(Duration::from_secs(2), fixture.provider_started.notified())
             .await
             .expect("running prompt should reach the provider");
+        assert_eq!(
+            fixture.ctx.agent_lifecycle.active_turn_count("test-agent"),
+            1,
+            "a provider-backed RPC turn must retain the lifecycle activity lease"
+        );
 
         client_sink
             .send(Message::Text(
@@ -1936,6 +1941,11 @@ mod accept_error_tests {
             "only the deliberate test holder should remain queued"
         );
         assert!(!fixture.ctx.sessions.has_inflight_turn(RUNNING_SID));
+        assert_eq!(
+            fixture.ctx.agent_lifecycle.active_turn_count("test-agent"),
+            0,
+            "cancellation must release the RPC lifecycle activity lease"
+        );
         drop(queued_guard);
     }
 
@@ -4416,9 +4426,9 @@ mod accept_error_tests {
             let supervisor = ctx.goal_runtime.supervisor(SID).await.unwrap();
             let outcome = tokio::time::timeout(Duration::from_secs(2), supervisor.drain(&scope))
                 .await
-                .expect("original budget-fenced worker must drain")
+                .expect("original worker must drain after pausing for budget")
                 .unwrap();
-            assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::Fenced);
+            assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::BudgetPaused);
             let paused = registry
                 .current_goal_for_session(&key)
                 .await
@@ -5149,9 +5159,14 @@ mod accept_error_tests {
             (None, None)
         };
         let original_generation = ctx.sessions.get_generation(SID).await.unwrap();
-        let (registry, control, audit_gate) = if matches!(
+        let competing_start = matches!(
             completion,
             GoalBoundaryCompletion::AuditFailureCompetingStart
+        );
+        let (registry, control, audit_gate) = if matches!(
+            completion,
+            GoalBoundaryCompletion::AuditFailure
+                | GoalBoundaryCompletion::AuditFailureCompetingStart
         ) {
             let (registry, control, restart) =
                 crate::rpc::dispatch::connection_test_support::prepare_queued_goal_control_fixture_with_restart(
@@ -5422,44 +5437,38 @@ mod accept_error_tests {
         if let Some(gate) = &audit_gate {
             crate::rpc::dispatch::connection_test_support::await_unlaunched_failure_publication(
                 gate,
+                tmp.path(),
             )
             .await;
-            let database = tmp.path().join("control_plane.db");
-            tokio::task::spawn_blocking(move || {
-                rusqlite::Connection::open(database)
-                    .unwrap()
-                    .execute_batch("DROP TRIGGER fixture_refuse_goal_audit;")
-                    .unwrap();
-            })
-            .await
-            .unwrap();
-            sink.send(Message::Text(rpc_request(Method::SessionGoal,
+            if competing_start {
+                sink.send(Message::Text(rpc_request(Method::SessionGoal,
                 &serde_json::json!({"session_id": SID, "command": "/goal start --tokens 100 competing fixture objective"}), 6,
             ).into())).await.unwrap();
-            let acknowledgement = tokio::time::timeout(Duration::from_secs(2), stream.next())
-                .await
-                .expect("competing Start must be acknowledged before the failure notice")
-                .unwrap()
-                .unwrap();
-            let acknowledgement: serde_json::Value =
-                serde_json::from_str(acknowledgement.to_text().unwrap()).unwrap();
-            assert_eq!(acknowledgement["id"], 6);
-            assert!(acknowledgement["error"].is_null(), "{acknowledgement}");
-            let response: SessionGoalResult =
-                serde_json::from_value(acknowledgement["result"].clone()).unwrap();
-            assert_eq!(
-                response.response,
-                GoalResponse::Queued(GoalQueuedControlWire::Start)
-            );
-            crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_state(
-                &ctx,
-                registry.as_ref(),
-                &key,
-                &before,
-                SID,
-                original_generation,
-            )
-            .await;
+                let acknowledgement = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .expect("competing Start must be acknowledged before the failure notice")
+                    .unwrap()
+                    .unwrap();
+                let acknowledgement: serde_json::Value =
+                    serde_json::from_str(acknowledgement.to_text().unwrap()).unwrap();
+                assert_eq!(acknowledgement["id"], 6);
+                assert!(acknowledgement["error"].is_null(), "{acknowledgement}");
+                let response: SessionGoalResult =
+                    serde_json::from_value(acknowledgement["result"].clone()).unwrap();
+                assert_eq!(
+                    response.response,
+                    GoalResponse::Queued(GoalQueuedControlWire::Start)
+                );
+                crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_state(
+                    &ctx,
+                    registry.as_ref(),
+                    &key,
+                    &before,
+                    SID,
+                    original_generation,
+                )
+                .await;
+            }
             crate::rpc::dispatch::connection_test_support::release_unlaunched_failure_publication(
                 gate,
             );
@@ -5525,7 +5534,7 @@ mod accept_error_tests {
         assert_eq!(frame["method"], "session/goal_update");
         let update: crate::rpc::types::SessionGoalUpdate =
             serde_json::from_value(frame["params"].clone()).unwrap();
-        if audit_gate.is_some() {
+        if competing_start {
             crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_frame(
                 &frame, SID,
             );
@@ -5623,7 +5632,7 @@ mod accept_error_tests {
             let next: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             assert_eq!(next["id"], 5, "no duplicate command failure: {next}");
             assert!(next["error"].is_null(), "{next}");
-            crate::rpc::dispatch::connection_test_support::assert_goal_control_dropped(
+            crate::rpc::dispatch::connection_test_support::assert_goal_control_applied(
                 tmp.path(),
                 &key,
             )
@@ -6115,6 +6124,7 @@ mod accept_error_tests {
         let gen2_started = Arc::new(Notify::new());
         let overlap_detected = Arc::new(AtomicBool::new(false));
         let gen1_listener_exited = Arc::new(AtomicBool::new(false));
+        let gen1_released = Arc::new(AtomicBool::new(false));
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         // Keep the socket reserved until the serving task takes ownership.
@@ -6285,6 +6295,7 @@ mod accept_error_tests {
         let client_key_pem = client.key_pem.clone();
         let count1_for_gen2 = Arc::clone(&count1);
         let gen1_listener_exited_for_gen2 = Arc::clone(&gen1_listener_exited);
+        let gen1_released_for_gen2 = Arc::clone(&gen1_released);
 
         let gen2_task = zeroclaw_spawn::spawn!(async move {
             // Gen 2 waits for Gen 1 listener to cleanly shut down
@@ -6445,7 +6456,17 @@ mod accept_error_tests {
                 .await
                 .unwrap();
 
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // A fixed delay here races a correctly-draining Gen 1 on slower
+            // runners: it can cancel Gen 2 before the predecessor is released
+            // and then incorrectly require Gen 2 to have executed. Wait for
+            // the test's explicit release instead, then prove the provider
+            // entered before shutting down the replacement listener.
+            while !gen1_released_for_gen2.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), gen2_started.notified())
+                .await
+                .expect("Gen 2 prompt should reach its provider after Gen 1 drains");
 
             cancel2.cancel();
             handle2
@@ -6484,6 +6505,7 @@ mod accept_error_tests {
             *finished = true;
             cvar.notify_all();
         }
+        gen1_released.store(true, Ordering::SeqCst);
 
         if let Some((exited, counted)) = forced_observation {
             assert!(
