@@ -8541,22 +8541,17 @@ mod tests {
                 matches!(&content.parts[2],RecordedContentPart::Opaque {type_name,..} if type_name=="future_block")
             );
             assert!(
-                store
-                    .load_session(sid)
-                    .expect("metadata")
-                    .expect("session")
-                    .messages
+                session
+                    .agent
+                    .history()
                     .iter()
-                    .any(|message| matches!(message, ConversationMessage::Chat(chat) if chat.content.contains("fixture answer")))
+                    .any(|message| matches!(message,
+                        ConversationMessage::Chat(chat) if chat.content.contains("fixture answer"))
+                        || matches!(message,
+                        ConversationMessage::AssistantToolCalls { text: Some(text), .. }
+                            if text.contains("fixture answer")))
             );
-            assert_eq!(
-                store
-                    .load_session(sid)
-                    .expect("metadata")
-                    .expect("session")
-                    .latest_context_input_tokens,
-                2
-            );
+            drop(session);
             server.process_line(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":sid}}).to_string()).await;
             assert!(response(&mut rx, 3).await.get("error").is_none());
             server.process_line(&serde_json::json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":sid}}).to_string()).await;

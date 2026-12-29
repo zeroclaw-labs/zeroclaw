@@ -666,6 +666,8 @@ fn maximal_config(tmp: &TempDir) -> Config {
 
     let mut cfg = test_config(tmp);
     cfg.tools.optional = vec!["*".into()];
+    cfg.channels.session_persistence = true;
+    cfg.channels.session_prompts_enabled = true;
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     // Plugin tools are outside the inventory, so plugins stay off, and the
     // plugin directory points under `tmp` as well.
