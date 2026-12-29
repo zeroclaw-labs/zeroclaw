@@ -17,6 +17,7 @@ GATE = "scripts/ci/unused_i18n_keys_gate.py"
 # Each prefix must still be used to build a key in web/src, or the gate
 # reports it as stale.
 DYNAMIC_PREFIXES = (
+    "agent.codex_usage_p_",  # Codex usage panel problem states
     "plugins.filter.",  # Plugins page filter options
     "sops.kind_",  # SOP kind badges
     "sops.run_state.",  # SOP step run states

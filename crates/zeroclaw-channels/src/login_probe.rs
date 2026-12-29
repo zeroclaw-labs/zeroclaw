@@ -46,13 +46,7 @@ pub fn persisted_login(channel: QrPairingChannel, config: &Config, alias: &str) 
     match channel {
         #[cfg(feature = "channel-wechat")]
         QrPairingChannel::WeChat => {
-            let state_dir = crate::wechat::WeChatChannel::resolve_state_dir(
-                _config
-                    .channels
-                    .wechat
-                    .get(_alias)
-                    .and_then(|wechat| wechat.state_dir.as_deref()),
-            );
+            let state_dir = crate::wechat::WeChatChannel::instance_state_dir(_config, _alias);
             if crate::wechat::WeChatChannel::has_persisted_login(&state_dir) {
                 PersistedLogin::Present
             } else {
@@ -103,6 +97,33 @@ mod tests {
             None,
             "the Cloud API backend has no on-disk session to probe"
         );
+    }
+
+    #[cfg(feature = "channel-wechat")]
+    #[test]
+    fn wechat_implicit_logins_are_isolated_across_aliases_and_relink() {
+        use crate::wechat::WeChatChannel;
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: temp.path().into(),
+            config_path: temp.path().join("config.toml"),
+            ..Config::default()
+        };
+        for alias in ["default", "work"] {
+            config.channels.wechat.entry(alias.into()).or_default();
+            let path = zeroclaw_config::alias_refs::wechat_alias_dir(&config, alias);
+            assert!(path.starts_with(temp.path()));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("account.json"), br#"{"token":"fixture"}"#).unwrap();
+            assert_eq!(WeChatChannel::instance_state_dir(&config, alias), path);
+        }
+        let probe = |alias| persisted_login(QrPairingChannel::WeChat, &config, alias);
+        assert_eq!(probe("default"), PersistedLogin::Present);
+        assert_eq!(probe("work"), PersistedLogin::Present);
+        crate::login_relink::relink(QrPairingChannel::WeChat, &config, "work").unwrap();
+        let work = zeroclaw_config::alias_refs::wechat_alias_dir(&config, "work");
+        assert!(!work.join("account.json").exists());
+        assert_eq!(probe("default"), PersistedLogin::Present);
     }
 
     #[cfg(feature = "channel-wechat")]

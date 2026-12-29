@@ -88,6 +88,27 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
             workspace_dir,
             extra_registries,
             enabled,
+            &|_| false,
+        )
+    }
+
+    fn render_install_suggestion_with_channels(
+        &self,
+        prompt: &str,
+        installed_skills: &[Skill],
+        installed_runtime_capabilities: &[&str],
+        workspace_dir: &Path,
+        extra_registries: &[ExternalRegistry],
+        is_channel_available: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        super::render_missing_skill_install_suggestion(
+            prompt,
+            installed_skills,
+            installed_runtime_capabilities,
+            workspace_dir,
+            extra_registries,
+            true,
+            is_channel_available,
         )
     }
 

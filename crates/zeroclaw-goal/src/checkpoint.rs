@@ -130,6 +130,28 @@ impl std::fmt::Display for GoalCheckpointClosed {
 
 impl std::error::Error for GoalCheckpointClosed {}
 
+/// Why a new deferred-control ticket could not be registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalCheckpointRegistrationError {
+    /// The issuing worker has closed its checkpoint.
+    Closed,
+    /// Advancing the sequence would overflow; existing work stays live.
+    SequenceExhausted,
+}
+
+impl std::fmt::Display for GoalCheckpointRegistrationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => std::fmt::Display::fmt(&GoalCheckpointClosed, formatter),
+            Self::SequenceExhausted => {
+                formatter.write_str("Goal checkpoint ticket sequence exhausted")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GoalCheckpointRegistrationError {}
+
 /// Exclusive admission for one Goal-owned operation, including its ordinary
 /// output persistence and accounting settlement.
 pub struct GoalParentTurnOperation {
@@ -209,18 +231,20 @@ impl GoalParentTurnCheckpoint {
 
     /// Register a deferred control atomically against the worker's next
     /// operation admission. Tickets are processed FIFO at that boundary.
-    pub fn register_control(&self) -> Result<GoalDeferredControlTicket, GoalCheckpointClosed> {
+    /// Exhausting the sequence rejects only this registration.
+    pub fn register_control(
+        &self,
+    ) -> Result<GoalDeferredControlTicket, GoalCheckpointRegistrationError> {
         let (scheduled_tx, scheduled_rx) = oneshot::channel();
         let (settled_tx, settled_rx) = oneshot::channel();
         let mut state = self.inner.lock_state();
         if state.closed {
-            return Err(GoalCheckpointClosed);
+            return Err(GoalCheckpointRegistrationError::Closed);
         }
         let sequence = state.next_sequence;
-        state.next_sequence = state
-            .next_sequence
+        state.next_sequence = sequence
             .checked_add(1)
-            .expect("Goal checkpoint ticket sequence exhausted");
+            .ok_or(GoalCheckpointRegistrationError::SequenceExhausted)?;
         let id = GoalParentTurnTicketId {
             generation: self.inner.generation,
             sequence,
@@ -235,6 +259,13 @@ impl GoalParentTurnCheckpoint {
             scheduled: Some(scheduled_rx),
             settled: Some(settled_tx),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_next_ticket_sequence(next_sequence: u64) -> Self {
+        let checkpoint = Self::new();
+        checkpoint.inner.lock_state().next_sequence = next_sequence;
+        checkpoint
     }
 
     /// Enter the next Goal-owned operation. Any controls registered since the
@@ -383,6 +414,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ticket_sequence_exhaustion_preserves_the_admitted_operation_and_queue() {
+        let checkpoint = GoalParentTurnCheckpoint::with_next_ticket_sequence(u64::MAX - 2);
+        let current = checkpoint.admit_operation().await.unwrap();
+        let mut first = checkpoint.register_control().unwrap();
+        let mut second = checkpoint.register_control().unwrap();
+
+        assert_eq!(
+            checkpoint.register_control().unwrap_err(),
+            GoalCheckpointRegistrationError::SequenceExhausted
+        );
+        assert!(!checkpoint.is_closed());
+        assert!(checkpoint.inner.lock_state().operation_active);
+        assert_eq!(first.id().sequence(), u64::MAX - 2);
+        assert_eq!(second.id().sequence(), u64::MAX - 1);
+
+        let drain = async {
+            first.wait_until_turn().await.unwrap();
+            first.complete();
+            second.wait_until_turn().await.unwrap();
+            second.complete();
+        };
+        drop(current);
+        let (next, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(checkpoint.admit_operation(), drain)
+        })
+        .await
+        .unwrap();
+        drop(next.unwrap());
+    }
+
+    #[tokio::test]
     async fn dropped_control_ticket_does_not_strand_operation_admission() {
         let checkpoint = GoalParentTurnCheckpoint::new();
         let ticket = checkpoint.register_control().unwrap();
@@ -407,7 +469,10 @@ mod tests {
         let mut ticket = checkpoint.register_control().unwrap();
         checkpoint.close();
         assert!(ticket.wait_until_turn().await.is_err());
-        assert!(checkpoint.register_control().is_err());
+        assert_eq!(
+            checkpoint.register_control().unwrap_err(),
+            GoalCheckpointRegistrationError::Closed
+        );
         assert!(checkpoint.admit_operation().await.is_err());
     }
 

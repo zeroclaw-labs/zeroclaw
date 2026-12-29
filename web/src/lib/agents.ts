@@ -2,6 +2,7 @@ import { getCost, getMapKeys, getMemory, getSessions, listProps, patchConfig } f
 
 export interface AgentSummary {
   alias: string;
+  avatar?: string;
   enabled: boolean;
   modelProvider: string;
   channels: string[];
@@ -244,6 +245,7 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
         alias,
         enabled: entryValue(lookup('enabled') ?? { populated: false }) === 'true',
         modelProvider: stringField('model_provider'),
+        avatar: stringField('avatar') || undefined,
         channels: entryAsStringArray(lookup('channels')),
         riskProfile: stringField('risk_profile'),
         runtimeProfile: stringField('runtime_profile'),

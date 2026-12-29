@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use zeroclaw_config::scattered_types::ContextCompressionConfig;
-use zeroclaw_config::schema::StreamReasoningMode;
+use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
 
 /// How to handle max-tool-iteration exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,6 +26,8 @@ pub struct LoopKnobs {
     /// draft/status surface. Raw reasoning is opt-in; the default only emits a
     /// liveness tick so existing channel progress remains privacy-preserving.
     pub draft_reasoning: StreamReasoningMode,
+    /// Tool-round progress status behavior on streaming channel drafts.
+    pub tool_status_mode: ToolStatusMode,
     /// Physical provider references admitted for this automatically routed
     /// turn. Side routes such as a dedicated vision provider must satisfy the
     /// same boundary as the primary/fallback chain.
@@ -49,6 +51,7 @@ impl Default for LoopKnobs {
             max_iteration_behavior: MaxIterationBehavior::GracefulSummary,
             detect_protocol_without_tools: true,
             draft_reasoning: StreamReasoningMode::Status,
+            tool_status_mode: ToolStatusMode::default(),
             provider_attempt_allowlist: None,
             yield_to_steering: false,
             summary_compaction: None,
