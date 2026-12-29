@@ -10806,7 +10806,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 final_temperature,
                 peripheral,
                 true,
-                session_state_file,
+                // Native session capture owns this path now. Do not pass the
+                // binding file to the retired legacy JSON transcript loader.
+                None,
                 None,
                 zeroclaw_api::ingress::TurnOrigin::Interactive,
                 zeroclaw_runtime::agent::loop_::AgentRunOverrides {
