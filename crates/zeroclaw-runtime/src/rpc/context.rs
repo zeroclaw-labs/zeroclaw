@@ -763,14 +763,11 @@ impl RpcContext {
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
         let authority = LiveConfigAuthority::for_tests(config);
-        // The source owns installation preparation and legacy import. Do not
-        // upgrade here: migration fixtures may still be writing legacy rows
-        // after the context is assembled, before their first native open.
-        let native_sessions = session_repository.as_ref().map(|_| {
-            Arc::new(zeroclaw_session_host::NativeSessionHub::new(
-                authority.live_handle(),
-            )) as Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>
-        });
+        // Persistence fixtures opt into the native engine explicitly. Keeping
+        // the source detached here preserves legacy-only fixtures that seed
+        // the compatibility backend before exercising uploads or memory; a
+        // native fixture installs the hub after its migration setup.
+        let native_sessions = None;
         Arc::new(Self {
             config: authority.live_handle(),
             config_authority: authority.clone(),

@@ -11732,6 +11732,15 @@ impl RpcDispatcher {
                 format!("Unknown agent {alias:?} (no [agents.{alias}] entry configured)"),
             ));
         }
+        if matches!(
+            config.agents.get(alias).map(|agent| agent.memory.backend),
+            Some(zeroclaw_config::multi_agent::MemoryBackendKind::None)
+        ) {
+            return Err(rpc_err(
+                INTERNAL_ERROR,
+                format!("Memory is disabled for agent {alias:?}"),
+            ));
+        }
         if private_plane {
             return Ok((memory, Some(alias.to_string())));
         }
@@ -11756,6 +11765,10 @@ impl RpcDispatcher {
         // authenticated principal, shared for the operator), composed with
         // the agent dimension; see `memory_plane`.
         let plane = self.memory_plane(req.plane.as_deref(), Method::MemoryList)?;
+        let session_id = req
+            .session_id
+            .as_deref()
+            .map(zeroclaw_api::session_keys::sanitize_session_key);
         let (mem, agent) = self
             .memory_for_request(Method::MemoryList, req.agent.as_deref(), plane.is_some())
             .await?;
@@ -11764,12 +11777,12 @@ impl RpcDispatcher {
                 .list_for_principal(
                     &scope.with_agent(agent),
                     category.as_ref(),
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
             None => mem
-                .list(category.as_ref(), req.session_id.as_deref())
+                .list(category.as_ref(), session_id.as_deref())
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory list failed: {e}")))?,
         };
@@ -11781,6 +11794,10 @@ impl RpcDispatcher {
     async fn handle_memory_search(&self, params: &Value) -> RpcResult {
         let req: MemorySearchParams = parse_params(params)?;
         let plane = self.memory_plane(req.plane.as_deref(), Method::MemorySearch)?;
+        let session_id = req
+            .session_id
+            .as_deref()
+            .map(zeroclaw_api::session_keys::sanitize_session_key);
         let (mem, agent) = self
             .memory_for_request(Method::MemorySearch, req.agent.as_deref(), plane.is_some())
             .await?;
@@ -11790,7 +11807,7 @@ impl RpcDispatcher {
                     &scope.with_agent(agent),
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -11800,7 +11817,7 @@ impl RpcDispatcher {
                 .recall(
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -11849,6 +11866,10 @@ impl RpcDispatcher {
             .map(Self::parse_memory_category)
             .unwrap_or(MemoryCategory::Custom("user".into()));
         let plane = self.memory_plane(req.plane.as_deref(), Method::MemoryStore)?;
+        let session_id = req
+            .session_id
+            .as_deref()
+            .map(zeroclaw_api::session_keys::sanitize_session_key);
         let (mem, agent) = self
             .memory_for_request(Method::MemoryStore, req.agent.as_deref(), plane.is_some())
             .await?;
@@ -11859,12 +11880,12 @@ impl RpcDispatcher {
                     &req.key,
                     &req.content,
                     category,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
             None => mem
-                .store(&req.key, &req.content, category, req.session_id.as_deref())
+                .store(&req.key, &req.content, category, session_id.as_deref())
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?,
         }
@@ -37380,7 +37401,7 @@ mod tests {
             .create_map_key("agents", "preserve")
             .expect("create disposable agent");
         config.agents.get_mut("preserve").unwrap().workspace.path = Some(workspace.clone());
-        let dispatcher = make_config_set_test_dispatcher(config);
+        let (dispatcher, _) = make_native_test_dispatcher(config);
         let generation = dispatcher.ctx.agent_lifecycle.alias_generation("preserve");
 
         dispatcher

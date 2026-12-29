@@ -279,6 +279,12 @@ tool-read-skill = Read the full source file for an available skill by name. Use 
 tool-schedule = Manage scheduled shell-only tasks. Actions: create/add/once/list/get/cancel/remove/pause/resume. WARNING: This tool creates shell jobs whose output is only logged, NOT delivered to any channel. To send a scheduled message to Discord/Telegram/Slack/Matrix, use the cron_add tool with job_type='agent' and a delivery config like {"{"}"mode":"announce","channel":"discord","to":"<channel_id>"{"}"}.
 
 tool-sessions-history-header = Session '{ $session_id }': showing { $shown }/{ $total } messages
+tool-sessions-native-summary = Session '{ $session_id }' ({ $channel }): { $messages } messages; last activity { $last_activity }
+tool-sessions-native-history = Session '{ $session_id }' history:
+tool-sessions-native-empty = Session has no recorded messages.
+tool-sessions-native-reader-unavailable = No active native session history reader is available.
+tool-sessions-native-mutation-unsupported = { $tool } cannot mutate native event history.
+tool-sessions-not-found = Session '{ $session_id }' was not found.
 tool-sessions-send = Deprecated legacy compatibility tool. Appends content to an existing Chat session's conversation history as an ordinary 'user' message. This does not notify or run the session and is not live message delivery. Use send_message_to_peer for agent-to-agent messaging.
 tool-sessions-send-param-session-id = The existing Chat session ID whose legacy history should be appended (for example, telegram__user123). Gateway dashboard sessions may be addressed by their dashboard ID or by gw_<id>.
 tool-sessions-send-param-message = Legacy content to append as an ordinary 'user' message; this does not notify or run the session.
