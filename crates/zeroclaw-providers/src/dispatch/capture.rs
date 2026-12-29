@@ -247,6 +247,7 @@ impl Recorder {
             finish_ref: None,
             served_ref: None,
             adapter_response_observed: false,
+            completed: false,
             pending_signed_projection: None,
             pending_position: None,
         }))
