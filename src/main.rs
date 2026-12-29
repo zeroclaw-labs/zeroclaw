@@ -10789,6 +10789,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 session_state_file.as_deref(),
             )
             .await?;
+            let capture_cli_session = session_state_file.is_some();
             let session_source: Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource> =
                 Arc::new(zeroclaw::session_events::NativeSessionHub::new(
                     authority.execution_capability().config_handle(),
@@ -10818,15 +10819,19 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     ..Default::default()
                 },
             ));
-            zeroclaw_api::session_events::capture::scope_session_execution(
-                session_execution,
-                zeroclaw_kernel::session::engine::scope_engine_session_source(
-                    session_source,
-                    execution,
-                ),
-            )
-            .await
-            .map(|_| ())
+            if capture_cli_session {
+                zeroclaw_api::session_events::capture::scope_session_execution(
+                    session_execution,
+                    zeroclaw_kernel::session::engine::scope_engine_session_source(
+                        session_source,
+                        execution,
+                    ),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                execution.await.map(|_| ())
+            }
         }
 
         Commands::Acp {

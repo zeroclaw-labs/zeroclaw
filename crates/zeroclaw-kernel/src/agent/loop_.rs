@@ -3391,10 +3391,11 @@ async fn run_inner(
 
                 let native_session =
                     zeroclaw_api::session_events::capture::current_session_execution();
+                let native_turn_id = uuid::Uuid::new_v4().to_string();
                 let native_input = native_session.as_ref().map(|_| {
                     zeroclaw_api::session_events::capture::EngineTurnInput {
                         execution_workspace: Some(agent_workspace.clone()),
-                        turn_id: turn_id.clone(),
+                        turn_id: native_turn_id.clone(),
                         agent_alias: Some(agent_alias.to_string()),
                         ingress: IngressContext::from_parts(origin, internal_principal.clone()),
                         reply_route: None,
