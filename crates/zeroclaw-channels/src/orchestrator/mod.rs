@@ -5563,6 +5563,12 @@ fn channel_history_before_turn_delta<'a>(
 /// entry for `sender_key`, so a caller that appended anyway would just
 /// recreate an unreconciled entry from its own working buffer instead of
 /// letting the next turn reload from the backend.
+///
+/// A write the store withheld (the cursor is `Lost` or no longer holds) is not
+/// that case: it counts as reconciled, so the cache is not evicted, still
+/// holds the pre-trim history, and the caller appends onto it. The durable
+/// transcript stays untrimmed until a later turn's trim is published, which a
+/// writer that keeps appending can keep postponing.
 #[expect(
     clippy::too_many_arguments,
     reason = "each value is one input of the single trim decision"
