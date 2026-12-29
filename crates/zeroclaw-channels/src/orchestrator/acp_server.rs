@@ -8464,12 +8464,22 @@ mod tests {
             let page = native
                 .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
+            let completed_attempts: Vec<_> = page
+                .events
+                .iter()
+                .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
+                .map(|event| {
+                    (
+                        format!("{:?}", event.event_id),
+                        format!("{:?}", event.turn_id),
+                        format!("{:?}", event.invocation_id),
+                    )
+                })
+                .collect();
             assert_eq!(
-                page.events
-                    .iter()
-                    .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
-                    .count(),
-                1
+                completed_attempts.len(),
+                1,
+                "unexpected provider attempts: {completed_attempts:?}"
             );
             let content = page
                 .events
