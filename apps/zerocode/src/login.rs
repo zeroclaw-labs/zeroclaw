@@ -68,6 +68,50 @@ pub(crate) fn active_credential_dir(
     Ok(root)
 }
 
+/// Whether `section` refers to a `zerocode`-managed device certificate (none
+/// yet, the legacy URL cache, or a staged generation under `credential_dir`)
+/// rather than an external/out-of-band certificate.
+///
+/// Interactive OIDC re-login re-issues a fresh managed certificate generation
+/// so the gateway's certificate route can claim any newly staged daemon-held
+/// refresh grant (for example after SSO session expiry, `auth/sign_out`, or
+/// disabled-user recovery). External certificates are never replaced unless the
+/// caller explicitly passes `--enroll`.
+fn is_managed_certificate(
+    config_dir: &Path,
+    uri: &str,
+    section: &config::WssTlsSection,
+) -> Result<bool> {
+    if section.client_cert_path.is_empty() && section.client_key_path.is_empty() {
+        return Ok(true);
+    }
+    if section.client_cert_path.is_empty() || section.client_key_path.is_empty() {
+        return Ok(false);
+    }
+    let root = std::path::absolute(credential_dir(config_dir, uri))?;
+    let cert = std::path::absolute(Path::new(&section.client_cert_path))?;
+    let key = std::path::absolute(Path::new(&section.client_key_path))?;
+    let legacy = cert == root.join("tls/client.crt") && key == root.join("tls/client.key");
+    let generation = cert.parent().and_then(Path::parent).is_some_and(|gen_dir| {
+        gen_dir.parent() == Some(root.join("generations").as_path())
+            && cert == gen_dir.join("tls/client.crt")
+            && key == gen_dir.join("tls/client.key")
+    });
+    Ok(legacy || generation)
+}
+
+fn should_reissue_managed_certificate(
+    config_dir: &Path,
+    uri: &str,
+    section: &config::WssTlsSection,
+    cli: &Cli,
+) -> Result<bool> {
+    if cli.tls_client_cert.is_some() || cli.tls_client_key.is_some() {
+        return Ok(false);
+    }
+    is_managed_certificate(config_dir, uri, section)
+}
+
 /// X.509 is the authority for certificate lifetime, not profile.json or token
 /// expiry. A missing, malformed, expired or not-yet-valid identity is replaced
 /// before a WSS attempt; the new handshake still verifies key/CA/signature.
@@ -452,6 +496,8 @@ pub(crate) async fn run(args: &LoginArgs, cli: &Cli, config_dir: &Path) -> Resul
             *value = absolute(&credentials.join("tls").join(name).to_string_lossy())?;
         }
     }
+    let force_enroll =
+        cli.enroll || should_reissue_managed_certificate(config_dir, &uri, &section, cli)?;
     let login = authenticate(
         &uri,
         &gateway,
@@ -459,7 +505,7 @@ pub(crate) async fn run(args: &LoginArgs, cli: &Cli, config_dir: &Path) -> Resul
         &mut section,
         &mut gateway_section,
         config_dir,
-        cli.enroll,
+        force_enroll,
     )
     .await?;
     login.persist(config_dir, &uri, true)?;
@@ -514,6 +560,8 @@ pub(crate) async fn renew_expired(
     let alias = provider_alias(&login.auth_provider)?;
     let mut gateway_section = login.gateway_tls.clone();
     eprintln!("{}", i18n::t("zc-login-expired"));
+    let reissue_managed =
+        force && should_reissue_managed_certificate(config_dir, &uri, &section, cli)?;
     let mut renewed = authenticate(
         &uri,
         &login.enroll_url,
@@ -521,7 +569,7 @@ pub(crate) async fn renew_expired(
         &mut section,
         &mut gateway_section,
         config_dir,
-        false,
+        reissue_managed,
     )
     .await?;
     let effective_tls = renewed.login.tls.clone();
@@ -860,5 +908,78 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read(old_key).unwrap(), b"synthetic-old-key");
         assert_eq!(std::fs::read(candidate).unwrap(), b"synthetic-new-key");
+    }
+
+    #[test]
+    fn interactive_relogin_reissues_managed_certs_but_preserves_external_certs() {
+        use clap::Parser as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = "wss://daemon.example/rpc";
+        let root = credential_dir(dir.path(), uri);
+        let generation = root.join("generations/login-existing");
+        let default_cli = Cli::parse_from(["zerocode"]);
+
+        // Empty (first-time) config is managed.
+        let empty = config::WssTlsSection::default();
+        assert!(is_managed_certificate(dir.path(), uri, &empty).unwrap());
+        assert!(should_reissue_managed_certificate(dir.path(), uri, &empty, &default_cli).unwrap());
+
+        // Current generation under `<credential_dir>/generations/<id>/tls/` is managed.
+        let managed_gen = config::WssTlsSection {
+            client_cert_path: generation.join("tls/client.crt").display().to_string(),
+            client_key_path: generation.join("tls/client.key").display().to_string(),
+            ..Default::default()
+        };
+        assert!(is_managed_certificate(dir.path(), uri, &managed_gen).unwrap());
+        assert!(
+            should_reissue_managed_certificate(dir.path(), uri, &managed_gen, &default_cli)
+                .unwrap()
+        );
+
+        // Legacy managed cache under `<credential_dir>/tls/` is managed.
+        let managed_legacy = config::WssTlsSection {
+            client_cert_path: root.join("tls/client.crt").display().to_string(),
+            client_key_path: root.join("tls/client.key").display().to_string(),
+            ..Default::default()
+        };
+        assert!(is_managed_certificate(dir.path(), uri, &managed_legacy).unwrap());
+        assert!(
+            should_reissue_managed_certificate(dir.path(), uri, &managed_legacy, &default_cli)
+                .unwrap()
+        );
+
+        // Explicit CLI cert/key override suppresses automatic managed re-issuance.
+        let cli_override = Cli::try_parse_from([
+            "zerocode",
+            "--tls-client-cert",
+            "/tmp/external/client.crt",
+            "--tls-client-key",
+            "/tmp/external/client.key",
+        ])
+        .unwrap();
+        assert!(
+            !should_reissue_managed_certificate(dir.path(), uri, &managed_gen, &cli_override)
+                .unwrap()
+        );
+
+        // External / out-of-band certificate paths are NOT managed and must be preserved.
+        let external = config::WssTlsSection {
+            client_cert_path: dir.path().join("external/client.crt").display().to_string(),
+            client_key_path: dir.path().join("external/client.key").display().to_string(),
+            ..Default::default()
+        };
+        assert!(!is_managed_certificate(dir.path(), uri, &external).unwrap());
+        assert!(
+            !should_reissue_managed_certificate(dir.path(), uri, &external, &default_cli).unwrap()
+        );
+
+        // Mixed managed cert + external key is NOT treated as managed.
+        let mixed = config::WssTlsSection {
+            client_cert_path: generation.join("tls/client.crt").display().to_string(),
+            client_key_path: dir.path().join("external/client.key").display().to_string(),
+            ..Default::default()
+        };
+        assert!(!is_managed_certificate(dir.path(), uri, &mixed).unwrap());
     }
 }
