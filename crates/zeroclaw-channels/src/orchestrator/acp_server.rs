@@ -8411,6 +8411,11 @@ mod tests {
                 .get_mut("default")
                 .expect("risk")
                 .allowed_tools = vec!["__fixture_no_tools__".into()];
+            config
+                .runtime_profiles
+                .get_mut("default")
+                .expect("runtime")
+                .max_tool_iterations = 1;
             let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
             let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
                 authority.live_handle(),
