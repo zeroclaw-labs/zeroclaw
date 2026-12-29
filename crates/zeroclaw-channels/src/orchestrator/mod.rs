@@ -21314,7 +21314,7 @@ pub async fn deliver_announcement_addressed(
                 .ok_or_else(not_configured)?;
             let storage = zeroclaw_config::live::LiveConfig::new(config.clone());
             let ch = crate::simplex::SimplexChannel::new(alias.into(), storage.handle());
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(feature = "channel-signal")]
         "signal" => {
@@ -70685,6 +70685,7 @@ Done."#;
             None,
             Default::default(),
             "simplex".into(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -70716,6 +70717,7 @@ Done."#;
             None,
             Default::default(),
             "simplex".into(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
