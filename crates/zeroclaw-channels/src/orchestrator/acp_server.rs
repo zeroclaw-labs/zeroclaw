@@ -309,6 +309,10 @@ impl AcpServer {
         store: Option<Arc<SessionRepository>>,
     ) -> Self {
         let (writer_tx, writer_rx) = mpsc::channel::<String>(256);
+        let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            authority.live_handle(),
+        ));
+        let capability = authority.execution_capability();
         Self::with_writer(
             ConfigSource::Live(authority.live_handle()),
             authority.agent_lifecycle(),
@@ -317,9 +321,22 @@ impl AcpServer {
             Some(writer_rx),
             store,
         )
-        .with_session_source(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
-            authority.live_handle(),
-        )))
+        .with_session_history(
+            source,
+            Arc::new(move |alias, stream| {
+                Ok(Arc::new(
+                    zeroclaw_runtime::live_config_authority::AgentHistoryAuthority {
+                        admission: capability.admit(alias)?.into(),
+                        actor: zeroclaw_api::session_events::EventActor::Principal {
+                            principal_id: zeroclaw_api::principal::PrincipalId::shared_operator().0,
+                        },
+                        stream,
+                        origin: TurnOrigin::Interactive,
+                        parent_alias: None,
+                    },
+                ))
+            }),
+        )
     }
 
     pub fn new(config: Config, acp_config: AcpServerConfig) -> Self {
@@ -476,6 +493,20 @@ impl AcpServer {
         source: Arc<zeroclaw_session_host::SessionSource>,
     ) -> Self {
         self.session_source = Some(source);
+        self
+    }
+
+    /// Bind the host source and the live authorization factory used by native
+    /// ACP history operations. Keeping these together prevents ACP from
+    /// creating a session in the host while silently falling back to the
+    /// legacy in-memory transcript path for the same request.
+    pub fn with_session_history(
+        mut self,
+        source: Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>,
+        authority: SessionHistoryAuthorityFactory,
+    ) -> Self {
+        self.session_source = Some(source.clone());
+        self.native_history = Some((source, authority));
         self
     }
 
@@ -8382,6 +8413,7 @@ mod tests {
                 .sessions()
                 .await
                 .expect("initialize standard storage");
+            let capability = authority.execution_capability();
             let store = Arc::new(SessionRepository::new(directory.path()).expect("protocol store"));
             let (tx, mut rx) = mpsc::channel(256);
             let server = Arc::new(
@@ -8392,7 +8424,23 @@ mod tests {
                     tx,
                     store.clone(),
                 )
-                .with_session_source(source.clone()),
+                .with_session_history(
+                    source.clone(),
+                    Arc::new(move |alias, stream| {
+                        Ok(Arc::new(
+                            zeroclaw_runtime::live_config_authority::AgentHistoryAuthority {
+                                admission: capability.admit(alias)?.into(),
+                                actor: zeroclaw_api::session_events::EventActor::Principal {
+                                    principal_id:
+                                        zeroclaw_api::principal::PrincipalId::shared_operator().0,
+                                },
+                                stream,
+                                origin: TurnOrigin::Interactive,
+                                parent_alias: None,
+                            },
+                        ))
+                    }),
+                ),
             );
             server.process_line(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":directory.path(),"agentAlias":"test-agent"}}).to_string()).await;
             let created = response(&mut rx, 1).await;
