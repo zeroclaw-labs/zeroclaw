@@ -30574,6 +30574,9 @@ BTC is currently around $65,000 based on latest tool output."#
         fn has_filesystem_access(&self) -> bool {
             true
         }
+        fn has_shell_access(&self) -> bool {
+            true
+        }
         fn storage_path(&self) -> std::path::PathBuf {
             std::env::temp_dir()
         }
