@@ -4884,8 +4884,7 @@ impl RpcDispatcher {
             ));
         };
         if self
-            .auth
-            .as_ref()
+            .authentication()
             .is_some_and(|auth| auth.identity.method != zeroclaw_api::principal::AuthMethod::Oidc)
         {
             return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
