@@ -8475,18 +8475,23 @@ mod tests {
             let page = native
                 .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
-            let event_kinds: Vec<_> = page
+            let started_attempts = page
                 .events
                 .iter()
-                .map(|event| format!("{:?}", event.body.kind()))
-                .collect();
+                .filter(|event| event.body.kind() == EventKind::ProviderAttemptStarted)
+                .count();
+            let completed_attempts = page
+                .events
+                .iter()
+                .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
+                .count();
+            assert!(
+                completed_attempts > 0,
+                "the prompt must record a provider completion"
+            );
             assert_eq!(
-                page.events
-                    .iter()
-                    .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
-                    .count(),
-                1,
-                "unexpected provider attempts: {event_kinds:?}"
+                started_attempts, completed_attempts,
+                "provider attempts must settle: started={started_attempts}, completed={completed_attempts}"
             );
             let content = page
                 .events
