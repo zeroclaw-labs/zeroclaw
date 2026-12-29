@@ -212,6 +212,18 @@ pub async fn run(config: &Config, alias: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn quickstart_accepts_only_the_paired_transport_fields() {
+        use zeroclaw_runtime::quickstart::{FieldSection, field_shape};
+
+        let mut keys: Vec<_> = field_shape(FieldSection::Channel, "simplex")
+            .into_iter()
+            .map(|field| field.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["managed_cli", "websocket_url"]);
+    }
+
+    #[test]
     fn pairing_preserves_other_channels_and_rejects_existing_grants() {
         let mut config = Config::default();
         let mut owner = zeroclaw_config::schema::AliasedAgentConfig::default();

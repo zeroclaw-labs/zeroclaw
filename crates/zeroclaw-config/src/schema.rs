@@ -13698,10 +13698,11 @@ pub const CHANNEL_REQUIRED_CREDENTIALS: &[(&str, &[&str])] = &[
 ];
 
 /// Fields Quickstart may collect that are not individually required:
-/// regional selection and alternative authentication modes. Matrix requires
+/// transport settings, regional selection and alternative auth modes. Matrix requires
 /// at least one auth mode, which `apply_channels` enforces as a disjunction.
 pub const CHANNEL_OPTIONAL_CREDENTIALS: &[(&str, &[&str])] = &[
     ("lark", &["use_feishu"]),
+    ("simplex", &["websocket_url", "managed_cli"]),
     ("matrix", &["access_token", "user_id", "password"]),
 ];
 
