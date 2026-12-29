@@ -7094,7 +7094,8 @@ mod tests {
             loop {
                 let wire = writer_rx.recv().await.expect("ACP writer must remain open");
                 let value: Value = serde_json::from_str(&wire).expect("valid JSON-RPC frame");
-                let is_prompt_response = value.get("id").and_then(Value::as_i64) == Some(3);
+                let is_prompt_response = value.get("id").and_then(Value::as_i64) == Some(3)
+                    && (value.get("result").is_some() || value.get("error").is_some());
                 frames.push(value);
                 if is_prompt_response {
                     return frames;
@@ -7106,8 +7107,15 @@ mod tests {
 
         let prompt_response = frames
             .iter()
-            .find(|frame| frame.get("id").and_then(Value::as_i64) == Some(3))
+            .find(|frame| {
+                frame.get("id").and_then(Value::as_i64) == Some(3)
+                    && (frame.get("result").is_some() || frame.get("error").is_some())
+            })
             .expect("session/prompt response");
+        assert!(
+            prompt_response.get("error").is_none(),
+            "session/prompt failed: {prompt_response}"
+        );
         assert_eq!(prompt_response["result"]["stopReason"], "end_turn");
         assert_eq!(
             prompt_response["result"]["content"],
