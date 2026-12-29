@@ -2705,7 +2705,7 @@ impl AcpServer {
         f: impl FnOnce(&Agent, &str, Option<zeroclaw_config::live::ConfigRevision>, u64) -> R,
     ) -> Option<R> {
         let session_arc = self.sessions.lock().await.get(id).cloned()?;
-        let session = session_arc.try_lock().ok()?;
+        let session = session_arc.lock().await;
         Some(f(
             &session.agent,
             &session.agent_alias,
