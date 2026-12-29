@@ -251,45 +251,19 @@ fn check_binary_column_collations(
     Ok(())
 }
 
-fn check_content_collation(
-    collations: &HashMap<String, Option<String>>,
-    qualified_table: &str,
-    label: &str,
-) -> Result<()> {
-    let collation = collations.get("content").and_then(Option::as_deref);
-    if !collation.is_some_and(|value| value.eq_ignore_ascii_case("utf8mb4_unicode_ci")) {
-        let found = collation.unwrap_or("none");
-        return Err(incompatible_schema_error(
-            qualified_table,
-            label,
-            &format!("column `content` must use utf8mb4_unicode_ci, found {found}"),
-        ));
-    }
-    Ok(())
-}
-
 fn check_datetime_columns(
     data_types: &HashMap<String, String>,
-    column_types: &HashMap<String, String>,
     columns: &[&str],
     qualified_table: &str,
     label: &str,
 ) -> Result<()> {
     for column in columns {
         let data_type = data_types.get(*column).map(String::as_str).unwrap_or("");
-        let column_type = column_types.get(*column).map(String::as_str).unwrap_or("");
-        if !data_type.eq_ignore_ascii_case("datetime")
-            || !column_type.eq_ignore_ascii_case("datetime(6)")
-        {
-            let found = if column_type.is_empty() {
-                data_type
-            } else {
-                column_type
-            };
+        if !data_type.eq_ignore_ascii_case("datetime") {
             return Err(incompatible_schema_error(
                 qualified_table,
                 label,
-                &format!("column `{column}` must be DATETIME(6), found {found}"),
+                &format!("column `{column}` must be DATETIME, found {data_type}"),
             ));
         }
     }
@@ -762,27 +736,23 @@ impl MariadbMemory {
         qualified_table: &str,
         label: &str,
     ) -> Result<()> {
-        let columns: Vec<(String, Option<String>, String, String)> = conn.exec(
-            "SELECT column_name, collation_name, data_type, column_type \
+        let columns: Vec<(String, Option<String>, String)> = conn.exec(
+            "SELECT column_name, collation_name, data_type \
              FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, table),
         )?;
         let existing: HashSet<String> = columns
             .iter()
-            .map(|(name, _, _, _)| name.to_ascii_lowercase())
+            .map(|(name, _, _)| name.to_ascii_lowercase())
             .collect();
         let collations: HashMap<String, Option<String>> = columns
             .iter()
-            .map(|(name, collation, _, _)| (name.to_ascii_lowercase(), collation.clone()))
+            .map(|(name, collation, _)| (name.to_ascii_lowercase(), collation.clone()))
             .collect();
         let data_types: HashMap<String, String> = columns
-            .iter()
-            .map(|(name, _, data_type, _)| (name.to_ascii_lowercase(), data_type.clone()))
-            .collect();
-        let column_types: HashMap<String, String> = columns
             .into_iter()
-            .map(|(name, _, _, column_type)| (name.to_ascii_lowercase(), column_type))
+            .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
             .collect();
 
         let unique = Self::unique_indexes(conn, schema, table)?;
@@ -793,14 +763,7 @@ impl MariadbMemory {
             qualified_table,
             label,
         )?;
-        check_content_collation(&collations, qualified_table, label)?;
-        check_datetime_columns(
-            &data_types,
-            &column_types,
-            TIMESTAMP_COLUMNS,
-            qualified_table,
-            label,
-        )
+        check_datetime_columns(&data_types, TIMESTAMP_COLUMNS, qualified_table, label)
     }
 
     fn validate_existing_agents_schema(
@@ -809,15 +772,15 @@ impl MariadbMemory {
         qualified_agents: &str,
         label: &str,
     ) -> Result<()> {
-        let columns: Vec<(String, Option<String>, String, String)> = conn.exec(
-            "SELECT column_name, collation_name, data_type, column_type \
+        let columns: Vec<(String, Option<String>, String)> = conn.exec(
+            "SELECT column_name, collation_name, data_type \
              FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, AGENTS_TABLE),
         )?;
         let existing: HashSet<String> = columns
             .iter()
-            .map(|(name, _, _, _)| name.to_ascii_lowercase())
+            .map(|(name, _, _)| name.to_ascii_lowercase())
             .collect();
         for required in ["id", "alias", "created_at"] {
             if !existing.contains(required) {
@@ -830,24 +793,14 @@ impl MariadbMemory {
         }
         let collations: HashMap<String, Option<String>> = columns
             .iter()
-            .map(|(name, collation, _, _)| (name.to_ascii_lowercase(), collation.clone()))
+            .map(|(name, collation, _)| (name.to_ascii_lowercase(), collation.clone()))
             .collect();
         let data_types: HashMap<String, String> = columns
-            .iter()
-            .map(|(name, _, data_type, _)| (name.to_ascii_lowercase(), data_type.clone()))
-            .collect();
-        let column_types: HashMap<String, String> = columns
             .into_iter()
-            .map(|(name, _, _, column_type)| (name.to_ascii_lowercase(), column_type))
+            .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
             .collect();
         check_binary_column_collations(&collations, &["id", "alias"], qualified_agents, label)?;
-        check_datetime_columns(
-            &data_types,
-            &column_types,
-            &["created_at"],
-            qualified_agents,
-            label,
-        )?;
+        check_datetime_columns(&data_types, &["created_at"], qualified_agents, label)?;
         let unique = Self::unique_indexes(conn, schema, AGENTS_TABLE)?;
         check_agents_schema(&unique, qualified_agents, label)
     }
@@ -1641,46 +1594,16 @@ mod tests {
             ("created_at".to_string(), "datetime".to_string()),
             ("updated_at".to_string(), "datetime".to_string()),
         ]);
-        let mut column_types = HashMap::from([
-            ("created_at".to_string(), "datetime(6)".to_string()),
-            ("updated_at".to_string(), "datetime(6)".to_string()),
-        ]);
         assert!(
-            check_datetime_columns(
-                &types,
-                &column_types,
-                TIMESTAMP_COLUMNS,
-                "`db`.`memories`",
-                "MariaDB"
-            )
-            .is_ok()
+            check_datetime_columns(&types, TIMESTAMP_COLUMNS, "`db`.`memories`", "MariaDB").is_ok()
         );
 
         types.insert("updated_at".to_string(), "varchar".to_string());
-        column_types.insert("updated_at".to_string(), "varchar(40)".to_string());
-        let error = check_datetime_columns(
-            &types,
-            &column_types,
-            TIMESTAMP_COLUMNS,
-            "`db`.`memories`",
-            "MariaDB",
-        )
-        .expect_err("VARCHAR timestamps must be rejected");
+        let error = check_datetime_columns(&types, TIMESTAMP_COLUMNS, "`db`.`memories`", "MariaDB")
+            .expect_err("VARCHAR timestamps must be rejected");
         let message = error.to_string();
         assert!(message.contains("`updated_at`"), "{message}");
         assert!(message.contains("DATETIME"), "{message}");
-
-        types.insert("updated_at".to_string(), "datetime".to_string());
-        column_types.insert("updated_at".to_string(), "datetime".to_string());
-        let error = check_datetime_columns(
-            &types,
-            &column_types,
-            TIMESTAMP_COLUMNS,
-            "`db`.`memories`",
-            "MariaDB",
-        )
-        .expect_err("DATETIME without microseconds must be rejected");
-        assert!(error.to_string().contains("DATETIME(6)"), "{error}");
     }
 
     #[test]
@@ -2482,6 +2405,72 @@ mod tests {
             assert_eq!(
                 reopened
                     .get("after_extra_col")
+                    .await
+                    .unwrap()
+                    .expect("new row should be readable")
+                    .content,
+                "still writable"
+            );
+        });
+
+        drop(runtime);
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn plain_datetime_and_alternate_content_collation_reopen() {
+        let db_url = test_db_url();
+        let schema = format!("zc_mem_compat_{}", Uuid::new_v4().simple());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+            memory
+                .store("compat_key", "MiXeD case", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let mut conn = memory.pool.get_conn().expect("connect");
+            conn.query_drop(format!(
+                "ALTER TABLE {} \
+                 MODIFY COLUMN created_at DATETIME NOT NULL, \
+                 MODIFY COLUMN updated_at DATETIME NOT NULL, \
+                 MODIFY COLUMN content LONGTEXT CHARACTER SET utf8mb4 \
+                 COLLATE utf8mb4_general_ci NOT NULL",
+                memory.qualified_table
+            ))
+            .expect("relax timestamp precision and content collation");
+            drop(conn);
+
+            let reopened = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("plain DATETIME and alternate content collation must reopen");
+            let entry = reopened
+                .get("compat_key")
+                .await
+                .unwrap()
+                .expect("existing row should remain readable");
+            assert_eq!(entry.content, "MiXeD case");
+            reopened
+                .store("compat_after", "still writable", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .get("compat_after")
                     .await
                     .unwrap()
                     .expect("new row should be readable")
