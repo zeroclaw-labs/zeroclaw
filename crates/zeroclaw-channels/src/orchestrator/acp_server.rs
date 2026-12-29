@@ -8518,14 +8518,14 @@ mod tests {
                 panic!("binding missing")
             };
             let binding: Value = serde_json::from_slice(&binding.body).expect("binding json");
-            let sessions = server.sessions.lock().await;
-            let session = sessions.get(sid).expect("session").lock().await;
-            assert_eq!(
-                binding["execution_context"]["cwd"],
-                serde_json::json!(session.agent.execution_workspace())
-            );
-            drop(session);
-            drop(sessions);
+            {
+                let sessions = server.sessions.lock().await;
+                let session = sessions.get(sid).expect("session").lock().await;
+                assert_eq!(
+                    binding["execution_context"]["cwd"],
+                    serde_json::json!(session.agent.execution_workspace())
+                );
+            }
             let PayloadRead::Present(payload) =
                 native.read_payload(&content.payload_id).expect("payload")
             else {
@@ -8540,6 +8540,8 @@ mod tests {
             assert!(
                 matches!(&content.parts[2],RecordedContentPart::Opaque {type_name,..} if type_name=="future_block")
             );
+            let sessions = server.sessions.lock().await;
+            let session = sessions.get(sid).expect("session").lock().await;
             assert!(
                 session
                     .agent
