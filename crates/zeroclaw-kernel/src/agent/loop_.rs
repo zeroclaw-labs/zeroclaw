@@ -3389,35 +3389,54 @@ async fn run_inner(
                     }
                 });
 
-                let response = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
-                let response = loop {
-                    if let Some(sys_msg) = history.first_mut()
-                        && sys_msg.role == "system"
-                    {
-                        sys_msg.content = build_system_prompt_for_turn(
-                            &agent_workspace,
-                            &model_name,
-                            &tool_descs,
-                            &deferred_section,
-                            &skills,
-                            Some(&agent.identity),
-                            bootstrap_max_chars,
-                            &risk_profile,
-                            model_provider.as_ref(),
-                            &tools_registry,
-                            &excluded_tools,
-                            activated_handle.as_ref(),
-                            agent.resolved.strict_tool_parsing,
-                            eff_prompt_injection_mode,
-                            eff_compact_context,
-                            eff_max_system_prompt_chars,
-                            true,
-                            config.channels.show_tool_calls,
-                            thinking_params.system_prompt_prefix.as_deref(),
-                            runtime.shell_profile().as_ref(),
-                        )?;
+                let native_session =
+                    zeroclaw_api::session_events::capture::current_session_execution();
+                let native_input = native_session.as_ref().map(|_| {
+                    zeroclaw_api::session_events::capture::EngineTurnInput {
+                        execution_workspace: Some(agent_workspace.clone()),
+                        turn_id: turn_id.clone(),
+                        agent_alias: Some(agent_alias.to_string()),
+                        ingress: IngressContext::from_parts(origin, internal_principal.clone()),
+                        reply_route: None,
+                        parts: vec![
+                            zeroclaw_api::session_events::capture::EngineInputPart::Text(
+                                effective_input.clone(),
+                            ),
+                        ],
+                        provider_ref: provider_name.clone(),
+                        model: model_name.clone(),
                     }
-                    match crate::agent::thinking::scope_native_thinking(
+                });
+                let turn_future = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(
+                    async {
+                        let response = loop {
+                            if let Some(sys_msg) = history.first_mut()
+                                && sys_msg.role == "system"
+                            {
+                                sys_msg.content = build_system_prompt_for_turn(
+                                    &agent_workspace,
+                                    &model_name,
+                                    &tool_descs,
+                                    &deferred_section,
+                                    &skills,
+                                    Some(&agent.identity),
+                                    bootstrap_max_chars,
+                                    &risk_profile,
+                                    model_provider.as_ref(),
+                                    &tools_registry,
+                                    &excluded_tools,
+                                    activated_handle.as_ref(),
+                                    agent.resolved.strict_tool_parsing,
+                                    eff_prompt_injection_mode,
+                                    eff_compact_context,
+                                    eff_max_system_prompt_chars,
+                                    true,
+                                    config.channels.show_tool_calls,
+                                    thinking_params.system_prompt_prefix.as_deref(),
+                                    runtime.shell_profile().as_ref(),
+                                )?;
+                            }
+                            match crate::agent::thinking::scope_native_thinking(
                         &thinking_params,
                             TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                                 cost_tracking_context.clone(),
@@ -3700,10 +3719,22 @@ async fn run_inner(
                             break String::new();
                         }
                     }
-                };
+                        };
 
-                Ok::<String, anyhow::Error>(response)
-                })).await?;
+                        Ok::<String, anyhow::Error>(response)
+                    },
+                ));
+                let response = match (native_session, native_input) {
+                    (Some(port), Some(input)) => {
+                        zeroclaw_api::session_events::capture::SessionExecutionPort::execute(
+                            port.as_ref(),
+                            input,
+                            turn_future,
+                        )
+                        .await?
+                    }
+                    _ => turn_future.await?,
+                };
 
                 // Clean up: stop the Ctrl+C listener and flush streaming events.
                 ctrlc_handle.abort();
