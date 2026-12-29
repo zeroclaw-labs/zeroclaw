@@ -30604,6 +30604,9 @@ api_key = "anthropic-key"
                 self.messages.lock().unwrap().push(message.clone());
                 Ok(())
             }
+            fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
             fn list_sessions(&self) -> Vec<String> {
                 Vec::new()
             }
