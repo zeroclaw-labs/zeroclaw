@@ -138,7 +138,7 @@ fn fixture(backend: &str) -> Fixture {
 
 #[tokio::test]
 async fn erasure_request_completes_cleanup_and_retries_keep_the_intent_receipt() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let f = fixture(backend);
         let receipt = f
             .owner
@@ -196,7 +196,7 @@ async fn erasure_request_completes_cleanup_and_retries_keep_the_intent_receipt()
 
 #[tokio::test]
 async fn erasure_intent_only_reopen_resumes_once_and_unauthorized_request_never_deletes() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let f = fixture(backend);
         assert!(matches!(
             f.owner
@@ -260,6 +260,7 @@ async fn erasure_intent_only_reopen_resumes_once_and_unauthorized_request_never_
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn jsonl_physical_erasure_failure_is_typed_and_the_same_intent_can_resume() {
     let f = fixture("jsonl");

@@ -1215,7 +1215,9 @@ pub(crate) mod tests {
             response::IntoResponse,
         };
         use http_body_util::BodyExt;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::tempdir().expect("directory");
             let mut config = zeroclaw_config::schema::Config {
                 data_dir: directory.path().into(),
@@ -1414,7 +1416,9 @@ pub(crate) mod tests {
             response::IntoResponse,
         };
         use tokio_util::sync::CancellationToken;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for session_id in ["team_alpha", "team.alpha"] {
                 let directory = tempfile::tempdir().expect("directory");
                 let mut config = zeroclaw_config::schema::Config {
@@ -1535,7 +1539,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn native_http_delivery_records_body_production_only_when_polled() {
         use http_body_util::BodyExt;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::tempdir().expect("directory");
             let mut config = zeroclaw_config::schema::Config {
                 data_dir: directory.path().into(),

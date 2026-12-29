@@ -94,7 +94,7 @@ fn response_text(h: &Harness, backend: &str) -> (String, Option<ProviderDiagnost
 
 #[tokio::test]
 async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         {
             let kind = "kilo";
             for mode in [
@@ -171,7 +171,7 @@ async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends()
 
 #[tokio::test]
 async fn cli_stdout_is_durable_before_child_exit_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         {
             let (dir, provider) = fixture("live");
             let h = Harness::new(backend);
@@ -218,7 +218,7 @@ async fn cli_stdout_is_durable_before_child_exit_both_backends() {
 
 #[tokio::test]
 async fn cli_split_credentials_preserve_durable_content_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         {
             let (_dir, provider) = fixture("split_credentials");
             let h = Harness::new(backend);
@@ -273,7 +273,7 @@ impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for FailProgre
 
 #[tokio::test]
 async fn cli_capture_failure_stops_and_reaps_owned_child_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         {
             let (dir, provider) = fixture("live");
             let mut h = Harness::new(backend);

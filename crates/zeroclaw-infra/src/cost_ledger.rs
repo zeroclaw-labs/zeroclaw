@@ -535,9 +535,7 @@ mod tests {
         use zeroclaw_api::model_provider::ChatMessage;
 
         for sqlite_source in [false, true] {
-            for target in std::iter::once(NativeBackend::Sqlite)
-                .chain(cfg!(unix).then_some(NativeBackend::Jsonl))
-            {
+            for target in NativeBackend::supported() {
                 let dir = TempDir::new().unwrap();
                 let source: Box<dyn SessionBackend> = if sqlite_source {
                     Box::new(fixtures::sqlite::SqliteSessionBackend::new(dir.path()).unwrap())
@@ -601,9 +599,7 @@ mod tests {
     fn installation_migrates_readable_costs_and_preserves_damaged_source() {
         use crate::session_events::{installation::NativeBackend, upgrade};
 
-        for backend in
-            std::iter::once(NativeBackend::Sqlite).chain(cfg!(unix).then_some(NativeBackend::Jsonl))
-        {
+        for backend in NativeBackend::supported() {
             let dir = TempDir::new().unwrap();
             // Simulate a prior import that persisted one record before stopping.
             let ledger = CostLedger::open_for_backend(dir.path(), backend).unwrap();
@@ -818,6 +814,9 @@ mod tests {
     #[test]
     fn legacy_cost_session_references_follow_transcript_id_normalization() {
         for (backend, name) in [(Backend::Sqlite, "sqlite"), (Backend::Jsonl, "jsonl")] {
+            if !installation::NativeBackend::supported_names().any(|native| native == name) {
+                continue;
+            }
             let dir = TempDir::new().unwrap();
             let path = resolve_path(dir.path(), name).unwrap();
             let ledger = CostLedger::open_backend(&path, backend).unwrap();

@@ -133,7 +133,7 @@ async fn persistent_cli_import_restore_and_clear_use_events_and_archive_source()
     use zeroclaw_api::session_events::capture::{
         ContextSnapshot, ContextTransformIntent, EngineTurnInput, current_provider_admission,
     };
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("dir");
         let path = dir.path().join("interactive.json");
         let legacy_history = vec![
@@ -298,7 +298,7 @@ async fn persistent_cli_import_restore_and_clear_use_events_and_archive_source()
 #[tokio::test]
 async fn cli_native_admission_retries_without_polling_and_checks_current_authority() {
     use zeroclaw_api::session_events::capture::EngineTurnInput;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("dir");
         let mut config = zeroclaw_config::schema::Config::default();
         config.risk_profiles.insert(
@@ -411,7 +411,7 @@ impl zeroclaw_api::tool::Tool for Effect {
 }
 #[tokio::test]
 async fn existing_agent_executes_through_coordinator_and_does_not_replay_effects() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
         let stream = SessionStreamId::new();
@@ -714,7 +714,7 @@ impl zeroclaw_kernel::session::engine::EngineSessionAuthority for Access {
 async fn native_family_source_restores_context_fences_legacy_and_excludes_another_owner() {
     use zeroclaw_api::session_events::capture::{ContextSnapshot, EngineTurnInput};
     use zeroclaw_kernel::session::engine::EngineSessionSource;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let legacy = Arc::new(
             zeroclaw_infra::session_events::upgrade::fixtures::session_store::SessionStore::new(
@@ -855,7 +855,7 @@ async fn child_capture_uses_a_distinct_stream_and_parent_receipt_never_replays()
         ChildDispatchIntent, ContextSnapshot, EngineTurnInput, current_provider_admission,
     };
     use zeroclaw_kernel::session::engine::EngineSessionSource;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let mut config = zeroclaw_config::schema::Config::default();
         config.data_dir = directory.path().to_owned();
@@ -1037,7 +1037,7 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
         current_provider_admission,
     };
     use zeroclaw_kernel::session::engine::EngineSessionSource;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let mut config = zeroclaw_config::schema::Config::default();
         config.data_dir = directory.path().to_owned();

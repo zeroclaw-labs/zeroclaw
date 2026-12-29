@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn owner_scoped_commands_and_restore_preserve_the_current_master_boundary() {
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             upgrade_installation(directory.path(), backend, |_| "agent".into()).expect("ready");
             let repository = SessionRepository::new(directory.path()).expect("repository");
@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn native_owner_effect_refusal_preserves_metadata_and_lifecycle() {
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             upgrade_installation(directory.path(), backend, |_| "agent".into()).expect("ready");
             let repository = SessionRepository::new(directory.path()).expect("repository");
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn protocol_entries_share_one_canonical_session_without_changing_owner_or_creation_source() {
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             upgrade_installation(directory.path(), backend, |_| "unattributed".into())
                 .expect("ready");
@@ -853,7 +853,7 @@ mod tests {
     fn nested_copies_restore_frozen_history_and_inherit_ownership_and_index_preview() {
         use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
         use zeroclaw_api::session_events::*;
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             let legacy =
                 crate::session_events::upgrade::legacy_acp::LegacyAcpStore::new(directory.path())
@@ -865,6 +865,7 @@ mod tests {
                 "original input",
             ))];
             legacy.append_turn("original", &messages).expect("history");
+            drop(legacy);
             upgrade_installation(directory.path(), backend, |_| "agent".into()).expect("upgrade");
             let repository = SessionRepository::new(directory.path()).expect("repository");
             let catalog = repository.catalog().expect("catalog");

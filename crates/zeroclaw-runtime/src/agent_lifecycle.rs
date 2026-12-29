@@ -581,7 +581,9 @@ mod tests {
 
     #[tokio::test]
     async fn standard_session_cascades_cover_acp_and_chat_on_both_backends() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let temp = tempfile::TempDir::new().unwrap();
             let mut config = Config {
                 data_dir: temp.path().join("data"),

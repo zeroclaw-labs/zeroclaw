@@ -140,7 +140,7 @@ async fn child_settlement_requires_the_bound_turn_after_reopen() {
             .expect("read")
             .expect("committed")
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for reconcile in [false, true] {
             let directory = tempfile::TempDir::new().expect("directory");
             let mut store = open_event_store(directory.path(), backend).expect("store");
@@ -319,7 +319,7 @@ async fn child_settlement_requires_the_bound_turn_after_reopen() {
 
 #[tokio::test]
 async fn erased_middle_part_preserves_other_text_without_inventing_search_terms() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let store = open_event_store(directory.path(), backend).expect("store");
         let stream = SessionStreamId::new();
@@ -441,7 +441,7 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
 
 #[tokio::test]
 async fn read_authorization_is_current_and_payload_paths_are_bounded() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
         let stream = SessionStreamId::new();
@@ -507,7 +507,7 @@ async fn read_authorization_is_current_and_payload_paths_are_bounded() {
 
 #[tokio::test]
 async fn shared_leaf_erasure_requires_every_scope_and_freezes_indirect_reads() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
         let a = SessionStreamId::new();
@@ -646,7 +646,7 @@ async fn subscription_uses_history_and_requires_acknowledgement() {
 
 #[tokio::test]
 async fn ordinary_history_permission_does_not_disclose_reasoning_leaves() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::tempdir().expect("directory");
         let store = open_event_store(dir.path(), backend).expect("store");
         let stream = SessionStreamId::new();

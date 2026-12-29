@@ -3868,7 +3868,9 @@ mod tests {
 
     #[tokio::test]
     async fn native_history_admission_tracks_sign_out_and_current_admin_grants() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::tempdir().unwrap();
             let server = idp(&["admins"], "gw").await;
             let mut config = sign_in_config(&server.uri());

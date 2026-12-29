@@ -23,6 +23,25 @@ pub(super) fn native_path(data_dir: &Path, backend: NativeBackend) -> PathBuf {
 }
 
 impl NativeBackend {
+    /// Native stores that can publish durable commits on this platform.
+    pub fn supported() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::Sqlite).chain(cfg!(unix).then_some(Self::Jsonl))
+    }
+
+    pub fn supported_names() -> impl Iterator<Item = &'static str> {
+        Self::supported().map(Self::name)
+    }
+
+    pub(super) fn ensure_supported(self) -> Result<(), AppendError> {
+        if Self::supported().any(|backend| backend == self) {
+            Ok(())
+        } else {
+            Err(AppendError::StorageUnavailable(
+                "JSONL directory durability is unsupported on this platform; use SQLite".into(),
+            ))
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, AppendError> {
         match value {
             "sqlite" => Ok(Self::Sqlite),

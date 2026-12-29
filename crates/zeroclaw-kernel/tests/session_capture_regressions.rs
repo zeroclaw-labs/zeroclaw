@@ -244,7 +244,7 @@ async fn timestamp_rendering_is_request_only_and_capture_retains_structured_time
             Ok("answer".into())
         }
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let messages = [ChatMessage::user("literal input").with_timestamp(1_800_000_000_000)];
         scope_provider_capture(
@@ -318,7 +318,7 @@ impl ModelProvider for Mixed {
 }
 #[tokio::test]
 async fn captured_session_regressions_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         audit_live(backend).await;
         audit_wire(backend).await;
         audit_replay_disclosure(backend).await;
@@ -726,7 +726,7 @@ async fn cancelled_provider_attempts_retain_durable_partial_and_never_retry() {
     use zeroclaw_api::session_events::capture::*;
     use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (partial, explicit_request, summary) in [
             (false, false, false),
             (true, true, false),
@@ -1170,7 +1170,7 @@ async fn audit_request_reasoning_disclosure(backend: &str) {
 async fn summary_policy_retains_system_context_and_captures_the_assembled_request() {
     use zeroclaw_api::principal::PrincipalId;
     use zeroclaw_api::session_events::capture::{ContextSnapshot, SessionContextPort};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let events = h.events();
         let session = zeroclaw_kernel::session::engine::EngineSession::new(
@@ -1512,7 +1512,7 @@ impl ModelProvider for RetryOnce {
 }
 #[tokio::test]
 async fn retry_capture_preserves_requested_route_and_terminal_causality_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
             "requested-route",
@@ -1600,7 +1600,7 @@ async fn retry_capture_preserves_requested_route_and_terminal_causality_both_bac
 async fn codex_done_only_and_mixed_parts_preserve_order_both_backends() {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in [
             "item_done",
             "terminal_only",
@@ -2002,7 +2002,7 @@ async fn provider_observation_append_rejects_gaps_overlap_and_reordering_both_ba
             vec![bytes, descriptor],
         )
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for coordinates in ["legacy", "indexed", "mixed"] {
             let positioned = coordinates != "legacy";
             let h = Harness::new(backend);

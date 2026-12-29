@@ -22,11 +22,7 @@ pub fn upgrade_installation(
     requested: NativeBackend,
     resolve_alias: impl Fn(Option<&str>) -> String,
 ) -> Result<(), AppendError> {
-    if requested == NativeBackend::Jsonl && !cfg!(unix) {
-        return Err(AppendError::StorageUnavailable(
-            "JSONL directory durability is unsupported on this platform; use SQLite".into(),
-        ));
-    }
+    requested.ensure_supported()?;
     let directory = data_dir.join("sessions");
     let mut guard = InstallationGuard::acquire(&directory)?;
     let target = match guard.phase() {

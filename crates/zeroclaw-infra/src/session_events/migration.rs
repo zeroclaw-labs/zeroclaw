@@ -463,6 +463,8 @@ pub(super) fn migrate_locked(
     installation: &mut InstallationGuard,
     target: NativeBackend,
 ) -> Result<(), AppendError> {
+    // Reject unsupported targets before publishing a writer fence.
+    target.ensure_supported()?;
     let (source, expected) = match installation.phase().cloned() {
         Some(FormatPhase::Ready { backend }) if backend == target => {
             crate::cost_ledger::CostLedger::open_for_backend(data_dir, target)

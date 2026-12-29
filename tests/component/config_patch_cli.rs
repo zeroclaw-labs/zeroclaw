@@ -1256,6 +1256,9 @@ fn model_provider_rename_cli_without_native_history_updates_saved_config() {
 fn model_provider_rename_cli_preserves_native_frozen_and_migrating_history() {
     use zeroclaw_infra::session_events::installation::{InstallationGuard, NativeBackend};
     for phase in ["sqlite", "jsonl", "frozen", "migrating"] {
+        if !cfg!(unix) && matches!(phase, "jsonl" | "migrating") {
+            continue;
+        }
         let config_dir = tempfile::tempdir().unwrap();
         seed_provider_rename_config(config_dir.path());
         let data_dir = config_dir.path().join("data");

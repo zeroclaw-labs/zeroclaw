@@ -318,7 +318,7 @@ impl TurnExecutorPort for Executor {
 
 #[tokio::test]
 async fn input_retry_returns_original_receipt_without_reexecuting() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
         let stream = SessionStreamId::new();

@@ -167,7 +167,7 @@ fn session(store: Arc<dyn SessionEventStore>) -> EngineSession {
 
 #[tokio::test]
 async fn dropped_child_initializer_waiter_settles_a_later_worker_result() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for after_commit in [false, true] {
             let directory = tempfile::TempDir::new().expect("directory");
             let entered = Arc::new(tokio::sync::Notify::new());

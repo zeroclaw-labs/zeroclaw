@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn discovery_owner_filter_uses_root_ownership_in_both_backends() {
         use zeroclaw_api::principal::PrincipalId;
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().unwrap();
             upgrade_installation(directory.path(), backend, |_| "agent".into()).unwrap();
             let pool = EventStorePool::default();
@@ -561,6 +561,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn jsonl_index_uses_the_same_logical_rows() {
         let directory = tempfile::tempdir().expect("directory");
@@ -612,7 +613,7 @@ mod tests {
         use crate::session_events::upgrade::fixtures::sqlite::SqliteSessionBackend;
         use zeroclaw_api::model_provider::ChatMessage;
 
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             let legacy = SqliteSessionBackend::new(directory.path()).expect("legacy");
             legacy

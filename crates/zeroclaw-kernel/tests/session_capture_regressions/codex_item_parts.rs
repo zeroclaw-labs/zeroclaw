@@ -158,7 +158,7 @@ fn assert_reopened(
 
 #[tokio::test]
 async fn codex_late_coordinates_preserve_observed_order_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for streaming in [false, true] {
             for identity in ["item_id", "unattributed", "interleaved"] {
                 for ending in ["completed", "eof", "error"] {
@@ -232,7 +232,7 @@ async fn codex_late_coordinates_preserve_observed_order_both_backends() {
 
 #[tokio::test]
 async fn codex_later_item_parts_preserve_media_and_unknown_updates_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for streaming in [false, true] {
             for delivery in ["terminal", "item_then_terminal", "changed_parts"] {
                 let first = json!({

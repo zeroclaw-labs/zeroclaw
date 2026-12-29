@@ -118,7 +118,7 @@ async fn compatible_multimodal_streams_capture_before_completion_eof_and_error()
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for api in ["structured", "system", "history"] {
             for owned in [false, true] {
                 for terminal in ["complete", "eof", "error"] {
@@ -414,7 +414,7 @@ async fn compatible_multimodal_streams_capture_before_completion_eof_and_error()
 
 #[tokio::test]
 async fn compatible_stream_decode_failures_preserve_valid_prefix_and_signed_reasoning() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for api in ["structured", "system", "history"] {
             for ending in [
                 "invalid_utf8",

@@ -4269,7 +4269,9 @@ mod tests {
         use axum::{Router, http::StatusCode, routing::post};
         use zeroclaw_api::session_events::{EventCursor, EventKind, SessionEventStore};
         use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = calls.clone();
             let app = Router::new().route(

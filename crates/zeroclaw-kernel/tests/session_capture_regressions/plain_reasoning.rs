@@ -19,7 +19,7 @@ fn payload_bytes(h: &Harness, reference: &StoredPayloadRef) -> Vec<u8> {
 
 #[tokio::test]
 async fn plain_reasoning_and_unknown_content_are_preserved_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (adapter, field) in [
             ("openai", "reasoning_content"),
             ("compatible", "reasoning_content"),

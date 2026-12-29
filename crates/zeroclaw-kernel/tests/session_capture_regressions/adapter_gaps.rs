@@ -152,7 +152,7 @@ fn assert_acp_thought(content: &[(String, Vec<u8>)]) {
 
 #[tokio::test]
 async fn hailo_retains_reasoning_and_inline_order_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (content, thinking, expected) in [
             (
                 "answer",
@@ -224,7 +224,7 @@ async fn hailo_retains_reasoning_and_inline_order_both_backends() {
 
 #[tokio::test]
 async fn hailo_http_rejections_keep_exact_evidence_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for status in [401, 429] {
             let wire = json!({"error":{"code":"fixture_rejection","message":"request rejected","api_key":"fixture-secret"}});
             let (url, server) = server("/api/chat", wire, status).await;
@@ -257,7 +257,7 @@ async fn hailo_http_rejections_keep_exact_evidence_both_backends() {
 #[tokio::test]
 async fn hailo_rejection_with_truncated_body_remains_definite_both_backends() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
@@ -333,7 +333,7 @@ async fn copilot_capture_child() {
     std::fs::create_dir_all(&cache).expect("cache");
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700))
         .expect("private cache");
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for field in ["reasoning_content", "reasoning"] {
             let mut message = json!({"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"image_url","image_url":{"url":"data:image/png;base64,cG5n"}}],"audio":{"data":"YXVkaW8=","format":"wav"},"future":{"token":"fixture-secret","payload_id":"received-value"}});
             message[field] = json!("COPILOT_THOUGHT");
@@ -427,7 +427,7 @@ fn grok_fixture(
 #[cfg(unix)]
 #[tokio::test]
 async fn grok_captures_native_activity_and_interrupted_thoughts_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in ["success", "allow", "crash"] {
             let (work, provider) = grok_fixture(mode);
             let h = Harness::new(backend);
@@ -582,7 +582,7 @@ async fn grok_captures_native_activity_and_interrupted_thoughts_both_backends() 
 #[cfg(unix)]
 #[tokio::test]
 async fn grok_explicit_error_retains_diagnostic_and_partial_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let (_work, provider) = grok_fixture("remote_error");
         let h = Harness::new(backend);
         let error = chat(&h, &provider).await.expect_err("remote error");
@@ -678,7 +678,7 @@ async fn grok_deadline_preserves_inflight_durable_observation_both_backends() {
             self.inner.observe(data, payloads).await
         }
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let (work, provider) = grok_fixture("slow_capture");
         let mut h = Harness::new(backend);
         let completed = Arc::new(AtomicBool::new(false));
@@ -763,7 +763,7 @@ impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for FailObserv
 #[cfg(unix)]
 #[tokio::test]
 async fn grok_capture_failure_stops_before_permission_reply_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for kind in [
             "provider_tool_activity",
             "provider_permission_request",

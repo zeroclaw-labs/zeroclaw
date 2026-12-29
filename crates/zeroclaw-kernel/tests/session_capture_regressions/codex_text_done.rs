@@ -73,7 +73,7 @@ fn bytes(store: &dyn SessionEventStore, reference: &StoredPayloadRef) -> Vec<u8>
 
 #[tokio::test]
 async fn codex_text_done_interruption_preserves_parts_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in [
             "done_only",
             "mixed_suffix",
@@ -141,7 +141,7 @@ async fn wait_for_text(h: &Harness, text: &str) {
 
 #[tokio::test]
 async fn codex_crlf_frames_are_durable_before_connection_close_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for streaming in [false, true] {
             for split_crlf in [false, true] {
                 let h = Harness::new(backend);

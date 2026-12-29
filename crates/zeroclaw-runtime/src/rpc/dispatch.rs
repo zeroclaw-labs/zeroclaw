@@ -25063,7 +25063,9 @@ mod tests {
     async fn native_queued_effects_resolve_current_owner_and_authority() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for chat_mode in ["chat", "acp"] {
                 for boundary in ["prompt-task", "messages-frame"] {
                     for own in [false, true] {
@@ -30794,7 +30796,9 @@ mod tests {
 
     #[tokio::test]
     async fn native_session_commands_and_status_do_not_require_legacy_backend() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::TempDir::new().expect("directory");
             let mut config = make_acp_test_config(&directory);
             config.channels.session_backend = backend.into();
@@ -30882,7 +30886,9 @@ mod tests {
     async fn session_approve_unknown_reply_is_recorded_only_in_existing_authorized_history() {
         use zeroclaw_api::session_events::{EventCursor, EventData};
         use zeroclaw_kernel::session::engine::EngineSessionSource;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::TempDir::new().expect("directory");
             let mut config = make_acp_test_config(&directory);
             config.channels.session_backend = backend.into();
@@ -34223,7 +34229,9 @@ mod tests {
         use zeroclaw_kernel::session::PermissionResolver;
         use zeroclaw_kernel::session::engine::EngineSessionSource;
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::TempDir::new().expect("directory");
             let mut config = make_acp_test_config(&directory);
             config.channels.session_backend = backend.into();
@@ -34472,7 +34480,9 @@ mod tests {
             .await
             .expect("RPC response deadline")
         }
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for mode in ["chat", "acp"] {
                 let directory = tempfile::TempDir::new().expect("directory");
                 let server = MockServer::start().await;
@@ -34774,7 +34784,9 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_request_reply_is_the_declared_empty_ack() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut config = make_acp_test_config(&tmp);
             config.channels.session_backend = backend.into();
@@ -34845,7 +34857,9 @@ mod tests {
     async fn native_events_wire_query_subscription_cursor_and_live_revocation() {
         use zeroclaw_api::session_events::{EventActor, EventCursor, capture::ContextSnapshot};
         use zeroclaw_kernel::session::engine::EngineSessionSource;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let dir = tempfile::TempDir::new().expect("directory");
             let mut config = make_acp_test_config(&dir);
             config.channels.session_backend = backend.into();
@@ -41626,7 +41640,9 @@ mod tests {
         use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
         use zeroclaw_api::session_events::{EventCursor, SessionStreamId};
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let tmp = tempfile::TempDir::new().expect("directory");
             let mut config = make_model_refresh_test_config(&tmp);
             config.channels.session_backend = backend.into();
@@ -41841,7 +41857,9 @@ mod tests {
         use zeroclaw_api::session_events::{EventCursor, EventData, ModelResolution};
         use zeroclaw_kernel::session::engine::EngineSessionSource;
         use zeroclaw_kernel::session::query::PayloadSelector;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for mode in ["chat", "acp"] {
                 let directory = tempfile::TempDir::new().expect("directory");
                 let mut config = make_model_refresh_test_config(&directory);

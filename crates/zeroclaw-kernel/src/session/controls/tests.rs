@@ -180,7 +180,7 @@ fn input() -> EngineTurnInput {
 
 #[tokio::test]
 async fn execution_metadata_serializes_with_commands_and_rechecks_live_authority() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let (session, authority) = session(directory.path(), backend);
         futures_util::future::try_join_all((0..24).map(|index| {
@@ -279,7 +279,7 @@ async fn execution_metadata_serializes_with_commands_and_rechecks_live_authority
 #[tokio::test]
 async fn stale_maintenance_source_is_rejected_before_any_event_is_appended() {
     use super::super::context::ContextMaintenanceCommand;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let (session, authority) = session(directory.path(), backend);
         let old = session.latest_context().await.expect("original projection");
@@ -335,7 +335,7 @@ async fn stale_maintenance_source_is_rejected_before_any_event_is_appended() {
 async fn complete_context_restores_tool_pairing_and_reasoning_without_disclosure_grant() {
     use super::super::query::PayloadSelector;
     use zeroclaw_api::model_provider::{ConversationMessage, ToolCall, ToolResultMessage};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, authority) = session(dir.path(), backend);
         let snapshot = ContextSnapshot {
@@ -403,7 +403,7 @@ async fn complete_context_restores_tool_pairing_and_reasoning_without_disclosure
 
 #[tokio::test]
 async fn inherited_model_selection_round_trips_without_freezing_configured_route() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (mut port, authority) = session(dir.path(), backend);
         port.observe_model_change(
@@ -513,7 +513,7 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
         Ok(())
     }
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, authority) = session(dir.path(), backend);
         let baseline = ModelOverrideSelection::Set {
@@ -794,7 +794,7 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
 
 #[tokio::test]
 async fn cancelled_turn_cannot_apply_late_persistent_or_temporary_model_selection() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         let baseline = ModelOverrideSelection::Inherit {
@@ -855,7 +855,7 @@ async fn cancelled_turn_cannot_apply_late_persistent_or_temporary_model_selectio
 
 #[tokio::test]
 async fn idle_commands_project_canonical_messages_and_recheck_revocation() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, authority) = session(dir.path(), backend);
         session.rename("title").await.expect("rename");
@@ -948,7 +948,7 @@ async fn idle_commands_project_canonical_messages_and_recheck_revocation() {
 
 #[tokio::test]
 async fn late_child_terminal_reconciles_unknown_without_second_outcome_or_replay() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -1045,7 +1045,7 @@ async fn late_child_terminal_reconciles_unknown_without_second_outcome_or_replay
 
 #[tokio::test]
 async fn joined_child_interruption_retains_started_provider_as_unknown() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -1127,7 +1127,7 @@ async fn joined_child_interruption_retains_started_provider_as_unknown() {
 
 #[tokio::test]
 async fn system_actor_is_explicitly_admitted_and_never_becomes_a_principal() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (mut session, authority) = session(dir.path(), backend);
         session.actor = EventActor::System {
@@ -1189,7 +1189,7 @@ async fn system_actor_is_explicitly_admitted_and_never_becomes_a_principal() {
 
 #[tokio::test]
 async fn context_only_input_preserves_identity_without_engine_or_model_output() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, authority) = session(dir.path(), backend);
         let input = input();
@@ -1302,7 +1302,7 @@ async fn context_only_input_preserves_identity_without_engine_or_model_output() 
 
 #[tokio::test]
 async fn close_preserves_history_and_blocks_execution_without_polling_engine() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let (session, authority) = session(directory.path(), backend);
         session
@@ -1340,7 +1340,7 @@ async fn close_preserves_history_and_blocks_execution_without_polling_engine() {
 
 #[tokio::test]
 async fn child_session_close_cannot_be_reported_as_execution_completion() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         session
@@ -1451,7 +1451,7 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
 
 #[tokio::test]
 async fn child_completion_and_actual_consumption_are_separate_and_retry_safe() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         session.execute(input(),Box::pin(async {
@@ -1494,7 +1494,7 @@ async fn child_completion_and_actual_consumption_are_separate_and_retry_safe() {
 
 #[tokio::test]
 async fn delivery_admission_is_durable_and_uncertain_network_errors_remain_unknown() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::tempdir().expect("directory");
         let (session, authority) = session(dir.path(), backend);
         let intent = zeroclaw_api::session_events::capture::DeliveryIntent {
@@ -1588,7 +1588,7 @@ async fn delivery_admission_is_durable_and_uncertain_network_errors_remain_unkno
 
 #[tokio::test]
 async fn rejected_approval_reply_is_audit_only_and_survives_both_backends() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::tempdir().expect("directory");
         let (session, _) = session(dir.path(), backend);
         session
@@ -1634,7 +1634,7 @@ async fn rejected_approval_reply_is_audit_only_and_survives_both_backends() {
 
 #[tokio::test]
 async fn active_engine_context_replacement_uses_its_owned_lane_without_deadlock() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let command = input();
@@ -1775,7 +1775,7 @@ impl SessionEventStore for ContextWriteFailureStore {
 
 #[tokio::test]
 async fn context_installation_errors_settle_once_without_inventing_uncertain_outcomes() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for active in [false, true] {
             for mode in [
                 "rejected",
@@ -1890,7 +1890,7 @@ async fn context_installation_errors_settle_once_without_inventing_uncertain_out
 
 #[tokio::test]
 async fn summary_uses_the_projection_committed_by_the_previous_lane_owner() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(directory.path(), backend);
         let lane = port.owner.foreground_lock(&port.stream);
@@ -1952,7 +1952,7 @@ async fn summary_uses_the_projection_committed_by_the_previous_lane_owner() {
 
 #[tokio::test]
 async fn successive_summaries_preserve_context_without_claiming_a_trim_breadcrumb() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(directory.path(), backend);
         port.replace_context(
@@ -2035,7 +2035,7 @@ async fn successive_summaries_preserve_context_without_claiming_a_trim_breadcrum
 
 #[tokio::test]
 async fn empty_summary_settles_without_replacing_context() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for text in [
             "",
             " \n ",
@@ -2087,7 +2087,7 @@ async fn empty_summary_settles_without_replacing_context() {
 
 #[tokio::test]
 async fn summary_executor_panics_settle_and_revoked_executors_never_run() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let (port, authority) = session(directory.path(), backend);
         let error = port
@@ -2126,7 +2126,7 @@ async fn summary_executor_panics_settle_and_revoked_executors_never_run() {
 
 #[tokio::test]
 async fn summary_installation_errors_settle_once_without_inventing_uncertain_outcomes() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for active in [false, true] {
             for mode in [
                 "rejected",
@@ -2313,7 +2313,7 @@ async fn summary_installation_errors_settle_once_without_inventing_uncertain_out
 
 #[tokio::test]
 async fn summary_generation_settlement_failure_preserves_original_error_chain() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for cancelled in [false, true] {
             let directory = tempfile::TempDir::new().expect("directory");
             let (mut port, _) = session(directory.path(), backend);
@@ -2367,7 +2367,7 @@ async fn summary_generation_settlement_failure_preserves_original_error_chain() 
 
 #[tokio::test]
 async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for state in ["accepted", "running", "cancelled", "requeued", "closed"] {
             for bound_to_turn in [true, false] {
                 let directory = tempfile::TempDir::new().expect("directory");
@@ -2506,7 +2506,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
 
 #[tokio::test]
 async fn turn_settlement_resolves_pending_elicitation_without_touching_other_requests() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for outcome in ["success", "failed", "cancelled"] {
             let directory = tempfile::TempDir::new().expect("directory");
             let (port, _) = session(directory.path(), backend);
@@ -2626,7 +2626,7 @@ async fn turn_settlement_resolves_pending_elicitation_without_touching_other_req
 
 #[tokio::test]
 async fn elicitation_records_input_and_one_resolution_without_taking_foreground_lane() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, authority) = session(dir.path(), backend);
         let active = port.clone();
@@ -2721,7 +2721,7 @@ impl super::super::recovery::StreamExecutionLossVerifier for ElicitationOwnerLos
 
 #[tokio::test]
 async fn recovery_settles_pending_elicitation_once_and_rejects_late_answer() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         port.request_elicitation(
@@ -2793,7 +2793,7 @@ async fn recovery_settles_pending_elicitation_once_and_rejects_late_answer() {
 
 #[tokio::test]
 async fn unknown_delivery_stops_same_turn_provider_and_child_admission() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let active = session.clone();
@@ -2880,7 +2880,7 @@ async fn unknown_delivery_stops_same_turn_provider_and_child_admission() {
 
 #[tokio::test]
 async fn ordered_opaque_input_round_trips_and_retry_does_not_execute() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let (session, _) = session(directory.path(), backend);
         let mut command = input();
@@ -2989,7 +2989,7 @@ async fn ordered_opaque_input_round_trips_and_retry_does_not_execute() {
 
 #[tokio::test]
 async fn file_owner_identity_and_bytes_survive_idle_registration_and_retry() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let (session, authority) = session(directory.path(), backend);
         let file = EngineFileInput {
@@ -3100,7 +3100,7 @@ async fn file_owner_identity_and_bytes_survive_idle_registration_and_retry() {
 
 #[tokio::test]
 async fn cooperative_turn_stop_retains_uncertain_effects_without_claiming_remote_cancellation() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for pending_provider in [false, true] {
             let dir = tempfile::TempDir::new().expect("directory");
             let (session, _) = session(dir.path(), backend);
@@ -3181,7 +3181,7 @@ async fn cooperative_turn_stop_retains_uncertain_effects_without_claiming_remote
 
 #[tokio::test]
 async fn message_pages_freeze_selection_preserve_ids_and_recheck_authority() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let (session, authority) = session(directory.path(), backend);
         let a = session.append_assistant("first").await.expect("first");
@@ -3225,7 +3225,7 @@ async fn message_pages_freeze_selection_preserve_ids_and_recheck_authority() {
 
 #[tokio::test]
 async fn native_search_uses_visible_messages_and_current_authority_and_erasure() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let (session, authority) = session(directory.path(), backend);
         let first = session
@@ -3467,10 +3467,8 @@ async fn copy_catalog_counts_only_the_frozen_branch_history() {
         catalog::SessionCatalog, installation::NativeBackend, scoped::EventStorePool,
         upgrade::upgrade_installation,
     };
-    for (backend, format) in [
-        ("sqlite", NativeBackend::Sqlite),
-        ("jsonl", NativeBackend::Jsonl),
-    ] {
+    for format in NativeBackend::supported() {
+        let backend = format.name();
         let directory = tempfile::tempdir().expect("directory");
         upgrade_installation(directory.path(), format, |_| "fixture".into()).expect("installation");
         let (source, _) = session(directory.path(), backend);
@@ -3513,7 +3511,7 @@ async fn copy_catalog_counts_only_the_frozen_branch_history() {
 
 #[tokio::test]
 async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let (source, _) = session(directory.path(), backend);
         source
@@ -3662,7 +3660,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
 
 #[tokio::test]
 async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         session.append_assistant("inherited").await.expect("append");
@@ -3808,7 +3806,7 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
 
 #[tokio::test]
 async fn context_sources_keep_ids_unknown_positions_and_validate_references() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         session.append_assistant("source").await.expect("append");
@@ -3899,7 +3897,7 @@ async fn context_sources_keep_ids_unknown_positions_and_validate_references() {
 
 #[tokio::test]
 async fn queued_turn_drop_settles_without_polling_executor() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let lane = session.owner.foreground_lock(&session.stream);
@@ -3939,7 +3937,7 @@ async fn queued_turn_drop_settles_without_polling_executor() {
 
 #[tokio::test]
 async fn child_rejection_and_interrupted_initialization_are_durable_without_dispatch() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let active = session.clone();
@@ -3983,7 +3981,7 @@ async fn child_rejection_and_interrupted_initialization_are_durable_without_disp
 
 #[tokio::test]
 async fn final_context_and_turn_share_one_content_creation_and_retry_result() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::tempdir().expect("directory");
         let (session, _) = session(dir.path(), backend);
         let active = session.clone();
@@ -4055,7 +4053,7 @@ async fn final_context_and_turn_share_one_content_creation_and_retry_result() {
 
 #[tokio::test]
 async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for had_started in [false, true] {
             let dir = tempfile::TempDir::new().expect("directory");
             let (port, authority) = session(dir.path(), backend);
@@ -4371,7 +4369,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
 
 #[tokio::test]
 async fn recovered_queued_input_resolves_the_current_canonical_agent_alias() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().unwrap();
         let (port, authority) = session(directory.path(), backend);
         let command = port.input_command(input()).await.unwrap();
@@ -4429,7 +4427,7 @@ async fn recovered_queued_input_resolves_the_current_canonical_agent_alias() {
 
 #[tokio::test]
 async fn recovery_never_requeues_a_started_provider_effect() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         let input = input();
@@ -4489,7 +4487,7 @@ async fn recovery_never_requeues_a_started_provider_effect() {
 
 #[tokio::test]
 async fn closed_sessions_cancel_recoverable_inputs_without_dispatch() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         let input = input();
@@ -4526,7 +4524,7 @@ async fn closed_sessions_cancel_recoverable_inputs_without_dispatch() {
 
 #[tokio::test]
 async fn ttl_observation_preserves_recoverable_inputs() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         let input = input();
@@ -4564,7 +4562,7 @@ async fn ttl_observation_preserves_recoverable_inputs() {
 
 #[tokio::test]
 async fn recovered_input_rejection_requires_current_authority_and_unblocks_queue() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, authority) = session(dir.path(), backend);
         let first = input();
@@ -4731,7 +4729,7 @@ async fn child_initialization_failure_settles_parent_without_a_child_handle() {
         }
     }
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for fail_after_commit in [false, true] {
             for fail_settlement in [false, true] {
                 let directory = tempfile::TempDir::new().expect("directory");
@@ -4857,7 +4855,7 @@ async fn child_initialization_failure_settles_parent_without_a_child_handle() {
 
 #[tokio::test]
 async fn unadmitted_child_interruption_closes_stream_without_inventing_a_turn() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for previously_unknown in [false, true] {
             let dir = tempfile::TempDir::new().expect("directory");
             let (port, _) = session(dir.path(), backend);
@@ -5002,7 +5000,7 @@ async fn unadmitted_child_interruption_closes_stream_without_inventing_a_turn() 
 
 #[tokio::test]
 async fn stopped_child_without_effect_is_cancelled_and_settles_parent() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         port.execute(
@@ -5063,7 +5061,7 @@ async fn stopped_child_without_effect_is_cancelled_and_settles_parent() {
 
 #[tokio::test]
 async fn legally_erased_recovered_inputs_are_cancelled_without_blocking_later_work() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for erase_file in [false, true] {
             for confirm in [false, true] {
                 let dir = tempfile::TempDir::new().expect("directory");
@@ -5226,7 +5224,7 @@ async fn dropped_admission_waiter_settles_a_later_worker_commit() {
             Ok(())
         }
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, _) = session(dir.path(), backend);
         let pending = input();
@@ -5297,7 +5295,7 @@ async fn dropped_admission_waiter_settles_a_later_worker_commit() {
 
 #[tokio::test]
 async fn dropping_duplicate_queued_waiter_does_not_cancel_the_original() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for recovered in [false, true] {
             let dir = tempfile::TempDir::new().expect("directory");
             let (port, _) = session(dir.path(), backend);

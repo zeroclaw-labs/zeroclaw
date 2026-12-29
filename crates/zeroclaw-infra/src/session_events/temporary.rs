@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn live_temporary_is_hidden_and_process_exit_discards_history() {
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             let mut child =
                 std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn close_removes_temporary_bytes_and_fences_escaped_writer() {
-        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for backend in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             create(directory.path(), backend);
             let id = SessionStreamId::from_key("temporary").expect("id");

@@ -169,7 +169,7 @@ async fn acp_exchange_captures_native_activity_and_settles_writes_before_deadlin
         self as acp, AcpPermissionPolicy, AcpPromptContent, OneshotPrompt,
     };
     use tokio::io::AsyncReadExt;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in ["complete", "remote_error", "invalid", "closed", "timeout"] {
             let h = Harness::new(backend);
             let provider = Leaf {
@@ -459,7 +459,7 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in ["structured", "system", "history", "tools", "error"] {
             let h = Harness::new(backend);
             let provider = crate::bedrock::BedrockModelProvider::builder("fixture")
@@ -731,7 +731,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for adapter in ["ollama", "hailo"] {
             for mode in [
                 "full",
@@ -1004,7 +1004,7 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for adapter in ["openrouter", "azure", "copilot"] {
             for mode in [
                 "structured",
@@ -1328,7 +1328,7 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in [
             "structured",
             "thinking",
@@ -1634,7 +1634,7 @@ async fn gemini_media_thinking_and_wrapped_errors_keep_their_semantics() {
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in ["media", "thinking", "error", "wrapped_error"] {
             let h = Harness::new(backend);
             let provider = Leaf {
@@ -1727,7 +1727,7 @@ async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for text_projection in [false, true] {
             let h = Harness::new(backend);
             let provider = Leaf {
@@ -1836,7 +1836,7 @@ async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
 #[tokio::test]
 async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let provider = Leaf {
             store: h.store.clone(),
@@ -1918,7 +1918,7 @@ async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {
 
 #[tokio::test]
 async fn ordinary_reasoning_preserves_original_content_without_signed_adapter_evidence() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let provider = Leaf {
             store: h.store.clone(),
@@ -1964,7 +1964,7 @@ async fn ordinary_reasoning_preserves_original_content_without_signed_adapter_ev
 #[tokio::test]
 async fn signed_reasoning_projection_is_consumed_once_and_only_when_adjacent() {
     use zeroclaw_api::model_provider::ProviderOutputBlock;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let provider = Leaf {
             store: h.store.clone(),
@@ -2030,7 +2030,7 @@ async fn signed_reasoning_projection_is_consumed_once_and_only_when_adjacent() {
 
 #[tokio::test]
 async fn native_provider_tool_activity_preserves_real_ids_and_absence() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h
             .admission
@@ -2420,7 +2420,7 @@ async fn session_capture_forwards_and_freezes_tool_round_policy() {
         }
     }
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for owned in [false, true] {
             for streaming in [false, true] {
                 let h = Harness::new(backend);
@@ -2516,7 +2516,7 @@ async fn session_capture_forwards_and_freezes_tool_round_policy() {
 #[tokio::test]
 async fn session_capture_preserves_per_request_native_thinking_parameters() {
     use zeroclaw_api::model_provider::{NativeThinkingParams, ThinkingDisplay};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for owned in [false, true] {
             for streaming in [false, true] {
                 for thinking in [
@@ -2612,7 +2612,7 @@ async fn session_capture_preserves_per_request_native_thinking_parameters() {
 
 #[tokio::test]
 async fn session_capture_commits_start_and_preserves_callless_reasoning() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let leaf = Leaf {
             store: Arc::clone(&h.store),
@@ -2712,7 +2712,7 @@ async fn session_capture_http_failure_is_definite_and_secrets_are_scrubbed() {
 
 #[tokio::test]
 async fn session_capture_stream_checkpoints_precede_display() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let leaf = Leaf {
             store: Arc::clone(&h.store),
@@ -2765,7 +2765,7 @@ async fn session_capture_stream_checkpoints_precede_display() {
 
 #[tokio::test]
 async fn classified_nested_failures_and_uncertain_streams_retain_distinct_diagnostics() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (status, code) in [
             (401, "invalid_api_key"),
             (403, "permission_denied"),
@@ -2997,7 +2997,7 @@ async fn classified_nested_failures_and_uncertain_streams_retain_distinct_diagno
 #[tokio::test]
 async fn native_capture_limits_stop_before_publishing_incomplete_response() {
     use zeroclaw_api::model_provider::ProviderOutputBlock;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for blocks in [
             vec![ProviderOutputBlock::Text {
                 text: "x".repeat(32 * 1024 * 1024 + 1),
@@ -3126,7 +3126,7 @@ impl ModelProvider for OversizedStreamLeaf {
 
 #[tokio::test]
 async fn streaming_capture_limit_retains_diagnostic_and_partial_before_returning_error() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for structured in [true, false] {
             let h = Harness::new(backend);
             let leaf = OversizedStreamLeaf;
@@ -3207,7 +3207,7 @@ async fn streaming_capture_limit_retains_diagnostic_and_partial_before_returning
 
 #[tokio::test]
 async fn native_partial_response_preserves_observed_finish_evidence() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h
             .admission
@@ -3273,7 +3273,7 @@ async fn native_partial_response_preserves_observed_finish_evidence() {
 
 #[tokio::test]
 async fn native_finish_metadata_is_separate_from_content_and_checkpoint_bytes_are_reused() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h
             .admission
@@ -3434,7 +3434,7 @@ async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpoll
         }
     }
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
@@ -3514,7 +3514,7 @@ async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpoll
 
 #[tokio::test]
 async fn provider_content_metadata_survives_complete_and_interrupted_capture() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for streamed in [false, true] {
             let h = Harness::new(backend);
             let provider = Leaf {
@@ -3610,7 +3610,7 @@ async fn provider_content_metadata_survives_complete_and_interrupted_capture() {
 async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_uncertainty() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for mode in [
             "completed",
             "truncated",
@@ -3812,7 +3812,7 @@ async fn native_http_header_and_error_frame_evidence_survives_protocol_adapters(
     let server = ::zeroclaw_spawn::spawn!(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for endpoint in ["http", "stream"] {
             let h = Harness::new(backend);
             let port = h
@@ -3892,7 +3892,7 @@ async fn native_http_header_and_error_frame_evidence_survives_protocol_adapters(
 #[tokio::test]
 async fn native_anthropic_preserves_complete_and_interrupted_wire_observations() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (completed, forced_nonstream) in [(false, false), (true, false), (true, true)] {
             let h = Harness::new(backend);
             let requests = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));

@@ -151,8 +151,11 @@ fn process_interruption_is_atomic_and_receipt_retry_never_duplicates() {
     for (backend, point, visible) in [
         ("sqlite", "sqlite_before_commit", false),
         ("sqlite", "sqlite_after_commit", true),
+        #[cfg(unix)]
         ("jsonl", "jsonl_segment_published", false),
+        #[cfg(unix)]
         ("jsonl", "jsonl_commit_published", false),
+        #[cfg(unix)]
         ("jsonl", "jsonl_root_published", true),
     ] {
         let directory = tempfile::TempDir::new().expect("directory");

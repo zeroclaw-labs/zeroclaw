@@ -12393,7 +12393,9 @@ path = "{trigger_path}"
 
     #[tokio::test]
     async fn native_gateway_execution_scopes_its_source_and_restores_the_callers_scope() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::tempdir().unwrap();
             let caller_directory = tempfile::tempdir().unwrap();
             let (mut state, _) = production_sse_state(&directory, "http://127.0.0.1:1", 1.0, false);
@@ -13167,7 +13169,9 @@ data: [DONE]\n\n";
     #[tokio::test]
     async fn native_gateway_cross_entry_recovery_rejects_old_identity_and_unblocks_family() {
         use zeroclaw_api::session_events::{EventActor, EventCursor, EventData, EventKind};
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for http_first in [false, true] {
                 for webhook in [false, true] {
                     let fixture = spawn_chat_completion_fixture(
@@ -13371,7 +13375,9 @@ data: [DONE]\n\n";
             .expect("committed context")
         }
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let fixture = spawn_chat_completion_fixture(
                 r#"{"choices":[{"message":{"role":"assistant","content":"fixture answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
             ).await;
@@ -13425,7 +13431,9 @@ data: [DONE]\n\n";
     #[tokio::test]
     async fn native_webhook_sse_records_provider_and_terminal_delivery() {
         use zeroclaw_api::session_events::{EventCursor, EventKind};
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let fixture = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
             let directory = tempfile::tempdir().expect("directory");
             let (mut state, _) = production_sse_state(&directory, &fixture.base_url(), 1.0, false);
@@ -13474,7 +13482,9 @@ data: [DONE]\n\n";
             ContentPayload, EventCursor, EventData, PayloadRead, RecordedContentPart,
             SessionEventStore,
         };
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let fixture = spawn_chat_completion_fixture(r#"{"choices":[{"message":{"role":"assistant","content":"fixture answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#).await;
             let directory = tempfile::tempdir().expect("directory");
             let (mut state, _) = production_sse_state(&directory, &fixture.base_url(), 1.0, false);

@@ -321,7 +321,7 @@ async fn unavailable_tool_proposal_is_recorded_without_granting_execution() {
             Err(SessionError::PermissionDenied("tool unavailable".into()))
         }
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let _ = h.prepare(false).await;
         let tools = h.owner.tool_capture(
@@ -375,7 +375,7 @@ async fn unavailable_tool_proposal_is_recorded_without_granting_execution() {
 
 #[tokio::test]
 async fn recovered_arguments_preserve_origin_and_execute_after_approval() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for text_protocol in [false, true] {
             for recovered in [
                 serde_json::json!({"maxResults":3}),
@@ -440,7 +440,7 @@ async fn recovered_arguments_preserve_origin_and_execute_after_approval() {
 
 #[tokio::test]
 async fn proposal_still_requires_current_provider_call_identity() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for text_protocol in [false, true] {
             let h = Harness::new(backend);
             let _prepared = h.prepare(text_protocol).await;
@@ -484,7 +484,7 @@ async fn proposal_still_requires_current_provider_call_identity() {
 
 #[tokio::test]
 async fn idless_native_calls_keep_distinct_origins_and_resolved_execution_ids() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for provider_id in [None, Some(""), Some(" \t")] {
             let h = Harness::new(backend);
             let observer = h
@@ -639,7 +639,7 @@ async fn idless_native_calls_keep_distinct_origins_and_resolved_execution_ids() 
 
 #[tokio::test]
 async fn approval_deadlines_follow_owner_intent_and_preserve_legacy_values() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (expiry_offset, start_offset, may_start) in [
             (None, 301_000, true),
             (Some(600_000), 301_000, true),
@@ -802,7 +802,7 @@ async fn approval_gate_preserves_owner_outcome_and_long_wait_without_invented_ex
     use zeroclaw_api::channel::{ApprovalPosition, ApprovalSource};
     use zeroclaw_api::session_events::capture::scope_tool_preparation;
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for (source, source_key, reason_key) in [
             (ApprovalSource::Unavailable, "unsupported_backchannel", None),
             (ApprovalSource::Operator, "operator", None),
@@ -954,7 +954,7 @@ async fn approval_gate_preserves_owner_outcome_and_long_wait_without_invented_ex
 
 #[tokio::test]
 async fn rejected_replies_keep_bound_approval_identity_without_resolving_it() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())
@@ -1033,7 +1033,7 @@ async fn rejected_replies_keep_bound_approval_identity_without_resolving_it() {
 
 #[tokio::test]
 async fn rejected_replies_propagate_storage_errors_and_recheck_current_authority() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())
@@ -1083,7 +1083,7 @@ async fn rejected_replies_propagate_storage_errors_and_recheck_current_authority
 
 #[tokio::test]
 async fn approval_is_consumed_once_with_start_and_rechecks_live_authority() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for text_protocol in [false, true] {
             let h = Harness::new(backend);
             let port = h.prepare(text_protocol).await;
@@ -1226,7 +1226,7 @@ async fn approval_resolution_preserves_the_exact_authenticated_reply_decision() 
             replacement: "revised request".into(),
         },
     };
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for recorded_decision in decisions {
             let h = Harness::new(backend);
             let port = h.prepare(false).await;
@@ -1347,7 +1347,7 @@ async fn approval_resolution_preserves_the_exact_authenticated_reply_decision() 
 async fn approval_resolution_follows_the_delivered_reply_across_native_fallbacks() {
     use zeroclaw_api::channel::ChannelApprovalResponse;
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for adopted_actor in [
             EventActor::Principal {
                 principal_id: "fallback-operator".into(),
@@ -1454,7 +1454,7 @@ async fn approval_resolution_follows_the_delivered_reply_across_native_fallbacks
 async fn approval_resolution_rejects_another_invocations_delivered_reply() {
     use zeroclaw_api::channel::ChannelApprovalResponse;
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let first = h.prepare(false).await;
         first
@@ -1580,7 +1580,7 @@ async fn approval_gate_preserves_typed_capture_failure_instead_of_runtime_denial
     use zeroclaw_api::channel::ApprovalPosition;
     use zeroclaw_api::session_events::capture::{is_capture_stopped, scope_tool_preparation};
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for capture_failure in [true, false] {
             let h = Harness::new(backend);
             let port = h.prepare(false).await;
@@ -1652,7 +1652,7 @@ async fn approval_gate_preserves_typed_capture_failure_instead_of_runtime_denial
 
 #[tokio::test]
 async fn denial_and_invalidation_never_start_a_tool() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())
@@ -1719,7 +1719,7 @@ impl super::super::recovery::StreamExecutionLossVerifier for OwnershipLost {
 
 #[tokio::test]
 async fn recovery_invalidates_pending_and_unconsumed_approvals() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for approved in [false, true] {
             let h = Harness::new(backend);
             let port = h.prepare(false).await;
@@ -1775,7 +1775,7 @@ async fn recovery_invalidates_pending_and_unconsumed_approvals() {
 
 #[tokio::test]
 async fn batch_cleanup_preserves_the_first_invalidation_observation() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default()).await.unwrap();
@@ -1798,7 +1798,7 @@ async fn batch_cleanup_preserves_the_first_invalidation_observation() {
 
 #[tokio::test]
 async fn verified_process_cancellation_is_durable_idempotent_and_not_failed() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let prepared = h.prepare(false).await;
         prepared

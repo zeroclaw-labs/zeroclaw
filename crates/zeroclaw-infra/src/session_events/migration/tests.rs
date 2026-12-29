@@ -1,5 +1,5 @@
 use super::*;
-use zeroclaw_api::session_events::{BranchId, CaptureMode, EventActor, SessionStreamId};
+use zeroclaw_api::session_events::{BranchId, CaptureMode, EventActor};
 
 fn seed(
     dir: &Path,
@@ -40,6 +40,7 @@ fn seed(
     (stream, request, store)
 }
 
+#[cfg(unix)]
 #[test]
 fn native_roundtrip_preserves_raw_bytes_receipts_and_stale_writer_fence() {
     for (source, target) in [
@@ -91,6 +92,7 @@ fn native_roundtrip_preserves_raw_bytes_receipts_and_stale_writer_fence() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn frozen_native_migration_resumes_and_rejects_changed_source() {
     for (source, target) in [
@@ -137,6 +139,20 @@ fn migration_never_takes_over_an_active_executor() {
     ));
 }
 
+#[cfg(not(unix))]
+#[test]
+fn unsupported_target_leaves_sqlite_ready_for_writes() {
+    let dir = tempfile::TempDir::new().expect("dir");
+    let (_, request, _) = seed(dir.path(), NativeBackend::Sqlite);
+    let writer = scoped::ScopedEventStore::open(dir.path(), "fixture").expect("writer");
+    assert!(matches!(
+        migrate_installation(dir.path(), NativeBackend::Jsonl),
+        Err(AppendError::StorageUnavailable(_))
+    ));
+    writer.append_batch(request).expect("retry after rejection");
+}
+
+#[cfg(unix)]
 #[test]
 fn migration_crash_worker() {
     let Ok(directory) = std::env::var("ZEROCLAW_MIGRATION_CRASH_DIRECTORY") else {
@@ -154,6 +170,7 @@ fn migration_crash_worker() {
     panic!("requested migration boundary was not reached");
 }
 
+#[cfg(unix)]
 #[test]
 fn native_migration_process_interruption_resumes_exact_frozen_image() {
     for (source, target, target_name) in [
@@ -223,6 +240,7 @@ fn native_migration_process_interruption_resumes_exact_frozen_image() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn frozen_native_migration_rejects_a_changed_source_commitment() {
     let dir = tempfile::TempDir::new().expect("dir");
@@ -276,6 +294,7 @@ fn frozen_native_migration_rejects_a_changed_source_commitment() {
     assert!(scoped::ScopedEventStore::open(dir.path(), "fixture").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() {
     let dir = tempfile::TempDir::new().expect("dir");
@@ -342,6 +361,7 @@ fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() 
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn installation_migration_preserves_shared_nested_content() {
     for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
@@ -441,6 +461,7 @@ fn migration_commitment_streams_identical_canonical_bytes_without_cloning_payloa
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn migration_refuses_target_extra_tail_and_conflicting_receipt() {
     for (source, target) in [
@@ -514,6 +535,7 @@ fn migration_refuses_target_extra_tail_and_conflicting_receipt() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
     for (source, target) in [

@@ -36,7 +36,7 @@ fn million_event_append_read_and_index_reconstruction() {
         .map(|value| value.parse::<usize>().expect("event count"))
         .unwrap_or(1_000_000);
     assert!(count >= 1000);
-    for backend in ["sqlite", "jsonl"] {
+    for backend in super::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let stream = SessionStreamId::new();
         let store = open_event_store(directory.path(), backend).expect("store");
@@ -162,7 +162,7 @@ fn million_event_append_read_and_index_reconstruction() {
 #[ignore = "large payload measurement"]
 fn payload_read_peak_and_complete_content() {
     use std::time::Instant;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in super::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let store = open_event_store(directory.path(), backend).expect("store");
         let stream = SessionStreamId::new();

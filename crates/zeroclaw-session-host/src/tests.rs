@@ -132,7 +132,7 @@ async fn abandoned_execution_worker() {
 
 #[tokio::test]
 async fn discovery_recovers_crashed_root_and_child_tools_before_any_continuation() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         for child in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().to_owned();
@@ -262,7 +262,7 @@ async fn discovery_recovers_crashed_root_and_child_tools_before_any_continuation
 #[tokio::test]
 async fn discovery_does_not_recover_an_execution_owned_by_another_host() {
     use zeroclaw_api::session_events::capture::{EngineInputPart, EngineTurnInput};
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().into(),
@@ -357,7 +357,7 @@ async fn index_listing_filters_authority_before_limit_and_preserves_source_metad
             }
         }
     }
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().into(),
@@ -417,7 +417,7 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
     };
     use zeroclaw_api::session_events::{ChildExecutionMode, context_read::CopySource};
     use zeroclaw_infra::session_events::catalog::SessionCopy;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().into(),
@@ -605,7 +605,7 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
 
 #[tokio::test]
 async fn existing_fork_resumes_after_host_restart_without_copying_history() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().into(),
@@ -711,7 +711,7 @@ async fn existing_fork_resumes_after_host_restart_without_copying_history() {
 
 #[tokio::test]
 async fn creation_source_is_preserved_on_reopen() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().into(),
@@ -808,7 +808,7 @@ async fn creation_source_is_preserved_on_reopen() {
 
 #[tokio::test]
 async fn ttl_expiry_reopens_same_family_with_history() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().into(),
@@ -1035,7 +1035,7 @@ async fn waiting_for_one_family_does_not_block_another_family() {
 #[tokio::test]
 async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_activity() {
     use zeroclaw_infra::session_events::upgrade::fixtures::session_backend::SessionBackend;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let legacy =
             zeroclaw_infra::session_events::upgrade::fixtures::sqlite::SqliteSessionBackend::new(
@@ -1184,7 +1184,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
 #[tokio::test]
 async fn imported_message_identities_survive_first_context_replacement_and_reader_revocation() {
     use zeroclaw_infra::session_events::upgrade::fixtures::session_backend::SessionBackend;
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let legacy =
             zeroclaw_infra::session_events::upgrade::fixtures::sqlite::SqliteSessionBackend::new(
@@ -1306,6 +1306,7 @@ impl PermissionResolver for Authority {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both_directions() {
     use zeroclaw_api::session_events::capture::{
@@ -1476,7 +1477,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
     };
     use zeroclaw_infra::session_events::scoped::ScopedEventStore;
 
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().to_owned(),
@@ -1721,7 +1722,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
 #[tokio::test]
 async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_reasoning_disclosure()
 {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let directory = tempfile::TempDir::new().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: directory.path().to_owned(),

@@ -34870,7 +34870,9 @@ api_key = "other-key"
             ModelChangeDisposition, ModelOverrideSelection, ModelRouteMode,
         };
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for route_key in [false, true] {
                 let directory = tempfile::TempDir::new().expect("directory");
                 let server = MockServer::start().await;
@@ -35163,7 +35165,9 @@ api_key = "other-key"
             }
         }
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::TempDir::new().expect("directory");
             let mut config = Config {
                 data_dir: directory.path().to_owned(),
@@ -35457,7 +35461,9 @@ api_key = "other-key"
             EventCursor, EventData, ModelResolution, SessionEventStore,
         };
 
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for reject_switch in [false, true] {
                 for scoped in [false, true] {
                     let directory = tempfile::TempDir::new().expect("directory");
@@ -40730,7 +40736,9 @@ api_key = "other-key"
 
     #[tokio::test]
     async fn native_channel_restores_context_after_cache_and_hub_replacement() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::tempdir().unwrap();
             let provider = Arc::new(HistoryCaptureModelProvider::default());
             let channel = Arc::new(SendMessageRecordingChannel::matrix());
@@ -40807,7 +40815,9 @@ api_key = "other-key"
     #[tokio::test]
     async fn native_channel_precheck_retry_and_timeout_preserve_durable_outcomes() {
         use zeroclaw_api::session_events::{EventCursor, EventKind, SessionEventStore};
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for times_out in [false, true] {
                 let directory = tempfile::TempDir::new().expect("directory");
                 let channel = Arc::new(SendMessageRecordingChannel::matrix());
@@ -40903,7 +40913,9 @@ api_key = "other-key"
     #[tokio::test]
     async fn native_channel_draft_final_and_failed_delivery_are_distinct() {
         use zeroclaw_api::session_events::{EventCursor, EventKind, SessionEventStore};
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for (finalize_fails, undelivered) in [(false, false), (true, false), (true, true)] {
                 let directory = tempfile::tempdir().expect("directory");
                 let mut channel_impl = DraftRecordingChannel::new(finalize_fails, false);

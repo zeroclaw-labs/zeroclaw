@@ -844,13 +844,6 @@ mod crash_tests;
 mod scale_tests;
 
 #[cfg(test)]
-const TEST_BACKENDS: &[&str] = if cfg!(unix) {
-    &["sqlite", "jsonl"]
-} else {
-    &["sqlite"]
-};
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -1079,7 +1072,7 @@ mod tests {
     #[test]
     fn latest_event_lookup_preserves_stream_branch_and_turn_scope() {
         use zeroclaw_api::session_events::*;
-        for &backend in TEST_BACKENDS {
+        for backend in installation::NativeBackend::supported_names() {
             let dir = TempDir::new().expect("temp");
             let store = open_event_store(dir.path(), backend).expect("store");
             let stream = SessionStreamId::new();
@@ -1226,7 +1219,7 @@ mod conformance {
         }
     }
     fn with_backends(test: impl Fn(&dyn SessionEventStore, &TempDir, &str)) {
-        for &backend in TEST_BACKENDS {
+        for backend in installation::NativeBackend::supported_names() {
             let dir = TempDir::new().expect("dir");
             let store = open_event_store(dir.path(), backend).expect("store");
             test(&*store, &dir, backend);
@@ -1398,7 +1391,7 @@ mod conformance {
             ));
             request
         }
-        for &backend in TEST_BACKENDS {
+        for backend in installation::NativeBackend::supported_names() {
             for (event_count, payload_bytes) in [(1, 0), (2, 0), (2, 1024)] {
                 let directory = TempDir::new().expect("directory");
                 let store = open_event_store(directory.path(), backend).expect("store");

@@ -85,7 +85,7 @@ fn replacement_resolution(h: &Harness, reply: &SessionEvent) -> AppendRequest {
 
 #[tokio::test]
 async fn new_replacement_reply_requires_content_but_legacy_history_is_readable_and_not_adoptable() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())
@@ -185,7 +185,7 @@ async fn new_replacement_reply_requires_content_but_legacy_history_is_readable_a
 
 #[tokio::test]
 async fn replacement_from_legacy_adapter_records_body_without_fabricating_identity() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())
@@ -226,7 +226,7 @@ async fn replacement_from_legacy_adapter_records_body_without_fabricating_identi
 
 #[tokio::test]
 async fn replacement_replies_retain_all_original_content_and_selected_identity_after_reopen() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())
@@ -361,7 +361,7 @@ async fn replacement_replies_retain_all_original_content_and_selected_identity_a
 
 #[tokio::test]
 async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption_after_reopen() {
-    for backend in ["sqlite", "jsonl"] {
+    for backend in zeroclaw_infra::session_events::installation::NativeBackend::supported_names() {
         let h = Harness::new(backend);
         let port = h.prepare(false).await;
         port.request_approval(Default::default())

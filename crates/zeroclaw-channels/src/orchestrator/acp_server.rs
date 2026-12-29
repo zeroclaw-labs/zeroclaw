@@ -8327,7 +8327,9 @@ mod tests {
             .await
             .expect("response deadline")
         }
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::tempdir().expect("directory");
             let endpoint = MockServer::start().await;
             let stream = concat!(

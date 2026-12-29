@@ -96,7 +96,9 @@ mod tests {
 
     #[test]
     fn authority_revisions_keep_legacy_bindings_and_scope_auth_counters_to_config_epoch() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let directory = tempfile::TempDir::new().expect("directory");
             let store = zeroclaw_infra::session_events::open_event_store(directory.path(), backend)
                 .expect("store");

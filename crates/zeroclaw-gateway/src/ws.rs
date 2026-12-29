@@ -5446,7 +5446,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             EventCursor, EventData, EventKind, PayloadRead, TurnCompletion,
         };
         use zeroclaw_kernel::session::query::PayloadSelector;
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             for malformed in [false, true] {
                 let session_id = "approval-audit-failure";
                 let key = session_id.to_owned();
@@ -5568,7 +5570,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         run_ws_regression("native-ws-terminal", native_websocket_terminal_write_inner);
     }
     async fn native_websocket_terminal_write_inner() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let session_id = "native-terminal";
             let key = session_id.to_owned();
             let mut fixture = ParkedTurnFixture::spawn_with_native(Some((backend, &key))).await;
@@ -5645,7 +5649,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
     }
     async fn native_websocket_disconnect_preserves_turn_and_reconnect_reuses_events_inner() {
-        for backend in ["sqlite", "jsonl"] {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
             let session_id = "native-disconnect";
             let session_id = session_id.to_owned();
             let mut fixture =

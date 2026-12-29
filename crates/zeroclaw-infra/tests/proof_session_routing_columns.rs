@@ -9,10 +9,7 @@ use zeroclaw_infra::session_events::{
 
 #[test]
 fn legacy_routing_metadata_is_imported_to_the_native_catalog() {
-    for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
-        if backend == NativeBackend::Jsonl && !cfg!(unix) {
-            continue;
-        }
+    for backend in NativeBackend::supported() {
         for routing_columns in [false, true] {
             let directory = tempfile::tempdir().expect("directory");
             let sessions = directory.path().join("sessions");

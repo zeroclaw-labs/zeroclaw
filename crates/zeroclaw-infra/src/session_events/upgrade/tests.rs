@@ -50,7 +50,7 @@ fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
 #[test]
 fn transcript_wrappers_migrate_to_public_ids_and_creation_sources() {
     for sqlite in [false, true] {
-        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for target in NativeBackend::supported() {
             let directory = tempfile::tempdir().unwrap();
             let source = old_source(directory.path(), sqlite, 1);
             let cases = [
@@ -106,7 +106,7 @@ fn transcript_wrappers_migrate_to_public_ids_and_creation_sources() {
 #[test]
 fn normalized_transcript_id_collisions_preserve_sources() {
     for sqlite in [false, true] {
-        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for target in NativeBackend::supported() {
             for keys in [["gw_shared", "rpc_shared"], ["shared", "gw_shared"]] {
                 let directory = tempfile::tempdir().unwrap();
                 let source: Box<dyn SessionBackend> = if sqlite {
@@ -121,11 +121,16 @@ fn normalized_transcript_id_collisions_preserve_sources() {
                         .unwrap();
                 }
                 drop(source);
-                assert!(matches!(
-                    upgrade_installation(directory.path(), target, |_| "fixture".into()),
-                    Err(AppendError::Corrupt(message))
-                        if message == "frozen legacy source or import scope changed"
-                ));
+                let result = upgrade_installation(directory.path(), target, |_| "fixture".into());
+                let expected = if sqlite {
+                    "conflicting SQLite legacy keys normalize to one session ID"
+                } else {
+                    "frozen legacy source or import scope changed"
+                };
+                assert!(
+                    matches!(&result, Err(AppendError::Corrupt(message)) if message == expected),
+                    "{target:?}/{keys:?}: {result:?}"
+                );
                 let sessions = directory.path().join("sessions");
                 if sqlite {
                     assert!(sessions.join("sessions.db").is_file());
@@ -143,7 +148,7 @@ fn normalized_transcript_id_collisions_preserve_sources() {
 
 #[test]
 fn legacy_channel_metadata_supplies_the_creation_protocol() {
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().unwrap();
         let source = SqliteSessionBackend::new(directory.path()).unwrap();
         source
@@ -175,7 +180,7 @@ fn legacy_channel_metadata_supplies_the_creation_protocol() {
 
 #[test]
 fn acp_public_ids_are_opaque_even_when_they_look_like_transcript_wrappers() {
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().unwrap();
         drop(old_source(directory.path(), true, 1));
         let acp = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
@@ -207,7 +212,7 @@ fn master_acp_gateway_cutover_preserves_newer_history_and_deletion() {
     use zeroclaw_api::model_provider::ConversationMessage;
 
     for sqlite in [false, true] {
-        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for target in NativeBackend::supported() {
             let directory = tempfile::tempdir().unwrap();
             let old = old_source(directory.path(), sqlite, 1);
             for id in ["gw_closed", "gw_removed"] {
@@ -293,7 +298,7 @@ use zeroclaw_api::{
 
 #[test]
 fn sqlite_message_timestamps_survive_upgrade_to_each_native_backend() {
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().expect("directory");
         let source = SqliteSessionBackend::new(directory.path()).expect("source");
         source
@@ -352,7 +357,7 @@ fn legacy_timestamp_prefixes_stay_literal_during_sqlite_and_jsonl_upgrade() {
     let body =
         "[CURRENT DATE & TIME: 2001-02-03 04:05:06 UTC]\n\n[2020-01-01 00:00:00 UTC] literal";
     for sqlite in [false, true] {
-        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for target in NativeBackend::supported() {
             let directory = tempfile::tempdir().unwrap();
             let source = old_source(directory.path(), sqlite, 1);
             source
@@ -388,7 +393,7 @@ fn legacy_timestamp_prefixes_stay_literal_during_sqlite_and_jsonl_upgrade() {
 fn legacy_tool_metadata_survives_storage_upgrade_and_context_reconstruction() {
     use zeroclaw_api::session_events::context_read;
     for sqlite in [false, true] {
-        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for target in NativeBackend::supported() {
             let directory = tempfile::tempdir().unwrap();
             let source = old_source(directory.path(), sqlite, 1);
             let reasoning = r#"{"thinking":"literal [IMAGE:/reason]","signature":"opaque"}"#;
@@ -499,7 +504,7 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
     use crate::session_repository::{SessionKillTransition, SessionRepository, SessionRestore};
     use zeroclaw_api::model_provider::{ConversationMessage, ToolCall, ToolResultMessage};
     use zeroclaw_api::session_events::context_read;
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().unwrap();
         let old = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
         old.create_session_with_interaction_surface(
@@ -554,6 +559,9 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
         old.create_session("closed", "fixture", "/closed", None)
             .unwrap();
         old.mark_session_killed("closed").unwrap();
+        // SQLite's Windows handle prevents renaming an open source database.
+        #[cfg(windows)]
+        drop(old);
         upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
         let sessions = directory.path().join("sessions");
         assert!(!sessions.join("acp-sessions.db").exists());
@@ -666,7 +674,9 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
                 .latest_context_input_tokens,
             456
         );
+        #[cfg(not(windows))]
         assert!(old.append_turn("live", &[pending]).is_err());
+        assert!(super::legacy_acp::LegacyAcpStore::new(directory.path()).is_err());
         assert_eq!(
             fs::read(sessions.join("acp-sessions.db.backup")).unwrap(),
             backup
@@ -721,16 +731,20 @@ fn imported_count(directory: &Path, target: NativeBackend) -> usize {
 #[test]
 fn all_legacy_sessions_upgrade_in_bounded_batches_and_only_new_format_remains() {
     for sqlite in [false, true] {
-        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        for target in NativeBackend::supported() {
             let directory = tempfile::tempdir().expect("directory");
             let old = old_source(directory.path(), sqlite, 5001);
+            #[cfg(windows)]
+            drop(old);
             upgrade_installation(directory.path(), target, |_| "fixture".into())
                 .expect("upgrade beyond old batch limit");
             assert_eq!(imported_count(directory.path(), target), 5001);
+            #[cfg(not(windows))]
             assert!(
                 old.append("gw_fixture", &ChatMessage::user("late old writer"))
                     .is_err()
             );
+            #[cfg(not(windows))]
             assert!(
                 old.append("another", &ChatMessage::user("new legacy family"))
                     .is_err()
@@ -779,7 +793,7 @@ fn installation_upgrade_crash_worker() {
 fn acp_upgrade_resumes_metadata_history_chunks_and_archived_source() {
     use crate::session_repository::SessionRepository;
     use zeroclaw_api::model_provider::ConversationMessage;
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         for point in [
             "legacy_acp_metadata",
             "legacy_acp_chunk",
@@ -793,6 +807,8 @@ fn acp_upgrade_resumes_metadata_history_chunks_and_archived_source() {
                 .map(|index| ConversationMessage::Chat(ChatMessage::user(format!("row {index}"))))
                 .collect();
             old.append_turn("interrupted", &messages).unwrap();
+            #[cfg(windows)]
+            drop(old);
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -810,7 +826,9 @@ fn acp_upgrade_resumes_metadata_history_chunks_and_archived_source() {
                 "{target:?}/{point}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            #[cfg(not(windows))]
             assert!(old.append_turn("interrupted", &messages[..1]).is_err());
+            assert!(super::legacy_acp::LegacyAcpStore::new(directory.path()).is_err());
             upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
             let restored = SessionRepository::new(directory.path())
                 .unwrap()
@@ -836,7 +854,7 @@ fn acp_upgrade_resumes_metadata_history_chunks_and_archived_source() {
 
 #[test]
 fn colliding_acp_and_transcript_ids_leave_both_sources_available() {
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().expect("directory");
         let old = old_source(directory.path(), true, 1);
         drop(old);
@@ -863,7 +881,7 @@ fn colliding_acp_and_transcript_ids_leave_both_sources_available() {
 fn acp_registration_completes_an_existing_native_root_with_exact_owner_once() {
     use crate::session_repository::SessionRepository;
     use zeroclaw_api::session_events::{CaptureMode, EventActor};
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().unwrap();
         upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
         let stream = stream_id("registration").unwrap();
@@ -948,7 +966,7 @@ fn acp_registration_completes_an_existing_native_root_with_exact_owner_once() {
 
 #[test]
 fn interrupted_upgrade_resumes_chunks_and_partial_backup_renames() {
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         for point in [
             "legacy_import_root",
             "legacy_import_chunk",
@@ -1030,7 +1048,7 @@ fn native_sqlite_reopens_without_rewriting_events_and_future_schema_is_refused()
 
 #[test]
 fn legacy_history_larger_than_a_commit_and_a_single_fragment_is_preserved() {
-    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+    for target in NativeBackend::supported() {
         let directory = tempfile::tempdir().expect("directory");
         let source = SessionStore::new(directory.path()).expect("source");
         let text = "a".repeat(65 * 1024 * 1024);
@@ -1118,17 +1136,19 @@ fn conflicting_sources_and_backup_collisions_leave_the_installation_fenced() {
     );
     let directory = tempfile::tempdir().expect("directory");
     old_source(directory.path(), false, 3);
+    let target = if cfg!(unix) {
+        NativeBackend::Jsonl
+    } else {
+        NativeBackend::Sqlite
+    };
     let backup = directory.path().join("sessions/gw_fixture.jsonl.backup");
     fs::write(&backup, b"existing backup").expect("backup");
-    assert!(
-        upgrade_installation(directory.path(), NativeBackend::Jsonl, |_| "fixture".into()).is_err()
-    );
+    assert!(upgrade_installation(directory.path(), target, |_| "fixture".into()).is_err());
     assert_eq!(
         fs::read(&backup).expect("untouched backup"),
         b"existing backup"
     );
     fs::rename(backup, directory.path().join("saved.backup")).expect("resolve collision");
-    upgrade_installation(directory.path(), NativeBackend::Jsonl, |_| "fixture".into())
-        .expect("resume");
-    assert_eq!(imported_count(directory.path(), NativeBackend::Jsonl), 3);
+    upgrade_installation(directory.path(), target, |_| "fixture".into()).expect("resume");
+    assert_eq!(imported_count(directory.path(), target), 3);
 }
