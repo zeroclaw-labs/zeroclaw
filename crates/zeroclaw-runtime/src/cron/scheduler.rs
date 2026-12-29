@@ -1849,12 +1849,6 @@ fn cron_job_error_attributes(
         error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
         error_attributes["system_tokens"] = exceeded.system_tokens.into();
         error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
-    } else if let Some(floor) = error.chain().find_map(|source| {
-        source.downcast_ref::<crate::agent::turn::SystemPromptFloorExceedsBudget>()
-    }) {
-        error_attributes["error_kind"] = "system_floor_exceeds_budget".into();
-        error_attributes["system_floor_tokens"] = floor.system_floor_tokens.into();
-        error_attributes["context_token_budget"] = floor.context_token_budget.into();
     } else {
         error_attributes["error_kind"] = "agent_error".into();
         error_attributes["error_bytes"] = error.to_string().len().into();
@@ -3663,10 +3657,6 @@ mod tests {
             tool_schema_tokens: 0,
             window_is_compatibility_fallback: false,
         });
-        let floor = anyhow::Error::new(crate::agent::turn::SystemPromptFloorExceedsBudget {
-            system_floor_tokens: 143_448,
-            context_token_budget: 40_000,
-        });
         let unknown = anyhow::Error::msg("provider exploded");
 
         let attrs = cron_job_error_attributes("job-1", "test-agent", &context);
@@ -3675,12 +3665,6 @@ mod tests {
         assert!(attrs.get("provider_attempted").is_none());
         assert_eq!(attrs["job_id"], "job-1");
         assert_eq!(attrs["agent_alias"], "test-agent");
-
-        let attrs = cron_job_error_attributes("job-1", "test-agent", &floor);
-        assert_eq!(attrs["error_kind"], "system_floor_exceeds_budget");
-        assert_eq!(attrs["system_floor_tokens"], 143_448);
-        assert_eq!(attrs["context_token_budget"], 40_000);
-        assert!(attrs.get("provider_attempted").is_none());
 
         let attrs = cron_job_error_attributes("job-1", "test-agent", &unknown);
         assert_eq!(attrs["error_kind"], "agent_error");
