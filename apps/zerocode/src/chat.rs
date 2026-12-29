@@ -5867,7 +5867,10 @@ impl Chat {
                 InputBarAction::GoalCommand(command) => {
                     state.clear_info_notice();
                     let session_id = state.session_id.clone();
-                    let releases_launch_barrier = goal_command_starts_execution(&command);
+                    // ACP cannot launch a Goal. Its plan notices must reach
+                    // the reload gate even while the command awaits refusal.
+                    let releases_launch_barrier =
+                        self.pane_kind == PaneKind::Chat && goal_command_starts_execution(&command);
                     if releases_launch_barrier {
                         *self
                             .goal_launch_pending
@@ -25164,13 +25167,11 @@ mod tests {
                 &goal_request,
                 serde_json::json!({ "response": { "kind": "already_active" } }),
             );
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while chat.goal_completion_rx.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("Goal acknowledgement must arrive during the history read");
+            wait_for_goal_completion(
+                &chat,
+                "Goal acknowledgement must arrive during the history read",
+            )
+            .await;
             chat.tick_transport_events();
             assert!(!chat.goal_launch_pending.contains_key(SID));
             assert!(!chat.deferred_goal_notifications.contains_key(SID));
@@ -32899,6 +32900,16 @@ mod tests {
         }
     }
 
+    async fn wait_for_goal_completion(chat: &Chat, message: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.goal_completion_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(message);
+    }
+
     #[tokio::test]
     async fn goal_command_routes_to_session_goal_not_prompt_submission() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -33927,13 +33938,7 @@ mod tests {
                 &request,
                 serde_json::json!({ "response": response }),
             );
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while chat.goal_completion_rx.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("Goal acknowledgement must arrive");
+            wait_for_goal_completion(&chat, "Goal acknowledgement must arrive").await;
             chat.tick_transport_events();
             expected.extend([
                 ChatEntry::SystemMessage(crate::i18n::t(notice).into()),
@@ -36057,6 +36062,17 @@ mod tests {
 
     #[tokio::test]
     async fn plan_persistence_write_failure_survives_active_resync_gate() {
+        check_plan_failure_during_reload(None).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_acp_goal_launch_keeps_plan_failure_during_reload() {
+        for command in ["/goal start work", "/goal resume"] {
+            check_plan_failure_during_reload(Some(command)).await;
+        }
+    }
+
+    async fn check_plan_failure_during_reload(command: Option<&str>) {
         let (tx, mut writer_rx) = mpsc::channel::<String>(32);
         let outbound = Arc::new(RpcOutbound::new(tx));
         let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
@@ -36066,8 +36082,35 @@ mod tests {
         chat.phase = ChatPhase::Active(Box::new(active));
         chat.session_order = vec!["sess-1".to_string()];
 
+        let launch = if let Some(command) = command {
+            active_state(&mut chat).input_bar.insert_text(command);
+            chat.handle_key(
+                KeyEvent::new(
+                    crossterm::event::KeyCode::Enter,
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &mut test_term(),
+            )
+            .await;
+            let request = next_rpc_request(&mut writer_rx, "ACP Goal command").await;
+            assert_eq!(request["method"], method::SESSION_GOAL);
+            Some(request)
+        } else {
+            None
+        };
+
         chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
         assert!(chat.session_resync_in_flight.contains_key("sess-1"));
+
+        let state_req = next_rpc_request(&mut writer_rx, "reattach checks session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "reattach reloads session/messages").await;
+        assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
 
         // Write-failure notice arrives while the resync gate is active (twice
         // to verify client-side retention also avoids duplicating it).
@@ -36084,15 +36127,21 @@ mod tests {
         }
         chat.drain_notifications();
 
-        let state_req = next_rpc_request(&mut writer_rx, "reattach checks session/state").await;
-        assert_eq!(state_req["method"], method::SESSION_STATE);
-        respond_ok(
-            &outbound,
-            &state_req,
-            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
-        );
-        let msgs_req = next_rpc_request(&mut writer_rx, "reattach reloads session/messages").await;
-        assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+        if let Some(request) = launch {
+            respond_err(
+                &outbound,
+                &request,
+                -32602,
+                "Goal Mode is unavailable for ACP sessions",
+            );
+            wait_for_goal_completion(
+                &chat,
+                "Goal refusal must arrive before the history reload completes",
+            )
+            .await;
+            chat.drain_goal_completions();
+            assert!(chat.session_resync_in_flight.contains_key("sess-1"));
+        }
         respond_ok(
             &outbound,
             &msgs_req,
