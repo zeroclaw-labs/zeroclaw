@@ -203,7 +203,7 @@ impl RepositoryView {
             after.sequence = page
                 .events
                 .last()
-                .ok_or_else(|| anyhow::anyhow!("empty session event page"))?
+                .ok_or_else(|| anyhow::Error::msg("empty session event page"))?
                 .sequence;
         }
         Ok(SessionTranscript {
