@@ -804,19 +804,75 @@ pub(crate) struct RpcConfigCommitEffects {
 /// pre-commit save failure leaves the published pair untouched.
 async fn save_and_publish_config_detached(
     commit: &crate::live_config_authority::ConfigCommit,
+    auth: &crate::rpc::auth::RpcInboundAuth,
     revision: zeroclaw_config::live::ConfigRevision,
     mut snapshot: zeroclaw_config::schema::Config,
-) -> Result<(), JsonRpcError> {
-    Box::pin(snapshot.save_dirty())
-        .await
-        .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config save failed: {e}")))?;
+) -> Result<Option<crate::rpc::auth::DeviceRefreshFence>, JsonRpcError> {
+    if snapshot.http_request.scoped_credentials
+        != commit.current_config().http_request.scoped_credentials
+    {
+        return Err(rpc_err(
+            FORBIDDEN,
+            crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
+        ));
+    }
+    let port = commit
+        .prepare_gateway_port(&snapshot)
+        .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
+    let fence = auth.prepare_device_refresh_fence(&snapshot).map_err(|error| {
+        rpc_err(
+            INVALID_PARAMS,
+            format!(
+                "provider binding change refused; device refresh grants could not be fenced: {error:#}"
+            ),
+        )
+    })?;
+    if let Err(error) = Box::pin(snapshot.save_dirty()).await {
+        if let Some(fence) = fence
+            && let Err(abort_error) = auth.abort_device_refresh_fence(fence)
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "error": format!("{abort_error:#}") })),
+                "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
+            );
+        }
+        return Err(rpc_err(
+            INTERNAL_ERROR,
+            format!("Config save failed: {error}"),
+        ));
+    }
     commit
-        .publish(revision, snapshot)
+        .publish_with_gateway_port(revision, snapshot, port)
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config publication failed: {e}")))?;
-    Ok(())
+    Ok(fence)
 }
 
-fn publish_accepted_config_policy(auth: &crate::rpc::auth::RpcInboundAuth, accepted: &Config) {
+fn finalize_device_refresh_fence(
+    auth: &crate::rpc::auth::RpcInboundAuth,
+    fence: Option<crate::rpc::auth::DeviceRefreshFence>,
+    accepted: &Config,
+) {
+    let Some(fence) = fence else {
+        return;
+    };
+    if let Err(error) = auth.finalize_device_refresh_fence(fence, accepted) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+            "device refresh fence could not be finalized; affected refresh stays unavailable"
+        );
+    }
+}
+
+fn publish_accepted_config_policy(
+    auth: &crate::rpc::auth::RpcInboundAuth,
+    accepted: &Config,
+) -> bool {
     let accepted_revision = auth.accepted_revision().saturating_add(1);
     if let Err(error) = auth.publish_accepted(accepted, accepted_revision) {
         ::zeroclaw_log::record!(
@@ -826,7 +882,9 @@ fn publish_accepted_config_policy(auth: &crate::rpc::auth::RpcInboundAuth, accep
                 .with_attrs(::serde_json::json!({ "error": format!("{error}") })),
             "config saved but the authorization policy was rejected; the previous policy remains in effect"
         );
+        return false;
     }
+    true
 }
 
 /// Map a refused config-commit admission to its RPC error. A refused
@@ -3942,10 +4000,13 @@ impl RpcDispatcher {
             // accounting live until the effects below finish.
             let _config_reservations = effects.config_reservations;
             let result =
-                save_and_publish_config_detached(&commit, revision, snapshot.clone()).await;
-            if result.is_ok() {
+                save_and_publish_config_detached(&commit, &ctx.auth, revision, snapshot.clone())
+                    .await;
+            if let Ok(fence) = result {
                 let accepted = Arc::new(commit.current_config());
-                publish_accepted_config_policy(&ctx.auth, &accepted);
+                if publish_accepted_config_policy(&ctx.auth, &accepted) {
+                    finalize_device_refresh_fence(&ctx.auth, fence, &accepted);
+                }
                 // The daemon's cost tracker keeps its own copy of `[cost]`,
                 // taken when the daemon started. Hand it the accepted
                 // section so a raised or lowered limit binds the next budget
@@ -11732,16 +11793,25 @@ impl RpcDispatcher {
                 format!("Unknown agent {alias:?} (no [agents.{alias}] entry configured)"),
             ));
         }
-        if method == Method::MemoryStore
+        let disabled = method == Method::MemoryStore
             && matches!(
                 config.agents.get(alias).map(|agent| agent.memory.backend),
                 Some(zeroclaw_config::multi_agent::MemoryBackendKind::None)
-            )
-        {
-            return Err(rpc_err(
-                INTERNAL_ERROR,
-                format!("Memory is disabled for agent {alias:?}"),
-            ));
+            );
+        if disabled {
+            let api_key = config
+                .resolved_model_provider_for_agent(alias)
+                .and_then(|(_, _, provider)| provider.api_key.clone());
+            let disabled_memory =
+                zeroclaw_memory::create_memory_for_agent(&config, alias, api_key.as_deref())
+                    .await
+                    .map_err(|error| {
+                        rpc_err(
+                            INTERNAL_ERROR,
+                            format!("Agent memory unavailable: {error:#}"),
+                        )
+                    })?;
+            return Ok((disabled_memory, Some(alias.to_string())));
         }
         if private_plane {
             return Ok((memory, Some(alias.to_string())));
@@ -11890,6 +11960,24 @@ impl RpcDispatcher {
                 .store(&req.key, &req.content, category, session_id.as_deref())
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?,
+        }
+        if req.agent.as_deref().is_some_and(|alias| {
+            self.ctx
+                .config
+                .read()
+                .agents
+                .get(alias)
+                .is_some_and(|agent| {
+                    agent.memory.backend == zeroclaw_config::multi_agent::MemoryBackendKind::None
+                })
+        }) {
+            return Err(rpc_err(
+                INTERNAL_ERROR,
+                format!(
+                    "Memory is disabled for agent {:?}",
+                    req.agent.as_deref().unwrap_or_default()
+                ),
+            ));
         }
         to_result(MemoryStoreResult {
             key: req.key,
@@ -13638,16 +13726,17 @@ impl RpcDispatcher {
                             let revision = config_commit.next_revision().map_err(|e| {
                                 rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}"))
                             })?;
-                            save_and_publish_config_detached(
+                            let fence = save_and_publish_config_detached(
                                 &config_commit,
+                                &cleanup_auth,
                                 revision,
                                 working.clone(),
                             )
                             .await?;
-                            publish_accepted_config_policy(
-                                &cleanup_auth,
-                                &config_commit.current_config(),
-                            );
+                            let accepted = config_commit.current_config();
+                            if publish_accepted_config_policy(&cleanup_auth, &accepted) {
+                                finalize_device_refresh_fence(&cleanup_auth, fence, &accepted);
+                            }
                         }
                         // Committed: advance both alias generations exactly
                         // once — synchronous, no await since the publication.
@@ -13904,6 +13993,7 @@ impl RpcDispatcher {
             .unwrap_or_else(|| Arc::new(zeroclaw_memory::NoneMemory::new("none")));
         let memory_unavailable = self.ctx.memory.is_none();
         let cleanup_alias = alias.clone();
+        let cleanup_auth = Arc::clone(&self.ctx.auth);
         let managed_sessions = self
             .ctx
             .session_repository
@@ -13940,7 +14030,17 @@ impl RpcDispatcher {
                 let revision = config_commit.next_revision().map_err(|e| {
                     rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}"))
                 })?;
-                save_and_publish_config_detached(&config_commit, revision, working.clone()).await?;
+                let fence = save_and_publish_config_detached(
+                    &config_commit,
+                    &cleanup_auth,
+                    revision,
+                    working.clone(),
+                )
+                .await?;
+                let accepted = config_commit.current_config();
+                if publish_accepted_config_policy(&cleanup_auth, &accepted) {
+                    finalize_device_refresh_fence(&cleanup_auth, fence, &accepted);
+                }
                 // Committed: advance the alias generation exactly once.
                 // Synchronous — no await between the publication and this
                 // commit.
