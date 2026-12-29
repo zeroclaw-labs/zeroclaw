@@ -103,7 +103,7 @@ async fn goal_sop_llm_generate_refuses_exhausted_goal_budget_before_dispatch() {
     use crate::sop::capability::{
         CapabilityContext, LlmGenerateCapability, ProviderLlmAdapter, SopCapability,
     };
-    use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalOperationFenced};
+    use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalBudgetExhausted};
 
     let (server, requests) = start_scripted_chat_server(&[usage_completion("unexpected")]).await;
     let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
@@ -117,6 +117,7 @@ async fn goal_sop_llm_generate_refuses_exhausted_goal_budget_before_dispatch() {
             )],
             Some("caller"),
             Some("child-proof-goal".into()),
+            None,
         )
         .unwrap();
     let ledger_path = fixture.data_dir.join("state/costs.jsonl");
@@ -165,7 +166,7 @@ async fn goal_sop_llm_generate_refuses_exhausted_goal_budget_before_dispatch() {
         .await
         .expect_err("exhausted Goal budget must stop the capability");
     assert!(error.is::<zeroclaw_api::tool::GoalChildOperationError>());
-    assert!(error.is::<GoalOperationFenced>());
+    assert!(error.is::<GoalBudgetExhausted>());
     assert!(!format!("{error:#}").contains("llm.generate: model call failed"));
     let goal = root
         .control_plane()
@@ -175,10 +176,9 @@ async fn goal_sop_llm_generate_refuses_exhausted_goal_budget_before_dispatch() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        goal.pause_reason,
-        Some(zeroclaw_goal::GoalPauseReason::BudgetExhausted)
-    );
+    // The execution owner pauses the Goal after checkpointing.
+    assert!(goal.pause_reason.is_none());
+    assert!(goal.pending_call_id.is_none());
     assert_eq!(admits.load(Ordering::SeqCst), 1);
     assert_eq!(settlements.load(Ordering::SeqCst), 0);
     assert!(requests.lock().unwrap().is_empty());

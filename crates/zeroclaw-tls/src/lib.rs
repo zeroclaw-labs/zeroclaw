@@ -887,19 +887,12 @@ mod tests {
 
     /// Generate a server certificate signed by the given CA.
     fn test_server_cert(ca_cert_pem: &str, ca_key: &rcgen::KeyPair) -> (String, String) {
-        // Re-parse the CA cert for signing.
-        let ca_key_clone = rcgen::KeyPair::from_pem(&ca_key.serialize_pem()).unwrap();
-        let mut ca_params = rcgen::CertificateParams::new(vec!["Test CA".into()]).unwrap();
-        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key_clone).unwrap();
+        let ca = rcgen::Issuer::from_ca_cert_pem(ca_cert_pem, ca_key).unwrap();
 
         let mut server_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
         server_params.is_ca = rcgen::IsCa::NoCa;
         let server_key = rcgen::KeyPair::generate().unwrap();
-        let server_cert = server_params
-            .signed_by(&server_key, &ca, &ca_key_clone)
-            .unwrap();
-        let _ = ca_cert_pem;
+        let server_cert = server_params.signed_by(&server_key, &ca).unwrap();
         (server_cert.pem(), server_key.serialize_pem())
     }
 
@@ -1117,7 +1110,8 @@ mod tests {
         } else {
             rcgen::ExtendedKeyUsagePurpose::ServerAuth
         }];
-        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).unwrap();
+        let cert = p.signed_by(&key, &issuer).unwrap();
         (cert, key)
     }
 
@@ -1257,7 +1251,8 @@ mod tests {
         p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         p.not_before = not_before;
         p.not_after = not_after;
-        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).unwrap();
+        let cert = p.signed_by(&key, &issuer).unwrap();
         (cert, key)
     }
 

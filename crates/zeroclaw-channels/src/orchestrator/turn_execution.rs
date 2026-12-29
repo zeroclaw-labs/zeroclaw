@@ -39,6 +39,7 @@ pub(super) fn resolved_channel_execution<'a>(
             tools_registry: context.tools_registry.as_ref(),
             observer,
             silent: true,
+            live_sop_interactive: false,
             approval: Some(approval_manager),
             // Preserve the same agent policy used by ordinary channel turns;
             // it governs whether image markers resolve before the no-vision
