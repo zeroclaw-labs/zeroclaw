@@ -1293,8 +1293,14 @@ async fn execute_job_with_retry_for_occurrence(
     // A native session owns the durable turn boundary. Re-running the
     // scheduler wrapper would create a second provider attempt for the same
     // cron occurrence, so native executions are single-shot at this layer.
+    let native_session_backend =
+        zeroclaw_infra::session_events::installation::NativeBackend::parse(
+            &config.channels.session_backend,
+        )
+        .is_ok();
     let retries = if job.job_type == JobType::Agent
-        && zeroclaw_kernel::session::engine::current_engine_session_source().is_some()
+        && (native_session_backend
+            || zeroclaw_kernel::session::engine::current_engine_session_source().is_some())
     {
         0
     } else {

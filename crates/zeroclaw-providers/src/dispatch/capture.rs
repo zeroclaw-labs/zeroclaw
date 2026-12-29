@@ -1222,6 +1222,26 @@ pub(super) fn stream_events(
     if provider.is_dispatch_composite() {
         return inner;
     }
+    // The dispatch wrapper already owns the recorder while it polls a
+    // provider future. Re-admitting the same stream here creates a second
+    // invocation and duplicate terminal events. Feed adapter-native events
+    // into that recorder instead; the standalone path below remains for
+    // callers that do not have an outer capture scope.
+    if ADAPTER_CAPTURE.try_with(|_| ()).is_ok() {
+        return inner
+            .then(|result| async move {
+                match result {
+                    Ok(event) => {
+                        if !matches!(event, StreamEvent::Final) {
+                            observe_adapter_event(&event).await.map_err(stop)?;
+                        }
+                        Ok(event)
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+            .boxed();
+    }
     let Some(admission) = current_provider_admission() else {
         return inner;
     };
