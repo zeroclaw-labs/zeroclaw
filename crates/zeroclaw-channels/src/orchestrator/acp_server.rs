@@ -8372,8 +8372,8 @@ mod tests {
             let directory = tempfile::tempdir().expect("directory");
             let endpoint = MockServer::start().await;
             let stream = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"fixture answer\"}}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n",
                 "data: [DONE]\n\n"
             );
             Mock::given(method("POST"))
