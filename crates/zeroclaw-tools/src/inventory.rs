@@ -704,6 +704,9 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
                 config.sop.runtime_enabled()
             }
             "sop_workshop" => config.sop.runtime_enabled() && config.sop.procedural_memory_enabled,
+            "session_prompt_list" | "session_prompt_set" | "session_prompt_delete" => {
+                config.channels.session_persistence && config.channels.session_prompts_enabled
+            }
             "notion" => config.notion.enabled,
             "jira" => config.jira.enabled,
             "project_intel" | "report_template" => config.project_intel.enabled,
