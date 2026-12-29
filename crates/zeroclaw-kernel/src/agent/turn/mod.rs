@@ -117,7 +117,7 @@ pub struct MemoryPreamble {
     pub index: usize,
 }
 
-fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
+pub(super) fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
     (
         history.len(),
         history
@@ -128,7 +128,7 @@ fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool
     )
 }
 
-fn remap_memory_after_trim(
+pub(super) fn remap_memory_after_trim(
     injected: &mut Option<MemoryPreamble>,
     before: (usize, usize, bool),
     history: &[ChatMessage],

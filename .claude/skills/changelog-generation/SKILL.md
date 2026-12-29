@@ -135,8 +135,11 @@ post a reader would want, not as a summary of the sections below:
 - Two short paragraphs. The first names the biggest capability and says what
   it does. The second starts with "Plus" and lists the next three or four
   things, as benefits rather than module names.
-- At most 255 characters in total, so the counts and link fit under X's
-  280-character fold. Count before committing.
+- Keep the In brief text short enough that the final X payload fits 280
+  weighted characters after the workflow appends the counts line, the blank
+  separators, and the release link. X counts NFC text, emoji and CJK as 2,
+  and every URL as 23. Discord keeps its separate 3500-character embed
+  budget. Count the assembled X post before committing.
 - No hashtags, no slogans, no PR numbers, at most one emoji, no Markdown.
 - Reference shape, from v0.8.5:
 
