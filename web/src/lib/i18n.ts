@@ -1602,7 +1602,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.route_usage_cache_hit': 'Cache hit (reported input)',
     'agent.route_usage_coverage': 'Cache reporting coverage',
     'agent.route_usage_reasoning': 'Reasoning tokens',
-    'agent.route_usage_partial_reasoning': 'Reasoning tokens ({count}/{total} requests)',
+    'agent.route_usage_partial_reasoning': 'Reported by {count} of {total} requests',
     'agent.route_usage_spend': 'Est. spend',
     'agent.route_usage_unknown': 'Unknown',
     'agent.route_usage_unpriced': '{tokens} tokens have no price, so spend may be low.',

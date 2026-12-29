@@ -1075,7 +1075,10 @@ test('usage separates cache coverage and partial reasoning without adding to out
     await settle();
     assert.match(chat.text(), /Output tokens300Cached input tokens500/);
     assert.match(chat.text(), /Cache hit \(reported input\)50%Cache reporting coverage50%/);
-    assert.match(chat.text(), /Reasoning tokens \(1\/2 requests\)45/);
+    const note = document.querySelector('dl dt small');
+    assert.equal(note?.textContent, 'Reported by 1 of 2 requests');
+    assert.equal(note?.parentElement?.firstChild?.textContent, 'Reasoning tokens');
+    assert.equal(note?.parentElement?.nextElementSibling?.textContent, '45');
     costReply.conversation = { ...saved, cached_input_tokens: 0, cache_reported_input_tokens: 0 };
     await chat.click('Refresh');
     await settle();
@@ -1097,6 +1100,7 @@ test('usage separates cache coverage and partial reasoning without adding to out
     await chat.click('Refresh');
     await settle();
     assert.match(chat.text(), /Cached input tokens0Cache hit \(reported input\)0%Cache reporting coverage100%Reasoning tokens0/);
+    assert.equal(document.querySelector('dl dt small'), null);
   } finally {
     costReply.conversation = saved;
     await chat.unmount();

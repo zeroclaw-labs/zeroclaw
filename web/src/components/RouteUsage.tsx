@@ -76,11 +76,14 @@ function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, note }: { label: string; value: string; note?: string }) {
   return (
-    <div className="flex flex-wrap justify-between gap-2 break-words">
-      <dt className="text-pc-text-secondary">{label}</dt>
-      <dd className="text-pc-text">{value}</dd>
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 [overflow-wrap:anywhere]">
+      <dt className="text-pc-text-secondary">
+        {label}
+        {note && <small className="block text-xs">{note}</small>}
+      </dt>
+      <dd className="text-end tabular-nums text-pc-text">{value}</dd>
     </div>
   );
 }
@@ -171,7 +174,8 @@ function LocalUsage({ state, liveUsage, showBudget }: {
               />
               {knownReasoning && (
                 <Stat
-                  label={reporting === ledger.request_count ? t('agent.route_usage_reasoning')
+                  label={t('agent.route_usage_reasoning')}
+                  note={reporting === ledger.request_count ? undefined
                     : t('agent.route_usage_partial_reasoning')
                       .replace('{count}', () => reporting.toLocaleString())
                       .replace('{total}', () => ledger.request_count.toLocaleString())}
