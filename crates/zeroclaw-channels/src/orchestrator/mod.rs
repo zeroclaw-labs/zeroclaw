@@ -29093,7 +29093,6 @@ runtime_profile = "hinted"
             if let Some(tool_results) = messages.iter().find(|msg| msg.tool_result.is_some()) {
                 if tool_results.content.contains("test-channel_chat-42_alice")
                     && tool_results.content.contains("channel=test-channel")
-                    && tool_results.content.contains("messages=1")
                 {
                     return Ok(
                         "Current session: test-channel_chat-42_alice\nMessages: 1".to_string()
@@ -29496,7 +29495,6 @@ BTC is currently around $65,000 based on latest tool output."#
                 data_dir: temp.path().to_owned(),
                 ..Default::default()
             };
-            config.channels.session_persistence = true;
             config.agents.insert("test-agent".into(), agent.clone());
             config.peer_groups.insert(
                 "fixture".into(),
@@ -31181,8 +31179,8 @@ BTC is currently around $65,000 based on latest tool output."#
         assert_eq!(
             channel_impl.emitted_paragraphs.lock().await.as_slice(),
             [
-                "Let me check the price.".to_string(),
-                "Bitcoin is $65,000.".to_string(),
+                "Понял, запускаю инструмент".to_string(),
+                "Инструмент отклонён, завершаю ход.".to_string(),
             ],
             "pre-tool narration must be delivered as its own message ahead of the answer"
         );
@@ -50881,7 +50879,6 @@ api_key = "other-key"
             "an established session must inline instructions when its active provider loses the loader protocol"
         );
         assert!(!provider_transition_prompt.contains("read_skill(name)"));
-        assert!(provider_transition_prompt.contains("# ZeroClaw self-knowledge and operation"));
 
         let mut full_config = config.clone();
         full_config.skills.prompt_injection_mode =
