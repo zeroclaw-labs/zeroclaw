@@ -65,7 +65,7 @@ const WS_CHANNEL_KEY: &str = "wss";
 /// Scope the durable-session capability and its best-effort prompt-budget
 /// snapshot around one WebSocket primary turn. Keeping this together prevents
 /// the WebSocket transport from silently diverging from RPC/channel admission.
-async fn scope_websocket_session_prompt_context<T>(
+pub(crate) async fn scope_websocket_session_prompt_context<T>(
     session_prompt_tools_allowed: bool,
     session_backend: Option<Arc<dyn zeroclaw_infra::session_backend::SessionBackend>>,
     session_prompt_budget: Option<zeroclaw_infra::session_backend::SessionPromptBudget>,
@@ -89,7 +89,7 @@ async fn scope_websocket_session_prompt_context<T>(
 
 /// Derive WebSocket admission evidence under the same capability scope the
 /// primary turn later uses to advertise and execute session-prompt tools.
-fn websocket_session_prompt_budget<T, E>(
+pub(crate) fn websocket_session_prompt_budget<T, E>(
     session_prompt_tools_allowed: bool,
     derive: impl FnOnce() -> Result<T, E>,
 ) -> Result<Option<T>, E> {
@@ -108,14 +108,14 @@ fn websocket_session_prompt_budget<T, E>(
 /// this immediately after the queue admission's generation check, before any
 /// fallible setup or provider work. A REST DELETE can then cancel the exact
 /// admitted turn instead of waiting behind it and missing the token.
-struct GatewayCancelTokenRegistration<'a> {
+pub(crate) struct GatewayCancelTokenRegistration<'a> {
     state: &'a AppState,
     cancel_key: String,
     token: Arc<tokio_util::sync::CancellationToken>,
 }
 
 impl<'a> GatewayCancelTokenRegistration<'a> {
-    fn register(
+    pub(crate) fn register(
         state: &'a AppState,
         session_key: &str,
         session_id: &str,
@@ -138,7 +138,7 @@ impl<'a> GatewayCancelTokenRegistration<'a> {
         }
     }
 
-    fn token(&self) -> tokio_util::sync::CancellationToken {
+    pub(crate) fn token(&self) -> tokio_util::sync::CancellationToken {
         self.token.as_ref().clone()
     }
 }
@@ -818,7 +818,7 @@ pub(crate) async fn tick_websocket_ping(interval: &mut Option<tokio::time::Inter
     }
 }
 
-async fn resolve_ws_memory_handle(
+pub(crate) async fn resolve_ws_memory_handle(
     config: &zeroclaw_config::schema::Config,
     agent_alias: &str,
 ) -> anyhow::Result<Option<Arc<dyn zeroclaw_memory::Memory>>> {
@@ -2300,7 +2300,7 @@ fn resolve_session_cwd(
     })
 }
 
-fn resolve_ws_session_cwd(
+pub(crate) fn resolve_ws_session_cwd(
     requested_cwd: Option<&str>,
     config: &zeroclaw_config::schema::Config,
     agent_alias: &str,
@@ -2351,7 +2351,7 @@ fn session_queue_ws_error_code(error: &crate::session_queue::SessionQueueError) 
 /// context), so the caller does not report the turn as durably persisted
 /// when the store disagrees. A skipped write (session already gone) returns
 /// `true`: there is nothing left to persist.
-fn replace_conversation_state_unless_deleted(
+pub(crate) fn replace_conversation_state_unless_deleted(
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
     session_key: &str,
     durable: &[zeroclaw_providers::ChatMessage],
@@ -2428,17 +2428,17 @@ fn note_own_transcript_write(
 }
 
 /// Outcome of seeding an agent from a persisted transcript.
-struct RestoredHistory {
+pub(crate) struct RestoredHistory {
     /// Trim notice produced by seeding, to forward to the client.
     trim_event: Option<zeroclaw_api::agent::TurnEvent>,
     /// Whether seeding trimmed and the retained projection was written back.
-    persisted: bool,
+    pub(crate) persisted: bool,
 }
 
 /// Seed `agent` from a persisted transcript the way a fresh connection does.
 /// `Err` means the history cannot be trusted and the caller must not run on
 /// it; the reason has already been logged.
-fn restore_agent_history(
+pub(crate) fn restore_agent_history(
     backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
@@ -2845,6 +2845,75 @@ fn record_consolidation(
             );
         }
     }
+}
+
+/// Fire-and-forget memory consolidation so facts from a completed gateway chat
+/// turn are extracted to long-term memory (Daily + Core categories). Short
+/// messages are skipped, as on the channel path.
+pub(crate) fn spawn_turn_consolidation(
+    state: &AppState,
+    agent: &zeroclaw_runtime::agent::Agent,
+    memory: Option<Arc<dyn zeroclaw_memory::Memory>>,
+    session_key: &str,
+    turn_id: &str,
+    user_message: &str,
+    response: &str,
+) {
+    if !state.auto_save || !zeroclaw_memory::meets_autosave_min_length(user_message) {
+        return;
+    }
+    let Some(mem) = memory else {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            "WS memory consolidation skipped"
+        );
+        return;
+    };
+    // Read the live provider/model AFTER the turn: a mid-session model switch
+    // replaces the agent's active provider and model together (without touching
+    // the agent's configured default), and consolidation must follow the pair
+    // that actually finished the turn, the same pairing the channel
+    // orchestrator hands to its consolidation, instead of the gateway-wide boot
+    // default.
+    let (_, live_provider_ref, live_model) = agent.attribution_fields();
+    let memory_config = state.config.read().memory.clone();
+    let user_msg = user_message.to_string();
+    let assistant_resp = response.to_string();
+    let live_config = state.config.clone();
+    let record_session_key = session_key.to_string();
+    let record_turn_id = turn_id.to_string();
+    zeroclaw_spawn::spawn!(async move {
+        let config = live_config.read().clone();
+        let Some((model_provider, model, temperature)) =
+            ws_consolidation_model(&config, &live_provider_ref, &live_model)
+        else {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": record_session_key,
+                        "trace_id": record_turn_id,
+                        "reason": "no consolidation model",
+                    })),
+                "WS memory consolidation skipped"
+            );
+            return;
+        };
+        let mut report = zeroclaw_memory::consolidation::ConsolidationReport::default();
+        let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
+            model_provider.as_ref(),
+            &model,
+            temperature,
+            mem.as_ref(),
+            &memory_config,
+            &user_msg,
+            &assistant_resp,
+            &mut report,
+        )
+        .await;
+        record_consolidation(&record_session_key, &record_turn_id, &report, result.err());
+    });
 }
 
 /// Build the `done`-frame JSON.
@@ -3624,77 +3693,15 @@ async fn process_chat_message(
                     note_own_transcript_write(&state.session_queue, session_key, agent);
             }
 
-            // Fire-and-forget memory consolidation so facts from WS sessions
-            // are extracted to long-term memory (Daily + Core categories).
-            // Short messages are skipped, as on the channel path.
-            if state.auto_save && zeroclaw_memory::meets_autosave_min_length(content) {
-                if let Some(mem) = ws_memory.clone() {
-                    // Read the live provider/model AFTER the turn: a
-                    // mid-session model switch replaces the agent's active
-                    // provider and model together (without touching the
-                    // agent's configured default), and consolidation must
-                    // follow the pair that actually finished the turn — the
-                    // same pairing the channel orchestrator hands to its
-                    // consolidation, instead of the gateway-wide boot
-                    // default.
-                    let (live_provider_ref, live_model) = {
-                        let (_, provider_ref, model) = agent.attribution_fields();
-                        (provider_ref, model)
-                    };
-                    let memory_config = state.config.read().memory.clone();
-                    let user_msg = content.to_string();
-                    let assistant_resp = outcome.response.clone();
-                    let live_config = state.config.clone();
-                    let record_session_key = session_key.to_string();
-                    let record_turn_id = turn_id.clone();
-                    zeroclaw_spawn::spawn!(async move {
-                        let config = live_config.read().clone();
-                        let Some((model_provider, model, temperature)) =
-                            ws_consolidation_model(&config, &live_provider_ref, &live_model)
-                        else {
-                            ::zeroclaw_log::record!(
-                                INFO,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Skip
-                                )
-                                .with_attrs(::serde_json::json!({
-                                    "session_key": record_session_key,
-                                    "trace_id": record_turn_id,
-                                    "reason": "no consolidation model",
-                                })),
-                                "WS memory consolidation skipped"
-                            );
-                            return;
-                        };
-                        let mut report =
-                            zeroclaw_memory::consolidation::ConsolidationReport::default();
-                        let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
-                            model_provider.as_ref(),
-                            &model,
-                            temperature,
-                            mem.as_ref(),
-                            &memory_config,
-                            &user_msg,
-                            &assistant_resp,
-                            &mut report,
-                        )
-                        .await;
-                        record_consolidation(
-                            &record_session_key,
-                            &record_turn_id,
-                            &report,
-                            result.err(),
-                        );
-                    });
-                } else {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                        "WS memory consolidation skipped"
-                    );
-                }
-            }
+            spawn_turn_consolidation(
+                state,
+                agent,
+                ws_memory.clone(),
+                session_key,
+                &turn_id,
+                content,
+                &outcome.response,
+            );
 
             let total_tokens = usage_fold.total_tokens();
             // Deterministic ordering: sort by (provider_ref, model) so the wire
