@@ -240,6 +240,10 @@ pub enum TurnEvent {
         /// when the provider did not establish one. Vision or reliable
         /// fallback may select a model different from the turn-start model.
         model: String,
+        /// Model selected on `provider_ref` for follow-up requests, only when
+        /// the accepted reply did not establish a serving model. In that case
+        /// `model` is a display label. Never use this field for accounting.
+        accepted_route_model: Option<String>,
         /// Whether this usage event corresponds to the semantically accepted
         /// response (`true`) or a rejected attempt (`false`). Rejected
         /// attempts are billing-only telemetry; they do not update the accepted

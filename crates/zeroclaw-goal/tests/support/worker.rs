@@ -1,4 +1,4 @@
-//! VT86 exercises the real executor checkpoint with scripted, non-provider work.
+//! Exercise the executor checkpoint with scripted work and no provider calls.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4314,6 +4314,7 @@ async fn launch_failure_reconciliation_keeps_primary_and_marks_only_reported_fai
             // Keep failure active through the tracked initial attempt so the
             // retained-duty assertions do not race successful background cleanup.
             state.fail_lookup = cleanup_read_fails;
+            state.fail_finish = cleanup_read_fails;
             state.lookup_failed = Some(lookup_failed.clone());
             (lookups, scope)
         };
@@ -4337,15 +4338,16 @@ async fn launch_failure_reconciliation_keeps_primary_and_marks_only_reported_fai
         if cleanup_read_fails {
             // Observe both the awaited reconciliation and tracked initial
             // attempt before restoring storage for the explicit retry.
-            wait_cleanup_signal(&lookup_failed).await;
-            wait_cleanup_signal(&lookup_failed).await;
+            for _ in 0..4 {
+                wait_cleanup_signal(&lookup_failed).await;
+            }
             assert!(!error.is::<zeroclaw_goal::GoalLaunchFailureReported>());
             assert!(format!("{error:#}").contains("fixture session lookup unavailable"));
             assert_eq!(driver.script.notices.load(Ordering::SeqCst), 0);
             {
                 let state = registry.0.lock().unwrap();
                 assert_eq!(state.transitions, ["start"]);
-                assert_eq!(state.session_lookups, lookups + 2);
+                assert_eq!(state.session_lookups, lookups + 4);
                 assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Running);
                 assert_eq!(
                     state.task.as_ref().unwrap().execution_epoch,
@@ -4357,6 +4359,7 @@ async fn launch_failure_reconciliation_keeps_primary_and_marks_only_reported_fai
             {
                 let mut state = registry.0.lock().unwrap();
                 state.fail_lookup = false;
+                state.fail_finish = false;
                 state.fail_lookup_at = None;
             }
             let retained =
@@ -5249,8 +5252,9 @@ async fn post_commit_projection_cancellation_keeps_custody_on_every_supervised_r
         ApplyingRoute::Deferred,
     ] {
         for resume in [false, true] {
-            for fault in [None, Some(false), Some(true)] {
-                let read_fault = fault == Some(true);
+            for (read_fault, write_fault) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let (driver, ingress, registry, supervisor) = unlaunched_worker_fixture();
                 if resume {
                     registry.seed(&ingress.session_key().durable_id(), TaskStatus::Paused);
@@ -5286,7 +5290,7 @@ async fn post_commit_projection_cancellation_keeps_custody_on_every_supervised_r
                 {
                     let mut state = registry.0.lock().unwrap();
                     state.fail_lookup = read_fault;
-                    state.fail_pause = fault == Some(false);
+                    state.fail_pause = write_fault;
                 }
                 applying.abort();
                 assert!(applying.await.unwrap_err().is_cancelled());
@@ -5294,17 +5298,23 @@ async fn post_commit_projection_cancellation_keeps_custody_on_every_supervised_r
                     assert!(matches!(
                         wait_for_settlement(&registry).await,
                         IntentState::Settled(
-                            zeroclaw_goal::task::GoalControlIntentSettlement::Abandoned { .. }
+                            zeroclaw_goal::task::GoalControlIntentSettlement::Applied
                         )
                     ));
                 }
-                if fault.is_none() {
+                if !write_fault {
                     assert_unlaunched_epoch_paused(
                         &registry,
                         scope.task_id(),
                         scope.execution_epoch(),
                     )
                     .await;
+                    {
+                        let mut state = registry.0.lock().unwrap();
+                        assert_eq!(state.pause_calls, 1);
+                        assert_eq!(state.session_lookups, lookups + 1);
+                        state.fail_lookup = false;
+                    }
                     drop(
                         explicit_status(&supervisor, &ingress, &driver)
                             .await
@@ -5317,13 +5327,15 @@ async fn post_commit_projection_cancellation_keeps_custody_on_every_supervised_r
                     assert!(retire_without_waiting(&supervisor).await);
                     continue;
                 }
-                wait_cleanup_signal(&failed).await;
+                for _ in 0..if read_fault { 3 } else { 1 } {
+                    wait_cleanup_signal(&failed).await;
+                }
                 assert!(supervisor.owns_scope(&scope).await);
                 assert!(!retire_without_waiting(&supervisor).await);
                 {
                     let state = registry.0.lock().unwrap();
-                    assert_eq!(state.session_lookups, lookups + 1);
-                    assert_eq!(state.pause_calls, usize::from(!read_fault));
+                    assert_eq!(state.session_lookups, lookups + 1 + usize::from(read_fault));
+                    assert_eq!(state.pause_calls, 1);
                     let task = state.task.as_ref().unwrap();
                     assert_eq!(task.status, TaskStatus::Running);
                     assert_eq!(task.execution_epoch, scope.execution_epoch());
@@ -5609,12 +5621,14 @@ async fn persistent_cleanup_fault_is_retained_after_host_drop_and_blocks_reopeni
         {
             let mut state = registry.0.lock().unwrap();
             state.fail_lookup = read_fault;
-            state.fail_pause = !read_fault;
+            state.fail_pause = true;
             state.lookup_failed = Some(failed.clone());
             state.pause_failed = Some(failed.clone());
         }
         drop(submission);
-        wait_cleanup_signal(&failed).await;
+        for _ in 0..if read_fault { 3 } else { 1 } {
+            wait_cleanup_signal(&failed).await;
+        }
         assert!(supervisor.owns_scope(&scope).await);
         assert!(!retire_without_waiting(&supervisor).await);
         let weak_host = Arc::downgrade(&supervisor);
@@ -5643,8 +5657,11 @@ async fn persistent_cleanup_fault_is_retained_after_host_drop_and_blocks_reopeni
             assert_native_cleanup_fault(&error, original);
             {
                 let state = registry.0.lock().unwrap();
-                assert_eq!(state.session_lookups, counts.0 + 1);
-                assert_eq!(state.pause_calls, counts.1 + usize::from(!read_fault));
+                assert_eq!(
+                    state.session_lookups,
+                    counts.0 + 1 + usize::from(read_fault)
+                );
+                assert_eq!(state.pause_calls, counts.1 + 1);
                 assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Running);
                 assert_eq!(
                     state.task.as_ref().unwrap().execution_epoch,
@@ -5753,6 +5770,7 @@ async fn restart_fences_and_drains_a_real_second_worker_despite_pending_cleanup_
     {
         let mut state = registry.0.lock().unwrap();
         state.fail_lookup = true;
+        state.fail_pause = true;
         state.lookup_failed = Some(failed.clone());
     }
     drop(submission);
@@ -5810,7 +5828,11 @@ async fn restart_fences_and_drains_a_real_second_worker_despite_pending_cleanup_
         Some(zeroclaw_goal::GoalPauseReason::DaemonRestart)
     );
     assert_no_unlaunched_work(&driver, &registry);
-    registry.0.lock().unwrap().fail_lookup = false;
+    {
+        let mut state = registry.0.lock().unwrap();
+        state.fail_lookup = false;
+        state.fail_pause = false;
+    }
     assert!(coordinator.quiesce_for_restart().await.is_err());
     coordinator.quiesce_for_restart().await.unwrap();
 }
@@ -6414,6 +6436,7 @@ async fn background_cleanup_diagnostic_uses_guard_without_destroying_native_faul
     {
         let mut state = registry.0.lock().unwrap();
         state.fail_lookup = true;
+        state.fail_pause = true;
         state.lookup_failure_text = Some(diagnostic);
     }
     drop(submission);
@@ -6432,7 +6455,11 @@ async fn background_cleanup_diagnostic_uses_guard_without_destroying_native_faul
     }
     assert!(supervisor.owns_scope(&scope).await);
     assert!(!retire_without_waiting(&supervisor).await);
-    registry.0.lock().unwrap().fail_lookup = false;
+    {
+        let mut state = registry.0.lock().unwrap();
+        state.fail_lookup = false;
+        state.fail_pause = false;
+    }
     let error = explicit_status(&supervisor, &ingress, &driver)
         .await
         .unwrap_err();

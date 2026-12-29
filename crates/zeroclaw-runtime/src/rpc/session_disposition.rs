@@ -251,6 +251,25 @@ impl OwnedDisposition {
         &self.host.store
     }
 
+    /// A failed confirmation can leave the intent prepared after the
+    /// native effect committed. Only the original attempt or its exact
+    /// receipt can prove that the predecessor must now be retired.
+    pub(super) fn commit_is_proven(
+        &self,
+        applied: &Result<durable::DurableRemovalOutcome>,
+    ) -> bool {
+        match applied {
+            Ok(durable::DurableRemovalOutcome::Changed) => true,
+            Err(error) if durable::is_not_attempted(error) => false,
+            _ => self.witness().ok().flatten().is_some_and(|witness| {
+                matches!(
+                    self.observe_original(&witness),
+                    Ok(SessionDispositionObservation::Committed)
+                )
+            }),
+        }
+    }
+
     /// A tagged refusal proves this attempt never reached publication. Only
     /// this operation's custody holder may use that proof instead of observing.
     pub(super) fn resolve_applied(

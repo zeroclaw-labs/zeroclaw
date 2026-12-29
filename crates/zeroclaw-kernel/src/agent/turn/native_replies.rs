@@ -230,6 +230,28 @@ mod tests {
     }
 
     #[test]
+    fn summary_normalization_keeps_reply_identity_across_system_notes() {
+        let mut history = vec![
+            ChatMessage::system("original"),
+            ChatMessage::assistant("same"),
+            ChatMessage::system("loop guidance"),
+            ChatMessage::assistant("same"),
+        ];
+        let mut trace =
+            NativeReplyTrace::new([(1, "prior".into()), (3, "latest".into())].into(), None);
+        super::super::history_window::normalize_history_with_replies(
+            &mut history,
+            Some(&mut trace),
+        );
+        assert_eq!(history.len(), 3);
+        assert_eq!(
+            trace.raw,
+            [(1, "prior".into()), (2, "latest".into())].into()
+        );
+        assert!(trace.rebuild_required);
+    }
+
+    #[test]
     fn raw_slots_follow_multiple_trims_without_rebinding_canonical_delta() {
         let raw = [
             (2, "old".into()),

@@ -1073,10 +1073,20 @@ fallback notice.
 
 For non-streaming structured chat responses that include a per-attempt usage
 breakdown, accounting can report each model's tokens separately.
-Reported tokens from an attributed refusal known to be unbilled still count
-toward token totals but have zero cost. When available provider evidence does
-not establish whether a refusal is billed, its usage remains unpriced rather
-than being assumed free or charged at the model's normal rates.
+
+Before relying on daily or monthly cost limits, check the rates for every
+model ID Anthropic reports, including fallback models. A rate for the
+requested model alone may leave fallback usage unpriced. Unpriced tokens
+do not increase the dollar totals used by these limits. If a rate is
+missing, add it under `[cost.rates.providers.models.anthropic.<resource>]`
+using the reported model ID as the resource. See
+[pricing at request time](../ops/cost-tracking.md#pricing-at-request-time).
+
+A direct refusal without a server-side handoff or usage breakdown keeps
+the model's normal pricing. For a structured, non-streaming server-side
+fallback, tokens from an attributed refusal known to be unbilled count
+toward token totals but have zero cost. If the evidence does not establish
+whether that fallback refusal is billed, its usage remains unpriced.
 Classification uses the refusal category and evidence of output. Anthropic
 defines the billing categories and can change them.
 Goal-scoped String calls use opt-in accounting to preserve the reported
@@ -1094,12 +1104,13 @@ counts are omitted; the accepted row uses the response's top-level usage. In
 an otherwise decodable, recognized breakdown, a malformed counter
 or model value in one entry does not discard valid entries. A structurally
 malformed response can fail to decode without retaining its usage. If a response
-shows a handoff but has no per-attempt breakdown, only the returned attempt's
-usage is known; the declined attempt's usage is unknown, not zero. Consumers
-requiring complete accounting must stop on such incomplete reports. If a
-returned attempt's top-level usage omits a counter present only in its
-iteration, an ordinary accepted cost row
-can omit that counter. Context limits remain those of the configured route, and
+shows a handoff without a per-attempt breakdown, only the returned attempt's
+usage is known. If there are more handoffs than earlier entries, the
+reported usage is a lower bound. Missing usage remains unknown in both
+cases. Consumers requiring complete accounting must stop on such reports.
+If a returned attempt's top-level usage omits a counter present only in
+its iteration, an ordinary accepted cost row can omit that counter.
+Context limits remain those of the configured route, and
 reported tokens are not an invoice. When neither an iteration
 breakdown nor a handoff block is present, accounting retains the requested
 route identity; a sticky-routed response missing both cannot be distinguished

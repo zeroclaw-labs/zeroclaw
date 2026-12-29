@@ -2136,6 +2136,10 @@ struct PromptTokensDetails {
     /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cache_creation_input_tokens: Option<u64>,
+    /// Cache-write tokens in Moonshot/Kimi's Chat Completions shape
+    /// (`prompt_tokens_details.cache_write_tokens`).
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -2160,9 +2164,11 @@ impl UsageInfo {
     }
 
     fn cache_creation_input_tokens(&self) -> Option<u64> {
-        self.prompt_tokens_details
-            .as_ref()
-            .and_then(|details| details.cache_creation_input_tokens)
+        self.prompt_tokens_details.as_ref().and_then(|details| {
+            details
+                .cache_creation_input_tokens
+                .or(details.cache_write_tokens)
+        })
     }
 
     fn into_provider_usage(self) -> zeroclaw_api::model_provider::TokenUsage {
@@ -16128,6 +16134,36 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(150));
         assert_eq!(usage.output_tokens, Some(60));
         assert_eq!(usage.cached_input_tokens, None);
+    }
+
+    #[test]
+    fn usage_info_parses_moonshot_cache_write_tokens() {
+        // Moonshot/Kimi Chat Completions reports cache writes as
+        // `prompt_tokens_details.cache_write_tokens`, billed separately.
+        let json = r#"{
+            "choices": [{"message": {"content": "Hello"}}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "total_tokens": 1240,
+                "prompt_tokens_details": {
+                    "cached_tokens": 900,
+                    "cache_write_tokens": 256
+                }
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.cached_input_tokens, Some(900));
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
+
+        let chunk: StreamChunkResponse = serde_json::from_str(
+            r#"{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 40,
+                "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 256}}}"#,
+        )
+        .unwrap();
+        let usage = chunk.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
     }
 
     #[test]

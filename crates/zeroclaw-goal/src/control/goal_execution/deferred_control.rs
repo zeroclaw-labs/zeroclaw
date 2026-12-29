@@ -175,14 +175,13 @@ struct IntentGuard {
     open: bool,
     cleanup: Option<(Weak<GoalExecutionSupervisor>, String, Uuid)>,
     drop_reason: GoalControlAbandonReason,
-    /// Set before awaiting the registry so cleanup retries the same audit
-    /// decision even if the write is cancelled.
-    attempted: Option<GoalControlIntentSettlement>,
+    /// Retain the canonical outcome across projection and audit awaits.
+    decision: Option<GoalControlIntentSettlement>,
 }
 
 impl IntentGuard {
     async fn settle(&mut self, settlement: GoalControlIntentSettlement) -> Result<()> {
-        self.attempted = Some(settlement.clone());
+        self.decision = Some(settlement.clone());
         self.registry
             .settle_control_intent(&self.intent.intent_id, settlement)
             .await?;
@@ -202,7 +201,7 @@ impl Drop for IntentGuard {
         let intent_id = self.intent.intent_id.clone();
         let open = self.open;
         let settlement =
-            self.attempted
+            self.decision
                 .take()
                 .unwrap_or_else(|| GoalControlIntentSettlement::Abandoned {
                     reason: self.drop_reason.token().into(),
@@ -413,7 +412,11 @@ impl GoalExecutionSupervisor {
             let result = self
                 .engine
                 .runtime
-                .apply_submission_with_launch_guard(settings, submission, Some(&mut launch_guard))
+                .apply_submission(
+                    settings,
+                    submission,
+                    SubmissionGuards::direct(&mut launch_guard),
+                )
                 .await?;
             return Ok(GoalControlAdmission::Direct(self.execution_submission(
                 result,
@@ -577,7 +580,7 @@ impl GoalExecutionSupervisor {
             open: true,
             cleanup: None,
             drop_reason: GoalControlAbandonReason::ControlDropped,
-            attempted: None,
+            decision: None,
         })
     }
 
@@ -898,13 +901,16 @@ impl GoalDeferredReady {
             Some(gate) => match gate.admit(&command).await {
                 Ok(admission) => admission,
                 Err(error) => {
-                    control
+                    return match control
                         .guard
                         .settle(GoalControlIntentSettlement::Abandoned {
                             reason: "refused_admission".into(),
                         })
-                        .await?;
-                    return Err(error);
+                        .await
+                    {
+                        Ok(()) => Err(error),
+                        Err(cause) => Err(cause.context(error)),
+                    };
                 }
             },
             None => None,
@@ -967,27 +973,36 @@ impl GoalDeferredReady {
                 lease: Some(lease),
             }
         } else {
-            control
+            match control
                 .supervisor
                 .engine
                 .runtime
-                .submit_bound_with_launch_guard(
+                .submit_bound(
                     settings,
                     control.ingress.clone(),
                     control.driver.clone(),
                     command,
                     lease,
-                    &mut launch_guard,
+                    SubmissionGuards {
+                        launch: Some(&mut launch_guard),
+                        decision: Some(&mut control.guard.decision),
+                    },
                 )
-                .await?
+                .await
+            {
+                Ok(submission) => submission,
+                Err(error) => {
+                    drop(launch_guard);
+                    if let Some(decision) = control.guard.decision.clone()
+                        && let Err(audit) = control.guard.settle(decision).await
+                    {
+                        return Err(error
+                            .context(format!("persist Goal control transition audit: {audit:#}")));
+                    }
+                    return Err(error);
+                }
+            }
         };
-        let applied = matches!(
-            runtime_submission.response(),
-            GoalResponse::Started(_)
-                | GoalResponse::Resumed(_)
-                | GoalResponse::Paused(_)
-                | GoalResponse::BudgetUpdated(_)
-        );
         // Own the durable admission before audit persistence can suspend.
         let mut submission = control.supervisor.execution_submission(
             runtime_submission,
@@ -998,13 +1013,11 @@ impl GoalDeferredReady {
             None,
         );
         if needs_audit {
-            let settlement = if applied {
-                GoalControlIntentSettlement::Applied
-            } else {
+            let settlement = control.guard.decision.clone().unwrap_or_else(|| {
                 GoalControlIntentSettlement::Superseded {
                     reason: "transition_not_applied".into(),
                 }
-            };
+            });
             if let Err(error) = control.guard.settle(settlement).await {
                 let error = error.context("persist Goal control transition audit");
                 if submission.launch_guard.scope().is_none() {

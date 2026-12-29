@@ -109,6 +109,18 @@ pub struct ResolvedModelAccess<'a> {
     pub temperature: Option<f64>,
 }
 
+/// Carry the selected model only when the accepted attempt cannot itself
+/// supply a request address. Both identities come from the same dispatch.
+pub(super) fn accepted_route_model(
+    route: Option<&zeroclaw_providers::dispatch::AcceptedRoute>,
+    attempt: Option<&AccountedAttempt>,
+) -> Option<String> {
+    attempt
+        .filter(|a| !a.is_model_attributed())
+        .and(route)
+        .map(|r| r.model().to_owned())
+}
+
 /// Owned per-attempt usage summary for a finished `run_model_query` call.
 /// The seam settles costs but owns no event sink, so callers that do (the
 /// max-iteration summary path) project these as `TurnEvent::Usage` to keep
@@ -117,6 +129,8 @@ pub struct ResolvedModelAccess<'a> {
 pub struct SettledAttemptSummary {
     pub provider_ref: String,
     pub model: String,
+    /// Follow-up model for an accepted attempt without model attribution.
+    pub accepted_route_model: Option<String>,
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -136,6 +150,7 @@ fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[A
         out.push(SettledAttemptSummary {
             provider_ref: billable.attempt.provider_ref().to_string(),
             model: billable.attempt.model().to_string(),
+            accepted_route_model: None,
             input_tokens: billable.usage.input_tokens,
             cached_input_tokens: billable.usage.cached_input_tokens,
             output_tokens: billable.usage.output_tokens,
@@ -174,6 +189,19 @@ impl std::fmt::Display for ModelQueryInterruption {
 }
 
 impl std::error::Error for ModelQueryInterruption {}
+
+impl ModelQueryInterruption {
+    async fn release_unstarted(self) -> Result<(), ModelQueryFailure> {
+        release_unstarted_goal_operation_if_scoped()
+            .await
+            .map_err(|error| {
+                ModelQueryFailure::Release(crate::agent::cost::with_visible_context(
+                    error,
+                    &format!("while handling {self}"),
+                ))
+            })
+    }
+}
 
 impl<'a> ModelQueryControl<'a> {
     pub(super) fn with_foreground(
@@ -228,6 +256,32 @@ impl<'a> ModelQueryControl<'a> {
     }
 }
 
+/// Optional maintenance can ignore a provider failure only when the
+/// corresponding accounting operation also finished successfully.
+#[derive(Debug)]
+pub(super) enum ModelQueryFailure {
+    Operation(anyhow::Error),
+    Release(anyhow::Error),
+    Settlement(anyhow::Error),
+}
+
+impl ModelQueryFailure {
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Operation(error) | Self::Release(error) | Self::Settlement(error) => error,
+        }
+    }
+
+    fn after_rejection(error: anyhow::Error, settlement: anyhow::Result<()>) -> Self {
+        match settlement {
+            Ok(()) => Self::Operation(error),
+            Err(failure) => {
+                Self::Settlement(crate::agent::cost::with_settlement_failure(error, failure))
+            }
+        }
+    }
+}
+
 impl ResolvedModelAccess<'_> {
     pub async fn run_model_query(
         &self,
@@ -252,10 +306,22 @@ impl ResolvedModelAccess<'_> {
         settled_out: &mut Vec<SettledAttemptSummary>,
         control: ModelQueryControl<'_>,
     ) -> anyhow::Result<ChatResponse> {
+        self.run_classified_query(request, settled_out, control)
+            .await
+            .map_err(ModelQueryFailure::into_error)
+    }
+
+    pub(super) async fn run_classified_query(
+        &self,
+        request: ChatRequest<'_>,
+        settled_out: &mut Vec<SettledAttemptSummary>,
+        control: ModelQueryControl<'_>,
+    ) -> Result<ChatResponse, ModelQueryFailure> {
+        use ModelQueryFailure::{Operation, Release, Settlement};
         let foreground = crate::goal_accounting::GoalForegroundContext::current();
         let control = control.with_foreground(foreground.as_ref());
         if let Some(interruption) = control.current() {
-            return Err(interruption.into());
+            return Err(Operation(interruption.into()));
         }
         // Fail closed before spending a provider call when the enclosing turn's
         // cost budget is already exhausted. No-op when unscoped.
@@ -263,9 +329,11 @@ impl ResolvedModelAccess<'_> {
             if crate::agent::cost::goal_operation_accounting_is_scoped() {
                 // This one-shot query has not begun any local tool batch or
                 // admitted a provider operation at this pre-dispatch boundary.
-                zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, true).into()
+                Operation(
+                    zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, true).into(),
+                )
             } else {
-                error
+                Operation(error)
             }
         })?;
         // This one-shot seam does not run the full multimodal preparation
@@ -293,23 +361,24 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         if let Some(interruption) = control.current() {
-            return Err(interruption.into());
+            return Err(Operation(interruption.into()));
         }
         // Admission may commit a durable pending marker. Do not race and drop
         // that future: after it completes, release it if no dispatch began.
         let _goal_admission = admit_goal_operation_if_scoped(self.provider_name, self.model)
             .await
-            .map_err(|error| crate::agent::cost::mark_goal_budget_refusal(error, true))?;
+            .map_err(|error| {
+                let release_failed = error.is::<crate::agent::cost::OperationSettlementFailure>();
+                let error = crate::agent::cost::mark_goal_budget_refusal(error, true);
+                if release_failed {
+                    Release(error)
+                } else {
+                    Operation(error)
+                }
+            })?;
         if let Some(interruption) = control.current() {
-            release_unstarted_goal_operation_if_scoped()
-                .await
-                .map_err(|error| {
-                    crate::agent::cost::with_visible_context(
-                        error,
-                        &format!("while handling {interruption}"),
-                    )
-                })?;
-            return Err(interruption.into());
+            interruption.release_unstarted().await?;
+            return Err(Operation(interruption.into()));
         }
         let mut dispatch_start = if crate::agent::cost::goal_operation_accounting_is_scoped() {
             let start = match crate::agent::cost::begin_goal_dispatch_if_scoped().await {
@@ -318,25 +387,20 @@ impl ResolvedModelAccess<'_> {
                     let error = crate::agent::cost::mark_goal_budget_refusal(error, true);
                     let release = release_unstarted_goal_operation_if_scoped().await;
                     return Err(match release {
-                        Ok(()) => error,
-                        Err(release_error) => crate::agent::cost::with_goal_budget_release_failure(
-                            error,
-                            release_error,
-                        ),
+                        Ok(()) => Operation(error),
+                        Err(release_error) => {
+                            Release(crate::agent::cost::with_goal_budget_release_failure(
+                                error,
+                                release_error,
+                            ))
+                        }
                     });
                 }
             };
             if let Some(interruption) = control.current() {
                 drop(start);
-                release_unstarted_goal_operation_if_scoped()
-                    .await
-                    .map_err(|error| {
-                        crate::agent::cost::with_visible_context(
-                            error,
-                            &format!("while handling {interruption}"),
-                        )
-                    })?;
-                return Err(interruption.into());
+                interruption.release_unstarted().await?;
+                return Err(Operation(interruption.into()));
             }
             start
         } else {
@@ -382,19 +446,15 @@ impl ResolvedModelAccess<'_> {
                     crate::agent::cost::settle_interrupted_provider_attempts(attempts)
                         .await
                         .map_err(|error| {
-                            crate::agent::cost::with_settlement_failure(interruption.into(), error)
+                            Settlement(crate::agent::cost::with_settlement_failure(
+                                interruption.into(),
+                                error,
+                            ))
                         })?;
                 } else if !dispatch_polled {
-                    release_unstarted_goal_operation_if_scoped()
-                        .await
-                        .map_err(|error| {
-                            crate::agent::cost::with_visible_context(
-                                error,
-                                &format!("while handling {interruption}"),
-                            )
-                        })?;
+                    interruption.release_unstarted().await?;
                 }
-                return Err(interruption.into());
+                return Err(Operation(interruption.into()));
             }
         };
         unsettled.disarm();
@@ -425,15 +485,13 @@ impl ResolvedModelAccess<'_> {
                 if response.is_semantically_empty_terminal() {
                     extend_rejected_summaries(settled_out, attempts);
                     let error = anyhow::Error::new(SemanticEmptyTerminalCompletion);
-                    return Err(
-                        match crate::agent::cost::settle_provider_attempts(attempts, None).await {
-                            Ok(()) => error,
-                            Err(settlement) => {
-                                crate::agent::cost::with_settlement_failure(error, settlement)
-                            }
-                        },
-                    );
+                    return Err(ModelQueryFailure::after_rejection(
+                        error,
+                        crate::agent::cost::settle_provider_attempts(attempts, None).await,
+                    ));
                 }
+                let accepted_route_model =
+                    accepted_route_model(accepted_route.as_ref(), accepted_attempt);
                 zeroclaw_providers::dispatch::commit_accepted_provider_route(accepted_route);
                 let settlement = if goal_scoped {
                     extend_rejected_summaries(
@@ -488,6 +546,7 @@ impl ResolvedModelAccess<'_> {
                 settled_out.push(SettledAttemptSummary {
                     provider_ref: accounted_provider.to_string(),
                     model: accounted_model.to_string(),
+                    accepted_route_model,
                     input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
                     cached_input_tokens: response
                         .usage
@@ -505,19 +564,15 @@ impl ResolvedModelAccess<'_> {
                     // after the final-summary event.
                     estimated_input_tokens: None,
                 });
-                settlement?;
+                settlement.map_err(Settlement)?;
                 Ok(response)
             }
             Err(error) => {
                 extend_rejected_summaries(settled_out, attempts);
-                Err(
-                    match crate::agent::cost::settle_provider_attempts(attempts, None).await {
-                        Ok(()) => error,
-                        Err(settlement) => {
-                            crate::agent::cost::with_settlement_failure(error, settlement)
-                        }
-                    },
-                )
+                Err(ModelQueryFailure::after_rejection(
+                    error,
+                    crate::agent::cost::settle_provider_attempts(attempts, None).await,
+                ))
             }
         }
     }
@@ -832,7 +887,9 @@ mod run_model_query_tests {
                 Arc::clone(&store),
                 scope.clone(),
                 if release_fails {
-                    DispatchProbeMode::LowerBudgetReleaseFailed
+                    DispatchProbeMode::LowerBudgetReleaseFailed(
+                        "fixture release outcome uncertain after commit",
+                    )
                 } else {
                     DispatchProbeMode::LowerBudgetBeforeStart
                 },
@@ -2165,10 +2222,8 @@ mod run_model_query_tests {
             assert_eq!(event.model, summary.model);
             assert_eq!(event.usage.input_tokens, summary.input_tokens);
             assert_eq!(event.usage.output_tokens, summary.output_tokens);
-            // The summary keeps the provider's absent cache count; the canonical
-            // Goal event records a valid absent cache partition as explicit zeros.
             assert_eq!(summary.cached_input_tokens, None);
-            assert_eq!(event.usage.cached_input_tokens, Some(0));
+            assert_eq!(event.usage.cached_input_tokens, summary.cached_input_tokens);
             assert_eq!(event.usage.cache_creation_input_tokens, Some(0));
             assert_eq!(
                 event.pricing,
@@ -2388,20 +2443,43 @@ mod run_model_query_tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
-        for attributed in [true, false] {
+        for (attributed, overflow) in [(true, false), (false, false), (true, true)] {
             let server = MockServer::start().await;
-            let terminal = if attributed {
-                serde_json::json!({"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5})
+            let (prior_input, prior_output, input, read, output) = if overflow {
+                (7, 0, u64::MAX - 1, 1, 0)
             } else {
-                serde_json::json!({"type": "fallback_message"})
+                (100, 10, 50, 0, 5)
             };
+            let mut usage = serde_json::json!({"input_tokens": input, "output_tokens": output});
+            if overflow {
+                usage["cache_read_input_tokens"] = serde_json::json!(read);
+            }
+            let mut terminal = serde_json::json!({"type": "fallback_message"});
+            if attributed {
+                terminal["model"] = serde_json::json!("model-b");
+                terminal
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(usage.as_object().unwrap().clone());
+            }
+            usage["iterations"] = serde_json::json!([
+                {"type": "message", "model": "model-a", "input_tokens": prior_input, "output_tokens": prior_output},
+                terminal
+            ]);
+            let mut content = Vec::new();
+            if overflow {
+                // Zero output needs an aligned, explicitly billable handoff.
+                content.push(serde_json::json!({
+                    "type": "fallback",
+                    "from": {"model": "model-a"}, "to": {"model": "model-b"},
+                    "trigger": {"type": "refusal", "category": "reasoning_extraction"}
+                }));
+            }
+            content.push(serde_json::json!({"type": "text", "text": "done"}));
             let mut body = serde_json::json!({
-                "content": [{"type": "text", "text": "done"}],
+                "content": content,
                 "stop_reason": "end_turn",
-                "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
-                    {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10},
-                    terminal
-                ]}
+                "usage": usage
             });
             if attributed {
                 body["model"] = serde_json::json!("model-b");
@@ -2434,6 +2512,7 @@ mod run_model_query_tests {
                         ("model-a.output".to_string(), 2.0),
                         ("model-b.input".to_string(), 3.0),
                         ("model-b.output".to_string(), 4.0),
+                        ("model-b.cached_input".to_string(), 0.5),
                         ("(unattributed).input".to_string(), 99.0),
                         ("(unattributed).output".to_string(), 99.0),
                     ]),
@@ -2467,7 +2546,8 @@ mod run_model_query_tests {
             assert_eq!(summaries.len(), 2);
             assert_eq!(summaries[0].model, "model-a");
             assert!(!summaries[0].accepted);
-            assert!((summaries[0].cost_usd.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
+            let prior_cost = if overflow { 7.0 } else { 120.0 } / 1_000_000.0;
+            assert!((summaries[0].cost_usd.unwrap() - prior_cost).abs() < 1e-12);
             assert_eq!(
                 summaries[1].model,
                 if attributed {
@@ -2477,7 +2557,29 @@ mod run_model_query_tests {
                 }
             );
             assert!(summaries[1].accepted);
-            let expected = if attributed { 170.0 / 1_000_000.0 } else { 0.0 };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(summaries.len());
+            super::super::max_iter::emit_summary_attempt_usage(Some(&tx), &summaries).await;
+            for summary in &summaries {
+                let expected_route = (summary.accepted && !attributed).then_some("model-a");
+                assert_eq!(summary.accepted_route_model.as_deref(), expected_route);
+                let zeroclaw_api::agent::TurnEvent::Usage {
+                    provider_ref,
+                    accepted_route_model,
+                    ..
+                } = rx.try_recv().unwrap()
+                else {
+                    panic!("expected summary usage");
+                };
+                assert_eq!(provider_ref, "anthropic.test");
+                assert_eq!(accepted_route_model.as_deref(), expected_route);
+            }
+            let expected = if overflow {
+                (input as f64 * 3.0 + 0.5) / 1_000_000.0
+            } else if attributed {
+                170.0 / 1_000_000.0
+            } else {
+                0.0
+            };
             assert!((summaries[1].cost_usd.unwrap() - expected).abs() < 1e-12);
             let usage = *turn_usage.lock();
             assert_eq!(
@@ -2486,9 +2588,13 @@ mod run_model_query_tests {
                     usage.output_tokens,
                     usage.last_input_tokens
                 ),
-                (150, 15, 50)
+                if overflow {
+                    (u64::MAX, 0, u64::MAX)
+                } else {
+                    (150, 15, 50)
+                }
             );
-            assert!((usage.cost_usd - (120.0 / 1_000_000.0 + expected)).abs() < 1e-12);
+            assert!((usage.cost_usd - (prior_cost + expected)).abs() < 1e-12);
             let ledger =
                 std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
                     .expect("persisted cost ledger");
@@ -2498,7 +2604,7 @@ mod run_model_query_tests {
                 .collect();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].usage.model, "model-a");
-            assert_eq!(rows[0].usage.total_tokens, 110);
+            assert_eq!(rows[0].usage.total_tokens, prior_input + prior_output);
             assert_eq!(
                 rows[1].usage.model,
                 if attributed {
@@ -2507,7 +2613,10 @@ mod run_model_query_tests {
                     "(unattributed)"
                 }
             );
-            assert_eq!(rows[1].usage.total_tokens, 55);
+            assert_eq!(rows[1].usage.total_tokens, input + read + output);
+            assert_eq!(rows[1].usage.cached_input_tokens, read);
+            assert_eq!(rows[0].usage.cost_usd, summaries[0].cost_usd.unwrap());
+            assert_eq!(rows[1].usage.cost_usd, summaries[1].cost_usd.unwrap());
             assert_eq!(rows[1].usage.pricing_available, attributed);
             assert_eq!(
                 rows[1].usage.unpriced_tokens,
@@ -3497,9 +3606,9 @@ mod run_model_query_tests {
     }
 
     #[tokio::test]
-    async fn goal_fallback_missing_output_bio_keeps_unknown_charge_unpriced() {
+    async fn goal_fallback_missing_output_bio_prices_known_input_and_stops() {
         if super::super::run_anthropic_test_in_fresh_process(
-            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_bio_keeps_unknown_charge_unpriced",
+            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_bio_prices_known_input_and_stops",
             "ZEROCLAW_GOAL_MISSING_BIO_OUTPUT_TEST_CHILD",
         ) {
             return;
@@ -3508,7 +3617,7 @@ mod run_model_query_tests {
             Some("bio"),
             0,
             true,
-            None,
+            Some(0.000535),
             Some(2_000),
             None,
             false,

@@ -566,9 +566,12 @@ fn lower_bound_usage_event(
             cached <= reported_input && cache_write <= reported_input.saturating_sub(cached)
         });
     let (cached_input_tokens, cache_creation_input_tokens) = if cache_partition_is_valid {
-        (Some(cached), Some(cache_write))
+        (observed.cached_input_tokens, Some(cache_write))
     } else {
-        (Some(0), Some(0))
+        // The ledger records whether the adapter supplied a count even
+        // when the split is unsafe to price. Keep absence distinct from
+        // a supplied count normalized to zero.
+        (observed.cached_input_tokens.map(|_| 0), Some(0))
     };
 
     use zeroclaw_goal::accounting::GoalUsagePricing;
@@ -1024,6 +1027,14 @@ pub(crate) fn settle_ordinary_provider_attempts(
     }
 }
 
+pub(crate) fn accounting_cause(
+    error: &anyhow::Error,
+) -> Option<&zeroclaw_goal::accounting::GoalAccountingFailure> {
+    error
+        .downcast_ref()
+        .or_else(|| error.chain().find_map(|cause| cause.downcast_ref()))
+}
+
 /// Preserve both failures while retaining the operation error as a source.
 #[derive(Debug)]
 pub(crate) struct OperationSettlementFailure {
@@ -1054,13 +1065,7 @@ pub(crate) fn with_settlement_failure(
     operation_error: anyhow::Error,
     settlement_error: anyhow::Error,
 ) -> anyhow::Error {
-    if settlement_error
-        .downcast_ref::<GoalAccountingFailure>()
-        .is_some()
-        || settlement_error
-            .chain()
-            .any(|cause| cause.is::<GoalAccountingFailure>())
-    {
+    if accounting_cause(&settlement_error).is_some() {
         return GoalAccountingFailure::preserving_primary_error(operation_error, settlement_error);
     }
 
@@ -1082,16 +1087,25 @@ pub(crate) fn with_goal_budget_release_failure(
     let is_budget = operation_error
         .chain()
         .any(|cause| cause.is::<GoalBudgetExhausted>());
-    let detail = format!("{release_error:#}");
-    let combined = with_settlement_failure(operation_error, release_error);
-    if is_budget {
-        combined.context(GoalAccountingFailure::unsettled(
-            GoalUnsettledOperation::NeverDispatched,
-            &detail,
-        ))
-    } else {
-        combined
+    if !is_budget {
+        return with_settlement_failure(operation_error, release_error);
     }
+    // A typed release already owns its diagnostic. Preserve its classification
+    // across the pending-operation boundary without repeating the detail.
+    if let Some(failure) = accounting_cause(&release_error) {
+        return GoalAccountingFailure::with_operation_source(
+            failure.accounting_state(),
+            true,
+            with_settlement_failure(operation_error, release_error),
+        )
+        .into();
+    }
+    GoalAccountingFailure::unsettled(
+        GoalUnsettledOperation::NeverDispatched,
+        &format!("{release_error:#}"),
+    )
+    .with_source(operation_error)
+    .into()
 }
 
 /// Exercise release-failure classification across host boundary tests.
@@ -1123,14 +1137,18 @@ impl std::fmt::Display for VisibleErrorContext {
     }
 }
 
-pub(crate) fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
-    let detail = if error.downcast_ref::<VisibleErrorContext>().is_some()
+pub(crate) fn visible_error_detail(error: &anyhow::Error) -> String {
+    if error.downcast_ref::<VisibleErrorContext>().is_some()
         || error.downcast_ref::<OperationSettlementFailure>().is_some()
     {
         error.to_string()
     } else {
         format!("{error:#}")
-    };
+    }
+}
+
+pub(crate) fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
+    let detail = visible_error_detail(&error);
     error.context(VisibleErrorContext(format!("{context}: {detail}")))
 }
 
@@ -1139,11 +1157,7 @@ pub(crate) fn with_visible_context(error: anyhow::Error, context: &str) -> anyho
 pub(crate) fn with_goal_diagnostic_context(error: anyhow::Error, context: &str) -> anyhow::Error {
     // The typed summary wrapper retains the error as its source. Rendering
     // that source into the context would repeat it in the native full chain.
-    if error.downcast_ref::<GoalAccountingFailure>().is_some()
-        || error
-            .chain()
-            .any(|source| source.is::<GoalAccountingFailure>())
-    {
+    if accounting_cause(&error).is_some() {
         return error.context(context.to_owned());
     }
     let has_goal_diagnostic = error.downcast_ref::<VisibleErrorContext>().is_some()
@@ -1286,11 +1300,12 @@ fn record_tool_loop_cost_usage_with_attribution(
                 .flatten()
         });
     if let Some(tracker) = &ctx.tracker
-        && let Err(error) = tracker.record_usage_attributed(
+        && let Err(error) = tracker.record_provider_usage_attributed(
             cost_usage.clone(),
             ctx.agent_alias.as_deref(),
             None,
             conversation_id,
+            usage.cached_input_tokens.is_some(),
         )
     {
         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_category(::zeroclaw_log::EventCategory::Provider).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": model_provider_name, "model": model, "error": format!("{}", error)})), "Failed to record cost tracking usage: ");
@@ -2181,6 +2196,45 @@ mod tests {
         assert_eq!(record.usage.unpriced_tokens, 0);
     }
 
+    #[test]
+    fn goal_budget_release_failure_is_typed_and_shows_its_detail_once() {
+        use zeroclaw_goal::accounting::{GoalAccountingFailure, GoalBudgetExhausted};
+
+        const DETAIL: &str = "fixture release outcome uncertain";
+        let failure = || {
+            with_goal_budget_release_failure(
+                GoalBudgetExhausted::default().into(),
+                anyhow::Error::msg(DETAIL),
+            )
+        };
+        let summary = with_goal_diagnostic_context(failure(), "final summary failed");
+        assert_eq!(summary.to_string(), "final summary failed");
+        assert_eq!(format!("{summary:#}").matches(DETAIL).count(), 1);
+        let error = with_visible_context(failure(), "outer context");
+        assert_eq!(error.to_string().matches(DETAIL).count(), 1);
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<GoalAccountingFailure>())
+        );
+        assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+
+        let typed = GoalAccountingFailure::settled(
+            zeroclaw_goal::GoalAccountingState::OutcomeUnknown,
+            &[DETAIL.into()],
+        );
+        let error =
+            with_goal_budget_release_failure(GoalBudgetExhausted::default().into(), typed.into());
+        let failure = accounting_cause(&error).unwrap();
+        assert_eq!(
+            failure.accounting_state(),
+            zeroclaw_goal::GoalAccountingState::OutcomeUnknown
+        );
+        assert!(failure.has_pending_operation());
+        assert_eq!(format!("{error:#}").matches(DETAIL).count(), 1);
+        assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+    }
+
     #[tokio::test]
     async fn settlement_uses_exact_attempt_routes_models_and_record_order() {
         let workspace = tempfile::TempDir::new().unwrap();
@@ -3053,21 +3107,9 @@ mod tests {
         }
     }
 
-    async fn check_goal_single_leaf_usage(
+    async fn goal_leaf_attempts(
         provider: &dyn ModelProvider,
-        expected_state: crate::control_plane::GoalAccountingState,
-        expected: Option<(u64, f64, bool)>,
-    ) {
-        use zeroclaw_goal::GoalTaskRegistry;
-        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
-
-        let (store, factory, tracker, scope, directory) =
-            crate::goal_accounting::tests::fixture().await;
-        let accountant = factory.for_scope(scope.clone());
-        accountant
-            .admit(GoalOperationRequest::new("fallback", "model"))
-            .await
-            .unwrap();
+    ) -> Vec<zeroclaw_providers::dispatch::AccountedAttempt> {
         let attempts = AccountedChatScope::new();
         let messages = [ChatMessage::user("hello")];
         attempts
@@ -3090,11 +3132,89 @@ mod tests {
                 .unwrap();
             })
             .await;
-        let report = attempts.take();
-        let settlement = goal_operation_settlement(report.attempts());
-        assert_eq!(settlement.accounting_state, expected_state);
-        let error = accountant
-            .settle(settlement)
+        attempts.take().into_attempts_and_parts().0
+    }
+
+    #[tokio::test]
+    async fn goal_ledger_distinguishes_omitted_cache_reads_from_reported_zero_per_attempt() {
+        use zeroclaw_goal::{
+            GoalAccountingState, GoalTaskRegistry, accounting::GoalOperationAccountingFactory,
+        };
+
+        let (store, factory, tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        GOAL_OPERATION_ACCOUNTING
+            .scope(Some(accountant), async {
+                let _guard = admit_goal_operation_if_scoped("fallback", "model")
+                    .await
+                    .unwrap();
+                let mut attempts = Vec::new();
+                for cached_input_tokens in [None, Some(0), Some(2)] {
+                    let leaf = PricedLeaf {
+                        alias: "direct",
+                        usage: zeroclaw_providers::traits::TokenUsage {
+                            cached_input_tokens,
+                            ..reported_usage(10, 1)
+                        },
+                    };
+                    attempts.extend(goal_leaf_attempts(&leaf).await);
+                }
+                settle_provider_attempts(&attempts, Some(2)).await.unwrap();
+            })
+            .await;
+
+        let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (row, reported) in rows.iter().zip([false, true, true]) {
+            assert_eq!(row["cached_input_tokens_reported"], reported);
+            assert_eq!(row["provider_ref"], "fallback");
+            assert_eq!(row["goal_task_id"], scope.task_id());
+        }
+        assert_eq!(rows[2]["usage"]["cached_input_tokens"], 2);
+        assert_eq!(rows[0]["usage"]["cost_usd"], rows[1]["usage"]["cost_usd"]);
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            33
+        );
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+    }
+
+    async fn check_goal_single_leaf_usage(
+        provider: &dyn ModelProvider,
+        expected_state: crate::control_plane::GoalAccountingState,
+        expected: Option<(u64, f64, bool)>,
+        cache_read_reported: bool,
+    ) {
+        use zeroclaw_goal::GoalTaskRegistry;
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+
+        let (store, factory, tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        let attempts = goal_leaf_attempts(provider).await;
+        assert_eq!(
+            goal_operation_settlement(&attempts).accounting_state,
+            expected_state
+        );
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(Arc::clone(&accountant)),
+                settle_provider_attempts(&attempts, Some(0)),
+            )
             .await
             .expect_err("incomplete usage must fail accounting");
         let failure = error.downcast_ref::<GoalAccountingFailure>().unwrap();
@@ -3105,6 +3225,11 @@ mod tests {
         assert!(goal.pending_call_id.is_none());
         assert!(goal.pending_call_epoch.is_none());
         if let Some((tokens, cost, priced)) = expected {
+            let ledger =
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+            let row: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+            assert_eq!(row["cached_input_tokens_reported"], cache_read_reported);
+            assert!(row["usage"].get("cached_input_tokens").is_none());
             let totals = tracker
                 .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
                 .unwrap();
@@ -3141,6 +3266,7 @@ mod tests {
             &provider,
             crate::control_plane::GoalAccountingState::Invalid,
             Some((535, 0.000535, true)),
+            false,
         )
         .await;
     }
@@ -3152,6 +3278,7 @@ mod tests {
             &provider,
             crate::control_plane::GoalAccountingState::Missing,
             None,
+            false,
         )
         .await;
     }
@@ -3292,22 +3419,25 @@ mod tests {
 
     #[tokio::test]
     async fn goal_direct_invalid_cache_partition_retains_unpriced_lower_bound() {
-        let provider = PricedLeaf {
-            alias: "direct",
-            usage: zeroclaw_providers::traits::TokenUsage {
-                input_tokens: Some(41),
-                output_tokens: Some(2),
-                cached_input_tokens: Some(30),
-                cache_creation_input_tokens: Some(12),
-                ..Default::default()
-            },
-        };
-        check_goal_single_leaf_usage(
-            &provider,
-            crate::control_plane::GoalAccountingState::Invalid,
-            Some((44, 0.0, false)),
-        )
-        .await;
+        for (cached_input_tokens, writes) in [(Some(30), 12), (None, 42)] {
+            let provider = PricedLeaf {
+                alias: "direct",
+                usage: zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(41),
+                    output_tokens: Some(2),
+                    cached_input_tokens,
+                    cache_creation_input_tokens: Some(writes),
+                    ..Default::default()
+                },
+            };
+            check_goal_single_leaf_usage(
+                &provider,
+                crate::control_plane::GoalAccountingState::Invalid,
+                Some((44, 0.0, false)),
+                cached_input_tokens.is_some(),
+            )
+            .await;
+        }
     }
 
     #[test]
@@ -5016,6 +5146,68 @@ mod tests {
             })
             .await;
         assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+    }
+
+    #[tokio::test]
+    async fn ledger_distinguishes_absent_cache_read_count_from_reported_zero() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(
+            tracker,
+            Arc::new(HashMap::from([(
+                "fixture".to_string(),
+                pricing_with_cache("fixture-model", 2.0, 1.0, 3.0),
+            )])),
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                for cached_input_tokens in [None, Some(0), Some(200)] {
+                    let usage = zeroclaw_providers::traits::TokenUsage {
+                        input_tokens: Some(500),
+                        output_tokens: Some(30),
+                        cached_input_tokens,
+                        ..Default::default()
+                    };
+                    record_tool_loop_cost_usage("fixture", "fixture-model", &usage).unwrap();
+                    record_rejected_tool_loop_cost_usage("fixture", "fixture-model", &usage)
+                        .unwrap();
+                }
+            })
+            .await;
+        let stored =
+            std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = stored
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 6);
+        for (row, expected) in rows
+            .iter()
+            .zip([None, None, Some(0), Some(0), Some(200), Some(200)])
+        {
+            let u = &row["usage"];
+            assert_eq!(
+                row["cached_input_tokens_reported"].as_bool(),
+                Some(expected.is_some())
+            );
+            match expected {
+                Some(n) if n > 0 => assert_eq!(u["cached_input_tokens"].as_u64(), Some(n)),
+                _ => assert!(u.get("cached_input_tokens").is_none()),
+            }
+            assert_eq!(u["total_tokens"], 530);
+            let _: zeroclaw_config::cost::CostRecord = serde_json::from_value(row.clone()).unwrap();
+        }
+        assert_eq!(rows[0]["usage"]["cost_usd"], rows[2]["usage"]["cost_usd"]);
+        assert!(
+            rows[4]["usage"]["cost_usd"].as_f64().unwrap()
+                < rows[0]["usage"]["cost_usd"].as_f64().unwrap()
+        );
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! In-memory protocol fixtures. SQLite semantics are tested by VT85 in runtime.
+//! In-memory protocol fixtures. Runtime host tests cover SQLite semantics.
 
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use tokio::sync::oneshot;
 use zeroclaw_api::task::{TaskKind, TaskRecord, TaskStatus};
 use zeroclaw_goal::{
     GoalAccountingState, GoalExecutionScope, GoalPauseState, GoalTaskRecord, GoalTaskRegistry,
@@ -38,6 +39,7 @@ pub enum PauseWinner {
 
 #[derive(Default)]
 pub struct RegistryState {
+    pub projection_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<Result<()>>)>,
     pub task: Option<TaskRecord>,
     pub goal: Option<GoalTaskRecord>,
     pub intents: Vec<(GoalControlIntent, IntentState)>,
@@ -237,6 +239,18 @@ impl GoalTaskRegistry for Registry {
         bail!("fixture forbids observational lookup as control authority")
     }
     async fn get_goal_task(&self, id: &str) -> Result<Option<GoalTaskRecord>> {
+        let gate = {
+            let mut state = self.0.lock().unwrap();
+            if state.transitions.is_empty() {
+                None
+            } else {
+                state.projection_gate.take()
+            }
+        };
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.await??;
+        }
         Ok(self
             .0
             .lock()

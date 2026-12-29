@@ -180,6 +180,22 @@ evidence that establishes their completeness. Removing an unreadable fragment
 or restoring an older, incomplete backup does not make the missing usage zero
 or prove that a subsequent Goal's accounting is complete.
 
+For attempts recorded by the agent tool loop, the top-level
+`cached_input_tokens_reported` flag records whether the model adapter
+supplied a cache-read count. `true` with
+no `usage.cached_input_tokens` means a normalized count of zero. This
+can also happen when Goal settlement discards an invalid cache split.
+The row retains the token lower bound without pricing it. The flag
+records presence only. `false` means no count was supplied. A missing flag
+(older rows or callers that supply only normalized usage) leaves the
+distinction unknown. This field
+is specific to the raw ledger and does not change pricing or summary totals.
+
+Ordinary cost reports cap each token count at the largest unsigned 64-bit
+value. If a count reaches that value, the report gives a lower bound.
+The ledger retains each attempt's usage and price. Spending limits still
+use the recorded dollar amounts.
+
 Each `TokenUsage` record carries two pricing-provenance fields:
 
 - `unpriced_tokens`: the input, cached-input, or output token subset whose
@@ -287,6 +303,10 @@ the checkpoint writes no partial history and the Goal fails.
 
 If a failed provider attempt has an unknown usage outcome, a successful retry
 does not make that attempt's usage known; the Goal cannot safely continue.
+If the cumulative Goal token count exceeds the maximum unsigned 64-bit
+value, the ledger retains the reported attempts and the Goal fails with
+invalid accounting. This applies even to the final verifier call and to
+Goals with an unlimited budget.
 If a pause overlaps an operation whose usage is missing, invalid, or unknown,
 the Goal fails rather than remaining paused and falsely appearing resumable.
 

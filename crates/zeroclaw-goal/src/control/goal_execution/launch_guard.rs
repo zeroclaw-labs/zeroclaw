@@ -212,14 +212,12 @@ impl GoalLaunchOwner {
         false
     }
 
-    async fn canonical_running(&self, entry: &GoalLaunchEntry) -> Result<bool> {
-        let scope = &entry.scope;
-        let Some(current) = self
-            .engine
-            .registry
-            .current_goal_for_session(scope.session_id())
-            .await?
-        else {
+    async fn canonical_running(
+        &self,
+        scope: &GoalExecutionScope,
+        current: Option<TaskRecord>,
+    ) -> Result<bool> {
+        let Some(current) = current else {
             return Ok(false);
         };
         ensure!(
@@ -250,10 +248,23 @@ impl GoalLaunchOwner {
     }
 
     async fn settle_canonical(&self, entry: &GoalLaunchEntry) -> Result<bool> {
-        if !self.canonical_running(entry).await? {
-            return Ok(false);
-        }
+        // A read fault cannot veto the conditional write. Both transitions
+        // require this exact task, session and running epoch.
         let scope = &entry.scope;
+        let read = || {
+            self.engine
+                .registry
+                .current_goal_for_session(scope.session_id())
+        };
+        let read_fault = match read().await {
+            Ok(current) => {
+                if !self.canonical_running(scope, current).await? {
+                    return Ok(false);
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
         let (failure, reason) = {
             let state = entry.state();
             (state.failure, state.pause_reason)
@@ -287,23 +298,35 @@ impl GoalLaunchOwner {
                 )
                 .await
         };
-        let transition = if saturated {
-            transition.context("Goal cleanup pause cannot advance a saturated execution epoch")?
-        } else {
-            transition?
-        };
-        if saturated {
-            entry.record_fault(anyhow::Error::msg(
-                "Goal cleanup pause cannot advance a saturated execution epoch",
-            ));
-        }
-        if transition == GoalTransitionResult::Applied {
+        if matches!(transition, Ok(GoalTransitionResult::Applied)) {
+            if saturated {
+                entry.record_fault(anyhow::Error::msg(
+                    "Goal cleanup pause cannot advance a saturated execution epoch",
+                ));
+            }
             return Ok(failure || saturated);
         }
-        ensure!(
-            !self.canonical_running(entry).await?,
-            "Goal cleanup transition made no progress on its exact Running scope"
-        );
+        let write_failed = transition.is_err();
+        let failure = match transition {
+            Err(error) if saturated => {
+                error.context("Goal cleanup pause cannot advance a saturated execution epoch")
+            }
+            Err(error) => error,
+            Ok(_) => anyhow::Error::msg(
+                "Goal cleanup transition made no progress on its exact Running scope",
+            ),
+        };
+        let failure = match read_fault {
+            Some(error) => error.context(format!("Goal cleanup transition failed: {failure:#}")),
+            None if write_failed => return Err(failure),
+            None => failure,
+        };
+        let current = read()
+            .await
+            .with_context(|| format!("Goal cleanup recheck after {failure:#}"))?;
+        if self.canonical_running(scope, current).await? {
+            return Err(failure);
+        }
         Ok(false)
     }
 
