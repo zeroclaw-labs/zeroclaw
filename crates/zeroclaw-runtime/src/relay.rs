@@ -2406,6 +2406,32 @@ mod conn_cancellation_tests {
 mod local_dial_tests {
     use super::*;
 
+    // A Close can arrive between spawning the bridge and its first poll.
+    // Cancelling only the shuttle would still let the TCP handshake through.
+    #[tokio::test]
+    async fn a_route_closed_before_the_bridge_starts_never_dials_the_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (to_relay, _outbound) = mpsc::channel(4);
+        let (_inbound, rx) = mpsc::channel(1);
+        let ports = crate::enroll::BridgePortSet::default();
+        let conns = ConnMap::default();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let bridge = bridge_conn(1, &addr, to_relay, rx, cancel, conns, Some(ports.clone()));
+        tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("a closed route must retire the bridge immediately");
+
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a closed route reached the local listener"
+        );
+        assert!(ports.lock().unwrap().is_empty());
+    }
+
     // Backlog saturation can refuse a connection immediately on some kernels.
     // Bind a real port and control only the pending connect operation.
     #[tokio::test(start_paused = true)]
