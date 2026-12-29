@@ -7,9 +7,10 @@
 
 use std::fmt;
 
+use serde::de::value::StringDeserializer;
 use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
-    Unexpected, VariantAccess, Visitor,
+    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess,
+    SeqAccess, Unexpected, VariantAccess, Visitor,
 };
 use serde::forward_to_deserialize_any;
 use toml::Value;
@@ -305,9 +306,10 @@ impl<'de> EnumAccess<'de> for Variant {
     type Variant = Self;
 
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), ReadError> {
-        let variant = seed
-            .deserialize(Reader(Value::String(self.name.clone())))
-            .map_err(ReadError::at_unknown_name)?;
+        // The deserializer `toml::Value` reads a variant name with. Unlike
+        // `Reader` it does not take a name for an optional value.
+        let name: StringDeserializer<ReadError> = self.name.clone().into_deserializer();
+        let variant = seed.deserialize(name).map_err(ReadError::at_unknown_name)?;
         Ok((variant, self))
     }
 }
@@ -572,6 +574,41 @@ mod tests {
                 assert_reads_alike::<Config>(toml::from_str(text).unwrap()).as_deref(),
                 Some(refused_at)
             );
+        }
+    }
+
+    /// Asks for its variant as an optional name, which no derive does.
+    #[derive(Debug, Serialize)]
+    struct OptionalVariant;
+
+    impl<'de> Deserialize<'de> for OptionalVariant {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct AsOption;
+
+            impl<'de> Visitor<'de> for AsOption {
+                type Value = OptionalVariant;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a variant")
+                }
+
+                fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+                    let (_, variant) = data.variant::<Option<String>>()?;
+                    variant.unit_variant()?;
+                    Ok(OptionalVariant)
+                }
+            }
+
+            deserializer.deserialize_enum("OptionalVariant", &["Unit"], AsOption)
+        }
+    }
+
+    #[test]
+    fn a_variant_name_is_not_an_optional_value() {
+        for text in ["shape = 'Unit'", "shape = { Unit = {} }"] {
+            let document: toml::Table = toml::from_str(text).unwrap();
+            let refused_at = assert_reads_alike::<OptionalVariant>(document["shape"].clone());
+            assert_eq!(refused_at.as_deref(), Some("."), "{text}");
         }
     }
 }
