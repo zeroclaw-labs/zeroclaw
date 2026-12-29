@@ -323,18 +323,23 @@ impl V2Config {
         } else {
             None
         };
-        if !aliased_models.is_empty() {
-            new_providers.insert("models".to_string(), toml::Value::Table(aliased_models));
-        }
-
         // V3 renamed the route field `provider` → `model_provider` to
         // disambiguate from TTS/transcription providers. Apply to both
         // the [providers.<routes>] nested form and the bare top-level
         // [[model_routes]] / [[embedding_routes]] arrays.
-        rename_route_provider_field(&mut new_providers, "model_routes");
-        rename_route_provider_field(&mut new_providers, "embedding_routes");
-        rename_route_provider_field(&mut passthrough, "model_routes");
-        rename_route_provider_field(&mut passthrough, "embedding_routes");
+        let migrated = MigratedAliases {
+            aliased_models: &aliased_models,
+            provenance: &provenance,
+            fold_owned: &fold_owned,
+        };
+        rename_route_provider_field(&mut new_providers, "model_routes", &migrated);
+        rename_route_provider_field(&mut new_providers, "embedding_routes", &migrated);
+        rename_route_provider_field(&mut passthrough, "model_routes", &migrated);
+        rename_route_provider_field(&mut passthrough, "embedding_routes", &migrated);
+
+        if !aliased_models.is_empty() {
+            new_providers.insert("models".to_string(), toml::Value::Table(aliased_models));
+        }
 
         // Promote V2 [tts.<type>] sub-blocks into V3
         // [providers.tts.<type>.<alias>]; the global tts default_provider is
@@ -1134,7 +1139,32 @@ fn source_identity_matches_inner(
 }
 
 /// Rewrite a `[multimodal] vision_model_provider` reference to the dotted
-/// `<family>.<alias>` form the runtime resolves. The reference is resolved
+/// `<family>.<alias>` form the runtime resolves, when
+/// [`migrated_alias_for_reference`] can prove which migrated alias it names.
+fn rewrite_bare_vision_provider_reference(
+    passthrough: &mut toml::Table,
+    aliased_models: &toml::Table,
+    provenance: &std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
+    fold_owned: &std::collections::HashSet<(String, String)>,
+) {
+    let Some(toml::Value::Table(multimodal)) = passthrough.get_mut("multimodal") else {
+        return;
+    };
+    let Some(toml::Value::String(reference)) = multimodal.get("vision_model_provider") else {
+        return;
+    };
+    if let Some(target) =
+        migrated_alias_for_reference(reference, aliased_models, provenance, fold_owned)
+    {
+        multimodal.insert(
+            "vision_model_provider".to_string(),
+            toml::Value::String(target),
+        );
+    }
+}
+
+/// The migrated dotted `<family>.<alias>` a V2 provider reference names, if
+/// provenance proves it. The reference is resolved
 /// through the same [`normalize_provider_type`] mapping used by
 /// [`alias_provider_models`], so legacy spellings select their migrated alias:
 /// `grok` -> `xai.default`, `openai-codex` -> `openai.codex`,
@@ -1157,18 +1187,12 @@ fn source_identity_matches_inner(
 /// the sole producer of the migrated alias; unmatched or collided colon
 /// references, already-valid dotted refs, and unknown families are left
 /// untouched so the runtime keeps failing closed.
-fn rewrite_bare_vision_provider_reference(
-    passthrough: &mut toml::Table,
+fn migrated_alias_for_reference(
+    reference: &str,
     aliased_models: &toml::Table,
     provenance: &std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
     fold_owned: &std::collections::HashSet<(String, String)>,
-) {
-    let Some(toml::Value::Table(multimodal)) = passthrough.get_mut("multimodal") else {
-        return;
-    };
-    let Some(toml::Value::String(reference)) = multimodal.get("vision_model_provider") else {
-        return;
-    };
+) -> Option<String> {
     // A colon-URL reference (`custom:https://...`) keeps its URL as part of
     // the source identity; other colon-bearing strings do not canonicalize to
     // a configured alias and fall through to the no-match preserve below.
@@ -1180,14 +1204,14 @@ fn rewrite_bare_vision_provider_reference(
         // No source produced the alias the reference names (unknown family,
         // an already-valid dotted ref, or the reference's variant is absent) —
         // preserve.
-        return;
+        return None;
     };
     // A single producer is required: two sources collapsing onto the same slot
     // (synonyms `gemini`/`google`, variants `qwen`/`qwen-intl`, or two colon-URL
     // forms) are ambiguous regardless of whether they normalize equivalently,
     // because the materialized table retains only one of their configs.
     if producers.len() != 1 {
-        return;
+        return None;
     }
     // Canonical-source ownership: a reference typed as the canonical family
     // itself (`xai`, not the legacy synonym `grok`) must not inherit a legacy
@@ -1210,7 +1234,7 @@ fn rewrite_bare_vision_provider_reference(
         && sole_base_type != canonical_family.as_str()
         && !fold_owned.contains(&(canonical_family.clone(), canonical_alias.clone()))
     {
-        return;
+        return None;
     }
     let effective_matches = effective_source_identity_matches(
         aliased_models,
@@ -1255,13 +1279,10 @@ fn rewrite_bare_vision_provider_reference(
                 reference_url.as_deref(),
             ))
         {
-            return;
+            return None;
         }
     }
-    multimodal.insert(
-        "vision_model_provider".to_string(),
-        toml::Value::String(format!("{canonical_family}.{canonical_alias}")),
-    );
+    Some(format!("{canonical_family}.{canonical_alias}"))
 }
 
 /// Outcome of folding V2 `[providers]` globals onto `aliased_models`, used to
@@ -2611,7 +2632,19 @@ fn fold_v2_tts_into_providers(passthrough: &mut toml::Table, new_providers: &mut
     }
 }
 
-fn rename_route_provider_field(new_providers: &mut toml::Table, routes_key: &str) {
+/// What the V2 -> V3 step knows about the migrated provider aliases, for
+/// resolving references to them (see [`migrated_alias_for_reference`]).
+struct MigratedAliases<'a> {
+    aliased_models: &'a toml::Table,
+    provenance: &'a std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
+    fold_owned: &'a std::collections::HashSet<(String, String)>,
+}
+
+fn rename_route_provider_field(
+    new_providers: &mut toml::Table,
+    routes_key: &str,
+    migrated: &MigratedAliases<'_>,
+) {
     let Some(toml::Value::Array(routes)) = new_providers.get_mut(routes_key) else {
         return;
     };
@@ -2632,17 +2665,30 @@ fn rename_route_provider_field(new_providers: &mut toml::Table, routes_key: &str
         }
         // V3's `model_provider` is a dotted alias (`<type>.<alias>`). V2
         // wrote a provider key (e.g. `"openai"`, `"grok"`,
-        // `"custom:https://..."`); map it to the same `<family>.<alias>`
-        // slot `alias_provider_models` files that key under, so V3
-        // deserialize and the dangling-reference validator both see a real
-        // `model_providers.<type>.<alias>` ref.
+        // `"custom:https://..."`); point it at the `<family>.<alias>` slot
+        // `alias_provider_models` filed that key under, so V3 deserialize and
+        // the dangling-reference validator both see a real
+        // `model_providers.<type>.<alias>` ref. Only a slot whose provenance
+        // proves it holds this source is used: two `custom:` URLs, or `qwen`
+        // and `qwen-intl`, collapse onto one slot that keeps a single
+        // profile, and a route naming the other one must stay unresolved
+        // rather than run against the wrong server. Anything else keeps the
+        // old bare `<type>` -> `<type>.default` promotion.
         if let Some(toml::Value::String(s)) = t.get_mut("model_provider")
             && !s.is_empty()
         {
-            let (raw_type, url) = split_colon_url_provider(s);
-            let (family, alias, _) = normalize_provider_type(&raw_type, "default");
-            if url.is_some() || !s.contains('.') || family != raw_type {
-                *s = format!("{family}.{alias}");
+            if let Some(target) = migrated_alias_for_reference(
+                s,
+                migrated.aliased_models,
+                migrated.provenance,
+                migrated.fold_owned,
+            ) {
+                if *s != target {
+                    *s = target;
+                    promoted += 1;
+                }
+            } else if !s.contains('.') {
+                *s = format!("{s}.default");
                 promoted += 1;
             }
         }

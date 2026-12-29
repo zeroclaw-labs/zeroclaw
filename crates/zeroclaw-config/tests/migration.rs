@@ -1693,6 +1693,42 @@ model_provider = "xai.default"
 }
 
 #[test]
+fn v2_model_routes_do_not_follow_a_custom_url_into_a_collided_slot() {
+    // Both `custom:` URLs are filed under `custom.default`, which keeps only
+    // one of the two profiles. Pointing either route there could send it to
+    // the other server with the other server's key, so both stay unresolved.
+    let raw = r#"
+schema_version = 2
+
+[providers.models."custom:https://a.example/v1"]
+api_key = "a-key"
+model = "a-model"
+
+[providers.models."custom:https://b.example/v1"]
+api_key = "b-key"
+model = "b-model"
+
+[[model_routes]]
+hint = "a"
+provider = "custom:https://a.example/v1"
+model = "a-model"
+
+[[model_routes]]
+hint = "b"
+provider = "custom:https://b.example/v1"
+model = "b-model"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 model_routes migrate");
+    for route in &cfg.model_routes {
+        assert_ne!(
+            route.model_provider, "custom.default",
+            "route {} must not be pointed at the collided custom.default slot",
+            route.hint
+        );
+    }
+}
+
+#[test]
 fn v2_embedding_routes_provider_field_renamed_to_model_provider() {
     let raw = r#"
 schema_version = 2
