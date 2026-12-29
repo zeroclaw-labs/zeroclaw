@@ -4211,6 +4211,14 @@ pub struct MigrateResponse {
     pub notices: Vec<String>,
 }
 
+// Build each large future outside the handler's poll frame. Validation
+// can then deserialize nested rates without reserving the replacement job
+// on the same stack, and callers only carry a pointer across preparation.
+#[inline(never)]
+fn migration_phase<F: std::future::Future>(build: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(build())
+}
+
 pub async fn handle_migrate(
     State(state): State<AppState>,
     principal: RequestPrincipal,
@@ -4286,11 +4294,13 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
-                &new_content,
-                &config_path,
-                &data_dir,
-            )
+            let mut prepared = match migration_phase(|| {
+                zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+                    &new_content,
+                    &config_path,
+                    &data_dir,
+                )
+            })
             .await
             {
                 Ok(config) => config,
@@ -4335,7 +4345,7 @@ pub async fn handle_migrate(
             let response_backup_path = backup_path.display().to_string();
             let pending_reload = Arc::clone(&state.pending_reload);
             let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(
-                Box::pin(async move {
+                migration_phase(move || async move {
                     let mut refresh_fence = refresh_fence;
                     let mut cutover =
                         match zeroclaw_runtime::daemon::begin_live_goal_policy_cutover(
@@ -7515,78 +7525,111 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn migration_preserves_runtime_paths_and_publishes_schema_version() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config_path = tmp.path().join("selected-config.toml");
-        let data_dir = tmp.path().join("selected-data");
-        let legacy = zeroclaw_config::migration::generate(
-            2,
+    fn legacy_migration_fixture(version: u32, input_rate: Option<f64>) -> String {
+        let mut legacy = zeroclaw_config::migration::generate(
+            version,
             &zeroclaw_config::migration::GenerateOptions::default(),
         )
         .unwrap();
-        tokio::fs::write(&config_path, legacy).await.unwrap();
-        let state = test_state(zeroclaw_config::schema::Config {
-            config_path: config_path.clone(),
-            data_dir: data_dir.clone(),
-            ..Default::default()
-        });
+        if let Some(rate) = input_rate {
+            legacy.push_str(&format!(
+                "\n[cost.rates.providers.models.openrouter.default]\ninput_per_mtok = {rate:?}\n"
+            ));
+        }
+        legacy
+    }
 
-        let original = tokio::fs::read_to_string(&config_path).await.unwrap();
-        let commit = state.begin_config_commit().await.unwrap();
-        let next_revision = commit.next_revision().unwrap();
-        commit.release_serialization();
-        let (status, json) = response_json(handle_migrate(State(state.clone()), None).await).await;
+    #[tokio::test]
+    async fn migration_preserves_runtime_paths_and_publishes_schema_version() {
+        for (version, input_rate) in [(2, None), (1, Some(1.0))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config_path = tmp.path().join("selected-config.toml");
+            let data_dir = tmp.path().join("selected-data");
+            let legacy = legacy_migration_fixture(version, input_rate);
+            tokio::fs::write(&config_path, legacy).await.unwrap();
+            let state = test_state(zeroclaw_config::schema::Config {
+                config_path: config_path.clone(),
+                data_dir: data_dir.clone(),
+                ..Default::default()
+            });
 
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["migrated"], true);
-        assert_eq!(
-            tokio::fs::read_to_string(tmp.path().join("selected-config.toml.v2.backup"))
+            let original = tokio::fs::read_to_string(&config_path).await.unwrap();
+            let commit = state.begin_config_commit().await.unwrap();
+            let next_revision = commit.next_revision().unwrap();
+            commit.release_serialization();
+            let (status, json) =
+                response_json(handle_migrate(State(state.clone()), None).await).await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json["migrated"], true);
+            assert_eq!(
+                tokio::fs::read_to_string(
+                    tmp.path()
+                        .join(format!("selected-config.toml.v{version}.backup"))
+                )
                 .await
                 .unwrap(),
-            original,
-            "the pre-upgrade original is kept where the next save cannot replace it"
-        );
-        assert_eq!(
-            tokio::fs::read_to_string(config_path.with_extension("toml.bak"))
-                .await
-                .unwrap(),
-            original,
-            "the separate restore backup also precedes the replacement"
-        );
-        assert_eq!(state.config.revision(), next_revision);
-        assert_eq!(
-            state.config.read().config_path,
-            config_path,
-            "migration must retain the runtime-selected config path"
-        );
-        assert_eq!(
-            state.config.read().data_dir,
-            data_dir,
-            "migration must retain the runtime-selected data directory"
-        );
-        assert!(
-            state
-                .pending_reload
-                .load(std::sync::atomic::Ordering::Relaxed)
-        );
+                original,
+                "the pre-upgrade original is kept where the next save cannot replace it"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(config_path.with_extension("toml.bak"))
+                    .await
+                    .unwrap(),
+                original,
+                "the separate restore backup also precedes the replacement"
+            );
+            assert_eq!(state.config.revision(), next_revision);
+            assert_eq!(
+                state.config.read().config_path,
+                config_path,
+                "migration must retain the runtime-selected config path"
+            );
+            assert_eq!(
+                state.config.read().data_dir,
+                data_dir,
+                "migration must retain the runtime-selected data directory"
+            );
+            assert!(
+                state
+                    .pending_reload
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
 
-        let raw = tokio::fs::read_to_string(&config_path).await.unwrap();
-        let disk_value: toml::Value = toml::from_str(&raw).unwrap();
-        let live_schema_version = state.config.read().schema_version;
-        assert_eq!(
-            live_schema_version,
-            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION,
-            "migration must publish the upgraded schema version live"
-        );
-        assert_eq!(
-            disk_value
-                .get("schema_version")
-                .and_then(toml::Value::as_integer),
-            Some(i64::from(
-                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
-            ))
-        );
+            let raw = tokio::fs::read_to_string(&config_path).await.unwrap();
+            let disk_value: toml::Value = toml::from_str(&raw).unwrap();
+            if let Some(rate) = input_rate {
+                assert_eq!(
+                    state
+                        .config
+                        .read()
+                        .cost
+                        .rates
+                        .model_rates("openrouter", "default")
+                        .unwrap()
+                        .input_per_mtok,
+                    Some(rate)
+                );
+                assert_eq!(
+                disk_value["cost"]["rates"]["providers"]["models"]["openrouter"]["default"]["input_per_mtok"].as_float(),
+                Some(rate)
+            );
+            }
+            let live_schema_version = state.config.read().schema_version;
+            assert_eq!(
+                live_schema_version,
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION,
+                "migration must publish the upgraded schema version live"
+            );
+            assert_eq!(
+                disk_value
+                    .get("schema_version")
+                    .and_then(toml::Value::as_integer),
+                Some(i64::from(
+                    zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+                ))
+            );
+        }
     }
 
     #[tokio::test]
@@ -8170,21 +8213,8 @@ mod tests {
     /// pair must all remain unchanged.
     #[tokio::test]
     async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
-        // A valid, unencrypted v1 body; migration acceptance is tested,
-        // not secret hydration.
-        let v1 = zeroclaw_config::migration::generate(
-            1,
-            &zeroclaw_config::migration::GenerateOptions::default(),
-        )
-        .expect("v1 fixture generation must succeed");
-
-        // Append an insane model cost rate under a known provider slot.
-        // The migration chain leaves `cost.rates.*` untouched, so the
-        // migrated content parses cleanly and only strict validation
-        // rejects it.
-        let v1 = format!(
-            "{v1}\n[cost.rates.providers.models.openrouter.default]\ninput_per_mtok = -1.0\n"
-        );
+        // Migration preserves cost rates, so only strict validation rejects this input.
+        let v1 = legacy_migration_fixture(1, Some(-1.0));
 
         let install = tempfile::TempDir::new().unwrap();
         let config_path = install.path().join("config.toml");

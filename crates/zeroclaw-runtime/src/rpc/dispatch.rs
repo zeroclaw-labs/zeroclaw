@@ -67652,7 +67652,6 @@ mod tests {
         Box::pin(make())
     }
 
-    #[cfg(unix)]
     fn start_policy_drain_goal(
         dispatcher: &RpcDispatcher,
         session_id: &'static str,
