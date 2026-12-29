@@ -29495,7 +29495,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 data_dir: temp.path().to_owned(),
                 ..Default::default()
             };
-            config.channels.session_persistence = false;
+            config.channels.session_persistence = true;
             config.agents.insert("test-agent".into(), agent.clone());
             config.peer_groups.insert(
                 "fixture".into(),
