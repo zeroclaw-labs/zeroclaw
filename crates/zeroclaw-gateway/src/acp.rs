@@ -31,6 +31,7 @@ pub struct AcpQuery {
 
 pub async fn handle_ws_acp(
     State(state): State<AppState>,
+    dashboard_caller: Option<Extension<crate::dashboard_session::DashboardCaller>>,
     Query(params): Query<AcpQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -39,7 +40,13 @@ pub async fn handle_ws_acp(
     // cookie, while native ACP clients use the pairing token. Keep both
     // entrances on the same ACP handler so browser sessions do not need to
     // expose or retain a pairing token.
-    let (dashboard_subject, dashboard_operator) = match crate::dashboard_session::current_caller() {
+    // Prefer the request extension installed by the dashboard layer. The
+    // task-local remains a fallback for direct in-process callers, while the
+    // extension survives the WebSocket upgrade boundary explicitly.
+    let caller = dashboard_caller
+        .map(|Extension(caller)| caller)
+        .or_else(crate::dashboard_session::current_caller);
+    let (dashboard_subject, dashboard_operator) = match caller {
         Some(crate::dashboard_session::DashboardCaller::Session(session)) => {
             (Some(session.principal().id.0.clone()), session.is_admin())
         }

@@ -762,18 +762,11 @@ impl RpcContext {
         session_repository: Option<Arc<SessionRepository>>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let native_config = config.clone();
         let authority = LiveConfigAuthority::for_tests(config);
+        // The source owns installation preparation and legacy import. Do not
+        // upgrade here: migration fixtures may still be writing legacy rows
+        // after the context is assembled, before their first native open.
         let native_sessions = session_repository.as_ref().map(|_| {
-            zeroclaw_infra::session_events::upgrade::upgrade_installation(
-                &native_config.data_dir,
-                zeroclaw_infra::session_events::installation::NativeBackend::parse(
-                    &native_config.channels.session_backend,
-                )
-                .expect("persistence test backend must be supported"),
-                |_| "test-agent".into(),
-            )
-            .expect("initialize standard session storage for persistence test");
             Arc::new(zeroclaw_session_host::NativeSessionHub::new(
                 authority.live_handle(),
             )) as Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>

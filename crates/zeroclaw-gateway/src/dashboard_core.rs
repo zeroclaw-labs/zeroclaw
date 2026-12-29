@@ -1284,10 +1284,31 @@ pub(crate) fn core_caller(
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
     reach: Reach,
 ) -> Option<CoreCaller> {
+    core_caller_with_dashboard_caller(
+        state,
+        headers,
+        core,
+        dashboard,
+        reach,
+        crate::dashboard_session::current_caller(),
+    )
+}
+
+/// Same core admission with an explicit request classification. WebSocket
+/// upgrades carry the dashboard caller as a request extension; callers that
+/// are not behind that extractor retain the task-local wrapper above.
+pub(crate) fn core_caller_with_dashboard_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+    core: Option<Extension<CoreRpc>>,
+    dashboard: Option<Extension<Arc<DashboardAuth>>>,
+    reach: Reach,
+    caller: Option<DashboardCaller>,
+) -> Option<CoreCaller> {
     if !state.pairing.require_pairing() || crate::api::extract_bearer_token(headers).is_some() {
         return None;
     }
-    let DashboardCaller::Session(session) = crate::dashboard_session::current_caller()? else {
+    let DashboardCaller::Session(session) = caller? else {
         return None;
     };
     if reach == Reach::ScopedOnly && session.is_admin() {
