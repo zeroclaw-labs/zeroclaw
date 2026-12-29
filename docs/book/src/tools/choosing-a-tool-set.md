@@ -143,6 +143,8 @@ off, the policy refuses the usual ways a shell writes a file:
 - output redirection to a file (`echo ok > answer.txt`)
 - `tee`
 - `python3 -c` and `python3 -m`, which also rules out `python3 -m unittest`
+- a program piped into `python3` or `node`, or given to them in a heredoc
+- `find -fprint`, `-fprintf` and `-fls`
 - unquoted parentheses, which also refuses a heredoc whose body contains them
 
 Agents work around this with `sed -i`, `patch` and `cp`, at the cost of extra

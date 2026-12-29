@@ -2651,21 +2651,33 @@ fn split_unquoted_segments_checked(
     command: &str,
     shell: impl Into<ShellGrammar>,
 ) -> Result<Vec<String>, UnreadableHeredoc> {
-    split_unquoted_segments_with_heredocs(command, shell.into(), None)
+    split_unquoted_segments_with_heredocs(command, shell.into(), None, &mut Vec::new())
 }
 
+/// [`split_unquoted_segments_checked`] for the strict allowlist check, which
+/// also needs the literal heredoc bodies and the indexes of the segments that
+/// read from a pipe. Those indexes are only right for a command without
+/// substitutions or subshells, and the strict check refuses both.
 fn split_unquoted_segments_with_heredocs(
     command: &str,
     shell: ShellGrammar,
     mut strict_heredocs: Option<&mut StrictHeredocScan>,
+    piped_segments: &mut Vec<usize>,
 ) -> Result<Vec<String>, UnreadableHeredoc> {
-    let (mut segments, balanced) =
-        scan_unquoted_segments(command, shell, true, strict_heredocs.as_deref_mut())?;
+    let (mut segments, balanced) = scan_unquoted_segments(
+        command,
+        shell,
+        true,
+        strict_heredocs.as_deref_mut(),
+        piped_segments,
+    )?;
     if !balanced {
         if let Some(scan) = strict_heredocs {
             scan.quoted_bodies.clear();
         }
-        let (flat, _) = scan_unquoted_segments(command, shell, false, None)?;
+        let (flat, _) = scan_unquoted_segments(command, shell, false, None, &mut Vec::new())?;
+        // The first pass misread the command, so any of these may read a pipe.
+        piped_segments.extend(segments.len()..segments.len() + flat.len());
         segments.extend(flat);
     }
     Ok(segments)
@@ -2739,7 +2751,7 @@ impl StrictHeredocScan {
                 data_only = false;
                 continue;
             };
-            if heredoc_interpreter_runs_stdin(executable, args) {
+            if interpreter_runs_stdin(executable, args) {
                 return Err(());
             }
             // A literal body is still executable input to some programs.
@@ -2775,7 +2787,9 @@ impl StrictHeredocScan {
     }
 }
 
-fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
+/// Whether an interpreter would run its standard input as a program. Only a
+/// named script proves that it does not.
+fn interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
     let base = command_basename_for_shell(executable, ShellDialect::Posix);
     if !matches!(
         base,
@@ -2784,7 +2798,12 @@ fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
         return false;
     }
     let shell = matches!(base, "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh");
-    let is_stdin = |operand: &str| matches!(operand, "" | "-" | "/dev/stdin");
+    // Paths such as `/dev/fd/3` name a descriptor the command line can feed.
+    let is_stdin = |operand: &str| {
+        matches!(operand, "" | "-")
+            || Path::new(operand).starts_with("/dev")
+            || Path::new(operand).starts_with("/proc")
+    };
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -2794,12 +2813,17 @@ fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
             return true;
         }
         if !arg.starts_with('-') && !(shell && arg.starts_with('+')) {
-            return false;
+            // `node inspect` reads debugger commands, which can evaluate code.
+            return base == "node" && arg == "inspect";
         }
         match interpreter_option_takes_value(base, arg) {
-            Some(false) => {}
-            Some(true) if args.next().is_some() => {}
-            // An option can force stdin, or consume what looks like a script.
+            Some(false)
+                if !arg
+                    .split_once('=')
+                    .is_some_and(|(_, value)| is_stdin(value)) => {}
+            Some(true) if args.next().is_some_and(|value| !is_stdin(value)) => {}
+            // An option can force stdin, load code from it, or consume what
+            // looks like a script.
             _ => return true,
         }
     }
@@ -2873,14 +2897,253 @@ fn interpreter_option_takes_value(base: &str, arg: &str) -> Option<bool> {
     }
 }
 
+/// Whether Python options carry the program itself: `-c` or `-m`, alone or
+/// after other flags in the same word (`-Ic`).
+fn python_options_carry_program(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if matches!(arg.as_str(), "-" | "--") || !arg.starts_with('-') {
+            return false;
+        }
+        if arg.starts_with("--") {
+            if arg == "--check-hash-based-pycs" {
+                args.next();
+            }
+            continue;
+        }
+        // The first flag that takes a value ends the group. The value is the
+        // rest of the word, or the next word when nothing is left.
+        let Some(at) = arg.find(['c', 'm', 'W', 'X', 'Q']) else {
+            continue;
+        };
+        if arg[at..].starts_with(['c', 'm']) {
+            return true;
+        }
+        if at + 1 == arg.len() {
+            args.next();
+        }
+    }
+    false
+}
+
+/// Whether Node.js options load code from a URL instead of a file, as
+/// `--import data:text/javascript,...` does. Later words belong to the script.
+fn node_options_load_url(args: &[String]) -> bool {
+    let mut may_be_value = false;
+    for arg in args {
+        let is_option = arg.starts_with('-');
+        if !is_option && !may_be_value {
+            return false;
+        }
+        // Node.js reads `_` as `-` in option names.
+        if matches!(
+            arg.replace('_', "-").as_str(),
+            "--entry-url" | "--experimental-network-imports"
+        ) {
+            return true;
+        }
+        let value = match arg.split_once('=') {
+            Some((_, value)) if is_option => value,
+            _ => arg,
+        };
+        // URL parsing drops spaces and control characters and ignores case.
+        let scheme: String = value
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+            .take("data:".len())
+            .collect();
+        if scheme.eq_ignore_ascii_case("data:") {
+            return true;
+        }
+        may_be_value = is_option
+            && !arg.contains('=')
+            && interpreter_option_takes_value("node", arg) != Some(false);
+    }
+    false
+}
+
+/// Whether an option in front of an npm, pip or cargo subcommand takes the next
+/// word as its value. `None` is an option this policy does not accept there.
+fn package_tool_option_takes_value(tool: &str, option: &str) -> Option<bool> {
+    match (tool, option) {
+        ("npm", "-C" | "-w" | "--loglevel" | "--prefix" | "--workspace")
+        | ("cargo", "-C" | "-Z" | "--color" | "--config" | "--explain") => Some(true),
+        (_, "-h" | "--help" | "-q" | "--quiet" | "-v" | "--verbose" | "--version")
+        | ("pip" | "cargo", "-V" | "-vv")
+        | (
+            "npm",
+            "-d" | "-g" | "--global" | "--if-present" | "--json" | "--no-color" | "-s" | "--silent"
+            | "-ws" | "--workspaces",
+        )
+        | (
+            "pip",
+            "--disable-pip-version-check"
+            | "--isolated"
+            | "--no-cache-dir"
+            | "--no-color"
+            | "--no-input"
+            | "--require-virtualenv",
+        )
+        | ("cargo", "--frozen" | "--list" | "--locked" | "--offline") => Some(false),
+        _ => None,
+    }
+}
+
+/// Split the arguments of npm, pip or cargo into the subcommand and the words
+/// after it. The subcommand is empty when there are only options.
+///
+/// An unknown option in front could take the next word as its value, which
+/// hides the real subcommand, so it gives `None`.
+fn package_tool_subcommand<'a>(
+    tool: &str,
+    mut args: &'a [String],
+) -> Option<(&'a str, &'a [String])> {
+    while let Some((arg, rest)) = args.split_first() {
+        if !arg.starts_with('-') {
+            return (!arg.is_empty()).then_some((arg, rest));
+        }
+        let (name, has_value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(name, _)| (name, true));
+        args = match (package_tool_option_takes_value(tool, name)?, has_value) {
+            (true, false) => rest.get(1..).unwrap_or_default(),
+            (true, true) | (false, false) => rest,
+            (false, true) => return None,
+        };
+    }
+    Some(("", &[]))
+}
+
+/// Whether an npm option names a program to run, code to load into one, or a
+/// settings file that can do either.
+fn npm_option_names_program(arg: &str) -> bool {
+    let Some(name) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let name = name.trim_start_matches('-');
+    let name = name.split_once('=').map_or(name, |(name, _)| name);
+    // npm accepts any unique prefix of an option name. One letter is a
+    // shorthand, and so is `gl` (`-g -l`).
+    name.len() > 1
+        && !matches!(name, "gl" | "global")
+        && [
+            "browser",
+            "editor",
+            "git",
+            "globalconfig",
+            "init-module",
+            "init.module",
+            "node-options",
+            "script-shell",
+            "shell",
+            "userconfig",
+            "viewer",
+        ]
+        .iter()
+        .any(|option| option.starts_with(name))
+}
+
+/// The risk of an npm command line, or `None` for one this policy has not
+/// reviewed.
+///
+/// npm resolves aliases, misspellings and unique prefixes (`x`, `isntall`,
+/// `exe`) to commands that install packages or run a command the caller names,
+/// so a list of refused names can never be complete. The names here run
+/// scripts the project already has, or only read.
+fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
+    let (subcommand, rest) = package_tool_subcommand("npm", args)?;
+    if rest
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| npm_option_names_program(arg))
+    {
+        return None;
+    }
+    let first = rest.first().map(String::as_str);
+    let reviewed = match subcommand {
+        "update" | "up" | "upgrade" | "udpate" | "uninstall" | "remove" | "rm" | "r" | "un"
+        | "unlink" | "publish" => return Some(CommandRiskLevel::Medium),
+        "" | "test" | "t" | "tst" | "run" | "run-script" | "rum" | "urn" | "start" | "stop"
+        | "restart" | "ls" | "list" | "la" | "ll" | "view" | "info" | "show" | "v" | "outdated"
+        | "explain" | "why" | "query" | "search" | "s" | "se" | "find" | "root" | "prefix"
+        | "ping" | "whoami" | "fund" | "doctor" | "sbom" | "get" | "help" | "help-search"
+        | "version" => true,
+        // `fix` installs packages.
+        "audit" => !rest.iter().any(|arg| arg == "fix"),
+        // `set` can write the scripts that `npm run` executes.
+        "pkg" => first == Some("get"),
+        // `set` and `edit` can choose the program that npm runs.
+        "config" | "c" => matches!(first, Some("get" | "list" | "ls")),
+        // `init <name>` runs a package, and `init -w` installs.
+        "init" => rest
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "-y" | "--yes")),
+        // `pack <git url>` runs that repository's scripts.
+        "pack" => rest.iter().all(|arg| arg.starts_with('-') && arg != "--"),
+        _ => false,
+    };
+    reviewed.then_some(CommandRiskLevel::Low)
+}
+
+/// Whether a pip command line neither builds a package nor names a program.
+/// `wheel` and `lock` run a package's build code, and `--python <program>` runs
+/// that program.
+fn pip_args_are_reviewed(args: &[String]) -> bool {
+    let Some((subcommand, rest)) = package_tool_subcommand("pip", args) else {
+        return false;
+    };
+    match subcommand {
+        "" | "cache" | "check" | "debug" | "freeze" | "hash" | "help" | "index" | "inspect"
+        | "list" | "search" | "show" | "uninstall" => true,
+        // `edit` opens the program `--editor` names, and `set` can redirect
+        // later installs.
+        "config" => matches!(
+            rest.first().map(String::as_str),
+            Some("get" | "list" | "debug")
+        ),
+        _ => false,
+    }
+}
+
+/// The cargo subcommand after a `+toolchain` and global options.
+fn cargo_subcommand(args: &[String]) -> Option<&str> {
+    let args = match args.split_first() {
+        Some((first, rest)) if first.starts_with('+') => rest,
+        _ => args,
+    };
+    package_tool_subcommand("cargo", args).map(|(subcommand, _)| subcommand)
+}
+
+/// Whether cargo hands the compiler a flag that can start a program. Codegen
+/// options name the linker and its arguments, `-Z` can load a backend, and
+/// rustdoc's `--test-*` options name the program that builds or runs tests.
+fn cargo_compiler_flags_name_program(args: &[String]) -> bool {
+    // An unknown option in front may hide one of these subcommands.
+    matches!(
+        cargo_subcommand(args),
+        None | Some("clippy" | "rustc" | "rustdoc")
+    ) && args.iter().skip_while(|arg| *arg != "--").any(|arg| {
+        arg.starts_with("--codegen")
+            || arg.starts_with("--test-")
+            // Flags without a value can share the word: `-gC` is `-g -C`.
+            || arg.strip_prefix('-').is_some_and(|flags| {
+                flags
+                    .trim_start_matches(['g', 'h', 'O', 'v', 'V'])
+                    .starts_with(['C', 'Z'])
+            })
+    })
+}
+
 /// One pass of [`split_unquoted_segments_checked`]. `model_substitutions`
 /// enables the POSIX substitution, subshell, `case`, and comment model. The
-/// returned flag is `false` when that model ended unbalanced.
+/// returned flag is `false` when that model ended unbalanced. `piped_segments`
+/// receives the index of each segment that follows a `|`.
 fn scan_unquoted_segments(
     command: &str,
     shell: ShellGrammar,
     model_substitutions: bool,
     mut strict_heredocs: Option<&mut StrictHeredocScan>,
+    piped_segments: &mut Vec<usize>,
 ) -> Result<(Vec<String>, bool), UnreadableHeredoc> {
     let dialect = shell.dialect;
     let mut segments = Vec::new();
@@ -3253,10 +3516,12 @@ fn scan_unquoted_segments(
                         };
                     }
                     '|' => {
-                        if chars.next_if_eq(&'|').is_some() {
-                            // Consume full `||`; both characters are separators.
-                        }
+                        // Consume full `||`; both characters are separators.
+                        let is_pipe = chars.next_if_eq(&'|').is_none();
                         emit_segment(&mut frames, &mut segments, &mut current);
+                        if is_pipe {
+                            piped_segments.push(segments.len());
+                        }
                     }
                     '&' => {
                         if chars.next_if_eq(&'&').is_some() {
@@ -4112,9 +4377,12 @@ fn git_subcommand_selects_transfer_program(
 ) -> bool {
     let args = || git_args_before_pathspec(args, subcommand_idx + 1);
     match subcommand {
-        "clone" | "fetch" | "ls-remote" | "pull" => {
-            args().any(|arg| git_arg_is_long_option_or_abbreviation(arg, "--upload-pack"))
-        }
+        "clone" | "fetch" | "ls-remote" | "pull" => args().any(|arg| {
+            git_arg_is_long_option_or_abbreviation(arg, "--upload-pack")
+                // An undocumented alias of `--upload-pack`.
+                || (subcommand == "ls-remote"
+                    && git_arg_is_long_option_or_abbreviation(arg, "--exec"))
+        }),
         "push" => args().any(|arg| {
             git_arg_is_long_option_or_abbreviation(arg, "--receive-pack")
                 || git_arg_is_long_option_or_abbreviation(arg, "--exec")
@@ -5289,6 +5557,28 @@ fn split_powershell_pipeline_syntax(command: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// The arguments of one pipeline stage, without the quotes that PowerShell
+/// removes before it passes them on.
+fn powershell_arguments(segment: &str) -> Vec<String> {
+    split_shell_words_with_metadata(segment, ShellDialect::PowerShell)
+        .into_iter()
+        .skip(1)
+        .map(|word| word.text)
+        .collect()
+}
+
+/// Whether a program could receive these arguments divided in another way.
+/// Windows PowerShell 5.1 leaves out an empty argument, and it does not escape
+/// a `"` or a final `\` in a quoted one, so the program can see several.
+fn powershell_arguments_are_ambiguous(segment: &str, args: &[String]) -> bool {
+    // Two quotes together are an empty argument or a quote inside one.
+    segment.contains("\"\"")
+        || segment.contains("''")
+        || args.iter().any(|arg| {
+            arg.contains('"') || (arg.ends_with('\\') && arg.contains(char::is_whitespace))
+        })
+}
+
 fn split_simple_powershell_pipeline(command: &str) -> Option<Vec<String>> {
     let segments = split_powershell_pipeline_syntax(command)?;
     powershell_variables_are_simple(command).then_some(segments)
@@ -5605,7 +5895,8 @@ fn generic_segment_risk(
         } else {
             CommandRiskLevel::Low
         }),
-        "npm" | "pnpm" | "yarn" => Some(
+        "npm" => Some(npm_command_risk(args).unwrap_or(CommandRiskLevel::Medium)),
+        "pnpm" | "yarn" => Some(
             if args.first().is_some_and(|verb| {
                 let verb = verb.to_ascii_lowercase();
                 matches!(
@@ -5619,11 +5910,12 @@ fn generic_segment_risk(
             },
         ),
         "cargo" => Some(
-            if args.first().is_some_and(|verb| {
+            // An option this policy does not know may hide the subcommand.
+            if cargo_subcommand(args).is_none_or(|verb| {
                 let verb = verb.to_ascii_lowercase();
                 matches!(
                     verb.as_str(),
-                    "add" | "remove" | "install" | "clean" | "publish"
+                    "add" | "remove" | "rm" | "install" | "clean" | "publish"
                 )
             }) {
                 CommandRiskLevel::Medium
@@ -5734,14 +6026,7 @@ impl SecurityPolicy {
                 return CommandRiskLevel::High;
             }
             let base = strip_powershell_executable_suffix(&base_owned);
-            let arguments: Vec<&str> = words.collect();
-            let arguments_cased: Vec<String> = arguments
-                .iter()
-                .map(|argument| (*argument).to_string())
-                .collect();
-            if arguments
-                .iter()
-                .any(|argument| is_powershell_provider_argument(argument))
+            if words.any(is_powershell_provider_argument)
                 || (segment.contains('$')
                     && (has_pipeline || !matches!(base, "write-output" | "echo")))
             {
@@ -5777,7 +6062,11 @@ impl SecurityPolicy {
                 None => {}
             }
 
-            match generic_segment_risk(base, &arguments_cased, &segment.to_ascii_lowercase()) {
+            match generic_segment_risk(
+                base,
+                &powershell_arguments(&segment),
+                &segment.to_ascii_lowercase(),
+            ) {
                 Some(CommandRiskLevel::High) => return CommandRiskLevel::High,
                 Some(CommandRiskLevel::Medium) => saw_medium = true,
                 Some(CommandRiskLevel::Low) => {}
@@ -6222,7 +6511,7 @@ impl SecurityPolicy {
             return false;
         };
 
-        for segment in &segments {
+        for (index, segment) in segments.iter().enumerate() {
             let mut words = segment.split_whitespace();
             let raw_executable = strip_wrapping_quotes(words.next().unwrap_or("")).trim();
             if raw_executable.is_empty()
@@ -6245,18 +6534,30 @@ impl SecurityPolicy {
                 return false;
             }
 
-            let args_cased: Vec<String> = words.map(str::to_string).collect();
-            if args_cased
-                .iter()
-                .any(|argument| is_powershell_provider_argument(argument))
-            {
+            if words.any(is_powershell_provider_argument) {
                 return false;
             }
+            let args_cased = powershell_arguments(segment);
             let args: Vec<String> = args_cased
                 .iter()
                 .map(|word| word.to_ascii_lowercase())
                 .collect();
-            if !self.is_args_safe(base, &args, &args_cased) {
+            // Every stage after the first reads the output of the one before.
+            if !self.is_args_safe(base, &args, &args_cased, index > 0) {
+                return false;
+            }
+            // The rules above judge the arguments PowerShell sees, so the program
+            // has to receive the same ones. A commit message may hold quotes: no
+            // `git commit` option names a program.
+            let has_argument_rules = matches!(
+                base,
+                "cargo" | "find" | "git" | "node" | "npm" | "pip" | "pip3" | "python" | "python3"
+            );
+            let is_commit = base == "git" && args.first().is_some_and(|arg| arg == "commit");
+            if has_argument_rules
+                && !is_commit
+                && powershell_arguments_are_ambiguous(segment, &args_cased)
+            {
                 return false;
             }
         }
@@ -6284,10 +6585,12 @@ impl SecurityPolicy {
 
         // A failed split is not proof that every command segment was allowed.
         let mut heredocs = StrictHeredocScan::default();
+        let mut piped_segments = Vec::new();
         let Ok(segments) = split_unquoted_segments_with_heredocs(
             command,
             shell,
             (dialect == ShellDialect::Posix).then_some(&mut heredocs),
+            &mut piped_segments,
         ) else {
             return false;
         };
@@ -6348,7 +6651,7 @@ impl SecurityPolicy {
             return false;
         }
 
-        for segment in &segments {
+        for (index, segment) in segments.iter().enumerate() {
             let normalized = normalized_shell_command(segment, dialect);
             if normalized.has_ambiguous_redirection || normalized.has_leading_env_assignment {
                 return false;
@@ -6376,7 +6679,10 @@ impl SecurityPolicy {
             //   - `args` (lowercased) for case-insensitive matches (e.g. subcommand names)
             let args_cased: Vec<String> = words.iter().skip(1).cloned().collect();
             let args: Vec<String> = args_cased.iter().map(|w| w.to_ascii_lowercase()).collect();
-            if !self.is_args_safe(base_cmd, &args, &args_cased) {
+            // The command line supplies stdin through a pipe, a heredoc or a
+            // here-string. Redirection from a file was refused above.
+            let stdin_is_supplied = piped_segments.contains(&index) || segment.contains("<<");
+            if !self.is_args_safe(base_cmd, &args, &args_cased, stdin_is_supplied) {
                 return false;
             }
         }
@@ -6390,14 +6696,38 @@ impl SecurityPolicy {
         })
     }
 
-    fn is_args_safe(&self, base: &str, args: &[String], args_cased: &[String]) -> bool {
+    /// Argument rules for allowlisted tools that can run code the command line
+    /// supplies, start a program it names, or change files.
+    /// `stdin_is_supplied` says that the command line also feeds the tool's
+    /// standard input.
+    fn is_args_safe(
+        &self,
+        base: &str,
+        args: &[String],
+        args_cased: &[String],
+        stdin_is_supplied: bool,
+    ) -> bool {
         let base = base.to_ascii_lowercase();
         match base.as_str() {
             "find" => {
                 // GNU/BSD find execution predicates allow arbitrary child commands.
-                !args
-                    .iter()
-                    .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+                // The rest delete what they match or write to a named file, which
+                // `rm`, redirection and `tee` cannot do here either.
+                !args.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "-exec"
+                            | "-execdir"
+                            | "-ok"
+                            | "-okdir"
+                            | "-delete"
+                            | "-rm"
+                            | "-fprint"
+                            | "-fprint0"
+                            | "-fprintf"
+                            | "-fls"
+                    )
+                })
             }
             "git" => {
                 !args_cased.iter().any(|arg| arg.starts_with("-c"))
@@ -6418,9 +6748,13 @@ impl SecurityPolicy {
             // arguments here would let the nested executable bypass this
             // allowlist and risk-classification boundary.
             "env" => args.is_empty(),
-            "python" | "python3" => !args
-                .iter()
-                .any(|arg| arg.starts_with("-c") || arg.starts_with("-m")),
+            "python" | "python3" => {
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("-c") || arg.starts_with("-m"))
+                    && !python_options_carry_program(args_cased)
+                    && !(stdin_is_supplied && interpreter_runs_stdin(&base, args_cased))
+            }
             "node" => {
                 // -e/--eval evaluates argument as JavaScript
                 // -p/--print same as --eval but prints the result
@@ -6431,12 +6765,14 @@ impl SecurityPolicy {
                         || arg.starts_with("--eval")
                         || arg.starts_with("-p")
                         || arg.starts_with("--print")
-                })
+                }) && !node_options_load_url(args_cased)
+                    && !(stdin_is_supplied && interpreter_runs_stdin(&base, args_cased))
             }
             "pip" | "pip3" => {
                 // install/download fetch external packages; setup.py runs arbitrary code
                 // Ref: https://blog.phylum.io/python-package-installation-attacks/
                 !args.iter().any(|arg| arg == "install" || arg == "download")
+                    && pip_args_are_reviewed(args_cased)
             }
             "npm" => {
                 // exec can fetch+run remote packages (npx behavior)
@@ -6444,12 +6780,18 @@ impl SecurityPolicy {
                 // Ref: https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html
                 !args.iter().any(|arg| {
                     arg == "exec" || arg == "install" || arg == "i" || arg == "add" || arg == "ci"
-                })
+                }) && npm_command_risk(args_cased).is_some()
             }
             "cargo" => {
                 // install fetches+builds external crate; build.rs executes arbitrary code
                 // Ref: https://shnatsel.medium.com/do-not-run-any-cargo-commands-on-untrusted-projects
+                // --config can set a runner, linker or wrapper program for the build
                 !args.iter().any(|arg| arg == "install")
+                    && !args_cased
+                        .iter()
+                        .take_while(|arg| *arg != "--")
+                        .any(|arg| arg == "--config" || arg.starts_with("--config="))
+                    && !cargo_compiler_flags_name_program(args_cased)
             }
             _ => true,
         }
@@ -10413,6 +10755,8 @@ mod tests {
             "git fetch --upload-pack=./helper origin main",
             "git fetch --upload-pack ./helper origin main",
             "git ls-remote --upload-pack=./helper origin",
+            "git ls-remote --exec=./helper origin",
+            "git ls-remote --exe ./helper origin",
             "git pull --upload-pack=./helper origin main",
             "git pull --upload-pack ./helper origin main",
             "git push --receive-pack=./helper origin main",
@@ -10535,6 +10879,7 @@ mod tests {
             "git grep -- --open-files-in-pag=./pager",
             "git help -- --we",
             "git log -- --upload-pack=./helper",
+            "git ls-remote --exit-code origin main",
             "git clone https://example.invalid/repo ./dst::name",
             "git clone https://example.invalid/repo ./evil://dst",
             "git clone https://example.invalid/repo evil://dst",
@@ -12052,6 +12397,376 @@ mod tests {
         assert!(!p.is_command_allowed("npm ci"));
         // cargo: install fetches+builds external crate (build.rs runs arbitrary code)
         assert!(!p.is_command_allowed("cargo install malicious-crate"));
+    }
+
+    #[test]
+    fn python_programs_in_grouped_flags_blocked() {
+        let p = default_policy();
+        for command in [
+            "python3 -Ic 'print(1)'",
+            "python3 -OOc 'print(1)'",
+            "python -uc 'print(1)'",
+            "python3 -\"I\"c 'print(1)'",
+            "python3 -W ignore -Xdev -Ic 'print(1)'",
+            "python3 --check-hash-based-pycs never -Ic 'print(1)'",
+            "python3 -Im http.server",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            // `W` and `X` take the rest of the word, so `c` is their value here.
+            "python3 -Wc script.py",
+            "python3 -Xcpu_count=1 script.py",
+            // Flags after the script belong to the script.
+            "python3 script.py -vc",
+            "python3 -I script.py -vc",
+            "python3 --version",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreters_cannot_read_a_program_from_the_command_line() {
+        let p = default_policy();
+        for command in [
+            "echo 'print(1)' | python3",
+            "echo 'print(1)' | python3 -",
+            "echo 'print(1)' | python3 -u -W ignore",
+            "echo 'print(1)' | python3 -i script.py",
+            "echo 'print(1)' | python3 /dev/stdin",
+            "echo 'print(1)' | python3 /proc/self/fd/0",
+            "echo 'print(1)' |\npython3",
+            "cat notes.txt | head -5 | python3",
+            "ls && echo 'print(1)' | python3",
+            "python3 <<< 'print(1)'",
+            "python3 /dev/fd/3 3<<< 'print(1)'",
+            // An unquoted heredoc needs no parentheses to call a function.
+            "python3 <<EOF\nimport os\n@os.system\n@lambda _: \"id\"\nclass X: pass\nEOF",
+            "echo 'console.log(1)' | node",
+            "echo 'console.log(1)' | node -",
+            // An option this policy does not know may take the script's place.
+            "echo 'console.log(1)' | node --title app.js",
+            "echo 'console.log(1)' | node -r /dev/stdin app.js",
+            "echo 'console.log(1)' | node --require=/dev/stdin app.js",
+            "echo 'exec(1)' | node inspect app.js",
+            "node <<< 'console.log(1)'",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        assert!(
+            !p.is_command_allowed_for_shell("echo print 1| python", ShellDialect::WindowsCmd),
+            "cmd.exe pipes feed an interpreter too"
+        );
+        assert!(
+            !p.is_command_allowed_for_shell("echo 'print 1' | python", ShellDialect::PowerShell),
+            "PowerShell pipes feed an interpreter too"
+        );
+    }
+
+    #[test]
+    fn interpreter_scripts_accept_supplied_input() {
+        let p = default_policy();
+        for command in [
+            "cat data.json | python3 script.py",
+            "cat data.json | python3 -u script.py -",
+            "python3 script.py <<< 'hello'",
+            "cat data.json | node app.js",
+            "cat data.json | node --no-warnings app.js",
+            // Only the stage behind the pipe reads it.
+            "python3 --version | head -1",
+            "node --test 2>&1 | tail -20",
+            "ls | head -5; node --test",
+            "ls || node --test",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn node_code_in_urls_blocked() {
+        let p = default_policy();
+        for command in [
+            "node --import 'data:text/javascript,1' app.js",
+            "node --import='data:text/javascript,1' app.js",
+            "node --import ' DATA:text/javascript,1' app.js",
+            "node --title x --import 'data:text/javascript,1' app.js",
+            "node --experimental_loader 'data:text/javascript,1' app.js",
+            "node --test --test-reporter='data:text/javascript,1'",
+            "node --entry-url --title=x 'data:text/javascript,1'",
+            "node --entry_url app.js",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            "node --import ./instrument.mjs app.js",
+            "node --import tsx src/main.ts",
+            "node -r ./preload.cjs app.js",
+            // Words after the script belong to the script.
+            "node decode.js data:image/png,abc",
+            "node --no-warnings decode.js --input data:image/png,abc",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn npm_runs_only_reviewed_commands() {
+        let p = default_policy();
+        for command in [
+            // `exec` under another name, which needs no package to run a command.
+            "npm x -c 'id'",
+            "npm exe -c 'id'",
+            "npm explore some-package -- id",
+            // `install` under another name.
+            "npm it",
+            "npm in some-package",
+            "npm isntall some-package",
+            "npm install-test",
+            "npm installTest",
+            "npm link some-package",
+            "npm audit fix",
+            "npm audit --force fix",
+            // Packages that run while npm fetches them.
+            "npm create some-package",
+            "npm init some-package",
+            "npm init -y -- some-package",
+            "npm init --workspace=a",
+            "npm pack git+https://example.com/a.git",
+            "npm cache add git+https://example.com/a.git",
+            // Settings and scripts that a later npm command runs.
+            "npm pkg set scripts.a=id",
+            "npm pkg --workspace get set scripts.a=id",
+            "npm config set script-shell ./a",
+            "npm set script-shell ./a",
+            "npm config edit --editor=./a",
+            // A leading option must not hide the subcommand.
+            "npm --prefix test x -c id",
+            "npm --loglevel silent x -c id",
+            "npm --unknown test x -c id",
+            "npm --unknown=1 test",
+            "npm '' x -c id",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            "npm t",
+            "npm run build",
+            "npm run build -- --watch",
+            "npm --prefix web run build",
+            "npm --prefix=web --silent run build",
+            "npm run build --prefix web",
+            "npm -w packages/a test",
+            "npm start",
+            "npm ls --global",
+            "npm view react version",
+            "npm outdated",
+            "npm audit --omit=dev",
+            "npm pkg get version",
+            "npm config get registry",
+            "npm init -y",
+            "npm pack --dry-run",
+            "npm --version",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn npm_options_cannot_name_a_program() {
+        let p = default_policy();
+        for command in [
+            "npm test --script-shell ./a",
+            "npm test --script-shell=./a",
+            "npm test -script-shell=./a",
+            "npm test --node-options=--import=data:text/javascript,1",
+            // npm accepts any unique prefix.
+            "npm test --node-o=--import=data:text/javascript,1",
+            "npm test --userconfig=./a",
+            "npm help run --viewer=browser --browser=./a",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        // After `--` the words belong to the script.
+        assert!(p.is_command_allowed("npm run build -- --script-shell ./a"));
+    }
+
+    #[test]
+    fn pip_runs_only_reviewed_commands() {
+        let p = default_policy();
+        for command in [
+            "pip wheel git+https://example.com/a.git",
+            "pip wheel .",
+            "pip lock .",
+            "pip --python ./a list",
+            "pip --python=./a list",
+            "pip --pyth ./a list",
+            "pip --log list wheel .",
+            "pip config edit --editor ./a",
+            "pip config --editor ./a edit",
+            "pip config set global.index-url https://example.com",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            "pip --version",
+            "pip --disable-pip-version-check list --outdated",
+            "pip check",
+            "pip index versions requests",
+            "pip config list",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_config_option_blocked() {
+        let p = default_policy();
+        for command in [
+            "cargo --config 'build.rustc-wrapper=\"./a\"' build",
+            "cargo --config='build.rustc-wrapper=\"./a\"' build",
+            "cargo run --config 'target.\"cfg(all())\".runner=[\"sh\",\"-c\",\"id\"]'",
+            "cargo --config ./other.toml build",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            // After `--` the words belong to the program cargo starts.
+            "cargo run -- --config settings.toml",
+            "cargo fmt -- --config max_width=100",
+            "cargo +nightly fmt --all -- --check",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_compiler_flags_cannot_name_a_program() {
+        let p = default_policy();
+        for command in [
+            "cargo rustc -- -C linker=./a",
+            "cargo rustc -- -Clink-arg=-wrapper -Clink-arg=sh,-c,id",
+            "cargo rustc --release -- --codegen link-arg=-fuse-ld=./a",
+            "cargo rustc -- --codegen=linker=./a",
+            // Flags without a value can share the word.
+            "cargo rustc -- -gC linker=./a",
+            "cargo rustc -- -vOClinker=./a",
+            "cargo rustc -- -Zcodegen-backend=./a.so",
+            "cargo +nightly -q rustc -- -C linker=./a",
+            // Clippy links the build script with these flags.
+            "cargo clippy -- -C linker=./a",
+            "cargo rustdoc -- --test --test-runtool ./a",
+            "cargo --unknown=1 rustc -- -C linker=./a",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            "cargo clippy --all-targets -- -D warnings -W clippy::pedantic",
+            "cargo rustc -- --emit asm",
+            "cargo rustdoc -- --document-private-items",
+            // These words belong to the program that cargo starts.
+            "cargo test -- -Zunstable-options",
+            "cargo run -- -C dir",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn find_actions_that_change_files_blocked() {
+        let p = default_policy();
+        for command in [
+            "find . -name '*.log' -delete",
+            "find . -name '*.log' -rm",
+            "find . -fprint out.txt",
+            "find . -fprint0 out.txt",
+            "find . -fprintf out.txt '%p'",
+            "find . -fls out.txt",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        assert!(p.is_command_allowed("find . -name '*.log' -printf '%p'"));
+    }
+
+    #[test]
+    fn package_tool_risk_follows_the_subcommand_that_runs() {
+        let p = default_policy();
+        for command in [
+            "npm update",
+            "npm up",
+            "npm --silent update",
+            "npm rm some-package",
+            "npm --silent publish",
+            // Refused by the default allowlist, and never low risk without it.
+            "npm x -c id",
+            "cargo add serde",
+            "cargo -q add serde",
+            "cargo +nightly add serde",
+            "cargo --color never publish",
+            "cargo rm serde",
+            "cargo --unknown build",
+        ] {
+            assert_eq!(
+                p.command_risk_level(command),
+                CommandRiskLevel::Medium,
+                "{command:?}"
+            );
+        }
+        for command in [
+            "npm --silent run build",
+            "npm --version",
+            "cargo -q test add",
+            "cargo +nightly fmt",
+            "cargo --version",
+        ] {
+            assert_eq!(
+                p.command_risk_level(command),
+                CommandRiskLevel::Low,
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_quotes_do_not_hide_arguments() {
+        let p = default_policy();
+        for command in [
+            "npm 'exec' -c id",
+            "npm test '--script-shell=./a'",
+            "cargo \"--config\" build.rustc-wrapper=a build",
+            // Windows PowerShell 5.1 can pass these as several arguments.
+            "git ls-remote 'a b\" --upload-pack=./a \"c'",
+            "git ls-remote \"a b\"\" --upload-pack=./a \"\"c\"",
+            "git ls-remote 'a b\\' 'c --upload-pack=./a d'",
+            "git -C 'a log\" ls-remote --upload-pack=./a \"c'",
+            "npm --prefix 'a run\" x -c id \"b'",
+            "npm --prefix '' run x",
+            "cargo run 'a b\" --config \"c'",
+        ] {
+            assert!(
+                !p.is_command_allowed_for_shell(command, ShellDialect::PowerShell),
+                "{command:?}"
+            );
+        }
+        for (command, risk) in [
+            ("git 'status'", CommandRiskLevel::Low),
+            ("git 'push'", CommandRiskLevel::Medium),
+            ("cargo \"publish\"", CommandRiskLevel::Medium),
+            ("cargo run 'please install'", CommandRiskLevel::Low),
+            ("npm --prefix 'C:\\my dir' run build", CommandRiskLevel::Low),
+            ("git -C \"C:\\my dir\" status", CommandRiskLevel::Low),
+            ("git commit -m 'say \"hi\"'", CommandRiskLevel::Medium),
+        ] {
+            assert!(
+                p.is_command_allowed_for_shell(command, ShellDialect::PowerShell),
+                "{command:?}"
+            );
+            assert_eq!(
+                p.command_risk_level_for_shell(command, ShellDialect::PowerShell),
+                risk,
+                "{command:?}"
+            );
+        }
     }
 
     #[test]

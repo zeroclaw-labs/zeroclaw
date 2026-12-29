@@ -35,6 +35,7 @@ ZeroClaw deliberately blocks inline interpreter execution such as:
 python3 -c 'print("hello")'
 python3 -m http.server
 python3 -m pip install requests
+echo 'print("hello")' | python3
 node -e 'console.log(process.env)'
 ```
 
@@ -52,7 +53,7 @@ python3 skills/portfolio/run.py
 
 </div>
 
-This makes the executable file reviewable by the skill audit path and avoids turning a shell command string into an arbitrary code container.
+This makes the executable file reviewable by the skill audit path and avoids turning a shell command string into an arbitrary code container. The script can still read its input from a pipe, as in `cat holdings.json | python3 skills/portfolio/run.py`.
 
 Environment-variable prefixes such as `PYTHONPATH=... python3 script.py` are also policy-sensitive. Prefer a wrapper script, a project-local virtual environment, or explicit configuration inside the script when you need stable runtime environment setup.
 
