@@ -918,6 +918,21 @@ impl PersistSlot {
     }
 }
 
+/// Report a storage error a caller goes on from, so an operator can tell a
+/// store that failed from one another writer moved.
+fn warn_storage_error(sender_key: &str, error: &std::io::Error, message: &str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({
+                "sender_key": sender_key,
+                "error": format!("{}", error),
+            })),
+        message
+    );
+}
+
 /// Where a sender's cursor stands after an append, and the storage error that
 /// kept it from moving, if there was one. A cursor that cannot move is
 /// `Lost` either way, so the next inbound message reloads; the error is kept
@@ -1065,7 +1080,12 @@ fn view_to_cache(
             let crumb = view.breadcrumb_present.unwrap_or(crumb);
             (view.messages, crumb)
         }
-        Some(Err(_)) => {
+        Some(Err(error)) => {
+            warn_storage_error(
+                sender_key,
+                &error,
+                "Could not read the transcript back after hydration; the next inbound message reloads",
+            );
             slot.set_seen(Seen::Lost);
             (hydrated, crumb)
         }
@@ -4682,7 +4702,15 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                     // No durable transcript: fall through and seed empty below.
                     let seen = match store.read_conversation(sender_key) {
                         Ok(view) if view.messages.is_empty() => Seen::At(view.cursor),
-                        _ => Seen::Lost,
+                        Ok(_) => Seen::Lost,
+                        Err(error) => {
+                            warn_storage_error(
+                                sender_key,
+                                &error,
+                                "Could not read the empty transcript back; the next inbound message reloads",
+                            );
+                            Seen::Lost
+                        }
                     };
                     acquire_persist_lock(ctx, sender_key).set_seen(seen);
                 }
@@ -5471,7 +5499,7 @@ fn resync_sender_history_after_trim(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"sender_key": sender_key})),
-                "Stored transcript moved during the turn; not rewriting it with the trim"
+                "Stored transcript could not be confirmed unchanged during the turn (it moved or was reset, or a cursor check failed and was logged); not rewriting it with the trim"
             );
             return true;
         }
@@ -5816,8 +5844,20 @@ fn rollback_orphan_user_turn(
             }
         };
         if let Some(row) = row {
-            let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
-                if matches!(store.advance_cursor(sender_key, &cursor, &[]), Ok(Some(_))));
+            let was_current = match persist_lock.seen() {
+                Seen::At(cursor) => match store.advance_cursor(sender_key, &cursor, &[]) {
+                    Ok(current) => current.is_some(),
+                    Err(error) => {
+                        warn_storage_error(
+                            sender_key,
+                            &error,
+                            "Could not check the transcript cursor before the rollback; dropping the cache",
+                        );
+                        false
+                    }
+                },
+                _ => false,
+            };
             let message = ChatMessage::user(expected_content);
             match store.remove_identified(sender_key, row, &message) {
                 // Keeping the cache keeps its in-memory compaction. That holds
