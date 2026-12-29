@@ -171,6 +171,10 @@ pub(super) struct Recorder {
     finish_ref: Option<StoredPayloadRef>,
     served_ref: Option<StoredPayloadRef>,
     adapter_response_observed: bool,
+    /// A streamed response can signal completion through a final text chunk,
+    /// a stream sentinel, and the adapter response callback. Only the first
+    /// terminal observation becomes a durable provider completion.
+    completed: bool,
     // A one-event decoding cursor, indexing the canonical block without
     // retaining another copy of signed bytes.
     pending_signed_projection: Option<usize>,
@@ -548,6 +552,9 @@ impl Recorder {
         mut payloads: Vec<PayloadRecord>,
         usage: Option<StoredPayloadRef>,
     ) -> anyhow::Result<()> {
+        if self.completed {
+            return Ok(());
+        }
         if self.finish_ref.is_none() {
             let evidence = PayloadRecord::json(
                 "session.evidence/v1",
@@ -587,6 +594,7 @@ impl Recorder {
                 payloads,
             )
             .await?;
+        self.completed = true;
         if let Some(id) = receipt.event_ids.last() {
             accounting::record_capture_outcome(id.clone());
         }
@@ -1253,6 +1261,7 @@ pub(super) fn stream_events(
                         finish_ref: None,
                         served_ref: None,
                         adapter_response_observed: false,
+                        completed: false,
                         pending_signed_projection: None,
                         pending_position: None,
                     })

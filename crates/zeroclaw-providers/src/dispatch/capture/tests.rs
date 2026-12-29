@@ -2056,6 +2056,7 @@ async fn native_provider_tool_activity_preserves_real_ids_and_absence() {
             finish_ref: None,
             served_ref: None,
             adapter_response_observed: false,
+            completed: false,
             pending_signed_projection: None,
             pending_position: None,
         };
@@ -2798,6 +2799,7 @@ async fn classified_nested_failures_and_uncertain_streams_retain_distinct_diagno
                 finish_ref: None,
                 served_ref: None,
                 adapter_response_observed: false,
+                completed: false,
                 pending_signed_projection: None,
                 pending_position: None,
             };
@@ -2865,6 +2867,7 @@ async fn classified_nested_failures_and_uncertain_streams_retain_distinct_diagno
                 finish_ref: None,
                 served_ref: None,
                 adapter_response_observed: false,
+                completed: false,
                 pending_signed_projection: None,
                 pending_position: None,
             };
@@ -2960,6 +2963,7 @@ async fn classified_nested_failures_and_uncertain_streams_retain_distinct_diagno
                 finish_ref: None,
                 served_ref: None,
                 adapter_response_observed: false,
+                completed: false,
                 pending_signed_projection: None,
                 pending_position: None,
             };
@@ -3029,6 +3033,7 @@ async fn native_capture_limits_stop_before_publishing_incomplete_response() {
                 finish_ref: None,
                 served_ref: None,
                 adapter_response_observed: false,
+                completed: false,
                 pending_signed_projection: None,
                 pending_position: None,
             };
@@ -3233,6 +3238,7 @@ async fn native_partial_response_preserves_observed_finish_evidence() {
             finish_ref: None,
             served_ref: None,
             adapter_response_observed: false,
+            completed: false,
             pending_signed_projection: None,
             pending_position: None,
         };
@@ -3299,6 +3305,7 @@ async fn native_finish_metadata_is_separate_from_content_and_checkpoint_bytes_ar
             finish_ref: None,
             served_ref: None,
             adapter_response_observed: false,
+            completed: false,
             pending_signed_projection: None,
             pending_position: None,
         };
@@ -3384,6 +3391,7 @@ async fn native_finish_metadata_is_separate_from_content_and_checkpoint_bytes_ar
             finish_ref: None,
             served_ref: None,
             adapter_response_observed: false,
+            completed: false,
             pending_signed_projection: None,
             pending_position: None,
         };
@@ -3839,6 +3847,7 @@ async fn native_http_header_and_error_frame_evidence_survives_protocol_adapters(
                 finish_ref: None,
                 served_ref: None,
                 adapter_response_observed: false,
+                completed: false,
                 pending_signed_projection: None,
                 pending_position: None,
             };
