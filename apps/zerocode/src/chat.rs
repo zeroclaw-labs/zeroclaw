@@ -1074,6 +1074,18 @@ impl ReattachJournal {
         self.captured = Some(rows);
     }
 
+    fn remaining_text(text: &str, omit: impl Iterator<Item = ReplySpan>) -> Option<String> {
+        let mut visible = String::new();
+        let mut from = 0;
+        for span in omit {
+            visible.push_str(text.get(from..span.bytes.start)?);
+            text.get(span.bytes.clone())?;
+            from = span.bytes.end;
+        }
+        visible.push_str(text.get(from..)?);
+        Some(visible)
+    }
+
     fn restore(
         self,
         entries: &mut Vec<ChatEntry>,
@@ -1093,13 +1105,9 @@ impl ReattachJournal {
             if let ChatEntry::AgentMessage(text) = &row
                 && omit.peek().is_some()
             {
-                let mut visible = String::new();
-                let mut from = 0;
-                for span in omit {
-                    visible.push_str(&text[from..span.bytes.start]);
-                    from = span.bytes.end;
-                }
-                visible.push_str(&text[from..]);
+                // Preserve the original reply if the journal cannot establish
+                // complete, ordered UTF-8 spans for the installed occurrences.
+                let visible = Self::remaining_text(text, omit).unwrap_or_else(|| text.to_string());
                 if visible.is_empty() {
                     continue;
                 }
@@ -17339,6 +17347,45 @@ mod tests {
             s.mark_dirty_full();
             s.rebuild_lines(80);
             assert_eq!(transcript_text(&s), lines);
+        }
+    }
+
+    #[test]
+    fn resync_omits_only_complete_ordered_reply_spans() {
+        let text = "до🪴後!";
+        for (ranges, expected) in [
+            (vec![(4, 8), (11, 12)], "до後"),
+            (vec![(5, 8)], text),
+            (vec![(4, 7)], text),
+            (vec![(4, 13)], text),
+            (vec![(4, 8), (4, 8)], text),
+        ] {
+            let stamp = entry_time::EntryStamp::default();
+            let journal = ReattachJournal {
+                captured: Some(vec![CapturedRow {
+                    entry: ChatEntry::AgentMessage(text.into()),
+                    spans: ranges
+                        .into_iter()
+                        .map(|(start, end)| ReplySpan {
+                            bytes: start..end,
+                            occurrence: "installed".into(),
+                        })
+                        .collect(),
+                    stamp,
+                }]),
+                ..Default::default()
+            };
+            let mut entries = Vec::new();
+            let mut times = Vec::new();
+            journal.restore(
+                &mut entries,
+                &mut times,
+                &HashSet::from(["installed".into()]),
+            );
+            assert!(
+                matches!(entries.as_slice(), [ChatEntry::AgentMessage(actual)] if actual.as_ref() == expected)
+            );
+            assert_eq!(times, [stamp]);
         }
     }
 
