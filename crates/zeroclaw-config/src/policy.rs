@@ -14494,7 +14494,7 @@ mod tests {
         let p = SecurityPolicy {
             workspace_dir: canonical_workspace.clone(),
             workspace_only: false,
-            forbidden_paths: vec!["/etc".into(), "/var".into()],
+            forbidden_paths: vec![tp_sys().into(), "/var".into()],
             ..SecurityPolicy::default()
         };
 
@@ -14516,7 +14516,9 @@ mod tests {
         // of the forbidden entries on platforms where these are symlinks
         // (e.g. macOS `/etc` -> `/private/etc`).
         assert!(
-            !p.is_resolved_path_allowed(&canonicalize_best_effort(Path::new("/etc/passwd"))),
+            !p.is_resolved_path_allowed(&canonicalize_best_effort(
+                &Path::new(tp_sys()).join("passwd")
+            )),
             "forbidden paths must be blocked even when workspace_only=false"
         );
 
@@ -17332,17 +17334,19 @@ mod tests {
 
     #[test]
     fn legacy_forbidden_paths_with_default_spelling_keeps_workspace_grant() {
-        // The compat side of the same rule: the identical "/tmp" string
+        // The compat side of the same rule: the identical default string
         // arriving through the legacy top-level `forbidden_paths` field — the
         // way `RiskProfileConfig::default()` and the presets ship the default
         // safety list — remains the built-in default root, and a workspace
         // rooted exactly there keeps its read grant.
-        let workspace = PathBuf::from("/tmp");
+        let default_root = if cfg!(windows) { r"C:\" } else { "/tmp" };
+        assert!(is_default_forbidden_entry(default_root));
+        let workspace = PathBuf::from(default_root);
         if !workspace.exists() {
             return;
         }
         let profile = crate::schema::RiskProfileConfig {
-            forbidden_paths: vec!["/tmp".to_string()],
+            forbidden_paths: vec![default_root.to_string()],
             ..Default::default()
         };
         let policy = SecurityPolicy::from_risk_profile(&profile, &workspace);
@@ -17667,17 +17671,18 @@ mod tests {
     fn default_forbidden_root_deeper_than_the_grant_still_blocks_the_write() {
         // The default safety list loses only a TIE. A default root that is
         // strictly more specific than the grant keeps denying, so a broad
-        // operator `allow_write` cannot open `/etc`.
+        // operator `allow_write` cannot open the system directory.
         let workspace = Path::new("/workspace");
         let mut profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
             ..crate::schema::RiskProfileConfig::default()
         };
-        profile.sandbox_policy.allow_write = Some(vec!["/".to_string()]);
+        let filesystem_root = if cfg!(windows) { r"C:\" } else { "/" };
+        profile.sandbox_policy.allow_write = Some(vec![filesystem_root.to_string()]);
         let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
 
         assert!(
-            !policy.is_resolved_path_allowed(Path::new("/etc/shadow")),
+            !policy.is_resolved_path_allowed(&Path::new(tp_sys()).join("shadow")),
             "a default forbidden root deeper than the grant must still deny"
         );
     }
@@ -17906,6 +17911,8 @@ mod tests {
         let workspace = Path::new("/workspace");
         let profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
+            // Windows denies every drive by default, which is not under test.
+            forbidden_paths: Vec::new(),
             ..crate::schema::RiskProfileConfig::default()
         };
         let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
@@ -18162,6 +18169,8 @@ mod tests {
         let workspace = Path::new("/workspace");
         let profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
+            // Windows denies every drive by default, which is not under test.
+            forbidden_paths: Vec::new(),
             allowed_roots: vec![],
             ..crate::schema::RiskProfileConfig::default()
         };
@@ -18491,6 +18500,8 @@ mod tests {
         let target_ws = Path::new("/target_ws");
         let mut profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
+            // Windows denies every drive by default, which is not under test.
+            forbidden_paths: Vec::new(),
             ..crate::schema::RiskProfileConfig::default()
         };
         profile.sandbox_policy.allow_read = Some(vec!["rel_grant".to_string()]);
@@ -19299,6 +19310,10 @@ mod tests {
         }
         for workspace_grant in [true, false] {
             let mut policy = SecurityPolicy::default();
+            // Keep the drive roots only: the temporary folder is normally
+            // under `%LOCALAPPDATA%`, a deeper default denial.
+            policy.forbidden_paths.retain(|path| path.ends_with(r":\"));
+            assert!(!policy.forbidden_paths.is_empty());
             if workspace_grant {
                 policy.workspace_dir = first_level.clone();
             } else {
@@ -19400,6 +19415,40 @@ mod tests {
                 paths.iter().any(|p| p == expected),
                 "missing {expected:?} in {paths:?}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_workspace_inside_a_denied_profile_root_stays_usable() {
+        let forbidden_paths = windows_default_forbidden_paths_with(&|key| match key {
+            "APPDATA" => Some(r"D:\Users\alice\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"D:\Users\alice\AppData\Local".into()),
+            _ => None,
+        });
+        for (workspace, sibling) in [
+            (
+                r"D:\Users\alice\AppData\Local\Temp\job",
+                r"D:\Users\alice\AppData\Local\Temp\other\file",
+            ),
+            (
+                r"D:\Users\alice\AppData\Roaming\zeroclaw\workspace",
+                r"D:\Users\alice\AppData\Roaming\gnupg\file",
+            ),
+            (r"D:\src\project", r"D:\Users\alice\AppData\Local\file"),
+        ] {
+            for workspace_only in [true, false] {
+                let policy = SecurityPolicy {
+                    workspace_dir: PathBuf::from(workspace),
+                    workspace_only,
+                    forbidden_paths: forbidden_paths.clone(),
+                    ..SecurityPolicy::default()
+                };
+                let file = format!(r"{workspace}\notes.txt");
+                assert!(policy.is_path_allowed(&file), "{file}");
+                let extended = format!(r"\\?\{file}");
+                assert!(policy.is_path_allowed(&extended), "{extended}");
+                assert!(!policy.is_path_allowed(sibling), "{sibling}");
+            }
         }
     }
 

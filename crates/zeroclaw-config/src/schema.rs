@@ -57437,8 +57437,24 @@ channel = "notion"
     /// The shared `[transcription]` table beside a V3 alias of the family its
     /// fields would move to: both are kept, on every path, with or without
     /// other V3 sections in the file.
-    #[test]
-    async fn v4_review_r4_transcription_alias_collision_is_not_lost() {
+    #[::core::prelude::v1::test]
+    fn v4_review_r4_transcription_alias_collision_is_not_lost() {
+        // Debug builds on Windows need more than the 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(v4_review_r4_transcription_alias_collision_is_not_lost_inner());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn v4_review_r4_transcription_alias_collision_is_not_lost_inner() {
         let transcription_only = "[transcription]\napi_key = \"groq-key-global\"\n\
             model = \"whisper-large-v3\"\n\n\
             [providers.transcription.groq.default]\napi_key = \"groq-key-alias\"\n";

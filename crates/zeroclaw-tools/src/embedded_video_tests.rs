@@ -22,7 +22,11 @@ fn mcp_video_resources_declare_only_valid_mp4_and_preserve_metadata() {
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].kind, MarkerKind::Video);
         let path = Path::new(&attachments[0].target);
-        assert!(path.starts_with(dir.path().canonicalize().unwrap().join("uploads")));
+        assert!(
+            path.canonicalize()
+                .unwrap()
+                .starts_with(dir.path().canonicalize().unwrap().join("uploads"))
+        );
         assert_eq!(path.extension().unwrap(), "mp4");
         assert_eq!(std::fs::read(path).unwrap(), MP4);
         assert!(!text.contains(&blob));
