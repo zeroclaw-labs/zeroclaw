@@ -164,10 +164,17 @@ Only admitted direct contacts can transfer files. Each file is limited to
 copies them into a new directory in the owning agent's workspace. Treat
 received files as untrusted. The workspace copy persists until you remove it.
 
-For final-reply delivery, the agent needs full autonomy and the `send_via`
-tool. The agent can write `<<file:images/example.png>>` on a separate line
+For outbound files, also set `attachments_enabled = true` in the recipient's
+peer group and include the owning agent in its `agents` list. Immediate
+`send_via` attachments and final replies both use this opt-in. Receiving
+files does not grant permission to send workspace files.
+
+Final-reply attachments require full autonomy and an available `send_via`
+tool. If the channel excludes it or the tool requires approval, inline
+markers cannot send files. Use the normal tool flow for approval. The agent can write `<<file:images/example.png>>` on a separate line
 outside code or quotes. The path must pass workspace and file-read policy.
-URLs are refused. The adapter accepts up to 16 files and 16 MiB per reply.
+URLs and runtime configuration files are refused. The limits in
+`[tools.send_via]` apply, with a ceiling of 16 files and 16 MiB per reply.
 Images are identified from their bytes. File delivery follows text delivery,
 so a failed upload does not cause a second copy of the text.
 

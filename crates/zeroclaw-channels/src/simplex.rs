@@ -211,6 +211,36 @@ impl SimplexChannel {
                 crate::allowlist::Match::Sensitive,
             )
     }
+    pub(crate) fn outbound_files_allowed(
+        config: &zeroclaw_config::schema::Config,
+        alias: &str,
+        contact: &str,
+    ) -> bool {
+        let channel = format!("simplex.{alias}");
+        let Some(agent) = config.agent_for_channel(&channel) else {
+            return false;
+        };
+        config
+            .channels
+            .simplex
+            .get(alias)
+            .is_some_and(|c| c.enabled && c.attachments_enabled)
+            && config.peer_groups.values().any(|group| {
+                group.attachments_enabled
+                    && (group.channel.as_str() == "simplex" || group.channel.as_str() == channel)
+                    && group.agents.iter().any(|a| a.as_str() == agent)
+                    && group
+                        .external_peers
+                        .iter()
+                        .any(|peer| peer.as_str() == contact)
+            })
+    }
+
+    fn can_send_files(&self, contact: &str) -> bool {
+        self.allowed(contact, false)
+            && Self::outbound_files_allowed(&self.inner.config.read(), &self.inner.alias, contact)
+    }
+
     fn file_workspace(&self, contact: &str) -> Option<std::path::PathBuf> {
         if !self.allowed(contact, false) {
             return None;
@@ -1724,6 +1754,16 @@ impl Channel for SimplexChannel {
         }
         listen_result
     }
+    fn supports_outbound_attachments(&self) -> bool {
+        self.inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .is_some_and(|settings| settings.enabled && settings.attachments_enabled)
+    }
+
     async fn send(&self, message: &SendMessage) -> Result<()> {
         ensure!(
             self.allowed(&message.recipient, false),
@@ -1732,7 +1772,7 @@ impl Channel for SimplexChannel {
         if !message.attachments.is_empty() {
             ensure!(
                 message.thread_ts.is_none()
-                    && self.file_workspace(&message.recipient).is_some()
+                    && self.can_send_files(&message.recipient)
                     && message.attachments.len() <= 16,
                 "simplex_files_disabled"
             );
@@ -1745,7 +1785,7 @@ impl Channel for SimplexChannel {
                     &message.recipient,
                     file,
                     || {
-                        self.file_workspace(&message.recipient).is_some()
+                        self.can_send_files(&message.recipient)
                             && self.inner.config.revision() == revision
                             && !message
                                 .cancellation_token
@@ -2403,6 +2443,7 @@ mod tests {
     async fn simplex_attachment_requires_live_opt_in_and_an_authorized_peer() {
         let dir = tempfile::tempdir().unwrap();
         let (channel, live) = fixture();
+        assert!(!channel.supports_outbound_attachments());
         let (tx, mut rx) = mpsc::channel(2);
         let mut event =
             json!({"id":"42","contact":"17","filename":"report.txt","bytes":"aGVsbG8="});
@@ -2418,6 +2459,15 @@ mod tests {
             .attachments_enabled = true;
         let workspace = cfg.agent_workspace_dir("assistant");
         live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        assert!(channel.supports_outbound_attachments());
+        assert!(!channel.can_send_files("17"));
+        let mut cfg = live.snapshot();
+        let group = cfg.peer_groups.get_mut("owner").unwrap();
+        group.agents = vec!["assistant".into()];
+        group.attachments_enabled = true;
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        assert!(channel.can_send_files("17"));
+        assert!(!channel.can_send_files("18"));
         event["contact"] = json!("18");
         channel.receive_attachment(&event, &tx).await.unwrap();
         assert!(rx.try_recv().is_err());
@@ -2437,6 +2487,9 @@ mod tests {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (channel, live) = fixture();
         let mut cfg = live.snapshot();
+        let group = cfg.peer_groups.get_mut("owner").unwrap();
+        group.agents = vec!["assistant".into()];
+        group.attachments_enabled = true;
         let settings = cfg.channels.simplex.get_mut("personal").unwrap();
         settings.attachments_enabled = true;
         settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket

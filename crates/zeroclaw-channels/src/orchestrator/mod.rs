@@ -4337,6 +4337,18 @@ fn refresh_channel_history_skills(
     );
 }
 
+#[cfg(feature = "channel-simplex")]
+fn simplex_inline_send_allowed(
+    autonomy: AutonomyLevel,
+    approval: &ApprovalManager,
+    excluded: &[String],
+) -> bool {
+    // Inline markers cannot collect approval. Leave those sends to the tool loop.
+    autonomy == AutonomyLevel::Full
+        && !excluded.iter().any(|name| name == "send_via")
+        && !approval.needs_approval("send_via")
+}
+
 /// The restriction a channel instance places on a turn arriving through it:
 /// its own `excluded_tools`, plus the tools that start work the restriction
 /// cannot follow (later, as another agent, or through another tool runner)
@@ -11652,18 +11664,21 @@ async fn process_channel_message_body(
     let simplex_files = msg.channel == "simplex"
         && msg.thread_ts.is_none()
         && !msg.passive_context
-        && ctx.autonomy_level == AutonomyLevel::Full
+        && simplex_inline_send_allowed(
+            ctx.autonomy_level,
+            &ctx.approval_manager,
+            per_turn_excluded_tools,
+        )
         && ctx
             .tools_registry
             .iter()
             .any(|tool| tool.name() == "send_via")
         && msg.channel_alias.as_ref().is_some_and(|alias| {
-            ctx.live_config
-                .read()
-                .channels
-                .simplex
-                .get(alias)
-                .is_some_and(|c| c.attachments_enabled)
+            crate::simplex::SimplexChannel::outbound_files_allowed(
+                &ctx.live_config.read(),
+                alias,
+                &msg.reply_target,
+            )
         });
     #[cfg(feature = "channel-simplex")]
     if simplex_files {
@@ -13163,27 +13178,30 @@ async fn process_channel_message_body(
             let (sanitized_response, inline_files) = if simplex_files && turn_route.is_none() {
                 let projection = crate::attachment_markers::project(&sanitized_response, true);
                 if projection.invalid || !projection.paths.is_empty() {
+                    let limits = ctx.live_config.read().tools.send_via.clone();
                     let security = ctx.security.clone();
                     let scope = msg
                         .interruption_scope_id
                         .clone()
                         .or_else(|| msg.thread_ts.clone())
                         .or_else(|| Some(msg.id.clone()));
-                    let admitted = if projection.invalid {
-                        None
-                    } else {
-                        tokio::task::spawn_blocking(move || {
-                            zeroclaw_api::TOOL_LOOP_THREAD_ID.sync_scope(scope, || {
-                                zeroclaw_runtime::tools::SendViaTool::prepare_inline_files(
-                                    &security,
-                                    &projection.paths,
-                                )
+                    let admitted =
+                        if projection.invalid || approval_manager.needs_approval("send_via") {
+                            None
+                        } else {
+                            tokio::task::spawn_blocking(move || {
+                                zeroclaw_api::TOOL_LOOP_THREAD_ID.sync_scope(scope, || {
+                                    zeroclaw_runtime::tools::SendViaTool::prepare_inline_files(
+                                        &security,
+                                        &projection.paths,
+                                        &limits,
+                                    )
+                                })
                             })
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                    };
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        };
                     match admitted {
                         Some(files) => (
                             if projection.text.trim().is_empty() {
@@ -24857,6 +24875,34 @@ fixture output",
         if let Err(payload) = handle.join() {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[cfg(feature = "channel-simplex")]
+    #[test]
+    fn simplex_inline_sends_require_unrestricted_send_via_without_approval() {
+        let mut risk = zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            always_ask: Vec::new(),
+            ..Default::default()
+        };
+        let manager = channel_approval_manager(&risk);
+        assert!(simplex_inline_send_allowed(risk.level, &manager, &[]));
+        assert!(!simplex_inline_send_allowed(
+            risk.level,
+            &manager,
+            &["send_via".into()]
+        ));
+        assert!(!simplex_inline_send_allowed(
+            AutonomyLevel::Supervised,
+            &manager,
+            &[]
+        ));
+        risk.always_ask.push("send_via".into());
+        assert!(!simplex_inline_send_allowed(
+            risk.level,
+            &channel_approval_manager(&risk),
+            &[]
+        ));
     }
 
     #[test]

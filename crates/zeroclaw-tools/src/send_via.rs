@@ -260,12 +260,13 @@ impl SendViaTool {
     pub fn prepare_inline_files(
         security: &SecurityPolicy,
         paths: &[String],
-    ) -> anyhow::Result<Vec<zeroclaw_api::media::MediaAttachment>> {
-        use crate::helpers::filesystem_boundary::{open_absolute_dir_nofollow, open_file_nofollow};
-        use std::io::Read;
-        use zeroclaw_api::media::{MediaAttachment, image_mime_from_magic};
+        limits: &SendViaToolConfig,
+    ) -> anyhow::Result<Vec<MediaAttachment>> {
         anyhow::ensure!(
-            !paths.is_empty() && paths.len() <= 16 && security.is_tool_allowed("send_via"),
+            !paths.is_empty()
+                && paths.len() <= 16
+                && paths.len() as u64 <= u64::from(limits.max_attachments)
+                && security.is_tool_allowed("send_via"),
             "inline_file_denied"
         );
         security
@@ -276,48 +277,25 @@ impl SendViaTool {
         let mut total = 0;
         for path in paths {
             anyhow::ensure!(
-                !path.contains("://")
-                    && !path.to_ascii_lowercase().starts_with("data:")
-                    && security.is_path_allowed(path),
+                !path.contains("://") && !path.to_ascii_lowercase().starts_with("data:"),
                 "inline_file_path_denied"
             );
-            let resolved = security.resolve_tool_path(path).canonicalize()?;
-            anyhow::ensure!(
-                security.is_resolved_path_readable(&resolved) && resolved.is_file(),
-                "inline_file_unreadable"
-            );
-            if !seen.insert(resolved.clone()) {
+            let attachment = read_workspace_attachment(
+                security,
+                path,
+                limits.max_attachment_bytes.min(5 * 1024 * 1024),
+            )
+            .map_err(anyhow::Error::msg)?;
+            if !seen.insert(security.resolve_tool_path(path)) {
                 continue;
             }
-            let parent = open_absolute_dir_nofollow(
-                resolved
-                    .parent()
-                    .ok_or_else(|| anyhow::Error::msg("inline_file_invalid"))?,
-            )?;
-            let name = resolved
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow::Error::msg("inline_file_name_invalid"))?;
-            let f = open_file_nofollow(&parent, std::path::Path::new(name))?;
-            let limit = 5 * 1024 * 1024;
-            let metadata = f.metadata()?;
+            total += attachment.data.len();
             anyhow::ensure!(
-                metadata.is_file() && metadata.len() <= limit,
+                !attachment.data.is_empty()
+                    && total as u64 <= limits.max_total_attachment_bytes.min(16 * 1024 * 1024),
                 "inline_file_size_limit"
             );
-            let mut data = Vec::new();
-            f.take(limit + 1).read_to_end(&mut data)?;
-            total += data.len();
-            anyhow::ensure!(
-                !data.is_empty() && data.len() as u64 <= limit && total <= 16 * 1024 * 1024,
-                "inline_file_size_limit"
-            );
-            files.push(MediaAttachment {
-                file_name: name.into(),
-                mime_type: image_mime_from_magic(&data).map(str::to_owned),
-                data,
-                marker: None,
-            });
+            files.push(attachment);
         }
         Ok(files)
     }
@@ -1218,6 +1196,34 @@ mod tests {
     }
 
     #[test]
+    fn simplex_inline_files_obey_read_patterns_and_protect_runtime_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: dir.path().into(),
+            config_path: Some(dir.path().join("config.toml")),
+            file_read_allowed_patterns: vec!["**/*.txt".into(), "**/*.toml".into()],
+            ..Default::default()
+        };
+        for name in ["public.txt", "private.csv", "config.toml"] {
+            std::fs::write(dir.path().join(name), b"fixture").unwrap();
+        }
+        assert!(
+            SendViaTool::prepare_inline_files(&policy, &["public.txt".into()], &Default::default())
+                .is_ok()
+        );
+        for blocked in ["private.csv", "config.toml"] {
+            assert!(
+                SendViaTool::prepare_inline_files(
+                    &policy,
+                    &["public.txt".into(), blocked.into()],
+                    &Default::default()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn simplex_inline_files_are_local_bounded_and_admitted_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let policy = SecurityPolicy {
@@ -1228,10 +1234,18 @@ mod tests {
         let files = SendViaTool::prepare_inline_files(
             &policy,
             &["report.txt".into(), "./report.txt".into()],
+            &Default::default(),
         )
         .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].data, b"ready");
+        let limits = SendViaToolConfig {
+            max_attachment_bytes: 4,
+            ..Default::default()
+        };
+        assert!(
+            SendViaTool::prepare_inline_files(&policy, &["report.txt".into()], &limits).is_err()
+        );
         for bad in [
             "../outside",
             "missing",
@@ -1239,13 +1253,20 @@ mod tests {
             "https://example.invalid/x",
         ] {
             assert!(
-                SendViaTool::prepare_inline_files(&policy, &["report.txt".into(), bad.into()])
-                    .is_err()
+                SendViaTool::prepare_inline_files(
+                    &policy,
+                    &["report.txt".into(), bad.into()],
+                    &Default::default()
+                )
+                .is_err()
             );
         }
         let huge = std::fs::File::create(dir.path().join("huge")).unwrap();
         huge.set_len(5 * 1024 * 1024 + 1).unwrap();
-        assert!(SendViaTool::prepare_inline_files(&policy, &["huge".into()]).is_err());
+        assert!(
+            SendViaTool::prepare_inline_files(&policy, &["huge".into()], &Default::default())
+                .is_err()
+        );
     }
 
     #[tokio::test]
