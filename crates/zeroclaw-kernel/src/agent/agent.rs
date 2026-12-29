@@ -2207,6 +2207,7 @@ impl Agent {
         ))
     }
 
+    #[cfg(test)]
     async fn append_streamed_user_message_to_history(
         &mut self,
         user_message: &str,
