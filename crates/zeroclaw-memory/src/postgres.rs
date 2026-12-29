@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use postgres::types::ToSql;
-use postgres::{Client, IsolationLevel, NoTls, Row};
+use postgres::{Client, GenericClient, IsolationLevel, NoTls, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -1314,6 +1314,34 @@ impl PostgresMemory {
         )
     }
 
+    fn query_keyword_entries(
+        client: &mut impl GenericClient,
+        sql: &str,
+        query: &str,
+        sid: Option<&str>,
+        limit_i64: i64,
+        allowed: &[String],
+        category: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        let mut params: Vec<&(dyn ToSql + Sync)> = vec![&query, &sid, &limit_i64];
+        if !allowed.is_empty() {
+            params.push(&allowed);
+        }
+        if category.is_some() {
+            params.push(&category);
+        }
+        if since.is_some() {
+            params.push(&since);
+        }
+        if until.is_some() {
+            params.push(&until);
+        }
+        let rows = client.query(sql, &params)?;
+        rows.iter().map(Self::row_to_entry).collect()
+    }
+
     fn build_vector_recall_sql(
         qualified_table: &str,
         qualified_agents: &str,
@@ -1491,15 +1519,143 @@ impl PostgresMemory {
             );
             let scope_clause =
                 recall_scope_clause(agent_placeholder, category_placeholder, &time_filter);
+            let keyword_sql = Self::build_keyword_recall_sql(
+                &qualified_table,
+                &qualified_agents,
+                &scope_clause,
+            );
             let limit_i64 = candidate_limit as i64;
 
-            let keyword_entries = if need_keyword {
-                let sql = Self::build_keyword_recall_sql(
+            let (keyword_entries, vector_entries) = if need_vector {
+                let literal = vector_literal
+                    .as_deref()
+                    .expect("need_vector requires a query embedding literal");
+                let is_embedding_mode = matches!(mode_for_thread, SearchMode::Embedding);
+                let mut tx = client
+                    .build_transaction()
+                    .isolation_level(IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()?;
+                let keyword_entries = if need_keyword {
+                    Self::query_keyword_entries(
+                        &mut tx,
+                        &keyword_sql,
+                        &query,
+                        sid.as_deref(),
+                        limit_i64,
+                        &allowed,
+                        category.as_deref(),
+                        since_owned.as_deref(),
+                        until_owned.as_deref(),
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let stored_identity =
+                    match Self::stored_embedding_identity_on_transaction(
+                        &mut tx,
+                        &qualified_meta,
+                        &table,
+                    ) {
+                        Ok(identity) => identity,
+                        Err(error) => {
+                            if is_embedding_mode {
+                                return Err(error
+                                    .context("PostgreSQL embedding identity lookup failed"));
+                            }
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                                "memory recall: embedding metadata unavailable; using keyword results only"
+                            );
+                            let mut entries = keyword_entries;
+                            entries.truncate(limit);
+                            return Ok(entries);
+                        }
+                    };
+                let identity_matches = expected_identity
+                    .as_ref()
+                    .is_some_and(|expected| stored_identity.as_ref() == Some(expected));
+                if !identity_matches {
+                    if is_embedding_mode {
+                        return Err(anyhow::Error::msg(
+                            "PostgreSQL embedding identity changed; vector recall is disabled until the backend is refreshed",
+                        ));
+                    }
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(
+                            module_path!(),
+                            ::zeroclaw_log::Action::Note
+                        )
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "stored_identity": stored_identity.map(|identity| identity.to_string()),
+                            "expected_identity": expected_identity.as_ref().map(ToString::to_string),
+                        })),
+                        "memory recall: stored embedding identity does not match this handle; using keyword results only"
+                    );
+                    let mut entries = keyword_entries;
+                    entries.truncate(limit);
+                    return Ok(entries);
+                }
+                let vectors_stale = match Self::vectors_marked_stale_on_transaction(
+                    &mut tx,
+                    &qualified_meta,
+                    &table,
+                ) {
+                    Ok(stale) => stale,
+                    Err(error) => {
+                        if is_embedding_mode {
+                            return Err(
+                                error.context("PostgreSQL embedding staleness lookup failed")
+                            );
+                        }
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                            "memory recall: could not check embedding staleness; using keyword results only"
+                        );
+                        let mut entries = keyword_entries;
+                        entries.truncate(limit);
+                        return Ok(entries);
+                    }
+                };
+                if vectors_stale {
+                    if is_embedding_mode {
+                        return Err(anyhow::Error::msg(
+                            "PostgreSQL vectors are marked stale; run `zeroclaw memory reindex` after fixing embedding write access",
+                        ));
+                    }
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(
+                            module_path!(),
+                            ::zeroclaw_log::Action::Note
+                        )
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                        "memory recall: table vectors are marked stale; using keyword results only"
+                    );
+                    let mut entries = keyword_entries;
+                    entries.truncate(limit);
+                    return Ok(entries);
+                }
+                let sql = Self::build_vector_recall_sql(
                     &qualified_table,
                     &qualified_agents,
                     &scope_clause,
                 );
-                let mut params: Vec<&(dyn ToSql + Sync)> = vec![&query, &sid, &limit_i64];
+                let mut params: Vec<&(dyn ToSql + Sync)> = vec![&literal, &sid, &limit_i64];
                 if has_agent {
                     params.push(&allowed);
                 }
@@ -1512,172 +1668,51 @@ impl PostgresMemory {
                 if until_owned.is_some() {
                     params.push(&until_owned);
                 }
-                let rows = client.query(&sql, &params)?;
-                rows.iter()
-                    .map(Self::row_to_entry)
-                    .collect::<Result<Vec<MemoryEntry>>>()?
-            } else {
-                Vec::new()
-            };
-
-            let vector_entries = if need_vector {
-                match vector_literal.as_deref() {
-                    Some(literal) => {
-                        let mut tx = client
-                            .build_transaction()
-                            .isolation_level(IsolationLevel::RepeatableRead)
-                            .read_only(true)
-                            .start()?;
-                        let stored_identity_result =
-                            Self::stored_embedding_identity_on_transaction(
-                                &mut tx,
-                                &qualified_meta,
-                                &table,
-                            );
-                        let (stored_identity, metadata_unavailable) = match stored_identity_result {
-                            Ok(identity) => (identity, false),
-                            Err(error) => {
-                                if matches!(mode_for_thread, SearchMode::Embedding) {
-                                    return Err(error.context(
-                                        "PostgreSQL embedding identity lookup failed",
-                                    ));
-                                }
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({"error": format!("{error}")})),
-                                    "memory recall: embedding metadata unavailable; using keyword results only"
-                                );
-                                (None, true)
-                            }
-                        };
-                        let identity_matches = expected_identity
-                            .as_ref()
-                            .is_some_and(|expected| stored_identity.as_ref() == Some(expected));
-                        let vectors_stale = if !metadata_unavailable && identity_matches {
-                            match Self::vectors_marked_stale_on_transaction(
-                                &mut tx,
-                                &qualified_meta,
-                                &table,
-                            ) {
-                                Ok(stale) => stale,
-                                Err(error) => {
-                                    if matches!(mode_for_thread, SearchMode::Embedding) {
-                                        return Err(error.context(
-                                            "PostgreSQL embedding staleness lookup failed",
-                                        ));
-                                    }
-                                    ::zeroclaw_log::record!(
-                                        WARN,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note
-                                        )
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
-                                        "memory recall: could not check embedding staleness; using keyword results only"
-                                    );
-                                    true
-                                }
-                            }
-                        } else {
-                            false
-                        };
-                        if !identity_matches || vectors_stale {
-                            if vectors_stale && !metadata_unavailable {
-                                if matches!(mode_for_thread, SearchMode::Embedding) {
-                                    return Err(anyhow::Error::msg(
-                                        "PostgreSQL vectors are marked stale; run `zeroclaw memory reindex` after fixing embedding write access",
-                                    ));
-                                }
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                                    "memory recall: table vectors are marked stale; using keyword results only"
-                                );
-                            }
-                            if !identity_matches && !metadata_unavailable {
-                                if matches!(mode_for_thread, SearchMode::Embedding) {
-                                    return Err(anyhow::Error::msg(
-                                        "PostgreSQL embedding identity changed; vector recall is disabled until the backend is refreshed",
-                                    ));
-                                }
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({
-                                        "stored_identity": stored_identity.map(|identity| identity.to_string()),
-                                        "expected_identity": expected_identity.as_ref().map(ToString::to_string),
-                                    })),
-                                    "memory recall: stored embedding identity does not match this handle; using keyword results only"
-                                );
-                            }
-                            Vec::new()
-                        } else {
-                            let sql = Self::build_vector_recall_sql(
-                                &qualified_table,
-                                &qualified_agents,
-                                &scope_clause,
-                            );
-                            let mut params: Vec<&(dyn ToSql + Sync)> =
-                                vec![&literal, &sid, &limit_i64];
-                            if has_agent {
-                                params.push(&allowed);
-                            }
-                            if has_category {
-                                params.push(&category);
-                            }
-                            if since_owned.is_some() {
-                                params.push(&since_owned);
-                            }
-                            if until_owned.is_some() {
-                                params.push(&until_owned);
-                            }
-                            match tx.query(&sql, &params) {
-                                Ok(rows) => {
-                                    let entries = rows
-                                        .iter()
-                                        .map(Self::row_to_entry)
-                                        .collect::<Result<Vec<MemoryEntry>>>()?;
-                                    tx.commit()?;
-                                    entries
-                                }
-                                Err(error) => {
-                                    if matches!(mode_for_thread, SearchMode::Embedding) {
-                                        return Err(anyhow::Error::from(error)
-                                            .context("PostgreSQL vector recall query failed"));
-                                    }
-                                    ::zeroclaw_log::record!(
-                                        WARN,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note
-                                        )
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
-                                        "memory recall: vector stage failed; using keyword results only"
-                                    );
-                                    Vec::new()
-                                }
-                            }
+                let rows = match tx.query(&sql, &params) {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        if is_embedding_mode {
+                            return Err(anyhow::Error::from(error)
+                                .context("PostgreSQL vector recall query failed"));
                         }
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                            "memory recall: vector stage failed; using keyword results only"
+                        );
+                        let mut entries = keyword_entries;
+                        entries.truncate(limit);
+                        return Ok(entries);
                     }
-                    None => Vec::new(),
-                }
+                };
+                let vector_entries = rows
+                    .iter()
+                    .map(Self::row_to_entry)
+                    .collect::<Result<Vec<MemoryEntry>>>()?;
+                tx.commit()?;
+                (keyword_entries, vector_entries)
             } else {
-                Vec::new()
+                let keyword_entries = if need_keyword {
+                    Self::query_keyword_entries(
+                        &mut *client,
+                        &keyword_sql,
+                        &query,
+                        sid.as_deref(),
+                        limit_i64,
+                        &allowed,
+                        category.as_deref(),
+                        since_owned.as_deref(),
+                        until_owned.as_deref(),
+                    )?
+                } else {
+                    Vec::new()
+                };
+                (keyword_entries, Vec::new())
             };
 
             if matches!(mode_for_thread, SearchMode::Embedding) && need_vector && !need_keyword {
@@ -5155,6 +5190,111 @@ mod tests {
         assert!(
             hits.iter().all(|entry| entry.key != "new_row"),
             "recall must use one snapshot for identity checks and vector search: {hits:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_hybrid_recall_reads_keyword_and_vectors_from_one_snapshot() {
+        let database_url = postgres_test_url();
+        let runtime = vector_test_runtime();
+        let mut schema = TestSchema::create(&database_url, "hybrid_snapshot");
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            memory
+                .store("k", "teal old content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        let qualified_table = memory.qualified_table.clone();
+        let qualified_agents = memory.qualified_agents.clone();
+        let schema_name_for_admin = schema.name.clone();
+        let database_url_for_admin = database_url.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let admin = std::thread::spawn(move || {
+            let mut client =
+                Client::connect(&database_url_for_admin, NoTls).expect("admin connection");
+            let mut tx = client.transaction().expect("admin transaction");
+            tx.batch_execute(&format!(
+                "LOCK TABLE {qualified_agents} IN ACCESS EXCLUSIVE MODE"
+            ))
+            .expect("lock agents table");
+            locked_tx.send(()).expect("signal lock acquired");
+            go_rx.recv().expect("wait for recall start");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let blocked: bool = tx
+                    .query_one(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM pg_locks l
+                            JOIN pg_class c ON c.oid = l.relation
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE NOT l.granted
+                              AND n.nspname = $1
+                              AND c.relname = 'agents'
+                        )",
+                        &[&schema_name_for_admin],
+                    )
+                    .expect("poll blocked recall")
+                    .get(0);
+                if blocked {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "recall never blocked on the agents lock"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            tx.execute(
+                &format!(
+                    "UPDATE {qualified_table}
+                     SET content = $1, embedding = $2::TEXT::VECTOR, updated_at = NOW()
+                     WHERE key = $3"
+                ),
+                &[&"whale updated", &"[0,1,0,0]", &"k"],
+            )
+            .expect("replace content and vector while recall is paused");
+            tx.commit().expect("commit concurrent update");
+        });
+
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("admin lock acquired");
+        go_tx.send(()).expect("release admin poll");
+        let hits =
+            runtime.block_on(async { memory.recall("teal", 5, None, None, None).await.unwrap() });
+        admin.join().expect("admin thread should finish");
+        let content: String = schema
+            .admin
+            .query_one(
+                &format!(
+                    "SELECT content FROM {} WHERE key = 'k'",
+                    memory.qualified_table
+                ),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(content, "whale updated");
+        assert_eq!(hits.len(), 1, "recall should return the snapshot row");
+        assert_eq!(
+            hits[0].content, "teal old content",
+            "hybrid recall must not mix snapshots"
+        );
+        let score = hits[0].score.expect("hybrid score");
+        assert!(
+            score > 0.9,
+            "old keyword content must keep the matching old vector score, got {score}"
         );
     }
 }
