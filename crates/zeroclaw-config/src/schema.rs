@@ -9304,6 +9304,13 @@ pub struct GatewayConfig {
     #[serde(default = "default_webhook_rate_limit")]
     pub webhook_rate_limit_per_minute: u32,
 
+    /// Serve the OpenAI-compatible `POST /v1/chat/completions` endpoint, which
+    /// lets OpenAI clients run turns on a configured agent. Callers need the
+    /// same paired bearer token as `/webhook`, and `webhook_rate_limit_per_minute`
+    /// also caps this endpoint, counted separately. Default: false.
+    #[serde(default)]
+    pub chat_completions_enabled: bool,
+
     /// Optional shared secret for the gateway's generic `POST /webhook` and
     /// `POST /sop/*` routes. Requests must send the exact value in
     /// `X-Webhook-Secret`. This is intentionally separate from
@@ -9530,6 +9537,7 @@ impl Default for GatewayConfig {
             paired_token_users: HashMap::new(),
             pair_rate_limit_per_minute: default_pair_rate_limit(),
             webhook_rate_limit_per_minute: default_webhook_rate_limit(),
+            chat_completions_enabled: false,
             webhook_secret: None,
             trust_forwarded_headers: false,
             path_prefix: None,
@@ -47778,6 +47786,7 @@ allowed_numbers = ["+1", "+2"]
         assert!(g.paired_token_users.is_empty());
         assert_eq!(g.pair_rate_limit_per_minute, 10);
         assert_eq!(g.webhook_rate_limit_per_minute, 60);
+        assert!(!g.chat_completions_enabled, "chat completions is opt-in");
         assert!(!g.trust_forwarded_headers);
         assert_eq!(g.rate_limit_max_keys, 10_000);
         assert_eq!(g.idempotency_ttl_secs, 300);
@@ -47811,6 +47820,7 @@ allowed_numbers = ["+1", "+2"]
             paired_token_users: HashMap::from([("a".repeat(64), "alice".to_string())]),
             pair_rate_limit_per_minute: 12,
             webhook_rate_limit_per_minute: 80,
+            chat_completions_enabled: true,
             webhook_secret: None,
             trust_forwarded_headers: true,
             path_prefix: Some("/zeroclaw".into()),
@@ -47844,6 +47854,7 @@ allowed_numbers = ["+1", "+2"]
         assert_eq!(parsed.paired_token_users, g.paired_token_users);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
         assert_eq!(parsed.webhook_rate_limit_per_minute, 80);
+        assert!(parsed.chat_completions_enabled);
         assert!(parsed.trust_forwarded_headers);
         assert_eq!(parsed.path_prefix.as_deref(), Some("/zeroclaw"));
         assert_eq!(parsed.rate_limit_max_keys, 2048);
