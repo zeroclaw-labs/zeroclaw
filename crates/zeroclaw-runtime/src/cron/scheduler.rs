@@ -6270,6 +6270,7 @@ mod tests {
             &security,
             "Write-Output $PSHOME",
             false,
+            &config.data_dir,
         )
         .expect("documented read-only PowerShell command should pass");
         assert!(
@@ -6278,6 +6279,7 @@ mod tests {
                 &security,
                 "echo ([System.IO.File]::Delete('important.txt'))",
                 false,
+                &config.data_dir,
             )
             .is_err()
         );
