@@ -794,24 +794,6 @@ fn quickstart_step_label(step: zeroclaw_runtime::quickstart::QuickstartStep) -> 
     t(step.label_key(), step.label())
 }
 
-/// Decorate the value at `path` in `config.toml` with a leading `# {comment}`
-/// line, preserving any non-comment whitespace. Mirrors the gateway's
-/// `apply_comments`. Best-effort — silently bails on parse errors so a
-/// successful set isn't downgraded to a failure for a metadata problem.
-#[cfg(feature = "agent-runtime")]
-async fn apply_comment_inline(
-    config_path: &std::path::Path,
-    path: &str,
-    comment: &str,
-) -> Result<()> {
-    zeroclaw_config::comment_writer::apply_comments(
-        config_path,
-        &[(path.to_string(), comment.to_string())],
-    )
-    .await
-    .context("failed to write comment annotation")
-}
-
 #[cfg(feature = "agent-runtime")]
 fn config_patch_prop_kind(config: &Config, path: &str) -> Option<crate::config::PropKind> {
     config
@@ -9547,83 +9529,6 @@ fn async_main(command: clap::Command) -> Result<()> {
 #[cfg(feature = "agent-runtime")]
 const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Set for a command that runs until it is stopped. Its last events should
-/// also survive the machine going down, so its exit syncs the log as well as
-/// writing what is queued.
-#[cfg(feature = "agent-runtime")]
-static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Give the log writer a bounded time to write what is queued for it. The
-/// writer is a detached thread: without this, a process that returns from
-/// `main` or calls `std::process::exit` ends with those events unwritten.
-/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
-/// is all the time an exit spends on the log. The exception is a process
-/// that restarts itself, which also drains before it starts its successor
-/// (`respawn_if_requested_after_log_drain`).
-#[cfg(feature = "agent-runtime")]
-fn settle_log_before_exit() -> Result<()> {
-    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
-        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
-    } else {
-        // Written, not synced: that is enough to outlive the process, and a
-        // sync here would cost every short-lived command a disk flush.
-        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
-    }
-}
-
-#[cfg(feature = "agent-runtime")]
-fn flush_log_before_exit() {
-    if let Err(err) = settle_log_before_exit() {
-        warn_log_incomplete(&err);
-    }
-}
-
-#[cfg(feature = "agent-runtime")]
-fn warn_log_incomplete(err: &anyhow::Error) {
-    use std::io::Write as _;
-    let error = format!("{err:#}");
-    // Best effort: `eprintln!` panics when stderr is closed, and this runs
-    // on the way to an exit whose status must stay what was asked for.
-    let _ = writeln!(
-        std::io::stderr(),
-        "{}",
-        ta(
-            "cli-log-flush-at-exit-failed",
-            &[("error", &error)],
-            "warning: the trace log may be missing events: {$error}",
-        )
-    );
-}
-
-/// `std::process::exit` for code that can run after the log writer is
-/// installed. Every such call sits in a command that needs the agent runtime.
-/// The runtime is still up here, so this covers what was recorded before the
-/// call and not what another task records after it.
-#[cfg(feature = "agent-runtime")]
-fn exit_after_log_flush(code: i32) -> ! {
-    flush_log_before_exit();
-    std::process::exit(code)
-}
-
-/// Start this process's successor, if an in-app upgrade asked for one. The
-/// successor writes to the same log, so this process's backlog goes in
-/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
-/// appending and trimming for as long as that backlog lasts. Best effort.
-/// The successor is started whether or not the backlog got through, and
-/// before anything is said about it: a stderr that nobody reads can block.
-#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
-#[cfg(feature = "agent-runtime")]
-fn respawn_if_requested_after_log_drain() {
-    if !zeroclaw_runtime::restart::respawn_requested() {
-        return;
-    }
-    let drained = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
-    zeroclaw_runtime::restart::respawn_if_requested();
-    if let Err(err) = drained {
-        warn_log_incomplete(&err);
-    }
-}
-
 /// The message, as key and English text, for a saved config patch whose
 /// notice failed to be written or synced.
 #[cfg(feature = "agent-runtime")]
@@ -9688,14 +9593,6 @@ fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
             cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
         },
     }
-}
-
-/// `exit_after_log_flush` for a command that has printed its error on stderr
-/// as one JSON document: no warning line follows it there.
-#[cfg(feature = "agent-runtime")]
-fn exit_after_quiet_log_flush(code: i32) -> ! {
-    let _ = settle_log_before_exit();
-    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
