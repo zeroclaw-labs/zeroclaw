@@ -3023,8 +3023,8 @@ impl AcpServer {
                         cost_context,
                         async {
                             let Some(port)=native else {
-                                return session.agent.turn_streamed_with_steering_state(
-                                    &prompt.content, event_tx, Some(cancel_token), Some(&mut steering_rx),
+                                return session.agent.turn_streamed_with_chat_message_and_steering_state(
+                                    prompt, event_tx, Some(cancel_token), Some(&mut steering_rx),
                                 ).instrument(span).await;
                             };
                             let pending = port.pending_inputs(turn_provider.clone(), turn_model.clone()).await
@@ -3935,8 +3935,8 @@ impl AcpServer {
                 Box::pin(async {
                     let prompt = Self::materialize_history_parts(&parts, workspace)?;
                     match agent
-                        .turn_streamed_with_steering_state(
-                            &prompt.content,
+                        .turn_streamed_with_chat_message_and_steering_state(
+                            prompt,
                             events,
                             Some(cancel),
                             steering,

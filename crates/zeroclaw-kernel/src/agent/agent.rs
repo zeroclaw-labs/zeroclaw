@@ -2213,6 +2213,22 @@ impl Agent {
         new_msgs: &mut Vec<ConversationMessage>,
         turn_id: &str,
     ) {
+        self.append_streamed_user_message_to_history_with_attachments(
+            user_message,
+            Vec::new(),
+            new_msgs,
+            turn_id,
+        )
+        .await;
+    }
+
+    async fn append_streamed_user_message_to_history_with_attachments(
+        &mut self,
+        user_message: &str,
+        attachments: Vec<zeroclaw_api::media::AttachmentReference>,
+        new_msgs: &mut Vec<ConversationMessage>,
+        turn_id: &str,
+    ) {
         // Memory context is injected once in the engine, keyed on the
         // ingress origin (agent::memory_inject).
         if self.auto_save {
@@ -2239,7 +2255,8 @@ impl Agent {
 
         let enriched = self.enrich_user_message(user_message);
 
-        let user_msg = ConversationMessage::Chat(ChatMessage::user(enriched));
+        let user_msg =
+            ConversationMessage::Chat(ChatMessage::user(enriched).with_attachments(attachments));
         new_msgs.push(user_msg.clone());
         self.history.push(user_msg);
     }
@@ -5470,8 +5487,31 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
-        self.turn_streamed_with_steering_and_ingress(
+        self.turn_streamed_with_steering_and_ingress_and_attachments(
             user_message,
+            Vec::new(),
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+            steering_rx,
+            false,
+        )
+        .await
+    }
+
+    /// Run a streamed turn with a structured user message. Attachments stay in
+    /// the canonical chat message and are converted only by the provider
+    /// adapter at dispatch time.
+    pub async fn turn_streamed_with_chat_message_and_steering_state(
+        &mut self,
+        user_message: ChatMessage,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_and_ingress_and_attachments(
+            &user_message.content,
+            user_message.attachments,
             zeroclaw_api::ingress::IngressContext::agent_direct(),
             event_tx,
             cancel_token,
@@ -5489,8 +5529,9 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
-        self.turn_streamed_with_steering_and_ingress(
+        self.turn_streamed_with_steering_and_ingress_and_attachments(
             user_message,
+            Vec::new(),
             zeroclaw_api::ingress::IngressContext::agent_direct(),
             event_tx,
             cancel_token,
@@ -5503,6 +5544,28 @@ impl Agent {
     async fn turn_streamed_with_steering_and_ingress(
         &mut self,
         user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        bridge_profile_effort: bool,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_and_ingress_and_attachments(
+            user_message,
+            Vec::new(),
+            ingress,
+            event_tx,
+            cancel_token,
+            steering_rx,
+            bridge_profile_effort,
+        )
+        .await
+    }
+
+    async fn turn_streamed_with_steering_and_ingress_and_attachments(
+        &mut self,
+        user_message: &str,
+        attachments: Vec<zeroclaw_api::media::AttachmentReference>,
         ingress: zeroclaw_api::ingress::IngressContext,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
@@ -5540,6 +5603,7 @@ impl Agent {
                     >,
                 > = Box::pin(self.turn_streamed_with_steering_body(
                     user_message,
+                    attachments,
                     ingress,
                     event_tx,
                     cancel_token,
@@ -5584,6 +5648,7 @@ impl Agent {
     async fn turn_streamed_with_steering_body(
         &mut self,
         user_message: &str,
+        attachments: Vec<zeroclaw_api::media::AttachmentReference>,
         ingress: zeroclaw_api::ingress::IngressContext,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
@@ -5598,7 +5663,7 @@ impl Agent {
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
         // narrate the trailing prompt-template sentinel instead of replying.
-        if user_message.trim().is_empty() {
+        if user_message.trim().is_empty() && attachments.is_empty() {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -5673,8 +5738,13 @@ impl Agent {
             self.observer_agent_alias(),
             Some(turn_id.clone()),
         );
-        self.append_streamed_user_message_to_history(user_message, &mut new_msgs, &turn_id)
-            .await;
+        self.append_streamed_user_message_to_history_with_attachments(
+            user_message,
+            attachments,
+            &mut new_msgs,
+            &turn_id,
+        )
+        .await;
 
         let active_dispatcher = {
             let base_provider_messages = self.tool_dispatcher.to_provider_messages(&self.history);
