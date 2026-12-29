@@ -2460,6 +2460,30 @@ fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn explicit_telegram_attachments(
+    attachments: &[zeroclaw_api::media::MediaAttachment],
+) -> Vec<TelegramAttachment> {
+    attachments
+        .iter()
+        .filter_map(|attachment| {
+            let marker = attachment.marker.as_ref()?;
+            if marker.target.trim().is_empty() {
+                return None;
+            }
+            let kind = match marker.kind {
+                zeroclaw_api::media::MarkerKind::Image => TelegramAttachmentKind::Image,
+                zeroclaw_api::media::MarkerKind::Audio => TelegramAttachmentKind::Audio,
+                zeroclaw_api::media::MarkerKind::Video => TelegramAttachmentKind::Video,
+                zeroclaw_api::media::MarkerKind::Document => TelegramAttachmentKind::Document,
+            };
+            Some(TelegramAttachment {
+                kind,
+                target: marker.target.clone(),
+            })
+        })
+        .collect()
+}
+
 fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
@@ -11701,11 +11725,21 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        let (text_without_markers, attachments) = if message.inline_attachments {
+        let (mut text_without_markers, mut attachments) = if message.inline_attachments {
             parse_attachment_markers(&content)
         } else {
             (content.clone(), Vec::new())
         };
+        let explicit_attachments = explicit_telegram_attachments(&message.attachments);
+        if !explicit_attachments.is_empty() {
+            if attachments.is_empty() {
+                text_without_markers.clone_from(&content);
+            }
+            attachments = explicit_attachments
+                .into_iter()
+                .chain(attachments)
+                .collect();
+        }
 
         if !attachments.is_empty() {
             // A text+media outbound message lands as one captioned message: the text
