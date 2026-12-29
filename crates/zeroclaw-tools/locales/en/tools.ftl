@@ -229,7 +229,7 @@ tool-memory-purge-session = Purged { $count } memories from session '{ $session_
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
-tool-memory-recall-search-mode = Override the configured strategy for this SQLite search. Choose bm25 (keywords), embedding (semantic), or hybrid (both). Private memory and other backends keep their native search.
+tool-memory-recall-search-mode = Override the configured strategy for this SQLite search. Choose bm25 (keywords), embedding (semantic), or hybrid (both). On shared SQLite memory, explicitly requesting embedding or hybrid can send the query text to the configured embedding provider, even when bm25 is the default. Private memory and other backends keep their native search.
 tool-memory-recall-invalid-search-mode = Invalid search_mode. Use bm25, embedding, or hybrid.
 
 tool-memory-store = Store a fact, preference, or note in long-term memory. Use category 'core' for permanent facts, 'daily' for session notes, 'conversation' for chat context, or a custom category name.
