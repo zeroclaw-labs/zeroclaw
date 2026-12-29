@@ -108,6 +108,7 @@ impl RepositoryView {
 
     pub fn data(&self, id: &str, record: &SessionDetail) -> Result<SessionTranscript> {
         let mut messages = Vec::new();
+        let mut message_ids = std::collections::HashSet::new();
         let mut trim_breadcrumb = false;
         let mut context = record.context.clone();
         let mut session_id = *record.stream();
@@ -130,6 +131,7 @@ impl RepositoryView {
                 if let Some(message) =
                     context_read::resolve_message(self.0.store(), &session_id, &item)?
                 {
+                    message_ids.insert(item.message_id.clone());
                     messages.push(message);
                 }
             }
@@ -142,6 +144,67 @@ impl RepositoryView {
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
             }
+        }
+
+        // A context projection is the provider-facing snapshot, not the
+        // complete transcript. Native turns append their user/assistant
+        // content as independent events and may leave the latest projection
+        // unchanged until the next compaction. Rebuild the durable transcript
+        // from those canonical content events so reconnects and restores see
+        // every committed message, including turns after the last snapshot.
+        let head = self.0.store().head(record.stream())?;
+        let mut after = zeroclaw_api::session_events::EventCursor::beginning(*record.stream());
+        let mut superseded = std::collections::HashSet::new();
+        loop {
+            let page = self
+                .0
+                .store()
+                .read_page(record.stream(), &after, Some(&head), 256)?;
+            for event in &page.events {
+                if let EventData::ContentSuperseded {
+                    target_event_ids, ..
+                } = &event.body.data
+                {
+                    superseded.extend(target_event_ids.iter().cloned());
+                }
+                if superseded.contains(&event.event_id) {
+                    continue;
+                }
+                let content_ref = match &event.body.data {
+                    EventData::UserContentRecorded { content_ref, .. }
+                    | EventData::AssistantContentRecorded { content_ref, .. } => content_ref,
+                    _ => continue,
+                };
+                let payload = match self.0.store().read_payload(&content_ref.payload_id)? {
+                    zeroclaw_api::session_events::PayloadRead::Present(payload) => payload,
+                    _ => continue,
+                };
+                let content: zeroclaw_api::session_events::ContentPayload =
+                    serde_json::from_slice(&payload.body)?;
+                if !message_ids.insert(content.message_id.clone()) {
+                    continue;
+                }
+                let item = zeroclaw_api::session_events::MessageRef {
+                    message_id: content.message_id,
+                    source: zeroclaw_api::session_events::ContextMessageSource::Content {
+                        content_event_id: event.event_id.clone(),
+                        content_ref: content_ref.clone(),
+                    },
+                };
+                if let Some(message) =
+                    context_read::resolve_message(self.0.store(), record.stream(), &item)?
+                {
+                    messages.push(message);
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            after.sequence = page
+                .events
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("empty session event page"))?
+                .sequence;
         }
         Ok(SessionTranscript {
             session_uuid: id.into(),
