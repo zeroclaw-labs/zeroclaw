@@ -33403,9 +33403,13 @@ BTC is currently around $65,000 based on latest tool output."#
             Some("[No reply sent]")
         );
         assert!(
-            turns
-                .iter()
-                .any(|t| t.role == "assistant" && t.content.contains("mock_price")),
+            turns.iter().any(|t| {
+                (t.role == "assistant" && t.tool_calls.iter().any(|call| call.name == "mock_price"))
+                    || (t.role == "tool"
+                        && t.tool_result
+                            .as_ref()
+                            .is_some_and(|result| result.tool_name == "mock_price"))
+            }),
             "the tool call is kept, got {turns:?}"
         );
     }
