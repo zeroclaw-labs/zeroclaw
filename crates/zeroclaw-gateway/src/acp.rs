@@ -13,7 +13,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use zeroclaw_channels::orchestrator::acp_server::{AcpServer, AcpServerConfig};
+use zeroclaw_channels::orchestrator::acp_server::{
+    AcpServer, AcpServerConfig, OperatorRouteMeta, OperatorRouteProbe,
+};
 
 const ACP_WS_PROTOCOL: &str = "zeroclaw.acp.v1";
 
@@ -37,11 +39,11 @@ pub async fn handle_ws_acp(
     // cookie, while native ACP clients use the pairing token. Keep both
     // entrances on the same ACP handler so browser sessions do not need to
     // expose or retain a pairing token.
-    let dashboard_subject = match crate::dashboard_session::current_caller() {
+    let (dashboard_subject, dashboard_operator) = match crate::dashboard_session::current_caller() {
         Some(crate::dashboard_session::DashboardCaller::Session(session)) => {
-            Some(session.principal().id.0.clone())
+            (Some(session.principal().id.0.clone()), session.is_admin())
         }
-        _ => None,
+        _ => (None, false),
     };
     if state.pairing.require_pairing() {
         let token = extract_ws_token(&headers, params.token.as_deref()).unwrap_or("");
@@ -67,8 +69,19 @@ pub async fn handle_ws_acp(
     let subject = extract_ws_token(&headers, params.token.as_deref())
         .and_then(|token| state.pairing.authenticate_and_hash(token))
         .or(dashboard_subject);
-    ws.on_upgrade(move |socket| handle_socket(socket, state, params.agent, subject))
-        .into_response()
+    let pairing_subject = extract_ws_token(&headers, params.token.as_deref())
+        .and_then(|token| state.pairing.authenticate_and_hash(token));
+    ws.on_upgrade(move |socket| {
+        handle_socket(
+            socket,
+            state,
+            params.agent,
+            subject,
+            pairing_subject,
+            dashboard_operator,
+        )
+    })
+    .into_response()
 }
 
 async fn handle_socket(
@@ -76,6 +89,8 @@ async fn handle_socket(
     state: AppState,
     default_agent: Option<String>,
     subject: Option<String>,
+    pairing_subject: Option<String>,
+    dashboard_operator: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (input_tx, input_rx) = mpsc::channel::<String>(256);
@@ -103,6 +118,28 @@ async fn handle_socket(
             })
             .ok();
     let canvas_store = state.canvas_store.clone();
+    let operator_route_probe: Option<OperatorRouteProbe> =
+        (dashboard_operator || pairing_subject.is_some()).then(|| {
+            let pairing = Arc::clone(&state.pairing);
+            Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
+                crate::api_codex_usage::operator(
+                    &pairing,
+                    pairing_subject.as_deref(),
+                    dashboard_operator,
+                )
+                .then(|| {
+                    let route = crate::codex_usage_route::active_route_installed(agent);
+                    OperatorRouteMeta {
+                        codex_usage_available: crate::codex_usage_route::supports_installed(agent),
+                        active_route: serde_json::json!({
+                            "primaryProviderRef": route.primary_provider_ref,
+                            "primaryModel": route.primary_model,
+                            "promptRouted": route.prompt_routed,
+                        }),
+                    }
+                })
+            }) as OperatorRouteProbe
+        });
     let server = if let Some(store) = store {
         AcpServer::new_with_live_config_and_writer_and_store(
             state.config.clone(),
@@ -115,6 +152,7 @@ async fn handle_socket(
         .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
         .with_cost_tracker(state.cost_tracker.clone())
         .with_allow_webchat_policy(true)
+        .with_operator_route_probe(operator_route_probe.clone())
         .with_connection_default_agent(default_agent)
     } else {
         AcpServer::new_with_live_config_and_writer(
@@ -127,6 +165,7 @@ async fn handle_socket(
         .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
         .with_cost_tracker(state.cost_tracker.clone())
         .with_allow_webchat_policy(true)
+        .with_operator_route_probe(operator_route_probe)
         .with_connection_default_agent(default_agent)
     };
     let subject_for_history = subject.clone();

@@ -2256,7 +2256,7 @@ mod tests {
         }
     }
 
-    fn core_generation(
+    async fn core_generation(
         config: &Config,
         gates: (&Arc<HookGate>, &Arc<HookGate>),
     ) -> (
@@ -2287,6 +2287,11 @@ mod tests {
             ctx.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
                 ctx.config.clone(),
             )));
+            if let Some(source) = &ctx.native_sessions {
+                zeroclaw_kernel::session::engine::EngineSessionSource::sessions(source.as_ref())
+                    .await
+                    .expect("initialize standard session storage");
+            }
             let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
             hooks.register(Box::new(GatedHooks {
                 start: Arc::clone(gates.0),
@@ -2346,7 +2351,7 @@ mod tests {
             tweak(&mut config);
             let (start_gate, end_gate) = (HookGate::new(), HookGate::new());
             let (generation, connector, core, store, core_auth) =
-                core_generation(&config, (&start_gate, &end_gate));
+                core_generation(&config, (&start_gate, &end_gate)).await;
             let (state, auth, rpc_auth) = Self::gateway(&config);
             Self {
                 _idp: idp,
@@ -2503,7 +2508,7 @@ mod tests {
             self.generation.cancel();
             self.connector.drain().await;
             let (generation, connector, core, store, core_auth) =
-                core_generation(&self.config, (&self.start_gate, &self.end_gate));
+                core_generation(&self.config, (&self.start_gate, &self.end_gate)).await;
             let (state, auth, rpc_auth) = Self::gateway(&self.config);
             self.generation = generation;
             self.connector = connector;
@@ -2523,7 +2528,7 @@ mod tests {
             self.generation.cancel();
             self.connector.drain().await;
             let (generation, connector, core, store, core_auth) =
-                core_generation(&self.config, (&self.start_gate, &self.end_gate));
+                core_generation(&self.config, (&self.start_gate, &self.end_gate)).await;
             self.generation = generation;
             self.connector = connector;
             self.core = core;
