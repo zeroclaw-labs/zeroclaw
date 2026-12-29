@@ -18218,6 +18218,7 @@ mod tests {
             message: ChannelMessage::new("event", "user", "room", "work", "matrix", 1),
             pending_delivery: None,
             pending_receipts: None,
+            refused_parent_checkpoint: None,
             pending_route: None,
             pending_fallback: None,
             history_has_trim_breadcrumb: false,

@@ -306,6 +306,12 @@ impl GoalSessionExecutionLease for SwitchLease {
         }
         result
     }
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("model switch fixture cannot checkpoint a refused parent turn")
+    }
     async fn run_verifier(
         &mut self,
         _: &GoalOperationScope,
@@ -337,7 +343,7 @@ impl GoalSessionExecutionLease for SwitchLease {
                         output_tokens: Some(2),
                         ..Default::default()
                     },
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await?;
@@ -395,6 +401,7 @@ async fn fixture_agent(
             .unwrap()
             .into(),
         caller_allowed: None,
+        interactive: false,
         connect_mcp: false,
         connect_peripherals: false,
         exclude_memory: false,

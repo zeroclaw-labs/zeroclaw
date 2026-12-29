@@ -20632,6 +20632,7 @@ pub(crate) mod connection_test_support {
                     output_tokens: Some(1),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

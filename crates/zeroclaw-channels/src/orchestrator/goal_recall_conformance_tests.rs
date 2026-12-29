@@ -320,16 +320,18 @@ async fn scenario(test_name: &str, recalled: bool) {
         }
     }
     if recalled {
+        // Recall flattens the query. The answer in history and provider requests stays multiline.
+        let resume_query = resume_command.replace('\n', " ");
         let queries = memory.queries.lock().unwrap();
         assert!(!queries.is_empty());
         assert!(queries.iter().all(|(query, scope)| {
-            (query == &start_command || query == &resume_command)
+            (query == &start_command || query == &resume_query)
                 && scope
                     .as_ref()
                     .is_some_and(|scope| allowed_scopes.contains(scope))
         }));
         assert!(queries.iter().any(|(query, _)| query == &start_command));
-        assert!(queries.iter().any(|(query, _)| query == &resume_command));
+        assert!(queries.iter().any(|(query, _)| query == &resume_query));
     } else {
         assert!(memory.queries.lock().unwrap().is_empty());
     }
