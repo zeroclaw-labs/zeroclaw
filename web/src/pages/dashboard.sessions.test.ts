@@ -9,18 +9,22 @@ Object.assign(globalThis, {
   React,
   location,
   IS_REACT_ACT_ENVIRONMENT: true,
-  window: Object.assign(new EventTarget(), { location, setInterval, clearInterval }),
+  window: Object.assign(new EventTarget(), {
+    location,
+    setInterval: (fn: () => void, ms: number) => setInterval(fn, ms),
+    clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
+  }),
   document: Object.assign(new EventTarget(), { hidden: false, documentElement: { style: {} } }),
 });
 const { default: Dashboard } = await import("./Dashboard.tsx");
 const { t } = await import("../lib/i18n.ts");
 
-function list(id: string) {
+function list(id: string, count = 2) {
   return Response.json({
     sessions: [{
       session_id: id,
       session_key: `gw_${id}`,
-      message_count: 2,
+      message_count: count,
       last_activity: "2026-01-01T10:00:00Z",
     }],
   });
@@ -28,7 +32,9 @@ function list(id: string) {
 
 // Drive the real SSE reader and the Sessions tab. The pending fetch deliberately
 // ignores cancellation so a late response reaches the component.
-test("Sessions refreshes on gateway turn completion and ignores superseded lists", async (context) => {
+test("Sessions refreshes on gateway events and visible polls, ignoring superseded lists", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const tick = () => act(async () => { context.mock.timers.tick(15_000); });
   let stream!: ReadableStreamDefaultController<Uint8Array>;
   let resolvePending!: (response: Response) => void;
   let finishDelete!: (response: Response) => void;
@@ -59,14 +65,15 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
   context.after(async () => {
     await act(async () => view.unmount());
   });
-  await act(async () => {
+  const mount = () => act(async () => {
     view = create(
       createElement(MemoryRouter, { initialEntries: ["/?tab=sessions"] }, createElement(Dashboard)),
     );
   });
-  const emit = async (type: string, source?: string) => {
+  await mount();
+  const emit = async (type: string, source?: string, channel?: string) => {
     await act(async () => {
-      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type, source })}\n\n`));
+      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type, source, channel })}\n\n`));
     });
   };
   const hasRow = (id: string) =>
@@ -74,7 +81,7 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
 
   assert.equal(loads, 1);
   await emit("tool_call");
-  await emit("agent_end", "observability");
+  await emit("agent_end", "observability", "wss");
   assert.equal(loads, 1);
   await emit("agent_end");
   assert.equal(loads, 2);
@@ -92,26 +99,67 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
   assert.ok(confirm);
   await act(async () => confirm.props.onClick());
 
-  // A different chat finishes while DELETE is pending. Its refresh started
-  // before the delete committed, so the list must be read again afterwards.
+  // A poll starts before DELETE commits and another turn supersedes it.
+  // Neither pre-delete response may restore the deleted session.
+  holdNext = true;
+  await tick();
+  const finishPoll = resolvePending;
   holdNext = true;
   await emit("agent_end");
-  assert.equal(loads, 4);
+  assert.equal(loads, 5);
   await act(async () => finishDelete(Response.json({ deleted: true })));
   assert.ok(!hasRow("turn-3"));
-  assert.equal(loads, 5);
-  assert.ok(hasRow("turn-5"));
+  assert.equal(loads, 6);
+  assert.ok(hasRow("turn-6"));
+  await act(async () => finishPoll(list("turn-3")));
   await act(async () => resolvePending(list("turn-3")));
   assert.ok(!hasRow("turn-3"));
-  assert.ok(hasRow("turn-5"));
+  assert.ok(hasRow("turn-6"));
 
   // A refresh after a failed read must also clear the old error.
   holdNext = true;
   await emit("agent_end");
   await act(async () => resolvePending(new Response(null, { status: 500 })));
-  assert.ok(view.root.findAllByType("div").some((node) =>
+  const hasError = () => view.root.findAllByType("div").some((node) =>
     node.children.some((text) => typeof text === "string" && text.includes("API 500")),
-  ));
+  );
+  assert.ok(hasError());
   await emit("session_update");
-  assert.ok(hasRow("turn-7"));
+  assert.ok(hasRow("turn-8"));
+
+  // A failed background poll must not replace the list with an error.
+  holdNext = true;
+  await tick();
+  await act(async () => resolvePending(new Response(null, { status: 500 })));
+  assert.ok(hasRow("turn-8"));
+
+  // Channel telemetry can precede persistence. There need not be a second
+  // event after the row is saved, or any event for a separate CLI process.
+  await emit("agent_end", "observability", "telegram");
+  assert.equal(loads, 9);
+  holdNext = true;
+  await tick();
+  assert.equal(loads, 10);
+  await tick();
+  assert.equal(loads, 10, "a slow list read should not be restarted");
+  await act(async () => resolvePending(list("channel", 4)));
+  assert.ok(hasRow("channel"));
+  assert.ok(hasRow("4"));
+
+  Object.assign(document, { hidden: true });
+  await tick();
+  assert.equal(loads, 10);
+  Object.assign(document, { hidden: false });
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  assert.ok(hasRow("turn-11"));
+
+  // The next poll can also recover an initial list failure without an event.
+  await act(async () => view.unmount());
+  holdNext = true;
+  await mount();
+  await act(async () => resolvePending(new Response(null, { status: 500 })));
+  assert.ok(hasError());
+  await tick();
+  assert.ok(!hasError());
+  assert.ok(hasRow("turn-13"));
 });
