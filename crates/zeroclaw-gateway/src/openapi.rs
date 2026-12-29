@@ -650,8 +650,101 @@ pub fn build_spec() -> serde_json::Value {
         schema_value::<zeroclaw_a2a::a2a::a2a_wire::Task>(),
         schema_value::<zeroclaw_a2a::a2a::a2a_wire::Message>(),
     );
+    augment_spec_with_chat_completions(&mut spec);
     flatten_defs_into_components(&mut spec);
     spec
+}
+
+/// Add the OpenAI-compatible endpoint and its schemas to the spec. Separate
+/// because `build_spec`'s literals are at the `json!` recursion limit.
+#[cfg(feature = "schema-export")]
+fn augment_spec_with_chat_completions(spec: &mut serde_json::Value) {
+    use crate::api_chat_completions::{
+        ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ErrorResponse, PATH,
+    };
+
+    fn response_schema<T: schemars::JsonSchema>() -> serde_json::Value {
+        let generator = schemars::generate::SchemaSettings::default()
+            .for_serialize()
+            .into_generator();
+        generator.into_root_schema_for::<T>().to_value()
+    }
+
+    let schemas = &mut spec["components"]["schemas"];
+    schemas["ChatCompletionRequest"] = schemars::schema_for!(ChatCompletionRequest).to_value();
+    schemas["ChatCompletionResponse"] = response_schema::<ChatCompletionResponse>();
+    schemas["ChatCompletionChunk"] = response_schema::<ChatCompletionChunk>();
+    schemas["ChatCompletionError"] = response_schema::<ErrorResponse>();
+    spec["paths"][PATH] = serde_json::json!({
+        "post": {
+            "tags": ["chat"],
+            "summary": "Run an agent turn through the OpenAI chat completions shape",
+            "description": "Off unless `gateway.chat_completions_enabled` is set. `model` selects a ZeroClaw agent; tools run inside ZeroClaw and their results are never returned. Generation settings such as `temperature` and `max_tokens` are refused with `unsupported_parameter`.",
+            "parameters": [{
+                "name": "x-session-key",
+                "in": "header",
+                "required": false,
+                "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+                "description": "Session to continue. Generated when absent and returned in the response header of the same name."
+            }],
+            "requestBody": {
+                "required": true,
+                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionRequest" } } }
+            },
+            "responses": {
+                "200": {
+                    "description": "One completion, or with `stream: true` server-sent events whose `data:` is a chunk (or an error object) and finally `[DONE]`.",
+                    "headers": {
+                        "x-session-key": { "schema": { "type": "string" }, "description": "The session the turn was saved to." }
+                    },
+                    "content": {
+                        "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionResponse" } },
+                        "text/event-stream": { "schema": { "$ref": "#/components/schemas/ChatCompletionChunk" } }
+                    }
+                },
+                "400": {
+                    "description": "Invalid request, unsupported parameter, unknown agent or tool, or a session this agent does not own. `error.param` names the field.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "401": {
+                    "description": "A valid pairing-derived bearer token is required.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "404": {
+                    "description": "The endpoint is not enabled (`gateway.chat_completions_enabled`).",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "408": {
+                    "description": "The request exceeded `gateway.long_running_request_timeout_secs`.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "409": {
+                    "description": "The turn was cancelled, or its session was deleted.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "413": {
+                    "description": "The body exceeds 1 MiB.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "415": {
+                    "description": "The body is not `application/json`.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "429": {
+                    "description": "Rate limited, locked out after failed authentication, or the session is busy.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "500": {
+                    "description": "The turn failed. `x-should-retry: false` marks a turn that had started.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                },
+                "503": {
+                    "description": "The agent, its model or its session store is not available.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatCompletionError" } } }
+                }
+            }
+        }
+    });
 }
 
 /// Add the A2A task endpoint and its request/response schemas to the spec.
@@ -918,6 +1011,37 @@ mod tests {
         assert!(paths.get("/api/plugins").is_some());
         #[cfg(feature = "a2a")]
         assert!(paths.get("/a2a/{alias}").is_some());
+    }
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn chat_completions_documents_both_reply_forms_and_its_refusals() {
+        let spec = build_spec();
+        let post = &spec["paths"][crate::api_chat_completions::PATH]["post"];
+        let ok = &post["responses"]["200"]["content"];
+        assert_eq!(
+            ok["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ChatCompletionResponse"
+        );
+        assert_eq!(
+            ok["text/event-stream"]["schema"]["$ref"],
+            "#/components/schemas/ChatCompletionChunk"
+        );
+        for status in [
+            "400", "401", "404", "408", "409", "413", "415", "429", "500", "503",
+        ] {
+            assert_eq!(
+                post["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ChatCompletionError",
+                "{status}"
+            );
+        }
+        assert!(post["security"].is_null(), "inherits the global bearerAuth");
+        let request = &spec["components"]["schemas"]["ChatCompletionRequest"]["properties"];
+        for refused in crate::api_chat_completions::UNSUPPORTED_PARAMETERS {
+            assert!(request.get(*refused).is_none(), "{refused} is advertised");
+        }
+        assert!(request.get("messages").is_some());
     }
 
     #[cfg(feature = "schema-export")]
