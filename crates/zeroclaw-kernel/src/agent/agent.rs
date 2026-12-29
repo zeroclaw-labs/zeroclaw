@@ -2093,8 +2093,8 @@ impl Agent {
     /// usage matches an ordinary turn while Goal accounting remains the only
     /// ledger writer. The only canonical mutation permitted here is refreshing
     /// the Agent-owned system prompt for the active tool dispatcher.
-    /// Read-only recall uses the raw admitting command as `recall_query` and
-    /// the Agent's ordinary memory configuration and session scope. Recalled
+    /// Read-only recall uses the raw admitting command and the session's live
+    /// memory policy at dispatch, excluding external reranking. Recalled
     /// context is removed from the returned transcript before it carries forward.
     pub async fn run_isolated_turn(
         &mut self,
@@ -2232,6 +2232,10 @@ impl Agent {
             Some(turn_id.clone()),
         );
         let cost_context = self.tool_loop_cost_tracking_context();
+        // A model switch continues the same turn with the same recall policy.
+        let (mut turn_memory_inject_cfg, memory_auto_recall) = self.memory_injection_for_turn();
+        // Goal accounting does not cover requests to an external reranker.
+        turn_memory_inject_cfg.external_rerank = None;
         let receipt_scope = crate::agent::tool_receipts::ReceiptScope::from_config(
             &self.config.resolved.tool_receipts,
         );
@@ -2358,8 +2362,8 @@ impl Agent {
                             handle: self.memory.as_ref(),
                             query: recall_query.to_owned(),
                             sessions: vec![self.memory_session_id.clone()],
-                            suppress: false,
-                            cfg: self.memory_inject_cfg.clone(),
+                            suppress: !memory_auto_recall,
+                            cfg: turn_memory_inject_cfg.clone(),
                         }),
                         agent_alias: agent_alias.as_deref(),
                         parent_agent_alias: None,
@@ -17283,6 +17287,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_turn_follows_live_memory_policy() {
+        use zeroclaw_goal::GoalParentTurnKind::{Continue, Start};
+
+        let memory = Arc::new(GoalRecallMemory::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = isolated_recall_test_agent(memory.clone(), requests.clone());
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.agents.insert("recaller".into(), Default::default());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        agent.agent_alias = "recaller".into();
+        agent.provider_switch_config = Some(ProviderSwitchConfig {
+            config: Some(Arc::new(live.snapshot())),
+            live_config: Some(live.handle()),
+            live: None,
+        });
+
+        let mut source = IsolatedTranscriptSource::Canonical { prefix: Vec::new() };
+        let mut observed = Vec::new();
+        for (kind, stamp, recall) in [
+            (Start, true, true),
+            (Continue, false, true),
+            (Continue, false, false),
+        ] {
+            config.memory.recall_date_stamp = stamp;
+            config
+                .agents
+                .get_mut("recaller")
+                .unwrap()
+                .memory
+                .auto_recall = recall;
+            live.publish(live.next_revision().unwrap(), config.clone())
+                .unwrap();
+            let input = isolated_test_input(kind, "bounded repair");
+            let result = agent
+                .run_isolated_turn(source, &input, "/goal start bounded repair")
+                .await
+                .unwrap();
+            assert_eq!(result.response, "done");
+            let mut history = result.working_history;
+            assert!(
+                history
+                    .iter()
+                    .all(|row| !row.content.contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN))
+            );
+            history.push(zeroclaw_goal::control::goal_verifier_feedback_message(
+                "Continue the repair.",
+            ));
+            source = IsolatedTranscriptSource::Continuation {
+                history,
+                history_has_trim_breadcrumb: false,
+            };
+            let calls = requests.lock();
+            let row = calls
+                .last()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|row| row.role == "user")
+                .unwrap();
+            observed.push((
+                row.content
+                    .matches(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+                    .count(),
+                row.content.contains("[from "),
+                memory.queries.lock().len(),
+            ));
+        }
+        assert_eq!(observed, [(1, true, 1), (1, false, 2), (0, false, 2)]);
+    }
+
+    #[tokio::test]
     async fn isolated_turn_recall_failure_preserves_the_candidate() {
         let memory = Arc::new(GoalRecallMemory {
             fail: true,
@@ -27889,6 +27964,19 @@ model_provider = "custom.only"
         let payload = String::from_utf8_lossy(&first_rerank[0].body);
         assert!(payload.contains("PINNED-ALPHA") && payload.contains("PINNED-BRAVO"));
 
+        async fn run_goal(agent: &mut Agent, prompt: &str) {
+            let input = isolated_test_input(zeroclaw_goal::GoalParentTurnKind::Start, prompt);
+            agent
+                .run_isolated_turn(
+                    IsolatedTranscriptSource::Canonical { prefix: Vec::new() },
+                    &input,
+                    prompt,
+                )
+                .await
+                .unwrap();
+        }
+        run_goal(&mut agent, prompt).await;
+
         let mut reloaded = startup;
         reloaded
             .agents
@@ -27916,6 +28004,7 @@ model_provider = "custom.only"
         .expect("second bridge turn completes")
         .expect("second bridge turn succeeds");
         assert_eq!(second.response, "Noted.");
+        run_goal(&mut agent, prompt).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(
             requests
@@ -27937,7 +28026,15 @@ model_provider = "custom.only"
             .filter(|request| request.url.path() == "/v1/chat/completions")
             .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
             .collect();
-        assert_eq!(model_calls.len(), 2, "both turns must reach the model");
+        assert_eq!(
+            model_calls.len(),
+            4,
+            "ordinary and Goal turns must reach the model"
+        );
+        for entry in ["PINNED-ALPHA", "PINNED-BRAVO"] {
+            assert!(model_calls[1]["messages"].to_string().contains(entry));
+            assert!(!model_calls[3]["messages"].to_string().contains(entry));
+        }
         assert!(
             model_calls
                 .iter()
