@@ -4057,7 +4057,7 @@ impl RpcDispatcher {
                     Self::refresh_memory_embedder_for_model_provider(&ctx, &accepted, &provider);
                 }
             }
-            result.map(|()| revision)
+            result.map(|_| revision)
         }));
         task.await
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config commit task failed: {e}")))?
