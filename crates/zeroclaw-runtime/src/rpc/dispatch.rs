@@ -5438,7 +5438,8 @@ impl RpcDispatcher {
 
             // Sessions
             Method::SessionNew => {
-                Box::pin(self.session_new_for_connection(params, None, &mut attach_intent)).await
+                self.boxed_session_new_for_connection(params, &mut attach_intent)
+                    .await
             }
             Method::SessionClose => self.handle_session_close(params).await,
             Method::SessionPrompt => {
@@ -7086,6 +7087,18 @@ impl RpcDispatcher {
         create_only: Option<&parking_lot::Mutex<Option<u64>>>,
     ) -> RpcResult {
         Box::pin(self.session_new_for_connection(params, create_only, &mut None)).await
+    }
+
+    /// Construct the large `session/new` future outside the dispatcher's poll
+    /// frame. In debug builds even unrelated methods otherwise reserve stack
+    /// for the temporary created before `Box::pin` moves it to the heap.
+    #[inline(never)]
+    fn boxed_session_new_for_connection<'a>(
+        &'a self,
+        params: &'a Value,
+        attach_intent: &'a mut Option<GoalAttachIntent>,
+    ) -> BoxRpcFuture<'a> {
+        Box::pin(self.session_new_for_connection(params, None, attach_intent))
     }
 
     async fn session_new_for_connection(
