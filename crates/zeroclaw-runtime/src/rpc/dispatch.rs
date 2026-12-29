@@ -31463,6 +31463,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["remote".into()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         config

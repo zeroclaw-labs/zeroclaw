@@ -6555,6 +6555,29 @@ impl Config {
             .collect()
     }
 
+    /// MCP tool names withheld from an agent by its bundles' `exclude_tools`:
+    /// the union across every referenced bundle, in first-seen order with
+    /// duplicates dropped. An unknown agent or bundle alias contributes none.
+    #[must_use]
+    pub fn mcp_excluded_tools_for_agent(&self, agent_alias: &str) -> Vec<String> {
+        let Some(agent) = self.resolved_agent_config(agent_alias) else {
+            return Vec::new();
+        };
+        let mut excluded: Vec<String> = Vec::new();
+        for bundle in agent
+            .mcp_bundles
+            .iter()
+            .filter_map(|alias| self.mcp_bundles.get(alias))
+        {
+            for name in &bundle.exclude_tools {
+                if !excluded.contains(name) {
+                    excluded.push(name.clone());
+                }
+            }
+        }
+        excluded
+    }
+
     /// `<install>/shared/` — directory shared across every agent on this
     /// host. Holds skills, skill bundles, knowledge bundles, and any
     /// other content not scoped to a single agent's workspace. Distinct
@@ -18159,6 +18182,11 @@ pub struct McpBundleConfig {
     /// excluded even if another referenced bundle includes it.
     #[alias_source(McpServers)]
     pub exclude: Vec<String>,
+    /// MCP tool names (`<server>__<tool>`) withheld from agents that reference
+    /// this bundle, while the rest of that server's tools stay granted. Deny
+    /// wins across every referenced bundle, and the names join the agent's
+    /// tool denylist (see `Config::mcp_excluded_tools_for_agent`).
+    pub exclude_tools: Vec<String>,
 }
 
 // ── Runtime ──────────────────────────────────────────────────────
@@ -30443,6 +30471,28 @@ impl Config {
                         );
                     }
                 }
+                for tool in &bundle.exclude_tools {
+                    let names_known_server = known_servers.iter().any(|server| {
+                        tool.strip_prefix(server)
+                            .and_then(|rest| rest.strip_prefix("__"))
+                            .is_some_and(|rest| !rest.is_empty())
+                    });
+                    if !names_known_server {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "mcp_bundle": bundle_alias,
+                                "tool": tool,
+                            })),
+                            "mcp_bundles.<alias>.exclude_tools entry is not <server>__<tool> for a server in [mcp.servers]; it withholds nothing"
+                        );
+                    }
+                }
             }
             for agent_alias in self.agents.keys() {
                 let Some(agent) = self.resolved_agent_config(agent_alias) else {
@@ -39504,6 +39554,7 @@ untrusted_outbound_redact = false
                 McpBundleConfig {
                     servers: vec!["a".into(), "b".into()],
                     exclude: vec![],
+                    exclude_tools: vec![],
                 },
             ),
             (
@@ -39511,6 +39562,7 @@ untrusted_outbound_redact = false
                 McpBundleConfig {
                     servers: vec!["b".into(), "c".into()],
                     exclude: vec![],
+                    exclude_tools: vec![],
                 },
             ),
         ]);
@@ -39535,6 +39587,7 @@ untrusted_outbound_redact = false
                 McpBundleConfig {
                     servers: vec!["a".into(), "b".into()],
                     exclude: vec![],
+                    exclude_tools: vec![],
                 },
             ),
             (
@@ -39542,6 +39595,7 @@ untrusted_outbound_redact = false
                 McpBundleConfig {
                     servers: vec!["c".into()],
                     exclude: vec!["b".into()],
+                    exclude_tools: vec![],
                 },
             ),
         ]);
@@ -39566,6 +39620,7 @@ untrusted_outbound_redact = false
             McpBundleConfig {
                 servers: vec!["a".into(), "ghost".into()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         )]);
         let names: Vec<String> = config
@@ -39587,6 +39642,7 @@ untrusted_outbound_redact = false
             McpBundleConfig {
                 servers: vec!["a".into()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         )]);
         config.agents.insert(
@@ -39614,6 +39670,54 @@ untrusted_outbound_redact = false
             config.mcp_servers_for_agent("ghost").is_empty(),
             "an unknown agent is granted no MCP servers"
         );
+    }
+
+    #[test]
+    async fn mcp_excluded_tools_for_agent_unions_referenced_bundles() {
+        let mut config = config_with_mcp_bundles(vec![
+            (
+                "x",
+                McpBundleConfig {
+                    servers: vec!["a".into(), "b".into()],
+                    exclude: vec![],
+                    exclude_tools: vec!["a__write".into(), "b__delete".into()],
+                },
+            ),
+            (
+                "y",
+                McpBundleConfig {
+                    servers: vec!["c".into()],
+                    exclude: vec![],
+                    exclude_tools: vec!["b__delete".into(), "c__drop".into()],
+                },
+            ),
+            (
+                "unused",
+                McpBundleConfig {
+                    servers: vec!["a".into()],
+                    exclude: vec![],
+                    exclude_tools: vec!["a__read".into()],
+                },
+            ),
+        ]);
+        config.agents.insert(
+            "worker".to_string(),
+            AliasedAgentConfig {
+                mcp_bundles: vec!["x".into(), "y".into(), "missing".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config
+            .agents
+            .insert("plain".to_string(), AliasedAgentConfig::default());
+
+        assert_eq!(
+            config.mcp_excluded_tools_for_agent("worker"),
+            vec!["a__write", "b__delete", "c__drop"],
+            "union of the referenced bundles, first-seen order, deduplicated"
+        );
+        assert!(config.mcp_excluded_tools_for_agent("plain").is_empty());
+        assert!(config.mcp_excluded_tools_for_agent("ghost").is_empty());
     }
 
     /// Regression test for the operator-UX warning added alongside:
@@ -39671,6 +39775,7 @@ untrusted_outbound_redact = false
             McpBundleConfig {
                 servers: vec!["fs".into()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
 

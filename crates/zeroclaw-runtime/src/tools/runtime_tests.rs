@@ -759,6 +759,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
         McpBundleConfig {
             servers: vec!["inventory".into()],
             exclude: Vec::new(),
+            exclude_tools: Vec::new(),
         },
     );
     cfg.agents.insert(

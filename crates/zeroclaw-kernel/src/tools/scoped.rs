@@ -3049,6 +3049,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["remote".into(), "remote2".into()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         config
@@ -3857,6 +3858,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["test-srv".into()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         config
@@ -4029,5 +4031,101 @@ mod tests {
                 "the allowed tool must be activated after a select, not just schema-rendered"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn assemble_withholds_mcp_tool_excluded_by_agent_bundle() {
+        let server = mock_mcp_http_server_with_tools(&[
+            ("allowed", "Allowed tool"),
+            ("denied", "Denied tool"),
+        ])
+        .await;
+
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, McpBundleConfig, McpServerConfig, McpTransport, RiskProfileConfig,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: dir.path().join("data"),
+            config_path: dir.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.mcp.enabled = true;
+        config.mcp.servers = vec![McpServerConfig {
+            name: "test-srv".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        }];
+        config.mcp_bundles.insert(
+            "test-bundle".into(),
+            McpBundleConfig {
+                servers: vec!["test-srv".into()],
+                exclude: Vec::new(),
+                exclude_tools: vec!["test-srv__denied".into()],
+            },
+        );
+        config.risk_profiles.insert(
+            "test-profile".into(),
+            RiskProfileConfig {
+                sandbox_enabled: Some(false),
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.agents.insert(
+            "test-agent".into(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "openai.test-provider".into(),
+                risk_profile: "test-profile".into(),
+                mcp_bundles: vec!["test-bundle".into()],
+                ..Default::default()
+            },
+        );
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "test-agent").unwrap());
+
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
+                config: &config,
+                agent_alias: "test-agent",
+                security: &security,
+                built: built_with(Vec::new()),
+                skills: &[],
+                runtime: Arc::new(crate::platform::NativeRuntime::new()),
+                caller_allowed: None,
+                connect_mcp: true,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: None,
+            }),
+        )
+        .await
+        .expect("assemble must not hang");
+
+        assert!(
+            out.mcp_tool_names.contains("test-srv__denied"),
+            "the server must advertise the excluded tool: {:?}",
+            out.mcp_tool_names
+        );
+        let names: Vec<String> = out
+            .registry
+            .into_inner()
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert!(
+            names.contains(&"test-srv__allowed".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"test-srv__denied".to_string()),
+            "{names:?}"
+        );
     }
 }

@@ -6590,6 +6590,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["fs".to_string()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         config.agents.insert(
@@ -7025,6 +7026,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["granted".to_string()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         let agent_alias = "ops".to_string();
@@ -7140,6 +7142,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["server-a".to_string(), "server-b".to_string()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         config.agents.insert(
@@ -7225,6 +7228,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["server-a".to_string()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         config.agents.insert(
@@ -7510,6 +7514,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["reconnect-test".to_string()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         config.agents.insert(
@@ -8021,6 +8026,7 @@ mod tests {
             zeroclaw_config::schema::McpBundleConfig {
                 servers: vec!["server-a".to_string(), "server-b".to_string()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         let agent_alias = "ops".to_string();

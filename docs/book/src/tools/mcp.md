@@ -19,6 +19,7 @@ A `[[mcp.servers]]` entry only *defines* a server. Which servers an agent actual
 - An agent with no `mcp_bundles` connects to **no** MCP servers, even when `mcp.servers` is non-empty.
 - A bundle `[mcp_bundles.<alias>]` names the servers it grants by their `mcp.servers` `name`, with an optional `exclude` list. An agent's grant is the union of the servers across every bundle it references, minus any name excluded by any of those bundles (deny wins).
 - An unknown bundle alias, or a bundle server name that matches no configured server, grants nothing. Both fail closed and are reported as non-fatal warnings by config validation, so a typo narrows an agent's access instead of widening it.
+- `exclude_tools` withholds individual tools by their `<server>__<tool>` name while the rest of that server stays granted. Like `exclude`, it applies across every bundle the agent references. The names join the agent's `excluded_tools` denylist, so the tool is left out of eager registration, the deferred tool list and `tool_search`. A tool name is known only once the server is connected, so validation warns only when an entry does not start with a configured server name. A misspelled tool name withholds nothing.
 
 ```toml
 [[mcp.servers]]
@@ -27,6 +28,7 @@ command = "npx"
 
 [mcp_bundles.files]
 servers = ["filesystem"]
+exclude_tools = ["filesystem__write_file"]   # optional: keep one tool from this server
 
 [agents.assistant]
 mcp_bundles = ["files"]   # connects to `filesystem`; an agent without this gets no MCP servers

@@ -5891,6 +5891,7 @@ mod tests {
             zeroclaw_config::schema::McpBundleConfig {
                 servers: vec!["slow".to_string()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         let mut agent = dispatchable_test_agent("openrouter.default");
@@ -6103,6 +6104,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["remote".into()],
                 exclude: vec![],
+                exclude_tools: vec![],
             },
         );
         cfg.agents

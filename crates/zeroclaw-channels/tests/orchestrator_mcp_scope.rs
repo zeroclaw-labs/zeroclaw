@@ -63,6 +63,7 @@ fn make_two_agent_config() -> Config {
         McpBundleConfig {
             servers: vec!["remote".into()],
             exclude: vec![],
+            exclude_tools: vec![],
         },
     );
     config
