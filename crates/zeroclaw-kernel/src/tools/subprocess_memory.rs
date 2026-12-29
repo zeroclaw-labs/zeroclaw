@@ -10,6 +10,11 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System}
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+/// First and longest pause between two checks for a child's exit.
+#[cfg(unix)]
+const EXIT_POLL_MIN: Duration = Duration::from_millis(1);
+#[cfg(unix)]
+const EXIT_POLL_MAX: Duration = Duration::from_millis(50);
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
 /// The caller owns Unix process-group cleanup, including cancellation and monitor failures.
@@ -153,10 +158,7 @@ impl ManagedChild {
         let Some(pid) = self.id() else {
             return Err(io::Error::other("child has no pid"));
         };
-        tokio::task::spawn_blocking(move || waitid_exited_unreaped(pid, false))
-            .await
-            .map_err(io::Error::other)??;
-        Ok(())
+        wait_for_child_exit_unreaped(pid).await
     }
 
     #[cfg(windows)]
@@ -246,7 +248,7 @@ impl ManagedChild {
         let Some(pid) = self.id() else {
             return Ok(true);
         };
-        waitid_exited_unreaped(pid, true)
+        waitid_exited_unreaped(pid)
     }
 
     /// Observe the root's exit without reaping it, then collect its status.
@@ -330,28 +332,30 @@ impl ManagedChild {
 /// Used by callers that own a `tokio::process::Child` directly rather than
 /// through [`ManagedChild`]; both go through the same
 /// `waitid(P_PID, …, WEXITED | WNOWAIT)` observation.
+///
+/// Polls with a bounded backoff instead of blocking in `waitid`, so a
+/// long-running command does not hold a thread of the shared blocking pool.
 #[cfg(unix)]
 pub(super) async fn wait_for_child_exit_unreaped(pid: u32) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || waitid_exited_unreaped(pid, false))
-        .await
-        .map_err(io::Error::other)??;
+    let mut delay = EXIT_POLL_MIN;
+    while !waitid_exited_unreaped(pid)? {
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(EXIT_POLL_MAX);
+    }
     Ok(())
 }
 
 /// Observe that `pid`, a child of this process, has exited without reaping it.
 ///
-/// `waitid` with `WEXITED | WNOWAIT` leaves the child waitable: the zombie and
-/// its PID stay allocated until the owner collects the status. Blocks the
-/// calling thread, so the async caller runs it on the blocking pool.
+/// `waitid` with `WEXITED | WNOWAIT | WNOHANG` never blocks and leaves the
+/// child waitable: the zombie and its PID stay allocated until the owner
+/// collects the status.
 ///
-/// Returns `true` once the exit has been observed; `false` only for the
-/// non-blocking form when the child has not exited yet.
+/// Returns `true` once the exit has been observed, `false` while the child is
+/// still running.
 #[cfg(unix)]
-pub(super) fn waitid_exited_unreaped(pid: u32, nohang: bool) -> io::Result<bool> {
-    let mut flags = libc::WEXITED | libc::WNOWAIT;
-    if nohang {
-        flags |= libc::WNOHANG;
-    }
+pub(super) fn waitid_exited_unreaped(pid: u32) -> io::Result<bool> {
+    let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
     loop {
         // SAFETY: an all-zero `siginfo_t` is a valid out-parameter; only
         // `waitid` writes it.
@@ -360,9 +364,6 @@ pub(super) fn waitid_exited_unreaped(pid: u32, nohang: bool) -> io::Result<bool>
         // child of this process that nothing else reaps while this call runs.
         let rc = unsafe { libc::waitid(libc::P_PID, libc::id_t::from(pid), &mut info, flags) };
         if rc == 0 {
-            if !nohang {
-                return Ok(true);
-            }
             // With WNOHANG and nothing to report, `si_pid` is left zero.
             // SAFETY: `info` was just written by `waitid` and is readable.
             let reported = unsafe { info.si_pid() };

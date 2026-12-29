@@ -148,7 +148,7 @@ fn launcher_already_reaped(pgid: i32) -> bool {
         return true;
     };
     matches!(
-        super::subprocess_memory::waitid_exited_unreaped(pid, true),
+        super::subprocess_memory::waitid_exited_unreaped(pid),
         Err(error) if error.raw_os_error() == Some(libc::ECHILD)
     )
 }
@@ -170,6 +170,24 @@ fn proc_stat_process_group(stat: &str) -> Option<i32> {
 fn proc_stat_state(stat: &str) -> Option<char> {
     let after_comm = stat.get(stat.rfind(')')? + 1..)?;
     after_comm.split_whitespace().next()?.chars().next()
+}
+
+/// True while any thread of the process at `process` (its `/proc/<pid>`
+/// directory) is still running.
+///
+/// A process-level `Z` describes the main thread only: it reads that way after
+/// the main thread exits while other threads carry on.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_has_running_task(process: &std::path::Path) -> bool {
+    let Ok(tasks) = std::fs::read_dir(process.join("task")) else {
+        return false;
+    };
+    tasks.flatten().any(|task| {
+        std::fs::read_to_string(task.path().join("stat"))
+            .ok()
+            .and_then(|stat| proc_stat_state(&stat))
+            .is_some_and(|state| !matches!(state, 'Z' | 'X'))
+    })
 }
 
 /// True while `pgid` still has a member that is not a zombie, blocking the
@@ -205,7 +223,9 @@ fn process_group_has_live_member(pgid: i32) -> bool {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        if proc_stat_process_group(&stat) == Some(pgid) && proc_stat_state(&stat) != Some('Z') {
+        if proc_stat_process_group(&stat) == Some(pgid)
+            && (proc_stat_state(&stat) != Some('Z') || process_has_running_task(&entry.path()))
+        {
             return true;
         }
     }
@@ -1571,6 +1591,34 @@ pub mod shell_grammar_test_support {
 
 #[cfg(test)]
 mod cleanup_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod running_task_tests {
+    use super::process_has_running_task;
+
+    fn process_with_task_states(states: &[char]) -> tempfile::TempDir {
+        let process = tempfile::tempdir().expect("temp dir");
+        for (tid, state) in states.iter().enumerate() {
+            let task = process.path().join("task").join(tid.to_string());
+            std::fs::create_dir_all(&task).expect("task dir");
+            std::fs::write(task.join("stat"), format!("{tid} (a) b) {state} 1 1"))
+                .expect("task stat");
+        }
+        process
+    }
+
+    #[test]
+    fn exited_main_thread_with_a_running_thread_counts_as_running() {
+        let process = process_with_task_states(&['Z', 'S']);
+        assert!(process_has_running_task(process.path()));
+    }
+
+    #[test]
+    fn process_with_only_exited_threads_is_finished() {
+        let process = process_with_task_states(&['Z', 'X']);
+        assert!(!process_has_running_task(process.path()));
+    }
+}
 
 #[cfg(test)]
 mod tests {
