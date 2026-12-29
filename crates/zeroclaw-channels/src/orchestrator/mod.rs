@@ -50297,6 +50297,7 @@ api_key = "other-key"
     async fn render_for_sessions(
         mem: &dyn zeroclaw_memory::Memory,
         user_msg: &str,
+        min_relevance_score: f64,
         session_ids: &[Option<&str>],
     ) -> String {
         zeroclaw_runtime::agent::memory_inject::render_memory_context(
