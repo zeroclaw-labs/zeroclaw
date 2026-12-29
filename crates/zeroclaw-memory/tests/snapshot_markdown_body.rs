@@ -67,6 +67,64 @@ async fn snapshot_recovery_preserves_key_heading_like_lines_in_a_note() {
 }
 
 #[tokio::test]
+async fn snapshot_recovery_keeps_literal_backslashes_in_legacy_snapshots_without_marker() {
+    let target = TempDir::new().unwrap();
+    let legacy =
+        "keep literal slashes\n\\not a heading\n\\\\two backslashes\n\\### 🔑 `already-escaped`";
+    let legacy_snapshot = format!(
+        "# 🧠 ZeroClaw Memory Snapshot\n\n\
+         **Last exported:** 2025-01-15 14:30:00\n\n\
+         **Total core memories:** 1\n\n---\n\n\
+         ### 🔑 `slashes`\n\n\
+         {legacy}\n\n\
+         *Created: 2025-01-15 | Updated: 2025-01-15*\n\n---\n"
+    );
+    std::fs::write(
+        target.path().join(snapshot::SNAPSHOT_FILENAME),
+        legacy_snapshot,
+    )
+    .unwrap();
+
+    assert_eq!(snapshot::hydrate_from_snapshot(target.path()).unwrap(), 1);
+
+    let restored = SqliteMemory::new("sqlite", target.path()).unwrap();
+    let notes = restored.get("slashes").await.unwrap().unwrap();
+    assert_eq!(notes.content, legacy);
+    assert_eq!(restored.count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn snapshot_recovery_ignores_the_marker_when_it_only_appears_inside_a_note() {
+    let target = TempDir::new().unwrap();
+    let note =
+        "before\n<!-- zeroclaw:escaped-headings -->\n\\not a heading\n\\### 🔑 `already-escaped`";
+    let snapshot_text = format!(
+        "# 🧠 ZeroClaw Memory Snapshot\n\n\
+         **Last exported:** 2025-01-15 14:30:00\n\n\
+         **Total core memories:** 1\n\n---\n\n\
+         ### 🔑 `guide`\n\n\
+         {note}\n\n\
+         *Created: 2025-01-15 | Updated: 2025-01-15*\n\n---\n"
+    );
+    std::fs::write(
+        target.path().join(snapshot::SNAPSHOT_FILENAME),
+        snapshot_text,
+    )
+    .unwrap();
+
+    assert_eq!(snapshot::hydrate_from_snapshot(target.path()).unwrap(), 1);
+
+    let restored = SqliteMemory::new("sqlite", target.path()).unwrap();
+    let notes = restored.get("guide").await.unwrap().unwrap();
+    assert_eq!(notes.content, note);
+    assert!(
+        restored.get("already-escaped").await.unwrap().is_none(),
+        "a backslash-led heading line inside a note must not start an entry"
+    );
+    assert_eq!(restored.count().await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn snapshot_recovery_preserves_backslash_led_lines_in_a_note() {
     let source = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
