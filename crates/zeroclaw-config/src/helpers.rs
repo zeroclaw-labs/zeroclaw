@@ -1,5 +1,6 @@
 //! Property helpers used by the `Configurable` derive macro and the `zeroclaw config` CLI.
 
+use crate::toml_read::from_toml_value;
 use crate::traits::{ConfigTab, CredentialSurfaceClass, PropFieldInfo, PropKind};
 
 pub fn route_hashmap_path<'a, 'k, I>(
@@ -367,6 +368,15 @@ pub fn make_prop_field(
     }
 }
 
+/// A config struct as a TOML table, through the serializer [`serde_get_prop`]
+/// already uses, rather than one more of its own.
+fn to_toml_table<T: serde::Serialize>(source: &T) -> anyhow::Result<toml::Table> {
+    match toml::Value::try_from(source)? {
+        toml::Value::Table(table) => Ok(table),
+        other => anyhow::bail!("expected a TOML table, found {}", other.type_str()),
+    }
+}
+
 /// Get a property value via serde serialization.
 pub fn serde_get_prop<T: serde::Serialize>(
     target: &T,
@@ -406,7 +416,7 @@ pub fn serde_set_prop<T: serde::Serialize + serde::de::DeserializeOwned>(
     empty_is_value: bool,
 ) -> anyhow::Result<()> {
     let serde_name = prop_name_to_serde_field(prefix, name)?;
-    let mut table: toml::Table = toml::from_str(&toml::to_string(target)?)?;
+    let mut table = to_toml_table(target)?;
     let clears_option = is_option
         && (value_str == crate::traits::UNSET_DISPLAY
             || value_str == SECRET_MASK
@@ -421,12 +431,12 @@ pub fn serde_set_prop<T: serde::Serialize + serde::de::DeserializeOwned>(
         };
         table.insert(serde_name.clone(), parsed);
     }
-    let candidate: T = toml::from_str(&toml::to_string(&table)?)?;
+    let candidate: T = from_toml_value(toml::Value::Table(table))?;
     // A finite `f64` can still overflow a narrower field (`f32`) when it is
     // deserialized, which stores infinity. Refuse it as `parse_prop_value`
     // refuses non-finite text, and keep the value already set.
     if kind == PropKind::Float {
-        let stored: toml::Table = toml::from_str(&toml::to_string(&candidate)?)?;
+        let stored = to_toml_table(&candidate)?;
         if let Some(toml::Value::Float(v)) = stored.get(&serde_name)
             && !v.is_finite()
         {

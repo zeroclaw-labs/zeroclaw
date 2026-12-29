@@ -13,6 +13,7 @@ use crate::pairing::{
     PAIRING_CODE_TTL_MAX_SECS, PAIRING_CODE_TTL_MIN_SECS, PairingCodePolicy,
 };
 use crate::scattered_types::OutboundSmtp;
+use crate::toml_read::{ReadError, from_toml_value};
 use crate::traits::{ApplicationCapability, ChannelConfig, HasPropKind, PropKind};
 use crate::validation_bail;
 use anyhow::{Context, Result};
@@ -27130,9 +27131,8 @@ pub async fn persisted_peer_groups(
         // and must not be confused with "could not read it".
         return Ok(Some(std::collections::HashMap::new()));
     };
-    let groups = table
-        .clone()
-        .try_into()
+    let groups = from_toml_value(table.clone())
+        .map_err(ReadError::into_toml_error)
         .context("Failed to deserialize [peer_groups] from config.toml")?;
     Ok(Some(groups))
 }
@@ -27780,9 +27780,8 @@ impl Config {
                 }
                 let mut t = toml::Table::new();
                 t.insert((*key).clone(), raw[key.as_str()].clone());
-                let consumed = toml::to_string(&t)
+                let consumed = from_toml_value::<Config>(toml::Value::Table(t))
                     .ok()
-                    .and_then(|s| toml::from_str::<Config>(&s).ok())
                     .and_then(|c| toml::to_string(&c).ok())
                     .and_then(|s| s.parse::<toml::Table>().ok())
                     .is_some_and(|t| t != *defaults);
@@ -33316,8 +33315,8 @@ fn refuse_changes_to_unread_sections(
         .context("Serialized config is not a TOML table")?;
     // The resilient load resets a section it cannot read to the value the
     // section takes when the file omits it.
-    let omitted: Config = toml::Value::Table(toml::Table::new())
-        .try_into()
+    let omitted: Config = from_toml_value(toml::Value::Table(toml::Table::new()))
+        .map_err(ReadError::into_toml_error)
         .context("An empty config does not deserialize")?;
     let reset: toml::Table = toml::Value::try_from(&omitted)
         .context("Failed to serialize the empty config to TOML value")?
