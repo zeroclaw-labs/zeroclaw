@@ -13,6 +13,7 @@ anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+directories = "6.0"
 hex = "0.4"
 hmac = "0.12"
 parking_lot = "0.12"

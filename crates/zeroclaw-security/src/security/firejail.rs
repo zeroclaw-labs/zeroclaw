@@ -40,9 +40,24 @@ const CONFLICTING_EXTRA_ARGS: &[&str] = &[
 const PRIVATE_DEV_OVERRIDE_PREFIX: &str = "--keep-dev-";
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
+    home_dir_with(
+        std::env::var_os("HOME").filter(|home| !home.is_empty()),
+        || directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()),
+    )
+}
+
+/// Resolve the home directory Firejail will hide.
+///
+/// Firejail reads the account home from the password database, not `$HOME`,
+/// so a daemon started without `HOME` must still compare paths against that
+/// account home. The config resolver already falls back to
+/// `directories::UserDirs` when expanding `~`; matching it here keeps the
+/// workspace visible instead of hidden behind `--private`.
+fn home_dir_with(
+    env_home: Option<OsString>,
+    account_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    env_home.map(PathBuf::from).or_else(account_home)
 }
 
 fn absolute_path(path: &Path) -> Option<PathBuf> {
@@ -426,20 +441,27 @@ impl FirejailSandbox {
         }
 
         let mut flags = Vec::new();
-        let mut seen = Vec::new();
+        let mut whitelisted: Vec<PathBuf> = Vec::new();
         for path in visible_writable {
-            if seen.contains(&path) {
+            if whitelisted.contains(&path) {
                 continue;
             }
-            seen.push(path.clone());
             flags.push(flag_with_path("--whitelist", &path));
+            whitelisted.push(path);
         }
+        // Deduplicate `--read-only` on its own: a workspace the policy grants
+        // read-only access to also appears in `visible_writable`, and skipping
+        // it here would leave it writable.
+        let mut read_only_seen: Vec<PathBuf> = Vec::new();
         for path in visible_read_only {
-            if seen.contains(&path) {
+            if read_only_seen.contains(&path) {
                 continue;
             }
-            seen.push(path.clone());
-            flags.push(flag_with_path("--whitelist", &path));
+            read_only_seen.push(path.clone());
+            if !whitelisted.contains(&path) {
+                flags.push(flag_with_path("--whitelist", &path));
+                whitelisted.push(path.clone());
+            }
             flags.push(flag_with_path("--read-only", &path));
         }
         flags
@@ -745,6 +767,54 @@ mod tests {
             "roots outside home need no flag: {args:?}"
         );
         assert!(!args.contains(&"--private".to_string()));
+    }
+
+    #[test]
+    fn firejail_keeps_a_read_only_workspace_under_home_read_only() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("agents/a/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sandbox = FirejailSandbox {
+            extra_args: Vec::new(),
+            writable_roots: Vec::new(),
+            read_only_roots: vec![workspace.clone()],
+        };
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(&workspace);
+
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        let whitelist = format!("--whitelist={}", workspace.display());
+        assert_eq!(
+            args.iter().filter(|arg| *arg == &whitelist).count(),
+            1,
+            "workspace whitelist must appear once: {args:?}"
+        );
+        assert!(
+            args.contains(&format!("--read-only={}", workspace.display())),
+            "a read-only workspace must stay read-only: {args:?}"
+        );
+    }
+
+    #[test]
+    fn home_dir_falls_back_to_the_account_home_when_home_is_unset() {
+        let account_home = PathBuf::from("/account/home");
+        assert_eq!(
+            home_dir_with(None, || Some(account_home.clone())),
+            Some(account_home.clone())
+        );
+        assert_eq!(
+            home_dir_with(Some(OsString::from("/env/home")), || Some(account_home)),
+            Some(PathBuf::from("/env/home"))
+        );
+        assert_eq!(home_dir_with(None, || None), None);
     }
 
     #[cfg(target_os = "linux")]
