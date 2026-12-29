@@ -1544,6 +1544,68 @@ api_key = "xai-agent-key"
 }
 
 #[test]
+fn agent_inline_brain_variant_keeps_endpoint_and_auth_mode() {
+    // `qwen-code` is a variant spelling: it folds into `qwen` and carries
+    // `endpoint = "code"` plus OAuth auth. Dropping those extras would leave
+    // the agent pointed at the default region with API-key auth.
+    let raw = r#"
+schema_version = 2
+
+[agents.coder]
+provider = "qwen-code"
+model = "qwen3-coder-plus"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 agent brain migrates");
+    let agent = cfg.agents.get("coder").expect("agents.coder present");
+    assert_eq!(agent.model_provider, "qwen.agent_coder");
+    let entry = cfg
+        .providers
+        .models
+        .qwen
+        .get("agent_coder")
+        .expect("providers.models.qwen.agent_coder synthesized");
+    assert_eq!(entry.base.model.as_deref(), Some("qwen3-coder-plus"));
+    assert!(
+        matches!(entry.endpoint, zeroclaw_config::schema::QwenEndpoint::Code),
+        "qwen-code must keep endpoint = code, got {:?}",
+        entry.endpoint
+    );
+    assert_eq!(
+        entry.auth_mode,
+        Some(zeroclaw_config::schema::AuthMode::OAuth),
+        "qwen-code must keep OAuth auth"
+    );
+}
+
+#[test]
+fn agent_inline_brain_variant_keeps_uri() {
+    // `stepfun-intl` folds into `stepfun`; the variant is expressed as a
+    // `uri` extra, which must survive onto the synthesized entry.
+    let raw = r#"
+schema_version = 2
+
+[agents.helper]
+provider = "stepfun-intl"
+model = "step-2-16k"
+api_key = "sk-step-agent"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 agent brain migrates");
+    let agent = cfg.agents.get("helper").expect("agents.helper present");
+    assert_eq!(agent.model_provider, "stepfun.agent_helper");
+    let entry = cfg
+        .providers
+        .models
+        .find("stepfun", "agent_helper")
+        .expect("providers.models.stepfun.agent_helper synthesized");
+    assert_eq!(entry.model.as_deref(), Some("step-2-16k"));
+    assert_eq!(
+        entry.uri.as_deref(),
+        Some("https://api.stepfun.com/intl/v1"),
+        "stepfun-intl must keep its variant uri"
+    );
+}
+
+#[test]
 fn agent_inline_brain_colon_url_provider_splits_into_uri() {
     // Per-agent colon-URL: synthesize_agent_brains used the raw string as
     // the V3 outer provider key. Same dot-bearing-key bug — must split.
