@@ -237,12 +237,12 @@ fn detect_best_backend(
 /// the boundary. Naming `docker` explicitly still selects it on native.
 fn detect_best_backend_with(
     runtime_kind: RuntimeKind,
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        allow(unused_mut, unused_variables)
-    )]
     mut is_available: impl FnMut(SelectedSandboxBackend) -> bool,
 ) -> SelectedSandboxBackend {
+    // Other hosts have no auto-detected backend to probe.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = &mut is_available;
+
     #[cfg(target_os = "linux")]
     {
         #[cfg(feature = "sandbox-landlock")]

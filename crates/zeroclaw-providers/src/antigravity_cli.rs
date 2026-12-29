@@ -758,7 +758,9 @@ fn authenticate_params(
 enum StateDirectoryRefusal {
     Unavailable,
     NotADirectory,
+    #[cfg(unix)]
     NotOwned,
+    #[cfg(unix)]
     NotPrivate,
 }
 
@@ -767,7 +769,9 @@ impl StateDirectoryRefusal {
         match self {
             Self::Unavailable => "antigravity_cli_state_directory_failed",
             Self::NotADirectory => "antigravity_cli_state_directory_not_directory",
+            #[cfg(unix)]
             Self::NotOwned => "antigravity_cli_state_directory_not_owned",
+            #[cfg(unix)]
             Self::NotPrivate => "antigravity_cli_state_directory_not_private",
         }
     }
@@ -778,9 +782,11 @@ impl StateDirectoryRefusal {
             Self::NotADirectory => {
                 "antigravity_cli state directory must be a directory, not a link or file"
             }
+            #[cfg(unix)]
             Self::NotOwned => {
                 "antigravity_cli state directory must be owned by the user running ZeroClaw"
             }
+            #[cfg(unix)]
             Self::NotPrivate => {
                 "antigravity_cli state directory is accessible to other users and could not be \
                  made owner-only (chmod 700)"

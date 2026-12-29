@@ -49,6 +49,7 @@ const SERVICE_LOG_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 const DESKTOP_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DESKTOP_READINESS_FRAME_MAX_BYTES: usize = 4096;
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(any(target_os = "macos", test))]
 const LAUNCHD_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -431,10 +432,6 @@ fn open_private_desktop_subdir(
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
-#[expect(
-    non_snake_case,
-    reason = "Win32 FFI symbols preserve upstream C API names"
-)]
 unsafe extern "system" {
     fn GetSecurityInfo(
         handle: *mut std::ffi::c_void,
@@ -459,10 +456,6 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-#[expect(
-    non_snake_case,
-    reason = "Win32 FFI symbols preserve upstream C API names"
-)]
 unsafe extern "system" {
     fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
@@ -1222,7 +1215,9 @@ pub async fn run_windows_daemon(config_dir: &Path) -> Result<()> {
         }
         writers.finish().await;
         let result = match (result, failures.try_recv()) {
-            (Ok(()), Ok(error)) => Err(anyhow::anyhow!("Windows service capture failed: {error}")),
+            (Ok(()), Ok(error)) => Err(anyhow::Error::msg(format!(
+                "Windows service capture failed: {error}"
+            ))),
             (result, _) => result,
         };
         // Closing a kill-on-close job while its runner is still executing would
@@ -1278,7 +1273,9 @@ async fn supervise_windows_service_child(
     ));
     let outcome = loop {
         if let Ok(error) = failures.try_recv() {
-            break Err(anyhow::anyhow!("Windows service capture failed: {error}"));
+            break Err(anyhow::Error::msg(format!(
+                "Windows service capture failed: {error}"
+            )));
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -1288,8 +1285,8 @@ async fn supervise_windows_service_child(
             }
         }
         if writers.tasks.iter().any(JoinHandle::is_finished) {
-            break Err(anyhow::anyhow!(
-                "Windows service log writer stopped unexpectedly"
+            break Err(anyhow::Error::msg(
+                "Windows service log writer stopped unexpectedly",
             ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

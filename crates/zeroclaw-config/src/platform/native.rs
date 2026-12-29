@@ -378,6 +378,7 @@ pub struct NativeRuntime {
     shell: String,
     /// Absolute launcher resolved by the TUI-aware runtime factory, when one
     /// was supplied. Ambient callers continue resolving at command build time.
+    #[cfg(not(target_os = "windows"))]
     resolved_shell: Option<PathBuf>,
     /// Set when the shell is absent from the host (see [`shell_is_absent`]).
     /// The runtime then reports no shell (`ShellDialect::None`)
@@ -418,11 +419,13 @@ impl NativeRuntime {
     pub fn with_shell(shell: String) -> Self {
         Self {
             shell,
+            #[cfg(not(target_os = "windows"))]
             resolved_shell: None,
             shell_unavailable: false,
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     pub(crate) fn with_shell_and_resolved_path(
         shell: String,
         resolved_shell: Option<PathBuf>,

@@ -32379,9 +32379,9 @@ api_key = "anthropic-key"
     }
 
     // BEGIN ISOLATED NATIVE CHANNEL DISPATCH HELPER
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     struct RewriteFixtureMessageId;
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     #[async_trait::async_trait]
     impl zeroclaw_runtime::hooks::HookHandler for RewriteFixtureMessageId {
         fn name(&self) -> &str {
@@ -32395,7 +32395,7 @@ api_key = "anthropic-key"
             zeroclaw_runtime::hooks::HookResult::Continue(msg)
         }
     }
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     pub(crate) async fn dispatch_native_channel_fixture(
         channel: Arc<dyn Channel>,
         msg: zeroclaw_api::channel::ChannelMessage,

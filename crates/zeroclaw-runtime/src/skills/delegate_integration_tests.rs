@@ -3,7 +3,9 @@
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::ports::skills::Skill;
-use crate::security::{AutonomyLevel, SecurityPolicy};
+#[cfg(unix)]
+use crate::security::AutonomyLevel;
+use crate::security::SecurityPolicy;
 use crate::tools::{DelegateTool, Tool, ToolResult};
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -20,6 +22,7 @@ use zeroclaw_config::schema::{
     SkillBundleConfig, SkillsPromptInjectionMode,
 };
 use zeroclaw_memory::{AgentScopedMemory, Memory, SqliteMemory};
+#[cfg(unix)]
 use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
 
 zeroclaw_api::mock_tool_attribution!(EchoTool);

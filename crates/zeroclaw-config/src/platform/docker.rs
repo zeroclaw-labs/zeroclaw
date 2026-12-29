@@ -29,6 +29,7 @@ pub struct DockerRuntime {
     config: DockerRuntimeConfig,
     /// Absolute launcher resolved by the TUI-aware runtime factory, when one
     /// was supplied. Ambient callers continue resolving at command build time.
+    #[cfg(unix)]
     resolved_launcher: Option<PathBuf>,
 }
 
@@ -36,10 +37,12 @@ impl DockerRuntime {
     pub fn new(config: DockerRuntimeConfig) -> Self {
         Self {
             config,
+            #[cfg(unix)]
             resolved_launcher: None,
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_resolved_launcher(
         config: DockerRuntimeConfig,
         resolved_launcher: Option<PathBuf>,

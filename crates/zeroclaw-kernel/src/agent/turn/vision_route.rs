@@ -1074,12 +1074,11 @@ vision = false
         std::fs::write(&first, png).unwrap();
         std::fs::write(&second, png).unwrap();
         let dangling = workspace.path().join("dangling.png");
-        let missing_target = workspace.path().join("no-such-target.png");
         // Position 3: a dangling symlink inside the workspace. On
         // non-unix there is no symlink to make, so the path simply stays
         // missing and the expected counts are unchanged.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+        std::os::unix::fs::symlink(workspace.path().join("no-such-target.png"), &dangling).unwrap();
         let outside_file = outside.path().join("host-secret.png");
         std::fs::write(&outside_file, b"an existing file outside the read boundary").unwrap();
         let policy = SecurityPolicy {

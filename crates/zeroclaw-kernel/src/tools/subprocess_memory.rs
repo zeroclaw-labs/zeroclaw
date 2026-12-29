@@ -23,7 +23,7 @@ pub(super) struct ManagedChild {
 
 #[cfg(windows)]
 enum WindowsChild {
-    Ordinary(Child),
+    Ordinary(Box<Child>),
     Job(Box<dyn process_wrap::tokio::ChildWrapper>),
 }
 
@@ -52,7 +52,7 @@ impl ManagedChild {
         {
             use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
             let child = if memory_mb == 0 {
-                WindowsChild::Ordinary(command.spawn()?)
+                WindowsChild::Ordinary(Box::new(command.spawn()?))
             } else {
                 let mut command = CommandWrap::from(command);
                 command
@@ -960,6 +960,10 @@ mod tests {
         match case.as_str() {
             #[cfg(windows)]
             "root-first" => {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the root must exit while its child is still running"
+                )]
                 let child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", FIXTURE_TEST, "--nocapture", "--test-threads=1"])
                     .env(FIXTURE_ENV, "lingering")

@@ -190,17 +190,12 @@ fn proved_jsonl_path(directory: &Path, key: &str, path: &Path) -> std::io::Resul
             break;
         }
     }
-    if !found {
-        return Ok(false);
-    }
     #[cfg(unix)]
-    {
+    if found {
         use std::os::unix::fs::MetadataExt;
-        if std::fs::symlink_metadata(path)?.nlink() != 1 {
-            return Ok(false);
-        }
+        found = std::fs::symlink_metadata(path)?.nlink() == 1;
     }
-    Ok(true)
+    Ok(found)
 }
 
 fn jsonl_deletion_observation(
