@@ -1122,6 +1122,14 @@ fn apply_builtin_prompt_scope(
     Ok(())
 }
 
+fn custom_native_tools_status_line(warning: &str) -> String {
+    let line = crate::i18n::get_required_cli_string_with_args(
+        "turn-custom-native-tools-status",
+        &[("warning", warning)],
+    );
+    format!("{line}\n")
+}
+
 fn custom_native_tools_fallback_warning(target: provider_call::CustomProviderRef<'_>) -> String {
     match target {
         provider_call::CustomProviderRef::Alias(alias) => {
@@ -3841,7 +3849,9 @@ async fn run_tool_call_loop_scoped<'a>(
             );
             if let Some(ref tx) = on_delta {
                 let _ = tx
-                    .send(StreamDelta::Status(format!("Warning: {warning}\n")))
+                    .send(StreamDelta::Status(custom_native_tools_status_line(
+                        &warning,
+                    )))
                     .await;
             }
 
