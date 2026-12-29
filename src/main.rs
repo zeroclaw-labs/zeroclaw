@@ -9529,6 +9529,21 @@ fn async_main(command: clap::Command) -> Result<()> {
 #[cfg(feature = "agent-runtime")]
 const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(feature = "agent-runtime")]
+fn warn_log_incomplete(err: &anyhow::Error) {
+    use std::io::Write as _;
+    let error = format!("{err:#}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}",
+        ta(
+            "cli-log-flush-at-exit-failed",
+            &[("error", &error)],
+            "warning: the trace log may be missing events: {$error}",
+        )
+    );
+}
+
 /// The message, as key and English text, for a saved config patch whose
 /// notice failed to be written or synced.
 #[cfg(feature = "agent-runtime")]
