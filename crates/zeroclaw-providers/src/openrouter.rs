@@ -1510,10 +1510,7 @@ data: [DONE]
             .credential(Some("test-key"))
             .test_base_url(&format!("http://{addr}"))
             .build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = crate::traits::ChatRequest {
             messages: &messages,
             tools: None,

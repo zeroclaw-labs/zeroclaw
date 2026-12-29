@@ -17177,7 +17177,9 @@ This is an example, not an invocation."#;
             risk_profile: "local".into(),
             ..Default::default()
         };
-        agent.workspace.path = Some(tmp.path().join("agent"));
+        let agent_workspace = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent_workspace)?;
+        agent.workspace.path = Some(agent_workspace);
         config.agents.insert("test".into(), agent);
         let memory = Arc::new(SqliteMemory::new("test", tmp.path())?);
         let session =
