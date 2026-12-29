@@ -112,7 +112,7 @@ impl FirejailSandbox {
     /// Create a Firejail sandbox with configured `firejail_args` and the
     /// policy's extra allowed roots. Roots under the home directory are kept
     /// visible through Firejail's whitelist mode, because the temporary home
-    /// would otherwise hide them; see [`Self::home_isolation_flags`].
+    /// would otherwise hide them.
     pub fn with_args_and_roots(
         args: &[String],
         writable_roots: &[PathBuf],
