@@ -140,7 +140,6 @@ use_feishu = false
 verification_token = "lark-verify-token"
 
 [channels.lark.feishu]
-allowed_users = ["ou_feishu_admin"]
 app_id = "cli_feishu_v1"
 app_secret = "feishu-v1-app-secret"
 enabled = true
@@ -556,6 +555,11 @@ external_peers = ["+15551234567"]
 agents = ["complex_agent"]
 channel = "lark"
 external_peers = ["ou_admin"]
+
+[peer_groups.lark_feishu]
+agents = ["complex_agent"]
+channel = "lark"
+external_peers = ["ou_feishu_admin"]
 
 [peer_groups.linq_default]
 agents = ["complex_agent"]

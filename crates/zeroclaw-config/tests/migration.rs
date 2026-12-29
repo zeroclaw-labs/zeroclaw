@@ -1757,6 +1757,31 @@ allowed_users = ["@oncall"]
 }
 
 #[test]
+fn v2_feishu_allowed_users_fold_into_lark_feishu_peer_group() {
+    // `[channels.feishu]` is stashed before the per-type peer-auth fold and
+    // re-injected as `[channels.lark.feishu]`; its allow-list must still land
+    // in a peer group, not be left on a struct that has no such field.
+    let raw = r#"
+schema_version = 2
+
+[channels.feishu]
+enabled = true
+app_id = "cli_feishu"
+app_secret = "secret"
+allowed_users = ["ou_alice", "ou_bob"]
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 feishu block migrates");
+    assert!(cfg.channels.lark["feishu"].use_feishu);
+    let group = cfg
+        .peer_groups
+        .get("lark_feishu")
+        .expect("feishu allow-list folds into [peer_groups.lark_feishu]");
+    assert_eq!(group.channel, "lark");
+    let peers: Vec<&str> = group.external_peers.iter().map(|p| p.as_str()).collect();
+    assert_eq!(peers, vec!["ou_alice", "ou_bob"]);
+}
+
+#[test]
 fn v2_channel_allowed_users_fold_skips_wildcard_only_lists() {
     // `allowed_users = ["*"]` means "anyone"; a peer group can't
     // express that, so the synthesis is a no-op for those channels.

@@ -1705,7 +1705,21 @@ fn alias_wrap_channels(channels_value: toml::Value, peer_groups: &mut toml::Tabl
     // discord_history-only user with `enabled=true` survives into V3.
     fold_discord_history(&mut channels_table);
 
-    let stashed_feishu_v2 = strip_feishu_block(&mut channels_table);
+    let mut stashed_feishu_v2 = strip_feishu_block(&mut channels_table);
+    // The stashed block skips the per-type loop below, so lift its
+    // allow-list here; V3 `LarkConfig` has no `allowed_users` and would
+    // silently drop it. Peer groups bind to the channel type (`lark`).
+    if let Some(feishu) = stashed_feishu_v2.as_mut()
+        && let Some(allowed) = feishu.remove("allowed_users")
+    {
+        synthesize_peer_group_from_allowlist(
+            peer_groups,
+            "lark",
+            "feishu",
+            "allowed_users",
+            allowed,
+        );
+    }
 
     // Per-channel-type: singular→plural fold, peer-auth lift into
     // [peer_groups.<type>_default], then alias-wrap as <type>.default.
