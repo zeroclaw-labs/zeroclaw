@@ -8476,10 +8476,15 @@ mod tests {
                     )
                 })
                 .collect();
+            let event_kinds: Vec<_> = page
+                .events
+                .iter()
+                .map(|event| format!("{:?}", event.body.kind()))
+                .collect();
             assert_eq!(
                 completed_attempts.len(),
                 1,
-                "unexpected provider attempts: {completed_attempts:?}"
+                "unexpected provider attempts: {completed_attempts:?}; events={event_kinds:?}"
             );
             let content = page
                 .events
