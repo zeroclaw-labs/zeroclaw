@@ -727,6 +727,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg.channels.discord.insert(
         "inventory".into(),
         DiscordConfig {
+            enabled: true,
             archive: true,
             ..Default::default()
         },

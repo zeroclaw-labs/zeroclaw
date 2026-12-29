@@ -684,7 +684,7 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
                 .channels
                 .discord
                 .values()
-                .any(|discord| discord.archive),
+                .any(|discord| discord.enabled && discord.archive),
             "email_search" | "email_read" => {
                 config.channels.email.values().any(|email| email.enabled)
             }

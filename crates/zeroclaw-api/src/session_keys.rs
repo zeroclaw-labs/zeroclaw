@@ -8,6 +8,15 @@
 //! writing the JSONL file, every other layer must use the same sanitized form
 //! to keep lookups consistent across daemon restarts and persisted backends.
 
+/// Canonical transcript suffix for the legacy JSONL session backend.
+pub const JSONL_SESSION_FILE_SUFFIX: &str = ".jsonl";
+/// Canonical durable-metadata suffix paired with a JSONL transcript.
+pub const JSONL_SESSION_METADATA_FILE_SUFFIX: &str = ".metadata.json";
+/// Transcript suffix after a successful JSONL-to-SQLite migration.
+pub const JSONL_SESSION_MIGRATED_FILE_SUFFIX: &str = ".jsonl.migrated";
+/// Metadata suffix after a successful JSONL-to-SQLite migration.
+pub const JSONL_SESSION_MIGRATED_METADATA_FILE_SUFFIX: &str = ".metadata.json.migrated";
+
 /// Maximum number of Unicode scalar values in a session display name.
 pub const MAX_SESSION_NAME_CHARS: usize = 200;
 
