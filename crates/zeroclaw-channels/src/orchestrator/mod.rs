@@ -31463,6 +31463,12 @@ api_key = "anthropic-key"
 
     #[test]
     fn goal_canonical_read_waits_for_same_key_append_and_provenance_publication() {
+        // A one-row cap evicts the marker. Two rows retain it alongside the new answer.
+        assert_goal_append_publication(1, false);
+        assert_goal_append_publication(2, true);
+    }
+
+    fn assert_goal_append_publication(cap: usize, retains_marker: bool) {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -31519,7 +31525,7 @@ api_key = "anthropic-key"
             release: Mutex::new(release_rx),
         }));
         let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
-        cfg.resolved.max_history_messages = 2;
+        cfg.resolved.max_history_messages = cap;
         Arc::get_mut(&mut ctx).unwrap().agent_cfg = Arc::new(cfg);
         ctx.conversation_histories
             .lock()
@@ -31572,8 +31578,12 @@ api_key = "anthropic-key"
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        let expected = vec![initial[1].clone(), answer.clone()];
-        assert!(!owned);
+        let expected = if retains_marker {
+            vec![initial[0].clone(), answer.clone()]
+        } else {
+            vec![answer.clone()]
+        };
+        assert_eq!(owned, retains_marker);
         assert_eq!(
             serde_json::to_value(after).unwrap(),
             serde_json::to_value(&expected).unwrap()
