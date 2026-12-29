@@ -301,6 +301,13 @@ pub struct ModelRoutingConfigTool {
     model_call_gate: Arc<dyn ToolModelCallGate>,
 }
 
+/// Construct large configuration futures outside the caller's poll frame.
+/// Boxing an already constructed future still reserves stack there in debug builds.
+#[inline(never)]
+fn boxed_config_write<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 impl ModelRoutingConfigTool {
     pub fn new(config: Arc<Config>, security: Arc<SecurityPolicy>) -> Self {
         Self {
@@ -1108,15 +1115,16 @@ impl ModelRoutingConfigTool {
                 // Boxed: the rollback holds a whole `Config` across its save,
                 // and an unoptimized build would otherwise carry that state
                 // in this call's own frame.
-                let rolled_back = Box::pin(self.roll_back_set_default(&type_k, &alias_k, &wrote))
-                    .await
-                    .map_err(|error| {
-                        anyhow::Error::msg(format!(
-                            "Model '{model_name}' failed validation, and rolling back \
-                             '{provider_name}' failed, so it may still hold the rejected \
-                             value: {error}"
-                        ))
-                    })?;
+                let rolled_back =
+                    boxed_config_write(|| self.roll_back_set_default(&type_k, &alias_k, &wrote))
+                        .await
+                        .map_err(|error| {
+                            anyhow::Error::msg(format!(
+                                "Model '{model_name}' failed validation, and rolling back \
+                                 '{provider_name}' failed, so it may still hold the rejected \
+                                 value: {error}"
+                            ))
+                        })?;
                 let reverted_to = rolled_back.describe(&provider_name);
 
                 if zeroclaw_providers::dispatch::is_unaccounted_goal_tool_call(probe_err.error()) {
@@ -2291,7 +2299,7 @@ impl Tool for ModelRoutingConfigTool {
                 }
 
                 match action.as_str() {
-                    "set_default" => Box::pin(self.handle_set_default(&args)).await,
+                    "set_default" => boxed_config_write(|| self.handle_set_default(&args)).await,
                     "upsert_scenario" => Box::pin(self.handle_upsert_scenario(&args)).await,
                     "remove_scenario" => Box::pin(self.handle_remove_scenario(&args)).await,
                     "upsert_agent" => Box::pin(self.handle_upsert_agent(&args)).await,

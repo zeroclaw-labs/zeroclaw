@@ -928,7 +928,7 @@ pub async fn run_with_authority(
     DaemonExit,
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
 )> {
-    run_with_authority_and_reload_source(
+    boxed_daemon_run(
         live_config_authority,
         host,
         port,
@@ -940,6 +940,34 @@ pub async fn run_with_authority(
     .await
 }
 
+type DaemonRunResult = Result<(
+    DaemonExit,
+    Option<crate::live_config_authority::ConfigOwnershipGuard>,
+)>;
+
+/// Build the daemon future outside its callers' poll frames. In debug builds
+/// even an inline `Box::pin` reserves stack for the full future before moving it.
+#[inline(never)]
+fn boxed_daemon_run(
+    live_config_authority: crate::LiveConfigAuthority,
+    host: String,
+    port: u16,
+    registry: DaemonRegistry,
+    ephemeral: bool,
+    startup_feedback_enabled: bool,
+    reload_source: ReloadConfigSource,
+) -> futures_util::future::BoxFuture<'static, DaemonRunResult> {
+    Box::pin(run_with_authority_and_reload_source(
+        live_config_authority,
+        host,
+        port,
+        registry,
+        ephemeral,
+        startup_feedback_enabled,
+        reload_source,
+    ))
+}
+
 async fn run_with_authority_and_reload_source(
     live_config_authority: crate::LiveConfigAuthority,
     host: String,
@@ -948,10 +976,7 @@ async fn run_with_authority_and_reload_source(
     ephemeral: bool,
     startup_feedback_enabled: bool,
     reload_source: ReloadConfigSource,
-) -> Result<(
-    DaemonExit,
-    Option<crate::live_config_authority::ConfigOwnershipGuard>,
-)> {
+) -> DaemonRunResult {
     crate::install_default_ports();
 
     let config = live_config_authority.snapshot_config();
@@ -3960,13 +3985,10 @@ mod tests {
         registry: DaemonRegistry,
         ephemeral: bool,
         feedback: bool,
-    ) -> Result<(
-        DaemonExit,
-        Option<crate::live_config_authority::ConfigOwnershipGuard>,
-    )> {
+    ) -> DaemonRunResult {
         let candidate = Box::new(authority.snapshot_config());
         let control_plane = crate::control_plane::ControlPlaneHandle::open(&candidate.data_dir)?;
-        run_with_authority_and_reload_source(
+        boxed_daemon_run(
             authority,
             host,
             port,
@@ -9511,7 +9533,7 @@ mod tests {
 
         let mut local_only_cfg = config.clone();
         local_only_cfg.wss.enabled = false;
-        let daemon = zeroclaw_spawn::spawn!(run(
+        let daemon = zeroclaw_spawn::spawn!(run_fixture(
             local_only_cfg,
             "127.0.0.1".to_string(),
             0,
@@ -9610,7 +9632,7 @@ mod tests {
         ));
         let mut wss_cfg = config.clone();
         wss_cfg.wss.enabled = true;
-        let daemon2 = zeroclaw_spawn::spawn!(run(
+        let daemon2 = zeroclaw_spawn::spawn!(run_fixture(
             wss_cfg,
             "127.0.0.1".to_string(),
             0,
