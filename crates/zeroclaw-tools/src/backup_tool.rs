@@ -3136,6 +3136,25 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn a_restore_that_cannot_open_a_read_only_database_leaves_it_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        create_rollback_db(tmp.path());
+        let name = create(&make_tool(&tmp)).await;
+        let path = tmp.path().join(DB);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // SQLite refuses to open a path that contains a symlink.
+        std::fs::rename(tmp.path().join("memory"), tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("moved"), tmp.path().join("memory")).unwrap();
+
+        assert!(restore_directly(&tmp, &name, &|| Ok(())).await.is_err());
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+    }
+
+    #[tokio::test]
     async fn restore_respects_a_write_rule_for_a_sidecar() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();

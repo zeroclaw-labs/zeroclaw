@@ -315,29 +315,34 @@ pub(super) fn restore(
     #[cfg(unix)]
     let previous_mode =
         cap_std::fs::PermissionsExt::mode(&live.symlink_metadata(name)?.permissions());
-    // Nobody may read the restored content whom the archived mode keeps out.
-    // SQLite needs the owner's access.
+    let write = || -> anyhow::Result<()> {
+        // Nobody may read the restored content whom the archived mode keeps
+        // out. SQLite needs the owner's access.
+        #[cfg(unix)]
+        for file in std::iter::once(PathBuf::from(name)).chain(sidecar_names(name)) {
+            change_mode(live, live_path, &file, |mode| {
+                (mode & archived_mode) | 0o600
+            })?;
+        }
+        let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        refuse_hard_links(live, live_path, name)?;
+        replace_content(&from.connection, &mut to, &destination, checkpoint)
+    };
+    let replaced = write();
+    // Also after a failure, because the owner's access can be new.
     #[cfg(unix)]
-    for file in std::iter::once(PathBuf::from(name)).chain(sidecar_names(name)) {
-        change_mode(live, live_path, &file, |mode| {
-            (mode & archived_mode) | 0o600
-        })?;
-    }
-    let mut to = open(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    refuse_hard_links(live, live_path, name)?;
-    let replaced = replace_content(&from.connection, &mut to, &destination, checkpoint);
-    #[cfg(unix)]
-    change_mode(live, live_path, Path::new(name), |mode| {
+    let mode_restored = change_mode(live, live_path, Path::new(name), |mode| {
         match (&replaced, existed) {
             (Ok(()), true) => mode & archived_mode,
             (Ok(()), false) => archived_mode,
             (Err(_), _) => mode & previous_mode,
         }
-    })?;
+    });
     replaced?;
+    #[cfg(unix)]
+    mode_restored?;
     #[cfg(not(unix))]
     if !existed {
-        drop(to);
         live.set_permissions(name, permissions)?;
     }
     Ok(())
