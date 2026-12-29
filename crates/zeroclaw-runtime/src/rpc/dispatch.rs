@@ -281,6 +281,72 @@ struct TurnCompleteExtras {
 }
 type BoxRpcFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = RpcResult> + Send + 'a>>;
 
+const DEVICE_AUTH_REQUIRED: &str = "device authentication required";
+const DEVICE_REFRESH_RETRY: &str = "device refresh is temporarily unavailable; retry";
+const DEVICE_REFRESH_REFUSED: &str = "device refresh was refused";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn send_device_auth_frame(
+    permit: tokio::sync::mpsc::OwnedPermit<String>,
+    id: &Value,
+    body: Result<Value, JsonRpcError>,
+) -> bool {
+    let response = match body {
+        Ok(result) => JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION,
+            result: Some(result),
+            error: None,
+            id: id.clone(),
+        },
+        Err(error) => JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION,
+            result: None,
+            error: Some(error),
+            id: id.clone(),
+        },
+    };
+    let Ok(frame) = serde_json::to_string(&response) else {
+        return false;
+    };
+    permit.send(frame);
+    true
+}
+
+struct DeviceRefreshCheck {
+    auth: Arc<crate::rpc::auth::RpcInboundAuth>,
+    provider: String,
+}
+
+#[async_trait::async_trait]
+impl crate::security::auth_provider::RefreshedAccessCheck for DeviceRefreshCheck {
+    async fn accept_refreshed_access(
+        &self,
+        binding: &crate::security::auth_provider::GrantBinding,
+        access_token: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .verify_refreshed_access(binding, access_token)
+            .await?
+            .is_some())
+    }
+
+    async fn verify_refreshed_access(
+        &self,
+        binding: &crate::security::auth_provider::GrantBinding,
+        access_token: &str,
+    ) -> anyhow::Result<Option<crate::security::auth_provider::RefreshVerification>> {
+        self.auth
+            .verify_refreshed_device_access(&self.provider, access_token, binding)
+            .await
+    }
+}
+
 fn rpc_err(code: i32, msg: impl Into<String>) -> JsonRpcError {
     JsonRpcError {
         code,
@@ -4969,7 +5035,7 @@ impl RpcDispatcher {
     async fn handle_oidc_sign_out(&self, params: &Value) -> RpcResult {
         let (fingerprint, alias) = self.admit_device_oidc(params)?;
         let provider = format!("oidc.{alias}");
-        let principal = self.auth.as_ref().map(|auth| auth.principal.id.clone());
+        let principal = self.authentication().map(|auth| auth.principal.id.clone());
         let (ledger, secrets) = self
             .ctx
             .auth
@@ -5031,7 +5097,7 @@ impl RpcDispatcher {
             .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
         let fingerprint = fingerprint.to_owned();
         let alias_for_load = alias.to_owned();
-        let connection_principal = self.auth.as_ref().map(|auth| auth.principal.id.clone());
+        let connection_principal = self.authentication().map(|auth| auth.principal.id.clone());
         let ledger_for_load = Arc::clone(&ledger);
         let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
@@ -10260,7 +10326,6 @@ impl RpcDispatcher {
         let authorized = self
             .authorize_session_owner(&req.session_id, Method::SessionReloadContext)
             .await?;
-        self.ctx.sessions.wait_test_control_pause().await;
         let expected_generation = self.capture_session_access(&req.session_id).await?;
         // Fence on the incarnation that was authorized, as `session/configure`
         // does: a same-ID replacement installed between the ownership check
@@ -10323,27 +10388,6 @@ impl RpcDispatcher {
             session_id: req.session_id,
             live: true,
             changed,
-        })
-    }
-
-    async fn handle_session_git_branch(&self, params: &Value) -> RpcResult {
-        let req: SessionIdParams = parse_params(params)?;
-        self.authorize_session_owner(&req.session_id, Method::SessionGitBranch)
-            .await?;
-        let expected_generation = self.capture_session_access(&req.session_id).await?;
-        let cwd = self
-            .ctx
-            .sessions
-            .get_workspace_dir(&req.session_id)
-            .await
-            .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "session not found"))?;
-        self.ensure_session_incarnation(&req.session_id, expected_generation)
-            .await?;
-        let info = crate::rpc::git::head_info(std::path::Path::new(&cwd)).unwrap_or_default();
-        to_result(SessionGitBranchResult {
-            session_id: req.session_id,
-            branch: info.branch,
-            hash: info.hash,
         })
     }
 
