@@ -1628,7 +1628,7 @@ async fn route_inbound_slot(
     };
     turn.msg = hooked;
 
-    let routed_key = conversation_history_key(&turn.msg);
+    let routed_key = routed_conversation_key(&ctx, &turn.msg);
     // Hooks run concurrently, but final route admission is an ordered commit
     // within the source conversation. Waiting here holds neither an execution
     // permit nor a conversation lane, and never waits on another conversation.
