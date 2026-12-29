@@ -1459,7 +1459,7 @@ async fn process_attachments(
                                 trimmed.len()
                             )
                         );
-                        text_parts.push(format!("[Voice] {trimmed}"));
+                        text_parts.push(trimmed.to_string());
                         continue;
                     }
                 }

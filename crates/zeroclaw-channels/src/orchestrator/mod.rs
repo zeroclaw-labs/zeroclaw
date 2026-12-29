@@ -21464,6 +21464,7 @@ pub(crate) mod tests {
         use zeroclaw_config::builtin_tools::EXTERNAL_TOOL_NAMES;
         use zeroclaw_config::validation_warnings::TOOL_COMPILED_OUT;
 
+        zeroclaw_runtime::install_default_ports();
         let temp = TempDir::new().expect("temporary workspace");
         let mut config = Config {
             data_dir: temp.path().join("data"),
@@ -21578,7 +21579,6 @@ pub(crate) mod tests {
         let outside_inventory = BTreeSet::from([
             // Implemented, but the agent registry does not register them.
             "sessions_reset",
-            "sessions_delete",
             // Registered only by the opt-in background skill review.
             "skills_list",
             "skill_view",
@@ -22355,6 +22355,7 @@ temperature = 0.3
     use zeroclaw_runtime::tools::{Tool, ToolOutput, ToolResult};
 
     fn make_workspace() -> TempDir {
+        zeroclaw_runtime::install_default_ports();
         let tmp = TempDir::new().unwrap();
         // Create minimal workspace files
         std::fs::write(tmp.path().join("SOUL.md"), "# Soul\nBe helpful.").unwrap();

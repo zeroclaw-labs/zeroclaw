@@ -52,7 +52,6 @@ pub(crate) struct RefreshHandoff {
 }
 
 impl RefreshHandoff {
-    #[cfg(test)]
     pub(crate) fn new(inbound: Arc<GatewayInboundAuth>) -> Self {
         Self {
             inbound,
