@@ -9539,11 +9539,13 @@ fn async_main(command: clap::Command) -> Result<()> {
         .block_on(async_main_inner(command))
 }
 
+#[cfg(feature = "agent-runtime")]
 const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Set for a command that runs until it is stopped. Its last events should
 /// also survive the machine going down, so its exit syncs the log as well as
 /// writing what is queued.
+#[cfg(feature = "agent-runtime")]
 static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Give the log writer a bounded time to write what is queued for it. The
@@ -9553,6 +9555,7 @@ static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// is all the time an exit spends on the log. The exception is a process
 /// that restarts itself, which also drains before it starts its successor
 /// (`respawn_if_requested_after_log_drain`).
+#[cfg(feature = "agent-runtime")]
 fn settle_log_before_exit() -> Result<()> {
     if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
         zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
@@ -9563,12 +9566,14 @@ fn settle_log_before_exit() -> Result<()> {
     }
 }
 
+#[cfg(feature = "agent-runtime")]
 fn flush_log_before_exit() {
     if let Err(err) = settle_log_before_exit() {
         warn_log_incomplete(&err);
     }
 }
 
+#[cfg(feature = "agent-runtime")]
 fn warn_log_incomplete(err: &anyhow::Error) {
     use std::io::Write as _;
     let error = format!("{err:#}");
@@ -9602,6 +9607,7 @@ fn exit_after_log_flush(code: i32) -> ! {
 /// The successor is started whether or not the backlog got through, and
 /// before anything is said about it: a stderr that nobody reads can block.
 #[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+#[cfg(feature = "agent-runtime")]
 fn respawn_if_requested_after_log_drain() {
     if !zeroclaw_runtime::restart::respawn_requested() {
         return;
