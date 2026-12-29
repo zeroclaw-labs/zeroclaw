@@ -43,7 +43,7 @@ pub(super) fn is_database(
     target: WriteTarget,
 ) -> anyhow::Result<bool> {
     // Opening a shared-memory file would drop the locks on it, see above.
-    if let Some(owner) = sidecar_owner(name)
+    if let Some((owner, _)) = sidecar_owner(name)
         && src.try_exists(owner)?
     {
         return Ok(false);
@@ -60,25 +60,63 @@ pub(super) fn is_database(
     }
 }
 
-/// Whether `name` is a WAL, shared-memory or journal file of a database that
-/// lies next to it. Such a file only has meaning together with its database.
+/// Whether SQLite uses `name` as a WAL, shared-memory or journal file of the
+/// database that lies next to it. Such a file only has meaning together with
+/// its database. Another file can have such a name too.
 pub(super) fn is_sidecar(
     src: &Dir,
     src_path: &Path,
     name: &OsStr,
     target: WriteTarget,
 ) -> anyhow::Result<bool> {
-    match sidecar_owner(name) {
-        Some(database) => is_database(src, src_path, OsStr::new(database), target),
-        None => Ok(false),
+    let Some((database, suffix)) = sidecar_owner(name) else {
+        return Ok(false);
+    };
+    let database = OsStr::new(database);
+    if !is_database(src, src_path, database, target)? {
+        return Ok(false);
+    }
+    match (target, suffix) {
+        (WriteTarget::Archive, "-shm") => is_in_wal_mode(&src_path.join(database)),
+        // `is_live_database` looked at the content of these.
+        (WriteTarget::Archive, _) => Ok(true),
+        (WriteTarget::Live, "-journal") => may_be_sidecar(src, Path::new(name), &[JOURNAL_MAGIC]),
+        (WriteTarget::Live, "-wal") => may_be_sidecar(src, Path::new(name), &WAL_MAGIC),
+        (WriteTarget::Live, _) => Ok(archived_header(src, database)?.is_some_and(is_wal_header)),
     }
 }
 
-fn sidecar_owner(name: &OsStr) -> Option<&str> {
+/// The database that `name` would belong to, and the suffix after its name.
+fn sidecar_owner(name: &OsStr) -> Option<(&str, &'static str)> {
     let name = name.to_str()?;
     SIDECAR_SUFFIXES
-        .iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
+        .into_iter()
+        .find_map(|suffix| Some((name.strip_suffix(suffix)?, suffix)))
+}
+
+/// Whether the live database uses a shared-memory file. The file itself cannot
+/// be read to find out, because closing it would drop the locks on it.
+fn is_in_wal_mode(database: &Path) -> anyhow::Result<bool> {
+    let mode = open(database, OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|connection| {
+        connection.busy_timeout(LOCK_WAIT)?;
+        connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+    });
+    match mode {
+        Ok(mode) => Ok(mode == "wal"),
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            Err(refusal(BUSY, database))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_wal_header(header: [u8; 20]) -> bool {
+    header[READ_VERSION_OFFSET] == 2
 }
 
 /// Write a consistent snapshot of the live database `source` into the archive.
@@ -144,10 +182,55 @@ pub(super) fn check_destination(
     live: &Dir,
     live_path: &Path,
 ) -> anyhow::Result<()> {
+    if is_sidecar(archive, archive_path, name, WriteTarget::Live)? {
+        return Ok(());
+    }
+    refuse_sidecar_in_use(live, live_path, name)?;
     if is_database(archive, archive_path, name, WriteTarget::Live)? {
         refuse_hard_links(live, live_path, name)?;
     } else if is_database(live, live_path, name, WriteTarget::Archive)? {
         return Err(refusal(DAMAGED, &archive_path.join(name)));
+    }
+    Ok(())
+}
+
+/// Fail if SQLite would delete an ordinary live file, because of its name, when
+/// it opens the database `name`, and the archive does not put that file back.
+pub(super) fn refuse_ordinary_neighbours(
+    archive: &Dir,
+    archive_path: &Path,
+    name: &OsStr,
+    live: &Dir,
+    live_path: &Path,
+) -> anyhow::Result<()> {
+    let [wal, _, journal] = sidecar_names(name);
+    for (file, magic) in [(wal, &WAL_MAGIC[..]), (journal, &[JOURNAL_MAGIC][..])] {
+        let put_back = || -> anyhow::Result<bool> {
+            Ok(archive.try_exists(&file)?
+                && !is_sidecar(archive, archive_path, file.as_os_str(), WriteTarget::Live)?)
+        };
+        if !may_be_sidecar(live, &file, magic)? && !put_back()? {
+            return Err(refusal(
+                "tool-backup-error-database-neighbour",
+                &live_path.join(&file),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fail if `name` is a file that a live database uses. An ordinary file must
+/// not replace it.
+pub(super) fn refuse_sidecar_in_use(
+    live: &Dir,
+    live_path: &Path,
+    name: &OsStr,
+) -> anyhow::Result<()> {
+    if live.try_exists(name)? && is_sidecar(live, live_path, name, WriteTarget::Archive)? {
+        return Err(refusal(
+            "tool-backup-error-database-file-in-use",
+            &live_path.join(name),
+        ));
     }
     Ok(())
 }
@@ -219,9 +302,10 @@ pub(super) fn restore(
     let from = ArchivedDatabase::open(archive, archive_path, name)?;
     let existed = live.try_exists(name)?;
     if !existed {
-        for sidecar in sidecar_names(name) {
-            remove_if_present(live, &sidecar)?;
-        }
+        // SQLite would apply these to the new file. It ignores an old `-shm`.
+        let [wal, _, journal] = sidecar_names(name);
+        remove_if_present(live, &wal)?;
+        remove_if_present(live, &journal)?;
         create_private_file(live, name)?;
     }
     // Again, because the files can have changed since `check_destination`.
@@ -330,8 +414,7 @@ impl ArchivedDatabase {
     /// that the archive still matches its manifest afterwards.
     fn open(archive: &Dir, archive_path: &Path, name: &OsStr) -> anyhow::Result<Self> {
         let [wal, _, journal] = sidecar_names(name);
-        let is_wal =
-            archived_header(archive, name)?.is_some_and(|header| header[READ_VERSION_OFFSET] == 2);
+        let is_wal = archived_header(archive, name)?.is_some_and(is_wal_header);
         if !is_wal && !archive.try_exists(&wal)? && !archive.try_exists(&journal)? {
             return Ok(Self {
                 connection: open(&archive_path.join(name), OpenFlags::SQLITE_OPEN_READ_ONLY)?,

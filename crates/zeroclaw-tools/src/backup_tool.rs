@@ -1116,9 +1116,12 @@ fn copy_dir_recursive(
     cancellation: &BlockingOperationCancellation,
 ) -> anyhow::Result<()> {
     ensure_readable(security, src_path)?;
-    for entry in src.entries()? {
+    let mut entries = src.entries()?.collect::<std::io::Result<Vec<_>>>()?;
+    // A database comes before its neighbours `-wal`, `-shm` and `-journal`,
+    // because its restore can remove files with these names.
+    entries.sort_by_key(cap_std::fs::DirEntry::file_name);
+    for entry in entries {
         cancellation.checkpoint()?;
-        let entry = entry?;
         let name = entry.file_name();
         let source_child_path = src_path.join(&name);
         let destination_child_path = dst_path.join(&name);
@@ -1207,6 +1210,10 @@ fn copy_dir_recursive(
             ensure_readable(security, &source_child_path)?;
             let permissions = input.metadata()?.permissions();
             cancellation.checkpoint()?;
+            if matches!(target, WriteTarget::Live) {
+                // Again, because the database can have changed its mode.
+                sqlite::refuse_sidecar_in_use(dst, dst_path, &name)?;
+            }
             copy_file_atomic(dst, Path::new(&name), &mut input, Some(permissions))?;
             cancellation.after_file_copy(&destination_child_path);
         } else {
@@ -1320,6 +1327,9 @@ fn validate_copy_destination(
                         &sidecar.display().to_string(),
                     )));
                 }
+            }
+            if let Some(dir) = dst {
+                sqlite::refuse_ordinary_neighbours(src, src_path, &name, dir, dst_path)?;
             }
         }
         let destination_metadata = match dst {
@@ -3021,6 +3031,108 @@ mod tests {
         let restored = restore(&tool, &name).await;
         assert!(restored.success, "{:?}", restored.error);
         assert_eq!(notes(&open_live_db(tmp.path())), ["kept"]);
+    }
+
+    /// A database in rollback-journal mode, which never uses a `-shm` file.
+    fn create_rollback_db(workspace: &Path) {
+        std::fs::create_dir_all(workspace.join("memory")).unwrap();
+        let db = rusqlite::Connection::open(workspace.join(DB)).unwrap();
+        db.execute_batch("CREATE TABLE notes (body TEXT)").unwrap();
+        add_note(&db, "in the backup");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_file_with_a_shared_memory_name_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        create_rollback_db(tmp.path());
+        let ordinary = tmp.path().join(format!("{DB}-shm"));
+        let content = b"ordinary \0\xff file";
+        std::fs::write(&ordinary, content).unwrap();
+        let tool = make_tool(&tmp);
+
+        let name = create(&tool).await;
+
+        let archived = tmp.path().join("backups").join(&name);
+        assert_eq!(
+            std::fs::read(archived.join(format!("{DB}-shm"))).unwrap(),
+            content
+        );
+        std::fs::write(&ordinary, "changed").unwrap();
+        let restored = restore(&tool, &name).await;
+        assert!(restored.success, "{:?}", restored.error);
+        assert_eq!(std::fs::read(&ordinary).unwrap(), content);
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_ordinary_files_with_sidecar_names_from_copied_archives() {
+        for live_exists in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            create_rollback_db(tmp.path());
+            let memory = tmp.path().join("memory");
+            let archived = tmp.path().join("backups/backup-old/memory");
+            std::fs::create_dir_all(&archived).unwrap();
+            std::fs::copy(tmp.path().join(DB), archived.join("notes.db")).unwrap();
+            let ordinary = ["notes.db-journal", "notes.db-shm", "notes.db-wal"];
+            for file in ordinary {
+                std::fs::write(archived.join(file), format!("ordinary {file}")).unwrap();
+            }
+            if !live_exists {
+                std::fs::remove_file(tmp.path().join(DB)).unwrap();
+            }
+
+            let restored = restore(&make_tool(&tmp), "backup-old").await;
+
+            assert!(restored.success, "{:?}", restored.error);
+            for file in ordinary {
+                assert_eq!(
+                    std::fs::read_to_string(memory.join(file)).unwrap(),
+                    format!("ordinary {file}")
+                );
+                std::fs::remove_file(memory.join(file)).unwrap();
+            }
+            let live = rusqlite::Connection::open(tmp.path().join(DB)).unwrap();
+            assert_eq!(notes(&live), ["in the backup"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_to_lose_an_ordinary_file_with_a_sidecar_name() {
+        for suffix in ["-wal", "-journal"] {
+            let tmp = TempDir::new().unwrap();
+            create_rollback_db(tmp.path());
+            let tool = make_tool(&tmp);
+            let name = create(&tool).await;
+            std::fs::remove_file(tmp.path().join(DB)).unwrap();
+            let ordinary = tmp.path().join(format!("{DB}{suffix}"));
+            std::fs::write(&ordinary, "made after the backup").unwrap();
+
+            let refused = restore(&tool, &name).await;
+
+            assert!(refused.error.unwrap().contains("Move it first"));
+            assert_eq!(
+                std::fs::read_to_string(&ordinary).unwrap(),
+                "made after the backup"
+            );
+            assert!(!tmp.path().join(DB).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_an_ordinary_file_over_a_sidecar_in_use() {
+        let tmp = TempDir::new().unwrap();
+        create_rollback_db(tmp.path());
+        let shm = tmp.path().join(format!("{DB}-shm"));
+        std::fs::write(&shm, "ordinary").unwrap();
+        let tool = make_tool(&tmp);
+        let name = create(&tool).await;
+        std::fs::remove_file(&shm).unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "after backup");
+
+        let refused = restore(&tool, &name).await;
+
+        assert!(refused.error.unwrap().contains("live database uses"));
+        assert_eq!(notes(&live).len(), 2);
     }
 
     #[tokio::test]
