@@ -5757,7 +5757,10 @@ fn rollback_orphan_user_turn(
         .unwrap_or_else(|e| e.into_inner())
         .peek(sender_key)
         .is_some_and(|turns| turns.last().is_some_and(is_orphan));
-    if !cached_orphan {
+    // With a store the stored row goes by id even when the cache no longer ends
+    // in the orphan (evicted, or another row after it): returning here would
+    // leave that row behind. Without one the cache is the only copy.
+    if !cached_orphan && ctx.session_store.is_none() {
         return false;
     }
 
@@ -5784,7 +5787,7 @@ fn rollback_orphan_user_turn(
                 // may end in another row with the same text: it is dropped, and
                 // the next load reads the store back.
                 Ok(RowRemoval::Removed { cursor }) => match cursor {
-                    Some(cursor) if was_current => {
+                    Some(cursor) if was_current && cached_orphan => {
                         persist_lock.set_seen(Seen::At(cursor));
                     }
                     _ => {
@@ -5812,6 +5815,11 @@ fn rollback_orphan_user_turn(
                 }
             }
         }
+    }
+
+    if !cached_orphan {
+        // Nothing was stored for this turn and the cache does not end in it.
+        return false;
     }
 
     let mut histories = ctx
@@ -30480,6 +30488,62 @@ api_key = "anthropic-key"
                 cached.is_none() || cached == Some(stored),
                 "the cache must be dropped or match the store: {cached:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rollback_removes_its_stored_row_when_the_cache_no_longer_ends_in_it() {
+        let jsonl = tempfile::TempDir::new().unwrap();
+        let sqlite = tempfile::TempDir::new().unwrap();
+        let backends: [Arc<dyn SessionBackend>; 2] = [
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(jsonl.path()).unwrap()),
+            Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite.path()).unwrap(),
+            ),
+        ];
+        for store in backends {
+            for evicted in [true, false] {
+                let key = if evicted {
+                    "rollback_evicted_cache"
+                } else {
+                    "rollback_cache_has_a_later_row"
+                };
+                let ctx = test_channel_ctx_with_backend(Arc::clone(&store));
+                let admitted =
+                    append_sender_turn_admitted(&ctx, key, ChatMessage::user("pending"), true)
+                        .unwrap();
+                {
+                    let mut histories = ctx.conversation_histories.lock().unwrap();
+                    if evicted {
+                        histories.pop(key);
+                    } else {
+                        histories
+                            .get_mut(key)
+                            .unwrap()
+                            .push(ChatMessage::assistant("later"));
+                    }
+                }
+
+                assert!(rollback_orphan_user_turn(
+                    &ctx,
+                    key,
+                    "pending",
+                    &admitted.row
+                ));
+
+                assert!(
+                    contents(&store, key).is_empty(),
+                    "the stored row of the failed turn must go (evicted: {evicted})"
+                );
+                assert!(
+                    ctx.conversation_histories
+                        .lock()
+                        .unwrap()
+                        .peek(key)
+                        .is_none_or(|turns| turns.iter().all(|m| m.content != "pending")),
+                    "the cache must not keep the removed row (evicted: {evicted})"
+                );
+            }
         }
     }
 
