@@ -1046,7 +1046,7 @@ async fn catch_up_overdue_jobs(
                 let config = live.as_ref().unwrap_or(config);
                 let run = start
                     .current_job(config)
-                    .filter(|job| claim_due_job(config, job))
+                    .and_then(|job| claim_due_jobs(config, vec![job]).into_iter().next())
                     .and_then(|job| prepare_due_job(config, job, SCHEDULER_COMPONENT, selection));
                 if run.is_some() {
                     start.log_start();
@@ -1056,7 +1056,9 @@ async fn catch_up_overdue_jobs(
             .buffer_unordered(config.scheduler.max_concurrent.max(1));
         tokio::pin!(starts);
         while let Some((result, _admission)) = starts.next().await {
-            report_job_result(event_tx, result);
+            if let Some(result) = result {
+                report_job_result(event_tx, result);
+            }
         }
     }
 
