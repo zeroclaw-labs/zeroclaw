@@ -39,7 +39,7 @@ pub async fn handle_ws_acp(
     // expose or retain a pairing token.
     let dashboard_subject = match crate::dashboard_session::current_caller() {
         Some(crate::dashboard_session::DashboardCaller::Session(session)) => {
-            Some(session.principal().id.clone())
+            Some(session.principal().id.0.clone())
         }
         _ => None,
     };
