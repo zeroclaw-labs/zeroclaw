@@ -3643,7 +3643,7 @@ test('whitespace streamed around a tool call never renders as blank lines', asyn
   await unmount(mounted.renderer);
 });
 
-for (const outcome of ['same', 'other session', 'no id', 'idle', 'answered', 'no store', 'new error', 'unavailable', 'finished', 'running']) {
+for (const outcome of ['same', 'other session', 'no id', 'idle', 'answered', 'no store', 'system row', 'new error', 'unavailable', 'finished', 'running']) {
   test(`detached failure notice: ${outcome}`, async () => {
     const runtime = new FakeSessionRuntime();
     const mounted = await mountChat(runtime, true);
@@ -3670,23 +3670,96 @@ for (const outcome of ['same', 'other session', 'no id', 'idle', 'answered', 'no
         return sessionState('A', 'error', outcome === 'new error' ? 'two' : 'one');
       });
       runtime.queueMessages('A', async () => answered('task', 'newer reply'));
-      await act(async () => { snapshot.resolve(outcome === 'answered'
-        ? answered('task', 'saved reply') : messagesResponse('A', outcome !== 'no store', ['task'])); });
+      const rows = outcome === 'answered' ? answered('task', 'saved reply')
+        : messagesResponse('A', outcome !== 'no store', ['task']);
+      if (outcome === 'system row') rows.messages.push({ role: 'system', content: 'metadata', created_at: null });
+      await act(async () => { snapshot.resolve(rows); });
       await flushPromises();
       const notices = mounted.context().messages.filter(m => m.notice && m.content.includes('Check the results'));
-      assert.equal(notices.length, outcome === 'same' ? 1 : 0);
-      if (outcome === 'same') {
+      const show = outcome === 'same' || outcome === 'system row';
+      assert.equal(notices.length, show ? 1 : 0);
+      if (show) {
+        assert.equal(notices[0]!.fromHistory, true);
         assert.equal(notices[0]!.ephemeral, true);
         assert.ok(storage.getItem('zeroclaw_chat_history_v1:A')?.includes('task'));
         assert.ok(!storage.getItem('zeroclaw_chat_history_v1:A')?.includes('Check the results'));
       }
+      if (outcome === 'unavailable') assert.equal(runtime.messageCalls.length, 2);
       if (outcome === 'finished') assert.ok(mounted.context().messages.some(m => m.content === 'newer reply'));
       if (outcome === 'answered') assert.ok(mounted.context().messages.some(m => m.content === 'saved reply'));
       assert.equal(mounted.context().typing, outcome === 'running');
-      const confirm = ['same', 'new error', 'unavailable', 'finished', 'running'].includes(outcome);
+      const confirm = ['same', 'system row', 'new error', 'unavailable', 'finished', 'running'].includes(outcome);
       assert.equal(stateCallsFor(runtime, 'A') - calls, confirm ? 2 : 1);
       assert.equal(textarea(mounted.renderer).props.value, 'unsent draft');
       assert.deepEqual(runtime.sockets.flatMap(s => s.sent), ['task']);
     } finally { await unmount(mounted.renderer); }
   });
 }
+
+for (const outcome of ['state timeout', 'other session', 'refresh failed', 'refresh timeout', 'refresh mismatch', 'clear']) {
+  test(`detached failure notice: keep the first snapshot on ${outcome}`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const pending = new Deferred<SessionStateResponse>();
+    runtime.queueStatePlan('A', async () => sessionState('A', 'error', 'one'));
+    runtime.queueStatePlan('A', () => pending.promise);
+    runtime.queueMessages('A', async () => messagesResponse('A', true, ['first snapshot']));
+    runtime.queueMessages('A', async () => {
+      if (outcome === 'refresh timeout') return new Promise<SessionMessagesResponse>(() => {});
+      if (outcome === 'refresh mismatch') return messagesResponse('B', true, ['other transcript']);
+      throw Error('offline');
+    });
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const mounted = await mountChat(runtime);
+    try {
+      await flushPromises();
+      assert.equal(runtime.stateCalls.length, 2);
+      if (outcome === 'clear') {
+        await act(async () => { mounted.context().clearAllMessages(); });
+        assert.equal(runtime.stateCalls[1]!.signal?.aborted, true);
+      }
+      if (outcome !== 'state timeout') {
+        await act(async () => { pending.resolve(outcome === 'other session'
+          ? sessionState('B', 'error', 'one') : sessionState('A', 'idle')); });
+      }
+      await flushPromises();
+      await act(async () => { mock.timers.tick(STATE_CHECK_TIMEOUT_MS); });
+      await flushPromises();
+      assert.equal(mounted.context().hydrated, true);
+      assert.equal(mounted.context().sessionPersistence, true);
+      assert.deepEqual(mounted.context().messages.map(m => m.content), outcome === 'clear' ? [] : ['first snapshot']);
+      assert.equal(runtime.messageCalls.length, outcome.startsWith('refresh') ? 2 : 1);
+    } finally { mock.timers.reset(); await unmount(mounted.renderer); }
+  });
+}
+
+test('detached failure notice: do not attach an old failure after a local prompt', async () => {
+  storage.setItem('zeroclaw_chat_history_v1:A', JSON.stringify({ messages: [
+    { id: 'unsent', local: true, role: 'user', content: 'not committed', timestamp: new Date().toISOString() },
+  ] }));
+  const runtime = new FakeSessionRuntime();
+  for (let i = 0; i < 2; i++) runtime.queueStatePlan('A', async () => sessionState('A', 'error', 'one'));
+  runtime.queueMessages('A', async () => messagesResponse('A', true, ['older']));
+  const mounted = await mountChat(runtime);
+  try {
+    await settle();
+    assert.deepEqual(mounted.context().messages.map(m => m.content), ['older', 'not committed']);
+  } finally { await unmount(mounted.renderer); }
+});
+
+test('detached failure notice: a watched turn fails while away', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueStates('A', 'running');
+  for (let i = 0; i < 3; i++) runtime.queueStatePlan('A', async () => sessionState('A', 'error', 'one'));
+  runtime.queueMessages('A', async () => messagesResponse('A', true));
+  runtime.queueMessages('A', async () => answered('task'));
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const mounted = await mountChat(runtime);
+  try {
+    await flushPromises();
+    assert.equal(mounted.context().typing, true);
+    await advancePoll();
+    assert.equal(mounted.context().typing, false);
+    assert.equal(mounted.context().messages.filter(m => m.notice).length, 1);
+    assert.deepEqual(runtime.sockets.flatMap(s => s.sent), []);
+  } finally { mock.timers.reset(); await unmount(mounted.renderer); }
+});

@@ -341,7 +341,7 @@ export interface AgentSessionRuntime {
     sessionId: string;
     autoReconnect?: boolean;
   }): SessionSocket;
-  getMessages(sessionId: string): Promise<SessionMessagesResponse>;
+  getMessages(sessionId: string, signal?: AbortSignal): Promise<SessionMessagesResponse>;
   /** Poll detached turns for transports that cannot reattach and replay. */
   getState?(sessionId: string, signal?: AbortSignal): Promise<SessionStateResponse>;
   delete(sessionId: string): Promise<{ deleted: boolean }>;
@@ -679,14 +679,10 @@ export function AgentProvider({
     // check without an answer by its deadline, or one the watch ends: each
     // check is cancelled and stops being awaited, whatever its request does.
     let runningTurnId = '';
-    let failedTurnId: string | undefined;
+    // A terminal error id, null for a confirmed idle session, or unknown.
+    let failedTurnId: string | null | undefined;
     const getState = sessionRuntime.getState?.bind(sessionRuntime);
-    const turnStillRunning = async (): Promise<boolean> => {
-      failedTurnId = undefined;
-      if (!getState || watch.signal.aborted) return false;
-      // Only a check that starts after Stop's refusal may confirm it: one
-      // already out may carry an answer the gateway gave before the turn ended.
-      const refusedAtStart = stopRefusedRef.current;
+    const boundedRead = async <T,>(read: (signal: AbortSignal) => Promise<T>): Promise<T> => {
       const check = new AbortController();
       const end = () => check.abort();
       const deadline = setTimeout(end, STATE_CHECK_TIMEOUT_MS);
@@ -695,9 +691,23 @@ export function AgentProvider({
         const ended = new Promise<never>((_, reject) => {
           check.signal.addEventListener('abort', () => reject(new Error('state check ended')));
         });
-        const res = await Promise.race([getState(sid, check.signal), ended]);
+        return await Promise.race([read(check.signal), ended]);
+      } finally {
+        clearTimeout(deadline);
+        watch.signal.removeEventListener('abort', end);
+      }
+    };
+    const turnStillRunning = async (): Promise<boolean> => {
+      failedTurnId = undefined;
+      if (!getState || watch.signal.aborted) return false;
+      // Only a check that starts after Stop's refusal may confirm it: one
+      // already out may carry an answer the gateway gave before the turn ended.
+      const refusedAtStart = stopRefusedRef.current;
+      try {
+        const res = await boundedRead(signal => getState(sid, signal));
         if (res.session_id !== sid) return false;
-        if (res.state === 'error') failedTurnId = res.turn_id;
+        if (res.state === 'error') failedTurnId = res.turn_id || undefined;
+        if (res.state === 'idle') failedTurnId = null;
         const turnId = res.state === 'running' ? res.turn_id ?? '' : null;
         const disowned = disownedTurnsRef.current.get(sid);
         if (disowned !== undefined && disowned !== turnId) disownedTurnsRef.current.delete(sid);
@@ -726,9 +736,6 @@ export function AgentProvider({
         return true;
       } catch {
         return false;
-      } finally {
-        clearTimeout(deadline);
-        watch.signal.removeEventListener('abort', end);
       }
     };
 
@@ -750,12 +757,15 @@ export function AgentProvider({
         if (runningBeforeLoad) pendingStartedOverRef.current = null;
         let res = await sessionRuntime.getMessages(sid);
         if (cancelled) return;
+        if (res.session_id !== sid) throw new Error('Session transcript mismatch');
         let confirmedFailure = false;
+        // Match the rows displayed by mapServerMessagesToPersisted.
+        let last = res.messages.length - 1;
+        while (last >= 0 && res.messages[last]?.role === 'system') last--;
         // A detached viewer may have missed the terminal error frame. The
         // state and transcript are separate reads: another client could have
         // started or finished a different turn during the transcript load.
-        if (failedTurnId && res.session_persistence && res.session_id === sid
-          && res.messages[res.messages.length - 1]?.role === 'user'
+        if (failedTurnId && res.session_persistence && res.messages[last]?.role === 'user'
           && !watch.signal.aborted && !typingRef.current
           && localMessageMutationVersionRef.current === hydrationStartedAtMutationVersion) {
           const expected = failedTurnId;
@@ -766,10 +776,15 @@ export function AgentProvider({
             pendingStartedOverRef.current = null;
           } else if (!watch.signal.aborted && failedTurnId === expected) {
             confirmedFailure = true;
-          } else if (!watch.signal.aborted) {
-            // A changed or unavailable state cannot confirm a failure. Read
-            // the latest transcript once, never resubmit the user's message.
-            res = await sessionRuntime.getMessages(sid);
+          } else if (!watch.signal.aborted && failedTurnId !== undefined) {
+            // Only refresh for a confirmed change. A failed secondary read
+            // must not discard the snapshot we have or block the composer.
+            try {
+              const latest = await boundedRead(signal => sessionRuntime.getMessages(sid, signal));
+              if (latest.session_id === sid && latest.session_persistence) res = latest;
+            } catch {
+              // Keep the initial snapshot without attributing an error to it.
+            }
             if (cancelled) return;
           }
         }
