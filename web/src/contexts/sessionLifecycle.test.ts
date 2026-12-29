@@ -3642,3 +3642,51 @@ test('whitespace streamed around a tool call never renders as blank lines', asyn
   assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
   await unmount(mounted.renderer);
 });
+
+for (const outcome of ['same', 'other session', 'no id', 'idle', 'answered', 'no store', 'new error', 'unavailable', 'finished', 'running']) {
+  test(`detached failure notice: ${outcome}`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const mounted = await mountChat(runtime, true);
+    try {
+      await openSocket(runtime, 0);
+      await settle();
+      await typeInComposer(mounted.renderer, 'unsent draft');
+      await act(async () => { mounted.context().sendMessage('task'); });
+      const calls = stateCallsFor(runtime, 'A');
+      runtime.queueStatePlan('A', async () => sessionState(
+        outcome === 'other session' ? 'B' : 'A', outcome === 'idle' ? 'idle' : 'error',
+        outcome === 'no id' ? undefined : 'one',
+      ));
+      const snapshot = new Deferred<SessionMessagesResponse>();
+      runtime.queueMessages('A', () => snapshot.promise);
+      await act(async () => { runtime.sockets[0]!.emitClose(1006); });
+      await openSocket(runtime, 0);
+      await flushPromises();
+      assert.equal(mounted.context().hydrated, false);
+      runtime.queueStatePlan('A', async () => {
+        if (outcome === 'unavailable') throw Error('offline');
+        if (outcome === 'running') return sessionState('A', 'running', 'two');
+        if (outcome === 'finished') return sessionState('A', 'idle');
+        return sessionState('A', 'error', outcome === 'new error' ? 'two' : 'one');
+      });
+      runtime.queueMessages('A', async () => answered('task', 'newer reply'));
+      await act(async () => { snapshot.resolve(outcome === 'answered'
+        ? answered('task', 'saved reply') : messagesResponse('A', outcome !== 'no store', ['task'])); });
+      await flushPromises();
+      const notices = mounted.context().messages.filter(m => m.notice && m.content.includes('Check the results'));
+      assert.equal(notices.length, outcome === 'same' ? 1 : 0);
+      if (outcome === 'same') {
+        assert.equal(notices[0]!.ephemeral, true);
+        assert.ok(storage.getItem('zeroclaw_chat_history_v1:A')?.includes('task'));
+        assert.ok(!storage.getItem('zeroclaw_chat_history_v1:A')?.includes('Check the results'));
+      }
+      if (outcome === 'finished') assert.ok(mounted.context().messages.some(m => m.content === 'newer reply'));
+      if (outcome === 'answered') assert.ok(mounted.context().messages.some(m => m.content === 'saved reply'));
+      assert.equal(mounted.context().typing, outcome === 'running');
+      const confirm = ['same', 'new error', 'unavailable', 'finished', 'running'].includes(outcome);
+      assert.equal(stateCallsFor(runtime, 'A') - calls, confirm ? 2 : 1);
+      assert.equal(textarea(mounted.renderer).props.value, 'unsent draft');
+      assert.deepEqual(runtime.sockets.flatMap(s => s.sent), ['task']);
+    } finally { await unmount(mounted.renderer); }
+  });
+}

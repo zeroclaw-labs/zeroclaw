@@ -679,8 +679,10 @@ export function AgentProvider({
     // check without an answer by its deadline, or one the watch ends: each
     // check is cancelled and stops being awaited, whatever its request does.
     let runningTurnId = '';
+    let failedTurnId: string | undefined;
     const getState = sessionRuntime.getState?.bind(sessionRuntime);
     const turnStillRunning = async (): Promise<boolean> => {
+      failedTurnId = undefined;
       if (!getState || watch.signal.aborted) return false;
       // Only a check that starts after Stop's refusal may confirm it: one
       // already out may carry an answer the gateway gave before the turn ended.
@@ -694,6 +696,8 @@ export function AgentProvider({
           check.signal.addEventListener('abort', () => reject(new Error('state check ended')));
         });
         const res = await Promise.race([getState(sid, check.signal), ended]);
+        if (res.session_id !== sid) return false;
+        if (res.state === 'error') failedTurnId = res.turn_id;
         const turnId = res.state === 'running' ? res.turn_id ?? '' : null;
         const disowned = disownedTurnsRef.current.get(sid);
         if (disowned !== undefined && disowned !== turnId) disownedTurnsRef.current.delete(sid);
@@ -738,14 +742,37 @@ export function AgentProvider({
         // it leaves `running`, so a turn that ends after this answer is either
         // in the transcript or caught by the watch; asked afterwards, a turn
         // ending between the two reads would leave its answer unloaded.
-        const runningBeforeLoad = await turnStillRunning();
+        let runningBeforeLoad = await turnStillRunning();
         if (cancelled) return;
         reloadTurnCheckRef.current = { watch, state: runningBeforeLoad ? 'running' : 'idle' };
         // A running turn means the gateway still has the conversation: a
         // notice deferred before the check answered was about a live turn.
         if (runningBeforeLoad) pendingStartedOverRef.current = null;
-        const res = await sessionRuntime.getMessages(sid);
+        let res = await sessionRuntime.getMessages(sid);
         if (cancelled) return;
+        let confirmedFailure = false;
+        // A detached viewer may have missed the terminal error frame. The
+        // state and transcript are separate reads: another client could have
+        // started or finished a different turn during the transcript load.
+        if (failedTurnId && res.session_persistence && res.session_id === sid
+          && res.messages[res.messages.length - 1]?.role === 'user'
+          && !watch.signal.aborted && !typingRef.current
+          && localMessageMutationVersionRef.current === hydrationStartedAtMutationVersion) {
+          const expected = failedTurnId;
+          runningBeforeLoad = await turnStillRunning();
+          if (cancelled) return;
+          if (runningBeforeLoad) {
+            reloadTurnCheckRef.current = { watch, state: 'running' };
+            pendingStartedOverRef.current = null;
+          } else if (!watch.signal.aborted && failedTurnId === expected) {
+            confirmedFailure = true;
+          } else if (!watch.signal.aborted) {
+            // A changed or unavailable state cannot confirm a failure. Read
+            // the latest transcript once, never resubmit the user's message.
+            res = await sessionRuntime.getMessages(sid);
+            if (cancelled) return;
+          }
+        }
         serverKeepsTranscriptsRef.current = res.session_persistence;
         setSessionPersistence(res.session_persistence);
         if (res.session_persistence) {
@@ -761,9 +788,17 @@ export function AgentProvider({
             const completedReplay = replayedCompletionRef.current === replay ? replay : undefined;
             if (completedReplay) replayedCompletionRef.current = null;
             const tail = uncommittedLocalTail(snapshotUsers, browserCopy);
+            const notices: ChatMessage[] = confirmedFailure && !completedReplay && !typingRef.current
+              && tail.length === 0 && hydrated[hydrated.length - 1]?.role === 'user'
+              ? [{
+                id: generateUUID(), role: 'agent', content: t('agent.turn_failed_without_reply'),
+                timestamp: new Date(), ephemeral: true, notice: true, fromHistory: true,
+              }]
+              : [];
             setMessages((previous) => [
               ...(getState ? hydrated : preserveAcpChatDetails(hydrated, previous, completedReplay)),
               ...tail,
+              ...notices,
               ...(completedReplay?.failure ? [completedReplay.failure] : []),
             ]);
           }
