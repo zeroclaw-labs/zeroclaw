@@ -836,6 +836,35 @@ schedule = { kind = "cron", expr = "0 7 * * *" }
 }
 
 #[test]
+fn t11_cron_feishu_delivery_points_at_migrated_feishu_alias() {
+    // V2 `[channels.feishu]` becomes `[channels.lark.feishu]`; a cron job that
+    // delivered to `feishu` must target that alias, not `feishu.default`
+    // (which resolves to `[channels.lark.default]`).
+    let raw = r#"
+schema_version = 2
+
+[channels.feishu]
+enabled = true
+app_id = "cli_feishu"
+app_secret = "secret"
+
+[[cron.jobs]]
+name = "Daily Report"
+job_type = "agent"
+prompt = "Post the daily report"
+schedule = { kind = "cron", expr = "0 9 * * *" }
+delivery = { mode = "announce", channel = "feishu", to = "oc_team" }
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 cron + feishu migrates");
+    assert!(cfg.channels.lark.contains_key("feishu"));
+    let delivery = cfg.cron["daily_report"]
+        .delivery
+        .as_ref()
+        .expect("delivery kept");
+    assert_eq!(delivery.channel.as_deref(), Some("feishu.feishu"));
+}
+
+#[test]
 fn t11_cron_subsystem_knobs_moved_to_scheduler() {
     let cfg = v3_config();
     assert_eq!(
