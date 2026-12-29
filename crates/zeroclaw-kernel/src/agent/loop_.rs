@@ -3729,7 +3729,7 @@ async fn run_inner(
                         zeroclaw_api::session_events::capture::SessionExecutionPort::execute(
                             port.as_ref(),
                             input,
-                            turn_future,
+                            Box::pin(turn_future),
                         )
                         .await?
                     }
