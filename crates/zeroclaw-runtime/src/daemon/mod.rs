@@ -3343,8 +3343,13 @@ fn validate_heartbeat_channel_config(config: &Config, channel: &str) -> Result<(
     // is keyed by channel *type*, so validate the type segment. The delivery
     // path (deliver_announcement) resolves the instance alias at send time,
     // matching how cron delivery accepts `<type>.<alias>` refs — see
-    // cron_delivery_channel_pattern.
-    let channel_type = channel.split_once('.').map_or(channel, |(ty, _)| ty);
+    // cron_delivery_channel_pattern. Feishu has no table of its own: it is a
+    // `[channels.lark.<alias>]` block with `use_feishu = true`, and delivery
+    // routes `feishu` there, so check it against the Lark registry entry.
+    let channel_type = match channel.split_once('.').map_or(channel, |(ty, _)| ty) {
+        ty if ty.eq_ignore_ascii_case("feishu") => "lark",
+        ty => ty,
+    };
     if !config.channels.is_known_channel(channel_type) {
         anyhow::bail!("unsupported heartbeat.target channel: {channel}");
     }
@@ -5126,6 +5131,33 @@ mod tests {
                 .contains("unsupported heartbeat.target channel"),
             "expected unsupported-channel rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_delivery_accepts_feishu_target_configured_under_lark() {
+        // Feishu has no table of its own: it is configured as a
+        // `[channels.lark.<alias>]` block with `use_feishu = true`, and the
+        // delivery layer routes `feishu` / `feishu.<alias>` there. A
+        // heartbeat aimed at Feishu must not be refused as an unknown channel.
+        let mut config = Config::default();
+        config.channels.lark.insert(
+            "feishu".to_string(),
+            zeroclaw_config::schema::LarkConfig {
+                use_feishu: true,
+                ..Default::default()
+            },
+        );
+        config.heartbeat.to = Some("oc_heartbeat_chat".into());
+
+        for target in ["feishu", "feishu.feishu"] {
+            config.heartbeat.target = Some(target.into());
+            let resolved = resolve_heartbeat_delivery(&config)
+                .unwrap_or_else(|err| panic!("{target} was refused: {err}"));
+            assert_eq!(
+                resolved,
+                Some((target.to_string(), "oc_heartbeat_chat".to_string()))
+            );
+        }
     }
 
     #[test]
