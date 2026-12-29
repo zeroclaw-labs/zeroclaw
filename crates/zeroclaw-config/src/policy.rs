@@ -7412,7 +7412,7 @@ impl SecurityPolicy {
     /// location and apply wherever they land; relative entries are gated on
     /// [`Self::under_writable_root`].
     fn write_guardrail_denies(&self, resolved: &Path) -> bool {
-        use crate::sandbox_policy::guardrail_entry_matches;
+        use crate::sandbox_policy::{guardrail_entry_is_anchored, guardrail_entry_matches};
 
         // A matching exception lifts the DEFAULT guardrail deny effect for
         // this specific path only: siblings stay denied (the exception entry
@@ -7427,9 +7427,7 @@ impl SecurityPolicy {
 
         let gated_off_covered_roots = !self.under_writable_root(resolved);
         for entry in crate::schema::MANDATORY_DENY_WRITE {
-            let expanded = shellexpand::tilde(entry);
-            let anchored = expanded.starts_with('/') || expanded.starts_with('~');
-            if gated_off_covered_roots && !anchored {
+            if gated_off_covered_roots && !guardrail_entry_is_anchored(entry) {
                 continue;
             }
             if guardrail_entry_matches(entry, resolved, &self.workspace_dir) {

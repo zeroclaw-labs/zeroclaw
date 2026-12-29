@@ -3321,6 +3321,9 @@ impl GitOperationsTool {
                     })?;
                 self.sanitize_git_args(raw_path)?;
                 let worktree_path = self.ensure_worktree_add_target_allowed(raw_path)?;
+                // Only Git's arguments and messages use this spelling. Policy
+                // checks need `worktree_path`: on Windows the approved roots
+                // are canonical `\\?\C:\...` paths, which this one is not under.
                 let git_worktree_path = Self::git_worktree_path(&worktree_path);
                 let git_worktree_path = git_worktree_path.to_str().ok_or_else(|| {
                     anyhow::Error::msg("Worktree path must be valid UTF-8 for git execution")
@@ -3500,7 +3503,7 @@ impl GitOperationsTool {
                                 .as_ref()
                                 .map(|r| r.commit.as_str())
                                 .unwrap_or_default(),
-                            Path::new(git_worktree_path),
+                            &worktree_path,
                         )
                         .await
                 {
@@ -3520,11 +3523,7 @@ impl GitOperationsTool {
                     });
                 }
                 if let Err(e) = self
-                    .verify_checkout_result(
-                        &resolved,
-                        expected_branch.as_deref(),
-                        Path::new(git_worktree_path),
-                    )
+                    .verify_checkout_result(&resolved, expected_branch.as_deref(), &worktree_path)
                     .await
                 {
                     ::zeroclaw_log::record!(
