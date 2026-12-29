@@ -3727,12 +3727,29 @@ async fn run_inner(
                 ));
                 let response = match (native_session, native_input) {
                     (Some(port), Some(input)) => {
-                        zeroclaw_api::session_events::capture::SessionExecutionPort::execute(
+                        let response =
+                            zeroclaw_api::session_events::capture::SessionExecutionPort::execute(
+                                port.as_ref(),
+                                input,
+                                Box::pin(turn_future),
+                            )
+                            .await?;
+                        let context = zeroclaw_api::session_events::capture::ContextSnapshot {
+                            messages: history
+                                .iter()
+                                .filter(|message| message.role != "system")
+                                .cloned()
+                                .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
+                                .collect(),
+                            history_has_trim_breadcrumb: Some(history_has_trim_breadcrumb),
+                        };
+                        zeroclaw_api::session_events::capture::SessionContextPort::replace_context(
                             port.as_ref(),
-                            input,
-                            Box::pin(turn_future),
+                            context,
+                            "cli_turn_complete",
                         )
-                        .await?
+                        .await?;
+                        response
                     }
                     _ => turn_future.await?,
                 };
