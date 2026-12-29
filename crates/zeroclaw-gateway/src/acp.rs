@@ -33,9 +33,19 @@ pub async fn handle_ws_acp(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    // Dashboard WebSocket clients authenticate with the signed-in session
+    // cookie, while native ACP clients use the pairing token. Keep both
+    // entrances on the same ACP handler so browser sessions do not need to
+    // expose or retain a pairing token.
+    let dashboard_subject = match crate::dashboard_session::current_caller() {
+        Some(crate::dashboard_session::DashboardCaller::Session(session)) => {
+            Some(session.principal().id.clone())
+        }
+        _ => None,
+    };
     if state.pairing.require_pairing() {
         let token = extract_ws_token(&headers, params.token.as_deref()).unwrap_or("");
-        if !state.pairing.is_authenticated(token) {
+        if !state.pairing.is_authenticated(token) && dashboard_subject.is_none() {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
                 "Unauthorized - provide Authorization header, Sec-WebSocket-Protocol bearer, or ?token= query param",
@@ -55,7 +65,8 @@ pub async fn handle_ws_acp(
     };
 
     let subject = extract_ws_token(&headers, params.token.as_deref())
-        .and_then(|token| state.pairing.authenticate_and_hash(token));
+        .and_then(|token| state.pairing.authenticate_and_hash(token))
+        .or(dashboard_subject);
     ws.on_upgrade(move |socket| handle_socket(socket, state, params.agent, subject))
         .into_response()
 }

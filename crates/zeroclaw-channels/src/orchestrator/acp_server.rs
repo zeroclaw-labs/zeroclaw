@@ -8384,6 +8384,7 @@ mod tests {
                 .await;
             let mut config = make_test_config(directory.path());
             config.channels.session_backend = backend.into();
+            config.channels.session_persistence = true;
             config.memory.backend = "none".into();
             config.memory.auto_save = false;
             config.reliability.provider_retries = 0;

@@ -2328,7 +2328,14 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            Self::with_config(|_| {}).await
+            Self::with_config(|config| {
+                // Dashboard lifecycle tests assert that a closed conversation
+                // remains in the standard session history. Keep the fixture
+                // on the durable path; tests that exercise an explicit
+                // in-memory mode can override this in `with_config`.
+                config.channels.session_persistence = true;
+            })
+            .await
         }
 
         async fn with_config(tweak: impl FnOnce(&mut Config)) -> Self {

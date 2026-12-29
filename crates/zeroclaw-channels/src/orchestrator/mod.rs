@@ -26910,7 +26910,7 @@ api_key = "anthropic-key"
             agent_transcription_provider: String::new(),
             hooks,
             non_cli_excluded_tools: Arc::new(Vec::new()),
-            autonomy_level: AutonomyLevel::default(),
+            autonomy_level: AutonomyLevel::Full,
             tool_call_dedup_exempt: Arc::new(Vec::new()),
             model_routes: Arc::new(Vec::new()),
             query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
@@ -29496,6 +29496,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 data_dir: temp.path().to_owned(),
                 ..Default::default()
             };
+            config.channels.session_persistence = true;
             config.agents.insert("test-agent".into(), agent.clone());
             config.peer_groups.insert(
                 "fixture".into(),
@@ -33093,6 +33094,7 @@ BTC is currently around $65,000 based on latest tool output."#
             data_dir: tmp.path().to_owned(),
             ..Default::default()
         };
+        config.channels.session_persistence = true;
         let agent = zeroclaw_config::schema::AliasedAgentConfig {
             channels: vec![zeroclaw_config::providers::ChannelRef(
                 "test-channel".into(),
@@ -36969,7 +36971,9 @@ api_key = "other-key"
                 key: "memory_key_1".to_string(),
                 content: "Age is 45".to_string(),
                 category: zeroclaw_memory::MemoryCategory::Conversation,
-                timestamp: "2026-02-20T00:00:00Z".to_string(),
+                // Keep the fixture recent so the production time-decay stage
+                // cannot age the test row out as the calendar advances.
+                timestamp: chrono::Utc::now().to_rfc3339(),
                 session_id: None,
                 score: Some(0.9),
                 namespace: "default".into(),
@@ -51614,7 +51618,10 @@ api_key = "other-key"
                     key: format!("key-for-{}", query),
                     content: format!("memory-for-{}", query),
                     category: zeroclaw_memory::MemoryCategory::Conversation,
-                    timestamp: "2026-02-20T00:00:00Z".to_string(),
+                    // This row must survive the real decay pipeline; a fixed
+                    // historical date would eventually make the assertion
+                    // depend on when CI happens to run.
+                    timestamp: chrono::Utc::now().to_rfc3339(),
                     session_id: None,
                     score: Some(0.9),
                     namespace: "default".into(),
