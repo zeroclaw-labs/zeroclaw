@@ -627,8 +627,8 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
         let total_zone_chars = identity_zone
             .and_then(|(zone_start, zone_end)| prompt.get(zone_start..zone_end))
             .map(|zone| zone.chars().count());
-        let dropped_sections = identity_zone.map_or_else(Vec::new, |(_, zone_end)| {
-            section_headers_after(&prompt, zone_end)
+        let section_spans = identity_zone.map_or_else(Vec::new, |(_, zone_end)| {
+            section_spans_after(&prompt, zone_end)
         });
         let assembled_chars = prompt.chars().count();
         // The orientation is runtime-critical, so it must land inside the
@@ -636,6 +636,7 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
         // so it always survives even when the assembled prompt overflows.
         let orientation_chars = TIMESTAMP_ORIENTATION.chars().count();
         let retain_content = max_chars >= orientation_chars;
+        let mut retained_bytes = 0;
         if retain_content {
             // Keep the top portion (identity + safety) minus the required tail.
             let end = max_chars - orientation_chars;
@@ -643,6 +644,7 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
                 .char_indices()
                 .nth(end)
                 .map_or(prompt.len(), |(index, _)| index);
+            retained_bytes = byte_end;
             prompt.truncate(byte_end);
         } else {
             // When the budget cannot hold both retained content and the
@@ -653,6 +655,8 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
             prompt.clear();
             prompt.extend(TIMESTAMP_ORIENTATION.chars().take(end));
         }
+        let (dropped_sections, cut_sections) =
+            classify_section_spans(&section_spans, retained_bytes);
         // Measure the identity zone on the retained content alone, before the
         // orientation is re-appended, so `retained_chars` counts only prompt
         // text and the full-retained early return stays exact.
@@ -661,6 +665,7 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
             identity_zone,
             total_zone_chars,
             &dropped_sections,
+            &cut_sections,
             assembled_chars,
             max_chars,
         );
@@ -710,16 +715,65 @@ fn project_context_zone(prompt: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// Section headers (`## ` lines) at or after the byte offset, in order.
-fn section_headers_after(prompt: &str, offset: usize) -> Vec<String> {
-    prompt
-        .get(offset.min(prompt.len())..)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.strip_prefix("## "))
-        .map(str::trim_end)
-        .map(str::to_string)
+/// One `## ` section after the identity zone, with the byte offset where its
+/// last non-whitespace content ends.
+struct SectionSpan {
+    name: String,
+    header_end: usize,
+    content_end: usize,
+}
+
+/// Sections (`## ` lines) at or after the byte offset, in order.
+fn section_spans_after(prompt: &str, offset: usize) -> Vec<SectionSpan> {
+    let base = offset.min(prompt.len());
+    let Some(rest) = prompt.get(base..) else {
+        return Vec::new();
+    };
+    let mut headers: Vec<(String, usize, usize)> = Vec::new();
+    let mut cursor = 0;
+    for line in rest.split_inclusive('\n') {
+        let text = line.trim_end_matches('\n').trim_end_matches('\r');
+        if let Some(name) = text.strip_prefix("## ") {
+            let start = base + cursor;
+            headers.push((name.trim_end().to_string(), start, start + text.len()));
+        }
+        cursor += line.len();
+    }
+    headers
+        .iter()
+        .enumerate()
+        .map(|(index, (name, start, header_end))| {
+            let end = headers
+                .get(index + 1)
+                .map_or(prompt.len(), |(_, next_start, _)| *next_start);
+            let content_end = prompt
+                .get(*start..end)
+                .map_or(end, |body| start + body.trim_end().len());
+            SectionSpan {
+                name: name.clone(),
+                header_end: *header_end,
+                content_end,
+            }
+        })
         .collect()
+}
+
+/// Split the built sections into those the cut removed entirely and those
+/// whose header survived while part of the body fell to the cut.
+fn classify_section_spans(
+    spans: &[SectionSpan],
+    retained_bytes: usize,
+) -> (Vec<String>, Vec<String>) {
+    let mut dropped = Vec::new();
+    let mut cut = Vec::new();
+    for span in spans {
+        if retained_bytes < span.header_end {
+            dropped.push(span.name.clone());
+        } else if retained_bytes < span.content_end {
+            cut.push(span.name.clone());
+        }
+    }
+    (dropped, cut)
 }
 
 /// Stop-crane for silent identity loss: when the whole-prompt budget cut into
@@ -733,11 +787,18 @@ fn note_identity_zone_truncation(
     zone_before: Option<(usize, usize)>,
     total_zone_chars: Option<usize>,
     dropped_sections: &[String],
+    cut_sections: &[String],
     assembled_chars: usize,
     max_chars: usize,
 ) {
     let (Some((zone_start, _)), Some(total_chars)) = (zone_before, total_zone_chars) else {
-        note_dropped_section_truncation(finalized, dropped_sections, assembled_chars, max_chars);
+        note_dropped_section_truncation(
+            finalized,
+            dropped_sections,
+            cut_sections,
+            assembled_chars,
+            max_chars,
+        );
         return;
     };
     let (present, retained_chars) = match project_context_zone(finalized) {
@@ -750,7 +811,13 @@ fn note_identity_zone_truncation(
         _ => (false, 0),
     };
     if present && retained_chars >= total_chars {
-        note_dropped_section_truncation(finalized, dropped_sections, assembled_chars, max_chars);
+        note_dropped_section_truncation(
+            finalized,
+            dropped_sections,
+            cut_sections,
+            assembled_chars,
+            max_chars,
+        );
         return;
     }
     ::zeroclaw_log::record!(
@@ -779,28 +846,21 @@ fn note_identity_zone_truncation(
 /// skills while no identity-loss stop-crane fires.
 fn note_dropped_section_truncation(
     finalized: &str,
-    built_sections: &[String],
+    dropped_sections: &[String],
+    cut_sections: &[String],
     assembled_chars: usize,
     max_chars: usize,
 ) {
-    if built_sections.is_empty() {
-        return;
-    }
-    let retained_from = project_context_zone(finalized).map_or(0, |(_, end)| end);
-    let retained_sections = section_headers_after(finalized, retained_from);
-    let dropped_sections: Vec<String> = built_sections
-        .iter()
-        .filter(|section| {
-            !retained_sections
-                .iter()
-                .any(|retained| retained == *section)
-        })
-        .cloned()
-        .collect();
-    if dropped_sections.is_empty() {
+    if dropped_sections.is_empty() && cut_sections.is_empty() {
         return;
     }
     let retained_chars = finalized.chars().count();
+    let mut lost = dropped_sections.to_vec();
+    lost.extend(
+        cut_sections
+            .iter()
+            .map(|section| format!("{section} (cut short)")),
+    );
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -809,13 +869,14 @@ fn note_dropped_section_truncation(
             .with_attrs(::serde_json::json!({
                 "error_key": "agent.system_prompt_sections_dropped",
                 "dropped_sections": dropped_sections,
+                "cut_sections": cut_sections,
                 "retained_chars": retained_chars,
                 "assembled_chars": assembled_chars,
                 "max_chars": max_chars,
             })),
         &format!(
-            "system prompt budget {max_chars} dropped sections the agent's system prompt was built to carry: {}; the agent runs without them (assembled {assembled_chars} chars, retained {retained_chars})",
-            dropped_sections.join(", ")
+            "system prompt budget {max_chars} dropped or cut short sections the agent's system prompt was built to carry: {}; the agent runs without the dropped content (assembled {assembled_chars} chars, retained {retained_chars})",
+            lost.join(", ")
         )
     );
 }
@@ -2245,6 +2306,11 @@ mod tests {
             attrs["assembled_chars"].as_u64(),
             Some(assembled.chars().count() as u64)
         );
+        assert_eq!(
+            attrs["cut_sections"].as_array().map(Vec::len),
+            Some(0),
+            "a boundary cut drops sections whole instead of cutting one short"
+        );
         let retained = attrs["retained_chars"].as_u64().expect("retained_chars");
         assert!(retained > 0 && retained < assembled.chars().count() as u64);
 
@@ -2279,6 +2345,55 @@ mod tests {
         assert!(
             saw_identity,
             "identity-cut warning must still reach the hook"
+        );
+
+        // Case 3: the cut lands inside a section body. Its header survives, so
+        // a header-only comparison would stay silent while the entries the
+        // section carried disappeared.
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+        let head = "## Project Context\n\nSHORT_IDENTITY\n\n## Tools\n\n- **shell**: run\n\n## Available Skills\n\n";
+        let assembled = format!("{head}{}", "- **deploy**: ship it\n".repeat(50));
+        let max_chars = head.chars().count() + TIMESTAMP_ORIENTATION.chars().count() + 5;
+        let finalized = super::finalize_system_prompt(assembled.clone(), max_chars);
+        assert!(
+            finalized.contains("## Available Skills"),
+            "the section header survives the cut"
+        );
+        assert!(
+            !finalized.contains("ship it"),
+            "the section body falls to the cut"
+        );
+        zeroclaw_log::clear_broadcast_hook();
+        let mut cut = None;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            if frame["attributes"]["error_key"] == "agent.system_prompt_sections_dropped" {
+                cut = Some(frame);
+            }
+        }
+        let cut = cut.expect("cut-body WARN frame reached the hook");
+        let attrs = &cut["attributes"];
+        assert_eq!(
+            attrs["dropped_sections"].as_array().map(Vec::len),
+            Some(0),
+            "no section was dropped whole"
+        );
+        assert_eq!(
+            attrs["cut_sections"].as_array().map(|sections| {
+                sections
+                    .iter()
+                    .map(|section| section.as_str().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>()
+            }),
+            Some(vec!["Available Skills".to_string()]),
         );
     }
 
