@@ -762,14 +762,29 @@ impl RpcContext {
         session_repository: Option<Arc<SessionRepository>>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
+        let native_config = config.clone();
         let authority = LiveConfigAuthority::for_tests(config);
+        let native_sessions = session_repository.as_ref().map(|_| {
+            zeroclaw_infra::session_events::upgrade::upgrade_installation(
+                &native_config.data_dir,
+                zeroclaw_infra::session_events::installation::NativeBackend::parse(
+                    &native_config.channels.session_backend,
+                )
+                .expect("persistence test backend must be supported"),
+                |_| "test-agent".into(),
+            )
+            .expect("initialize standard session storage for persistence test");
+            Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                authority.live_handle(),
+            )) as Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>
+        });
         Arc::new(Self {
             config: authority.live_handle(),
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
-            native_sessions: None,
+            native_sessions,
             memory: None,
             cost_tracker: None,
             event_tx: None,
