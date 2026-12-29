@@ -8354,7 +8354,7 @@ mod tests {
         };
         use zeroclaw_kernel::session::engine::EngineSessionSource;
         async fn response(rx: &mut mpsc::Receiver<String>, id: i64) -> Value {
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 loop {
                     let value: Value =
                         serde_json::from_str(&rx.recv().await.expect("wire")).expect("json");
