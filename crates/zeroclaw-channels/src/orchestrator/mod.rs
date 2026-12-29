@@ -29529,8 +29529,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
                     inner.live_config.clone(),
                 ));
-                source
-                    .sessions()
+                zeroclaw_kernel::session::engine::EngineSessionSource::sessions(source.as_ref())
                     .await
                     .expect("initialize native session source");
                 inner.native_sessions = Some(source);
@@ -33134,8 +33133,7 @@ BTC is currently around $65,000 based on latest tool output."#
         let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
             inner.live_config.clone(),
         ));
-        source
-            .sessions()
+        zeroclaw_kernel::session::engine::EngineSessionSource::sessions(source.as_ref())
             .await
             .expect("initialize native session source");
         inner.native_sessions = Some(source);
