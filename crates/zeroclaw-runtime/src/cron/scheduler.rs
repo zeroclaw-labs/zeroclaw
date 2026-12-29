@@ -1020,15 +1020,45 @@ async fn catch_up_overdue_jobs(
         "Scheduler startup: catching up overdue jobs"
     );
 
-    let jobs = claim_due_jobs(config, jobs);
-    process_due_jobs(
-        config,
-        jobs,
-        SCHEDULER_COMPONENT,
-        event_tx,
-        execution_selection,
-    )
-    .await;
+    if config.scheduler.jitter_secs == 0 {
+        let jobs = claim_due_jobs(config, jobs);
+        process_due_jobs(
+            config,
+            jobs,
+            SCHEDULER_COMPONENT,
+            event_tx,
+            execution_selection,
+        )
+        .await;
+    } else {
+        // Keep the startup selection (all overdue jobs, no max_tasks cap).
+        // Wait upstream of buffer_unordered so only admitted runs use slots.
+        let mut pending = PendingStarts::default();
+        pending.refresh(config, jobs);
+        let starts = stream::iter(pending.0)
+            .then(|start| async move {
+                time::sleep_until(start.deadline()).await;
+                start
+            })
+            .filter_map(|start| {
+                let selection = execution_selection.as_ref();
+                let live = selection.map(|s| s.config_handle().read().clone());
+                let config = live.as_ref().unwrap_or(config);
+                let run = start
+                    .current_job(config)
+                    .filter(|job| claim_due_job(config, job))
+                    .and_then(|job| prepare_due_job(config, job, SCHEDULER_COMPONENT, selection));
+                if run.is_some() {
+                    start.log_start();
+                }
+                std::future::ready(run)
+            })
+            .buffer_unordered(config.scheduler.max_concurrent.max(1));
+        tokio::pin!(starts);
+        while let Some((result, _admission)) = starts.next().await {
+            report_job_result(event_tx, result);
+        }
+    }
 
     ::zeroclaw_log::record!(
         INFO,
@@ -1258,7 +1288,16 @@ async fn execute_job_with_retry_for_occurrence(
     let runtime = runtime.or(owned_runtime.as_deref());
 
     let mut last_output = String::new();
-    let retries = config.reliability.scheduler_retries;
+    // A native session owns the durable turn boundary. Re-running the
+    // scheduler wrapper would create a second provider attempt for the same
+    // cron occurrence, so native executions are single-shot at this layer.
+    let retries = if job.job_type == JobType::Agent
+        && zeroclaw_kernel::session::engine::current_engine_session_source().is_some()
+    {
+        0
+    } else {
+        config.reliability.scheduler_retries
+    };
     let mut backoff_ms = config.reliability.provider_backoff_ms.max(200);
 
     for attempt in 0..=retries {
