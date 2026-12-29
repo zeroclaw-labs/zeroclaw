@@ -146,6 +146,10 @@ rules still override grants. Authorization, agent ownership, speech activation,
 and speech-provider selection resolve from live config at use time. Restart or
 reload the daemon after changing the CLI endpoint.
 
+To restrict tools for one SimpleX instance, set `excluded_tools = ["shell"]`
+in its channel block. The shared channel policy applies the current list to
+each new turn, including voice notes and calls. The default list is empty.
+
 ## Files and images
 
 Set `attachments_enabled = true` in the SimpleX channel instance to enable

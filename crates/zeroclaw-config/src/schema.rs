@@ -19732,6 +19732,7 @@ impl ChannelsConfig {
             "matrix" => excluded!(matrix),
             "xmpp" => excluded!(xmpp),
             "signal" => excluded!(signal),
+            "simplex" => excluded!(simplex),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
             "sendblue" => excluded!(sendblue),

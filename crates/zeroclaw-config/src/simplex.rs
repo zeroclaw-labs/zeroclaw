@@ -1,5 +1,5 @@
 //! SimpleX transport configuration. Contact authorization remains owned by
-//! peer_groups; this block creates only transport and call activation policy.
+//! peer_groups. Tool exclusions follow the shared channel policy.
 use serde::{Deserialize, Serialize};
 use zeroclaw_macros::Configurable;
 
@@ -23,6 +23,10 @@ pub struct SimplexConfig {
     pub attachments_enabled: bool,
     /// Supersede an earlier turn when this contact sends a new message.
     pub interrupt_on_new_message: bool,
+    /// Tools excluded from turns on this SimpleX instance.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
 }
 
 impl SimplexConfig {
@@ -69,6 +73,44 @@ pub fn live_transcription_url_allowed(uri: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusions_follow_the_current_simplex_alias() {
+        let mut channels = crate::schema::ChannelsConfig::default();
+        channels.simplex.insert(
+            "office".into(),
+            SimplexConfig {
+                excluded_tools: vec!["shell".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .simplex
+            .insert("home".into(), SimplexConfig::default());
+        assert_eq!(
+            channels.excluded_tools_for("simplex", Some("office")),
+            Some(vec!["shell".into()])
+        );
+        assert_eq!(
+            channels.excluded_tools_for("simplex", Some("home")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("simplex", None),
+            Some(vec!["shell".into()])
+        );
+        channels
+            .simplex
+            .get_mut("office")
+            .unwrap()
+            .excluded_tools
+            .clear();
+        assert_eq!(
+            channels.excluded_tools_for("simplex", Some("office")),
+            Some(Vec::new())
+        );
+    }
+
     #[test]
     fn transport_is_closed_by_default_and_refuses_remote_unauthenticated_apis() {
         let mut config = SimplexConfig::default();
