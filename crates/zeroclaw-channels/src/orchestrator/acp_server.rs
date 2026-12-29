@@ -8395,6 +8395,7 @@ mod tests {
             base.uri = Some(format!("{}/v1", endpoint.uri()));
             base.api_key = Some("test-key".into());
             base.model = Some("fixture-model".into());
+            base.vision = Some(true);
             // Keep the fixture on the same streaming wire contract as the
             // endpoint below; the native ACP assertion is about durable
             // events, not provider protocol auto-detection.
