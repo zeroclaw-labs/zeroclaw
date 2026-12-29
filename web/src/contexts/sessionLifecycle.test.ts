@@ -32,12 +32,9 @@ class MemoryStorage implements Storage {
 }
 
 const storage = new MemoryStorage();
-const fakeWindow = {
+const fakeWindow = Object.assign(new EventTarget(), {
   location: { protocol: 'http:', host: 'localhost' },
-  dispatchEvent: () => true,
-  addEventListener: () => {},
-  removeEventListener: () => {},
-};
+});
 // Document listeners are kept so a test can dispatch a key press to them, and the
 // focused element is tracked so the composer can be told it still holds focus.
 type DocumentListener = (event: { key?: string; defaultPrevented?: boolean; isComposing?: boolean }) => void;
@@ -165,7 +162,7 @@ const { deleteSession, HttpError, ApiError } = await import('../lib/api.ts');
 const { DraftContext } = await import('../hooks/useDraft.ts');
 const { AgentChatInner } = await import('../pages/AgentChat.tsx');
 const { MemoryRouter } = await import('react-router-dom');
-const { setOidcSession } = await import('../lib/auth.ts');
+const { AUTH_EVENTS, setOidcSession } = await import('../lib/auth.ts');
 const { loadChatHistory, saveChatHistory } = await import('../lib/chatHistoryStorage.ts');
 
 class Deferred<T> {
@@ -1636,7 +1633,8 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
     const focusBefore = composerFocusCalls;
     await openSocket(runtime, 0);
     await flushPromises();
-    assert.equal(mounted.context().hydrated, true);    assert.equal(mounted.context().typing, true, 'the page shows the turn as running');
+    assert.equal(mounted.context().hydrated, true);
+    assert.equal(mounted.context().typing, true, 'the page shows the turn as running');
     assert.equal(mounted.context().followUpQueue.owned, false);
     assert.equal(mounted.context().changeQueue({ type: 'add', text: 'observer' }), false);
     assert.equal(
@@ -3848,6 +3846,27 @@ test('auth loss clears pending work and never replays a submitted follow-up', as
     assert.deepEqual(socket.sent, ['start', 'once']);
   } finally { await unmount(renderer); }
 });
+
+for (const key of ['zeroclaw_token', null, 'same-tab'] as const) {
+  test(`credential change (${key ?? 'clear storage'}) discards queued text before completion`, async () => {
+    const { renderer, socket, add, context } = await queueFixture();
+    try {
+      await add('pending');
+      await act(async () => {
+        fakeWindow.dispatchEvent(Object.assign(new Event('storage'), { key: 'unrelated' }));
+      });
+      assert.equal(context().followUpQueue.items.length, 1);
+      await act(async () => {
+        fakeWindow.dispatchEvent(key === 'same-tab'
+          ? new Event(AUTH_EVENTS.credentialsChanged)
+          : Object.assign(new Event('storage'), { key }));
+        socket.emitMessage({ type: 'done', full_response: 'finished' });
+      });
+      assert.deepEqual(socket.sent, ['start']);
+      assert.equal(context().followUpQueue.items.length, 0);
+    } finally { await unmount(renderer); }
+  });
+}
 
 test('queue survives an ordinary refresh but not a changed sign-in, including parked text', async () => {
   const admin = { ...scopedSession, admin: true, features: { chat: true, operator_pages: true } };
