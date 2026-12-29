@@ -92,6 +92,33 @@ async function dictate(text: string) {
   await act(async () => { capture!.onresult!({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: text } }] }); });
 }
 
+test('queueing a dictated follow-up cancels the silence timer and never submits the next draft', async (context) => {
+  const r = await openChat();
+  try {
+    await type(r, 'Start');
+    const button = (name: string) => r.root.findAllByType('button').find(b => b.props['aria-label'] === name)!;
+    await act(async () => { button('Send').props.onClick(); });
+    assert.equal(sentMessages().length, 1);
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    await act(async () => { await mic(r).props.onClick(); });
+    await dictate('Only once');
+    await act(async () => { button('Queue for next turn').props.onClick(); });
+    assert.equal(composer(r).props.value, '');
+    assert.equal(mic(r).props['aria-pressed'], false);
+    const ws = FakeWebSocket.instances.find(s => s.sent.some(line => line.includes('Start')))!;
+    const done = () => ws.onmessage?.({ data: JSON.stringify({ type: 'done', full_response: 'ok' }) });
+    await act(async () => { done(); });
+    await act(async () => { done(); });
+    await type(r, 'Unsent draft');
+    await act(async () => { context.mock.timers.tick(30_000); });
+    assert.deepEqual(sentMessages().map(line => JSON.parse(line).content), ['Start', 'Only once']);
+    assert.equal(composer(r).props.value, 'Unsent draft');
+  } finally {
+    context.mock.timers.reset();
+    await act(async () => { r.unmount(); });
+  }
+});
+
 test('typing after the browser ends dictation early cancels the automatic send', async (context) => {
   const r = await openChat();
   context.mock.timers.enable({ apis: ['setTimeout'] });

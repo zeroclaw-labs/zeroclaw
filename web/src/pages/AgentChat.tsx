@@ -642,7 +642,8 @@ export function AgentChatInner({
     finishInput();
   };
   const handleSend = () => {
-    if (typing || followUpQueue.ready || !hydrated || input !== inputValueRef.current) return;
+    if (typing || followUpQueue.ready || (!hydrated && !startsConversationOnSend)
+        || input !== inputValueRef.current) return;
     const trimmed = input.trim();
     if (!trimmed) return;
     const command = isSlashCommand(trimmed);

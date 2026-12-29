@@ -45,6 +45,12 @@ export default function FollowUpList({ queue, change, canResume }: {
       returnTo.current = null;
     }
   }, [open, editing?.id, queue.items]);
+  // At either end the pressed control becomes disabled, so focus would be lost.
+  const move = (item: FollowUp, index: number, type: 'up' | 'down') => {
+    const atEnd = type === 'up' ? index === 1 : index === queue.items.length - 2;
+    if (atEnd) returnTo.current = item.id;
+    if (!change({ type, id: item.id })) returnTo.current = null;
+  };
   const label = t(queue.paused ? 'agent.queue_paused' : 'agent.queue_count').replace('{n}', String(queue.items.length));
   const close = () => { returnTo.current = null; setOpen(false); setEditing(undefined); };
   return (
@@ -77,8 +83,8 @@ export default function FollowUpList({ queue, change, canResume }: {
               <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{index+1}. {item.text}</p>
               <div className="flex flex-wrap gap-2">
                 <button type="button" disabled={!!editing} aria-label={`${t('agent.edit')} ${index + 1}`} data-queue-edit={item.id} onClick={() => { returnTo.current = item.id; setEditing(item); }}><Pencil /></button>
-                <button type="button" disabled={!!editing || index === 0} aria-label={`${t('agent.queue_up')} ${index + 1}`} onClick={() => change({type:'up',id:item.id})}><ArrowUp /></button>
-                <button type="button" disabled={!!editing || index === queue.items.length-1} aria-label={`${t('agent.queue_down')} ${index + 1}`} onClick={() => change({type:'down',id:item.id})}><ArrowDown /></button>
+                <button type="button" disabled={!!editing || index === 0} aria-label={`${t('agent.queue_up')} ${index + 1}`} onClick={() => move(item, index, 'up')}><ArrowUp /></button>
+                <button type="button" disabled={!!editing || index === queue.items.length-1} aria-label={`${t('agent.queue_down')} ${index + 1}`} onClick={() => move(item, index, 'down')}><ArrowDown /></button>
                 <button type="button" disabled={!!editing} aria-label={`${t('common.delete')} ${index + 1}`} onClick={() => {
                   returnTo.current = (queue.items[index + 1] ?? queue.items[index - 1])?.id ?? null;
                   change({ type: 'remove', id: item.id });

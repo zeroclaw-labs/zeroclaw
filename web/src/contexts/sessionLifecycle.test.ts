@@ -1636,8 +1636,9 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
     const focusBefore = composerFocusCalls;
     await openSocket(runtime, 0);
     await flushPromises();
-    assert.equal(mounted.context().hydrated, true);
-    assert.equal(mounted.context().typing, true, 'the page shows the turn as running');
+    assert.equal(mounted.context().hydrated, true);    assert.equal(mounted.context().typing, true, 'the page shows the turn as running');
+    assert.equal(mounted.context().followUpQueue.owned, false);
+    assert.equal(mounted.context().changeQueue({ type: 'add', text: 'observer' }), false);
     assert.equal(
       mounted.context().messages.filter((m) => m.content === 'hello').length,
       1,
@@ -3094,6 +3095,23 @@ test('a lost turn result leaves the scoped conversation available', async () => 
 });
 
 for (const [label, session] of [['a scoped account', scopedSession], ['an administrator on the core path', coreAdminSession]] as const) {
+  test(`${label}: a scoped conversation has no client queue even on a willing socket`, async () => {
+    await withSession(session, async () => {
+      const runtime = new FakeSessionRuntime();
+      const mounted = await mountChat(runtime, true);
+      try {
+        await settle();
+        const socket = await startConversation(mounted, runtime, 'start', 'scoped-queue');
+        assert.ok(mounted.context().typing);
+        assert.equal(mounted.context().followUpQueue.owned, false);
+        assert.equal(mounted.context().changeQueue({ type: 'add', text: 'not sent' }), false);
+        assert.equal(textarea(mounted.renderer).props.disabled, true);
+        await answer(socket, 'ok');
+        assert.deepEqual(socket.sent, ['start']);
+      } finally { await unmount(mounted.renderer); }
+    });
+  });
+
   test(`${label}: no socket, history or conversation list until the first message`, async () => {
     await withSession(session, async () => {
       const runtime = new FakeSessionRuntime();
@@ -3662,6 +3680,23 @@ async function queueFixture() {
   const done = async () => { await act(async () => { socket.emitMessage({ type: 'done', full_response: 'result' }); }); };
   return { runtime, mounted, context, renderer, socket, add, done };
 }
+
+test('transports without an explicit follow-up capability still send but never own a queue', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  try {
+    await openSocket(runtime, 0);
+    await settle();
+    const socket = runtime.sockets[0]!;
+    Object.defineProperty(socket, 'acceptsFollowUps', { value: undefined });
+    await act(async () => { assert.ok(mounted.context().sendMessage('ordinary message')); });
+    assert.ok(mounted.context().typing);
+    assert.equal(mounted.context().changeQueue({ type: 'add', text: 'not sent' }), false);
+    assert.equal(textarea(mounted.renderer).props.disabled, true);
+    await answer(socket, 'reply');
+    assert.deepEqual(socket.sent, ['ordinary message']);
+  } finally { await unmount(mounted.renderer); }
+});
 
 test('only explicit Queue and successful attached completion send one item and preserve a new draft', async () => {
   const { renderer, socket, add, done, context } = await queueFixture();
