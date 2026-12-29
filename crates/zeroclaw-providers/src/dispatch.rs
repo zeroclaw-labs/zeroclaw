@@ -713,6 +713,12 @@ async fn accounted_chat_call<'a, F>(
 where
     F: Future<Output = anyhow::Result<ChatResponse>> + 'a,
 {
+    if capture::adapter_capture_active() {
+        return match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
+        };
+    }
     let mut recorder = capture::Recorder::begin(provider, intent)
         .await
         .map_err(capture::stop)?;
@@ -806,6 +812,12 @@ async fn accounted_string_call<'a, F>(
 where
     F: Future<Output = anyhow::Result<String>> + 'a,
 {
+    if capture::adapter_capture_active() {
+        return match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
+        };
+    }
     let mut recorder = capture::Recorder::begin(provider, intent)
         .await
         .map_err(capture::stop)?;
