@@ -3299,6 +3299,20 @@ fn runtime_defaults_snapshot(ctx: &ChannelRuntimeContext) -> ChannelRuntimeDefau
     }
 }
 
+/// Resolve memory injection settings from the same live runtime snapshot as
+/// provider/model routing. This keeps an accepted config reload visible to the
+/// next channel turn instead of pinning the startup `prompt_config` copy.
+fn turn_memory_inject_config(
+    snapshot: &ChannelRuntimeDefaultsSnapshot,
+    agent_alias: &str,
+) -> zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
+    zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+        &snapshot.config.memory,
+        snapshot.config.effective_memory_recall_limit(agent_alias),
+        &snapshot.config.security.nat64_prefixes,
+    )
+}
+
 async fn config_file_stamp(path: &Path) -> Option<ConfigFileStamp> {
     let metadata = tokio::fs::metadata(path).await.ok()?;
     let modified = metadata.modified().ok()?;
@@ -11168,18 +11182,10 @@ async fn process_channel_message_body_inner(
                     handle: ctx.memory.as_ref(),
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
-                    suppress: false,
-                    // The relevance floor stays the context's resolved copy;
-                    // the rerank stage settings thread from the live config.
-                    cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
-                        min_relevance_score: ctx.min_relevance_score,
-                        ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                            &ctx.prompt_config.memory,
-                            ctx.prompt_config
-                                .effective_memory_recall_limit(&ctx.agent_alias),
-                            &ctx.prompt_config.security.nat64_prefixes,
-                        )
-                    },
+                    suppress: !runtime_defaults
+                        .config
+                        .effective_memory_auto_recall(&ctx.agent_alias),
+                    cfg: turn_memory_inject_config(&runtime_defaults, &ctx.agent_alias),
                 }),
                 ingress: channel_ingress_context(&msg),
                 agent_alias: Some(ctx.agent_alias.as_str()),

@@ -477,6 +477,28 @@ async fn persist_and_swap_retaining(
     agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
     annotations: Vec<(String, String)>,
 ) -> Result<RetainedConfigWrite, Response> {
+    persist_and_swap_retaining_with_options(
+        state,
+        authorization,
+        new_config,
+        guard,
+        agent_reservations,
+        annotations,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::result_large_err)]
+async fn persist_and_swap_retaining_with_options(
+    state: &AppState,
+    authorization: ConfigWriteAuthorization,
+    new_config: zeroclaw_config::schema::Config,
+    guard: ConfigWriteGuard,
+    agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
+    annotations: Vec<(String, String)>,
+    scoped_credential_mutation: bool,
+) -> Result<RetainedConfigWrite, Response> {
     let config_path = new_config.config_path.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
     let controls = state.reload_tx.clone();
@@ -488,6 +510,7 @@ async fn persist_and_swap_retaining(
                 controls,
                 new_config,
                 authorization,
+                scoped_credential_mutation,
             )
             .await?;
             finish_prepared_channel_generation(prepared, pending_reload).await;
@@ -615,6 +638,7 @@ async fn persist_and_swap_prepared(
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     mut new_config: zeroclaw_config::schema::Config,
     authorization: ConfigWriteAuthorization,
+    scoped_credential_mutation: bool,
 ) -> Result<
     Option<(
         zeroclaw_runtime::daemon::PreparedChannelGenerationDrain,
@@ -625,6 +649,15 @@ async fn persist_and_swap_prepared(
     authorization
         .covers_all(new_config.dirty_paths.iter().map(String::as_str))
         .map_err(IntoResponse::into_response)?;
+    if !scoped_credential_mutation
+        && new_config.http_request.scoped_credentials
+            != commit.current_config().http_request.scoped_credentials
+    {
+        return Err(error_response(ConfigApiError::new(
+            ConfigApiCode::ValidationFailed,
+            "use the scoped credential API to change credential records",
+        )));
+    }
     if let Err(e) = zeroclaw_runtime::rpc::auth::validate_accepted_auth_config(&new_config) {
         return Err(error_response(ConfigApiError::new(
             ConfigApiCode::ValidationFailed,
@@ -657,9 +690,12 @@ async fn persist_and_swap_prepared(
         .next_revision()
         .map_err(|e| error_response(config_commit_admission_error(e)))?;
     let config_path = new_config.config_path.clone();
-    // Gateway port handoff is owned by the daemon listener. The config commit
-    // only persists the requested value; a supervised reload applies it.
-    let port_applied = false;
+    let port = commit.prepare_gateway_port(&new_config).map_err(|error| {
+        error_response(ConfigApiError::new(
+            ConfigApiCode::ValidationFailed,
+            error.to_string(),
+        ))
+    })?;
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
@@ -668,6 +704,11 @@ async fn persist_and_swap_prepared(
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(error_response)?;
+    if scoped_credential_mutation {
+        let expected = scoped_credential_expectations(commit, &new_config.dirty_paths);
+        ensure_scoped_credential_disk_unchanged(&expected, snapshot.as_deref())
+            .map_err(error_response)?;
+    }
 
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
@@ -686,13 +727,71 @@ async fn persist_and_swap_prepared(
     }
 
     authorization.publish_persisted(&new_config);
-    commit
-        .publish(revision, new_config)
+    let port_applied = commit
+        .publish_with_gateway_port(revision, new_config, port)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
     if !port_applied {
         pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(prepared_channel_generation)
+}
+
+fn scoped_credential_expectations(
+    commit: &ConfigWriteGuard,
+    dirty_paths: &std::collections::HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    let current = commit.current_config();
+    dirty_paths
+        .iter()
+        .filter(|path| !current.prop_is_env_overridden(path))
+        .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
+        .map(|name| {
+            (
+                name.to_owned(),
+                current.http_request.scoped_credentials.get(name).cloned(),
+            )
+        })
+        .collect()
+}
+
+fn ensure_scoped_credential_disk_unchanged(
+    expected: &[(String, Option<String>)],
+    snapshot: Option<&[u8]>,
+) -> Result<(), ConfigApiError> {
+    let conflict = || {
+        ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "Credential configuration changed on disk. Reload the daemon configuration before editing; no credential change was saved.",
+        )
+    };
+    let disk = snapshot
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| conflict())?
+        .map(toml::from_str::<toml::Value>)
+        .transpose()
+        .map_err(|_| conflict())?;
+    if let Some(http) = disk.as_ref().and_then(|value| value.get("http_request"))
+        && (!http.is_table()
+            || http
+                .get("scoped_credentials")
+                .is_some_and(|credentials| !credentials.is_table()))
+    {
+        return Err(conflict());
+    }
+    for (name, expected_value) in expected {
+        let stored = disk
+            .as_ref()
+            .and_then(|value| value.get("http_request"))
+            .and_then(|value| value.get("scoped_credentials"))
+            .and_then(|value| value.get(name.as_str()));
+        if stored.is_some_and(|value| value.as_str().is_none())
+            || stored.and_then(toml::Value::as_str) != expected_value.as_deref()
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 /// Drain the prepared channel generation and schedule the daemon reload.
@@ -1607,13 +1706,14 @@ pub async fn mutate_http_credential(
                 Ok(authorization) => authorization,
                 Err(denied) => return denied.into_response(),
             };
-            if let Err(response) = persist_and_swap_retaining(
+            if let Err(response) = persist_and_swap_retaining_with_options(
                 &state,
                 authorization,
                 config,
                 guard,
                 Vec::new(),
                 Vec::new(),
+                true,
             )
             .await
             {
@@ -2257,6 +2357,7 @@ async fn delete_agent_cascade(
                 reload_controls,
                 working.clone(),
                 authorization,
+                false,
             )
             .await?;
             // Committed: advance the alias generation exactly once.
@@ -3028,6 +3129,7 @@ async fn rename_agent_cascade(
                 reload_controls,
                 working.clone(),
                 authorization.expect("persisting rename was authorized"),
+                false,
             )
             .await?
         } else {
