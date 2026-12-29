@@ -896,6 +896,43 @@ where
     anyhow::bail!("{}", human.into())
 }
 
+#[cfg(feature = "agent-runtime")]
+fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
+    use config_publication::CommitFailure;
+    use zeroclaw_api::jsonrpc::error_codes::INVALID_PARAMS;
+
+    let message = err.to_string();
+    match err.downcast_ref::<CommitFailure>() {
+        Some(CommitFailure::Rejected { code, .. }) if *code == i64::from(INVALID_PARAMS) => {
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
+        }
+        Some(CommitFailure::Forbidden { .. } | CommitFailure::PolicyWouldNotCompile { .. }) => {
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
+        }
+        Some(CommitFailure::UncheckableTest { path }) => {
+            ConfigApiError::new(ConfigApiCode::OpNotSupported, message).with_path(path)
+        }
+        Some(CommitFailure::Unknown { path }) => {
+            ConfigApiError::new(ConfigApiCode::InternalError, message).with_path(path)
+        }
+        _ => ConfigApiError::new(ConfigApiCode::InternalError, message),
+    }
+}
+
+/// `envelope` with a `daemon` member saying what the running daemon did with
+/// an authorization edit, or unchanged when the daemon had no part in it.
+#[cfg(feature = "agent-runtime")]
+fn with_daemon_member(
+    mut envelope: serde_json::Value,
+    publication: &config_publication::Publication,
+) -> serde_json::Value {
+    if let (Some(members), Some(daemon)) = (envelope.as_object_mut(), publication.envelope_field())
+    {
+        members.insert("daemon".to_owned(), daemon);
+    }
+    envelope
+}
+
 fn parse_temperature(s: &str) -> std::result::Result<f64, String> {
     let t: f64 = s
         .parse()
@@ -999,11 +1036,15 @@ mod rag {
 mod browse;
 mod config;
 #[cfg(feature = "agent-runtime")]
+mod config_publication;
+#[cfg(feature = "agent-runtime")]
 mod cost;
 #[cfg(feature = "agent-runtime")]
 mod cron;
 #[cfg(feature = "agent-runtime")]
 mod daemon;
+#[cfg(feature = "agent-runtime")]
+mod daemon_rpc;
 #[cfg(feature = "agent-runtime")]
 mod doctor;
 #[cfg(feature = "gateway")]
@@ -13360,6 +13401,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let known_paths: Vec<String> =
                     config.prop_fields().into_iter().map(|f| f.name).collect();
                 let mut path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                // Taken before the map key is materialized: an edit that
+                // creates a roster or OIDC entry then counts as an
+                // authorization edit, and whether the policy compiled is
+                // judged without the entry's empty defaults.
+                let mut before = config_publication::AuthSnapshot::capture(&config)?;
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
                     let known_paths: Vec<String> =
                         config.prop_fields().into_iter().map(|f| f.name).collect();
@@ -13523,42 +13569,62 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership =
-                    if zeroclaw_config::alias_refs::agent_alias_for_prop_path(&path).is_some() {
-                        match crate::alias_cli::route_agent_mutation(
-                            &mut config,
-                            "config/set",
-                            serde_json::json!({
-                                "prop": path,
-                                "value": selected_value,
-                                "comment": comment,
-                            }),
-                        )
-                        .await?
-                        {
-                            crate::alias_cli::AgentMutationRoute::Daemon(_) => {
-                                if json {
-                                    let envelope = if Config::prop_is_secret(&path) {
-                                        serde_json::json!({"path": path, "populated": true})
-                                    } else {
-                                        serde_json::json!({"path": path, "value": selected_value})
-                                    };
-                                    println!("{}", serde_json::to_string_pretty(&envelope)?);
+                let offline_ownership = if zeroclaw_config::alias_refs::agent_alias_for_prop_path(
+                    &path,
+                )
+                .is_some()
+                {
+                    match crate::alias_cli::route_agent_mutation(
+                        &mut config,
+                        "config/set",
+                        serde_json::json!({
+                            "prop": path,
+                            "value": selected_value,
+                            "comment": comment,
+                        }),
+                    )
+                    .await?
+                    {
+                        crate::alias_cli::AgentMutationRoute::Daemon(result) => {
+                            if let Some(warning) = result
+                                .get("pre_existing_validation_error")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                eprintln!(
+                                    "{}",
+                                    ta(
+                                        "cli-config-pre-existing-validation-warning",
+                                        &[("error", warning)],
+                                        "warning: config still has a pre-existing validation error: {$error}",
+                                    )
+                                );
+                            }
+                            if json {
+                                let envelope = if Config::prop_is_secret(&path) {
+                                    serde_json::json!({"path": path, "populated": true})
                                 } else {
-                                    println!(
-                                        "{}",
-                                        ta("cli-config-updated", &[("path", &path)], "updated")
-                                    );
-                                }
-                                return Ok(());
+                                    serde_json::json!({"path": path, "value": selected_value})
+                                };
+                                println!("{}", serde_json::to_string_pretty(&envelope)?);
+                            } else {
+                                println!(
+                                    "{}",
+                                    ta("cli-config-updated", &[("path", &path)], "updated")
+                                );
                             }
-                            crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
-                                Some(ownership)
-                            }
+                            return Ok(());
                         }
-                    } else {
-                        None
-                    };
+                        crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
+                            // The route reloaded `config` from disk once it
+                            // held ownership, so the snapshot is retaken from
+                            // that config before the edit is staged on it again.
+                            before = config_publication::AuthSnapshot::capture(&config)?;
+                            Some(ownership)
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
@@ -13566,12 +13632,48 @@ Add pricing to the active provider profile or supply a catalog entry."
                         config.prop_fields().into_iter().map(|f| f.name).collect();
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
-                config.set_prop_persistent(&path, &selected_value)?;
-                Box::pin(config.save_dirty()).await?;
-                if let Some(c) = comment.as_ref()
-                    && !c.is_empty()
-                {
-                    apply_comment_inline(&config.config_path, &path, c).await?;
+                let pre_existing = config.set_prop_persistent_validated(&path, &selected_value)?;
+                // An offline agent route already holds the configuration's
+                // ownership lock, which no daemon can hold meanwhile.
+                let holds_config_ownership = offline_ownership.is_some();
+                let publication = if daemon_replays_write(&config, &path, &selected_value) {
+                    Box::pin(config_publication::commit_set(
+                        &before,
+                        &config,
+                        &path,
+                        &selected_value,
+                        comment.as_deref(),
+                        holds_config_ownership,
+                    ))
+                    .await?
+                } else {
+                    config_publication::classify_local_save(
+                        &before,
+                        &config,
+                        std::slice::from_ref(&path),
+                        config_publication::PendingReason::NotReplayable,
+                        true,
+                        holds_config_ownership,
+                    )?
+                };
+                // The daemon-applied path is already saved. Pending local
+                // writes validate the final persisted policy at the writer.
+                let annotations: Vec<(String, String)> = comment
+                    .iter()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| (path.clone(), c.clone()))
+                    .collect();
+                Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
+                publication.report(json);
+                if let Some(warning) = pre_existing {
+                    eprintln!(
+                        "{}",
+                        ta(
+                            "cli-config-pre-existing-validation-warning",
+                            &[("error", &warning.to_string())],
+                            "warning: config still has a pre-existing validation error: {$error}",
+                        )
+                    );
                 }
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
@@ -13580,6 +13682,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         let value_str = config.get_prop(&path).unwrap_or_default();
                         serde_json::json!({"path": path, "value": value_str})
                     };
+                    let envelope = with_daemon_member(envelope, &publication);
                     println!("{}", serde_json::to_string_pretty(&envelope)?);
                 } else {
                     println!(
@@ -13591,7 +13694,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             }
             ConfigCommands::Init { section, json } => {
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if let Some(("agents", alias)) = section
+                let offline_ownership = if let Some(("agents", alias)) = section
                     .as_deref()
                     .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg))
                 {
@@ -13645,6 +13748,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     None
                 };
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
+                let before = config_publication::AuthSnapshot::capture(&config)?;
                 let mut initialized: Vec<String> = config
                     .init_defaults(section.as_deref())
                     .into_iter()
@@ -13662,11 +13766,28 @@ Add pricing to the active provider profile or supply a catalog entry."
                     mark_new_map_alias_dirty(&mut config, &created);
                     initialized.push(created);
                 }
+                // `config init` has no daemon path for a roster, profile or
+                // OIDC entry: one it creates waits for the running daemon's
+                // next reload. Check its effective policy here and the final
+                // persisted policy at the local save. An offline agent route
+                // already holds the configuration's ownership lock.
+                let publication = config_publication::classify_local_save(
+                    &before,
+                    &config,
+                    &initialized,
+                    config_publication::PendingReason::OfflineCommand,
+                    true,
+                    offline_ownership.is_some(),
+                )?;
                 if !initialized.is_empty() {
-                    Box::pin(config.save_dirty()).await?;
+                    Box::pin(publication.save_local(&mut config, true, &[])).await?;
                 }
+                publication.report(json);
                 if json {
-                    let envelope = serde_json::json!({"initialized": initialized});
+                    let envelope = with_daemon_member(
+                        serde_json::json!({"initialized": initialized}),
+                        &publication,
+                    );
                     println!("{}", serde_json::to_string_pretty(&envelope)?);
                 } else if initialized.is_empty() {
                     println!(
@@ -13880,7 +14001,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let verifiable_intent_was_enabled = config.verifiable_intent.enabled;
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if ops.iter().any(|op| {
+                let offline_ownership = if ops.iter().any(|op| {
                     let op_name = op.get("op").and_then(|value| value.as_str());
                     let path = op.get("path").and_then(|value| value.as_str()).map(|path| {
                         path.strip_prefix('/')
@@ -13908,8 +14029,22 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
+                // Taken before any op is staged, so an op that creates a roster,
+                // profile or OIDC entry counts as an authorization edit.
+                let before = config_publication::AuthSnapshot::capture(&config)?;
 
                 let mut results: Vec<serde_json::Value> = Vec::with_capacity(ops.len());
+                // The staged writes in order, which the daemon replays as one
+                // `config/set-many` batch when the patch writes or changes the
+                // authorization inputs. A patch it cannot replay (one that
+                // clears or masks a secret or creates a keyed list row) is
+                // saved here instead.
+                let mut sets: Vec<(String, String)> = Vec::with_capacity(ops.len());
+                let mut replayable = true;
+                // The properties the patch's `test` ops checked, on this copy
+                // of config.toml. A daemon that commits the batch applies its
+                // writes to its live configuration instead.
+                let mut tested: Vec<String> = Vec::new();
 
                 for (idx, op) in ops.iter().enumerate() {
                     let object = match op.as_object() {
@@ -13955,6 +14090,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     } else {
                         raw_path.to_string()
                     };
+                    let list_rows = keyed_list_rows(&config);
                     if matches!(op_name, "add" | "replace")
                         && config.ensure_map_or_list_key_for_path(&path)
                     {
@@ -13969,6 +14105,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         );
                         config_patch_fail_json_or_human(json, err, human)?;
                     }
+                    replayable &= keyed_list_rows(&config) == list_rows;
                     let comment = match object.get("comment") {
                         Some(value) => match value.as_str() {
                             Some(comment) => Some(comment),
@@ -14033,6 +14170,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     config_patch_fail_json_or_human(json, api_err, human)?;
                                 }
                             }
+                            sets.push((path.clone(), value_str.clone()));
+                            replayable &= daemon_replays_write(&config, &path, &value_str);
                             if is_secret {
                                 serde_json::json!({
                                     "op": op_name,
@@ -14059,6 +14198,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     config_patch_fail_json_or_human(json, api_err, human)?;
                                 }
                             }
+                            // The daemon reads an empty value as a reset to the
+                            // default, the same as the write above.
+                            sets.push((path.clone(), String::new()));
+                            replayable &= daemon_replays_write(&config, &path, "");
                             if is_secret {
                                 serde_json::json!({
                                     "op": "remove",
@@ -14136,6 +14279,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 );
                                 config_patch_fail_json_or_human(json, err, human)?;
                             }
+                            tested.push(path.clone());
                             serde_json::json!({
                                 "op": "test",
                                 "path": path,
@@ -14174,7 +14318,61 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     config_patch_fail_json_or_human(json, api_err, human)?;
                 }
-                Box::pin(config.save_dirty()).await?;
+                // An offline agent route already holds the configuration's
+                // ownership lock, which no daemon can hold meanwhile.
+                let holds_config_ownership = offline_ownership.is_some();
+                let publication = if patch_batch_is_delegatable(sets.len(), replayable) {
+                    match Box::pin(config_publication::commit_set_many(
+                        &before,
+                        &config,
+                        &sets,
+                        &tested,
+                        holds_config_ownership,
+                    ))
+                    .await
+                    {
+                        Ok(publication) => publication,
+                        // The daemon's verdict, or a `test` op that cannot be
+                        // checked where the daemon would apply the batch,
+                        // fails the whole patch, in the same envelope its
+                        // other failures use.
+                        Err(err) => config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?,
+                    }
+                } else {
+                    let touched: Vec<String> = sets.iter().map(|(path, _)| path.clone()).collect();
+                    match config_publication::classify_local_save(
+                        &before,
+                        &config,
+                        &touched,
+                        config_publication::PendingReason::NotReplayable,
+                        false,
+                        holds_config_ownership,
+                    ) {
+                        Ok(publication) => publication,
+                        Err(err) => config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?,
+                    }
+                };
+                if let Err(err) = Box::pin(publication.save_local(&mut config, false, &[])).await {
+                    if err
+                        .downcast_ref::<config_publication::CommitFailure>()
+                        .is_some()
+                    {
+                        config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?;
+                    }
+                    return Err(err);
+                }
 
                 // Report only a new enable transition: startup already recorded
                 // an enabled section. Drain this post-save notice before the
@@ -14182,15 +14380,29 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // if the persistence writer reports a failure.
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
+                    // Settle what this process logged before the notice, so
+                    // that the answer after it is about the notice.
+                    let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
                     warn_verifiable_intent_withheld(&config);
-                    zeroclaw_log::flush().context(t(
-                        "cli-config-patch-notice-flush-failed",
-                        "Config patch was saved, but its notice could not be flushed",
-                    ))?;
+                    let notice = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT);
+                    match notice_outcome(earlier, notice) {
+                        NoticeOutcome::Flushed => {}
+                        NoticeOutcome::FlushedAfterEarlierFailure(earlier) => {
+                            warn_log_incomplete(&earlier);
+                        }
+                        NoticeOutcome::Failed {
+                            message: (key, english),
+                            cause,
+                        } => return Err(cause.context(t(key, english))),
+                    }
                 }
 
+                publication.report(json);
                 if json {
-                    let body = serde_json::json!({"saved": true, "results": results});
+                    let body = with_daemon_member(
+                        serde_json::json!({"saved": true, "results": results}),
+                        &publication,
+                    );
                     println!("{}", serde_json::to_string_pretty(&body)?);
                 } else {
                     println!(
