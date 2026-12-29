@@ -164,7 +164,6 @@ impl RefreshHandoff {
         );
     }
 
-    #[cfg(test)]
     pub(crate) async fn sweep_while_serving(
         &self,
         mut stopping: tokio::sync::watch::Receiver<bool>,

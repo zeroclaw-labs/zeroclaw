@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
@@ -1388,33 +1388,6 @@ struct HttpCredentialGrant {
     http_use_allowed: bool,
 }
 
-struct ScopedCredentialAudit {
-    actor: Option<String>,
-    name: String,
-    kind: Option<&'static str>,
-    operation: &'static str,
-    grant: Option<serde_json::Value>,
-}
-
-impl ScopedCredentialAudit {
-    fn record(self, saved: bool) {
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
-                serde_json::json!({
-                    "actor": self.actor,
-                    "credential": self.name,
-                    "kind": self.kind,
-                    "operation": self.operation,
-                    "grant": self.grant,
-                    "saved": saved
-                })
-            ),
-            "Scoped credential mutation"
-        );
-    }
-}
-
 fn scoped_credential_expectations(
     commit: &ConfigWriteGuard,
     dirty_paths: &std::collections::HashSet<String>,
@@ -1622,7 +1595,7 @@ pub async fn mutate_http_credential(
                 };
                 serde_json::from_str::<ScopedHttpCredential>(&decoded).ok()
             };
-            let (record, operation, grant) = match (mutation.credential, mutation.permissions) {
+            let record = match (mutation.credential, mutation.permissions) {
                 (None, Some(permissions)) if edit.1 == "replace" => {
                     let Some(mut record) = existing() else {
                         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
@@ -1633,11 +1606,7 @@ pub async fn mutate_http_credential(
                         return StatusCode::CONFLICT.into_response();
                     }
                     record.http_use_allowed = permissions.http_use_allowed;
-                    (
-                        Some(record),
-                        "update_grant",
-                        Some(serde_json::json!(permissions.http_use_allowed)),
-                    )
+                    Some(record)
                 }
                 (Some(mut record), None) if edit.1 != "delete" => {
                     // Creation always starts denied. Rotation preserves the prior grant.
@@ -1653,19 +1622,11 @@ pub async fn mutate_http_credential(
                     } else {
                         false
                     };
-                    (Some(record), edit.1, None)
+                    Some(record)
                 }
-                (None, None) if edit.1 == "delete" => (None, edit.1, None),
+                (None, None) if edit.1 == "delete" => None,
                 _ => return StatusCode::BAD_REQUEST.into_response(),
             };
-            let prior = if record.is_none() { existing() } else { None };
-            let kind = record
-                .as_ref()
-                .or(prior.as_ref())
-                .map(|record| match &record.auth {
-                    ScopedHttpAuth::ApiKey { .. } => "api_key",
-                    ScopedHttpAuth::UserPassword { .. } => "user_password",
-                });
             if let Some(mut credential) = record {
                 let Some(origin) =
                     ScopedHttpCredential::configured_https_origin(&credential.origin)
@@ -1708,13 +1669,6 @@ pub async fn mutate_http_credential(
                 Ok(authorization) => authorization,
                 Err(denied) => return denied.into_response(),
             };
-            let audit = ScopedCredentialAudit {
-                actor: crate::principal_gate::request_principal_id(&principal).map(str::to_owned),
-                name: mutation.name,
-                kind,
-                operation,
-                grant,
-            };
             if let Err(response) = persist_and_swap_retaining(
                 &state,
                 authorization,
@@ -1722,7 +1676,6 @@ pub async fn mutate_http_credential(
                 guard,
                 Vec::new(),
                 Vec::new(),
-                Some(audit),
             )
             .await
             {
