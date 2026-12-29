@@ -919,7 +919,13 @@ fn keyed_list_rows(config: &Config) -> usize {
 #[cfg(feature = "agent-runtime")]
 fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
     let info = config.prop_fields().into_iter().find(|f| f.name == path);
-    zeroclaw_runtime::rpc::dispatch::secret_write_refusal(info.as_ref(), path, value).is_none()
+    if info.is_some_and(|info| info.is_secret || info.derived_from_secret)
+        || Config::prop_is_secret(path)
+    {
+        zeroclaw_config::helpers::secret_api_write_refusal(path, value).is_none()
+    } else {
+        true
+    }
 }
 
 /// Whether the daemon can commit a `config patch` as one `config/set-many`
@@ -927,9 +933,8 @@ fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
 /// empty nor over its cap. The CLI saves any other patch itself.
 #[cfg(feature = "agent-runtime")]
 fn patch_batch_is_delegatable(entries: usize, replayable: bool) -> bool {
-    replayable
-        && (1..=zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES)
-            .contains(&entries)
+    const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
+    replayable && (1..=CONFIG_SET_MANY_MAX_ENTRIES).contains(&entries)
 }
 
 /// The API error for an authorization edit that failed a `config patch`, in
