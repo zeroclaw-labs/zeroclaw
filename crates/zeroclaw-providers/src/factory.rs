@@ -2268,6 +2268,26 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("llama.cpp");
+        // Resolve the local timeout before branching on the wire API: the
+        // Responses builder only reads `opts.provider_timeout_secs`, so
+        // passing the caller's options unchanged would leave it on the 120 s
+        // cloud default when `timeout_secs` is unset.
+        let with_timeout;
+        let opts = if opts
+            .provider_timeout_secs
+            .is_none_or(|configured| configured == 0)
+        {
+            with_timeout = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(local_provider_timeout_secs(
+                    opts,
+                    self.base.timeout_secs,
+                )),
+                ..opts.clone()
+            };
+            &with_timeout
+        } else {
+            opts
+        };
         if let Some(p) = build_responses_provider_if_requested(
             self.base.wire_api,
             alias,
@@ -5927,7 +5947,9 @@ mod tests {
         use std::time::Duration;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use zeroclaw_config::schema::{LlamacppModelProviderConfig, VllmModelProviderConfig};
+        use zeroclaw_config::schema::{
+            LlamacppModelProviderConfig, VllmModelProviderConfig, WireApi,
+        };
 
         let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
         let server = MockServer::start().await;
@@ -5936,6 +5958,22 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "id": "resp_slow",
+                        "object": "response",
+                        "output": [{
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }],
+                    }))
                     .set_delay(Duration::from_secs(2)),
             )
             .mount(&server)
@@ -5951,6 +5989,13 @@ mod tests {
         let vllm = VllmModelProviderConfig {
             base: ModelProviderConfig {
                 timeout_secs: Some(1),
+                ..Default::default()
+            },
+        };
+        let llamacpp_responses = LlamacppModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                wire_api: Some(WireApi::Responses),
                 ..Default::default()
             },
         };
@@ -5971,6 +6016,14 @@ mod tests {
                 &ModelProviderRuntimeOptions::default(),
             )
             .expect("vllm provider should build"),
+            llamacpp_responses
+                .create_provider(
+                    "llamacpp",
+                    None,
+                    Some(&base_url),
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("llamacpp responses provider should build"),
         ];
         for provider in providers {
             let error = provider
