@@ -1853,11 +1853,25 @@ fn channel_scope(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
 fn conversation_history_key_in_scope(
     msg: &zeroclaw_api::channel::ChannelMessage,
     channel_scope: &str,
+    matrix_thread_scoped: bool,
 ) -> String {
+    if matrix_thread_scoped
+        && msg.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+        && let Some(root) = msg.thread_ts.as_deref()
+    {
+        return matrix_thread_history_key(msg, channel_scope, root);
+    }
+    if msg.channel == "zulip" {
+        return zulip_history_key(msg, channel_scope);
+    }
+    if msg.channel == "bluesky" {
+        return bluesky_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
-        // and follow-ups must share one sender+room session.
-        Some(_) if is_matrix_channel_name(&msg.channel) => None,
+        // and follow-ups share one sender+room session unless the alias opted
+        // into `session_scope = "room_sender_thread"`.
+        Some(_) if is_matrix_channel_name(&msg.channel) && !matrix_thread_scoped => None,
         other => other,
     };
     let raw = match (msg.conversation_scope, thread_scope) {
@@ -1874,6 +1888,36 @@ fn conversation_history_key_in_scope(
     sanitize_session_key(&raw)
 }
 
+/// History key for a `room_sender_thread` Matrix session.
+///
+/// The default `_`-joined, sanitized shape is not injective: sanitizing maps
+/// every Matrix sigil, `:` and `.` to `_`, so `($root_, @alice)` and
+/// `($root, @_alice)` would share one transcript. The thread root is
+/// sender-controlled (`m.relates_to.event_id`), so this namespace hashes the
+/// length-prefixed raw components instead. The digest also keeps the key a
+/// fixed, filename-safe length; the readable thread root and sender live in
+/// the session metadata stamped by `stamp_session_routing_context`.
+fn matrix_thread_history_key(
+    msg: &zeroclaw_api::channel::ChannelMessage,
+    channel_scope: &str,
+    thread_root: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = &msg.sender;
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{thread_root}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        thread_root.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// Live resolver for a Zulip alias's `agent_topic_prefixes`, so a prefix
+/// removed from the config stops applying without a restart.
 #[cfg(feature = "channel-zulip")]
 fn zulip_agent_topic_prefixes(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
@@ -1892,8 +1936,88 @@ fn zulip_agent_topic_prefixes(
     })
 }
 
+/// History key for a Zulip conversation.
+///
+/// A Zulip topic is free text carried in `reply_target`
+/// (`stream:<id>:<topic>`), and sanitizing maps its punctuation to `_`, so
+/// topics `deploy/v1` and `deploy_v1` would share one transcript. Like
+/// [`matrix_thread_history_key`], this hashes the length-prefixed raw
+/// components; delivery keeps using the raw `reply_target`.
+fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
+}
+
+/// History key for a Bluesky conversation.
+///
+/// The reply target is `uri|cid`, or `uri|cid|root_uri|root_cid` for a post
+/// inside a thread. Joined into the default key shape, two AT URIs and two
+/// CIDs push the session filename past the usual 255-byte limit, and every
+/// post has its own URI, so no two posts would ever share history anyway.
+/// Key on the thread root instead (the post's own URI when it starts the
+/// thread) plus the sender, hashed like [`zulip_history_key`]; delivery keeps
+/// using the full `reply_target`.
+fn bluesky_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut parts = msg.reply_target.split('|');
+    let uri = parts.next().unwrap_or_default();
+    let root = parts.nth(1).filter(|root| !root.is_empty()).unwrap_or(uri);
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{root}:{}:{sender}",
+        channel_scope.len(),
+        root.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// History key with every channel's default thread semantics. Runtime paths
+/// use `runtime_conversation_history_key` or `routed_conversation_key`,
+/// which also honor Matrix `session_scope` from live config.
 pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
-    conversation_history_key_in_scope(msg, &channel_scope(msg))
+    conversation_history_key_in_scope(msg, &channel_scope(msg), false)
+}
+
+/// Whether this Matrix message belongs to a thread-scoped session: its alias
+/// sets `session_scope = "room_sender_thread"` in the live config and the
+/// message carries a thread anchor. The Matrix thread anchor is the thread
+/// root shared by the root message and its follow-ups (see
+/// `matrix::inbound::resolve_outbound_anchor`), never a follow-up's own id.
+fn matrix_thread_scoped(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> bool {
+    msg.thread_ts.as_deref().is_some_and(|t| !t.is_empty())
+        && matrix_config_for_message(&ctx.live_config.read(), msg).is_some_and(|mx| {
+            mx.session_scope == zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread
+        })
+}
+
+/// Conversation lane key used for receive ordering and execution lanes: the
+/// alias-scoped key shape plus the live Matrix `session_scope`, so separate
+/// Matrix thread sessions do not serialize behind each other.
+fn routed_conversation_key(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> String {
+    conversation_history_key_in_scope(msg, &channel_scope(msg), matrix_thread_scoped(ctx, msg))
 }
 
 /// Resolve the history namespace from the live channel registry.
@@ -1906,10 +2030,11 @@ fn runtime_conversation_history_key(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
+    let matrix_thread_scoped = matrix_thread_scoped(ctx, msg);
     if msg.channel == "webhook" && ctx.channels_by_name.contains_key("webhook") {
-        conversation_history_key_in_scope(msg, &msg.channel)
+        conversation_history_key_in_scope(msg, &msg.channel, matrix_thread_scoped)
     } else {
-        conversation_history_key(msg)
+        conversation_history_key_in_scope(msg, &channel_scope(msg), matrix_thread_scoped)
     }
 }
 
@@ -43074,6 +43199,61 @@ api_key = "other-key"
         assert_eq!(root_key, conversation_history_key(&follow_up));
         assert!(!root_key.contains("$root:server"));
         assert!(!root_key.contains("$reply:server"));
+    }
+
+    #[test]
+    fn bluesky_thread_replies_share_one_bounded_history_key() {
+        let post =
+            |rkey: &str| format!("at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.feed.post/{rkey}");
+        let cid = |tag: &str| format!("bafyrei{tag}{}", "a".repeat(52 - tag.len()));
+        let msg = |uri: String, reply_target: String, sender: &str| {
+            zeroclaw_api::channel::ChannelMessage {
+                id: "bluesky_1".into(),
+                sender: sender.into(),
+                reply_target,
+                content: "hi".into(),
+                channel: "bluesky".into(),
+                channel_alias: Some("main".into()),
+                timestamp: 1,
+                thread_ts: Some(uri),
+                ..Default::default()
+            }
+        };
+        let reply = |rkey: &str, root: &str, sender: &str| {
+            let target = format!("{}|{}|{}|{}", post(rkey), cid(rkey), post(root), cid(root));
+            msg(post(rkey), target, sender)
+        };
+        let handle = "someone-with-a-long-handle.bsky.social";
+
+        let top = msg(
+            post("3lroot0000000"),
+            format!("{}|{}", post("3lroot0000000"), cid("3lroot0000000")),
+            handle,
+        );
+        let first = reply("3lreply111111", "3lroot0000000", handle);
+        let second = reply("3lreply222222", "3lroot0000000", handle);
+
+        let key = conversation_history_key(&first);
+        assert_eq!(key, sanitize_session_key(&key));
+        assert!(
+            format!("{key}.jsonl").len() <= 255,
+            "{} bytes: {key}",
+            key.len()
+        );
+        assert_eq!(key, conversation_history_key(&second));
+        assert_eq!(key, conversation_history_key(&top));
+        assert_ne!(
+            key,
+            conversation_history_key(&reply(
+                "3lreply111111",
+                "3lroot0000000",
+                "other.bsky.social"
+            ))
+        );
+        assert_ne!(
+            key,
+            conversation_history_key(&reply("3lreply111111", "3lroot9999999", handle))
+        );
     }
 
     #[test]

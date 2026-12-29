@@ -17,6 +17,14 @@ next user message. Trimming therefore does not split a tool call from its
 result. A user message whose text happens to begin with `[Tool results]` is
 treated as part of the turn before it, not as a new turn.
 
+## Recalled memory in interactive sessions
+
+The interactive CLI sends recalled memory to the model for the current turn,
+including retries. Before reusing the chat history or saving it with
+`--session-state-file`, the CLI removes the block it inserted into that turn's
+user message. Text you typed or quoted stays in the history. This does not
+rewrite messages saved by earlier versions.
+
 ## Whole-turn retention
 
 `history_trim::trim_to_recent_turns` enforces the token budget.
