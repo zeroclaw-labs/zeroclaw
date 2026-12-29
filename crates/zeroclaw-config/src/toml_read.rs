@@ -30,14 +30,19 @@ struct Failure {
     message: String,
     /// Innermost segment first: each level adds its own on the way out.
     path: Vec<Segment>,
+    /// Raised while reading the name of an enum variant.
+    unknown_name: bool,
 }
 
 #[derive(Debug)]
 enum Segment {
     Key(String),
-    /// An enum variant, or a key that could not itself be read. `toml` leaves
-    /// both out of the key line of its own message.
-    Label(String),
+    Variant(String),
+    /// A key that was itself refused.
+    RefusedKey(String),
+    /// A key that is none of the names its enum has, shown as `?`: what stands
+    /// there may be anything, a secret included.
+    UnknownName,
     Index(usize),
 }
 
@@ -47,19 +52,27 @@ impl ReadError {
         self
     }
 
+    fn at_unknown_name(mut self) -> Self {
+        self.0.unknown_name = true;
+        self
+    }
+
     /// The failing key, such as `peers[0].name`, or `.` for the whole value.
     pub(crate) fn path(&self) -> String {
         let mut path = String::new();
         for segment in self.0.path.iter().rev() {
-            match segment {
-                Segment::Index(index) => path.push_str(&format!("[{index}]")),
-                Segment::Key(name) | Segment::Label(name) => {
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(name);
+            let name = match segment {
+                Segment::Index(index) => {
+                    path.push_str(&format!("[{index}]"));
+                    continue;
                 }
+                Segment::Key(name) | Segment::Variant(name) | Segment::RefusedKey(name) => name,
+                Segment::UnknownName => "?",
+            };
+            if !path.is_empty() {
+                path.push('.');
             }
+            path.push_str(name);
         }
         if path.is_empty() {
             path.push('.');
@@ -76,7 +89,10 @@ impl ReadError {
             .rev()
             .filter_map(|segment| match segment {
                 Segment::Key(name) => Some(name.as_str()),
-                Segment::Label(_) | Segment::Index(_) => None,
+                Segment::Variant(_)
+                | Segment::RefusedKey(_)
+                | Segment::UnknownName
+                | Segment::Index(_) => None,
             })
             .collect();
         if keys.is_empty() {
@@ -103,6 +119,7 @@ impl de::Error for ReadError {
         Self(Box::new(Failure {
             message: message.to_string(),
             path: Vec::new(),
+            unknown_name: false,
         }))
     }
 }
@@ -239,7 +256,14 @@ impl<'de> MapAccess<'de> for Entries {
         self.next = Some((key.clone(), value));
         seed.deserialize(Reader(Value::String(key.clone())))
             .map(Some)
-            .map_err(|error| error.within(Segment::Label(key)))
+            .map_err(|error| {
+                let segment = if error.0.unknown_name {
+                    Segment::UnknownName
+                } else {
+                    Segment::RefusedKey(key)
+                };
+                error.within(segment)
+            })
     }
 
     fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, ReadError> {
@@ -272,7 +296,7 @@ impl Variant {
             Some(value) => read(value),
             None => Err(de::Error::invalid_type(Unexpected::UnitVariant, &expected)),
         }
-        .map_err(|error| error.within(Segment::Label(self.name)))
+        .map_err(|error| error.within(Segment::Variant(self.name)))
     }
 }
 
@@ -281,7 +305,9 @@ impl<'de> EnumAccess<'de> for Variant {
     type Variant = Self;
 
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), ReadError> {
-        let variant = seed.deserialize(Reader(Value::String(self.name.clone())))?;
+        let variant = seed
+            .deserialize(Reader(Value::String(self.name.clone())))
+            .map_err(ReadError::at_unknown_name)?;
         Ok((variant, self))
     }
 }
@@ -528,6 +554,23 @@ mod tests {
                 assert_reads_alike::<Everything>(toml::from_str(text).unwrap()).as_deref(),
                 refused_at,
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_that_names_no_known_variant_is_not_repeated_in_the_path() {
+        for (text, refused_at) in [
+            (
+                "[permission_profiles.ops.grants]\n'secret-marker' = ['read']",
+                "permission_profiles.ops.grants.?",
+            ),
+            // A mistyped setting is still named.
+            ("[tools]\nsecret-marker = 1", "tools.secret-marker"),
+        ] {
+            assert_eq!(
+                assert_reads_alike::<Config>(toml::from_str(text).unwrap()).as_deref(),
+                Some(refused_at)
             );
         }
     }
