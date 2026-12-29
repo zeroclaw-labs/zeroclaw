@@ -2305,7 +2305,9 @@ fn parse_minimax_invoke_calls(response: &str) -> Option<(String, Vec<ParsedToolC
                 continue;
             }
 
-            let parsed = extract_json_values(value).into_iter().next();
+            // Only a value that is JSON as a whole is typed; a JSON fragment
+            // inside plain text (a shell command, a sentence) stays text.
+            let parsed = serde_json::from_str::<serde_json::Value>(value).ok();
             args.insert(
                 key.to_string(),
                 parsed.unwrap_or_else(|| serde_json::Value::String(value.to_string())),
@@ -7706,6 +7708,28 @@ Use them when appropriate."#;
         assert_eq!(
             calls[0].arguments.get("command").unwrap().as_str().unwrap(),
             r#"sqlite3 /tmp/test.db ".tables""#
+        );
+    }
+
+    #[test]
+    fn parse_tool_calls_minimax_parameter_keeps_text_with_embedded_json() {
+        let response = r#"<minimax:tool_call>
+<invoke name="shell">
+<parameter name="command">curl -s -d '{"q":"rust"}' https://example.com/search</parameter>
+<parameter name="note">see items [1, 2] first</parameter>
+<parameter name="limit">5</parameter>
+</invoke>
+</minimax:tool_call>"#;
+
+        let (_, calls) = parse_tool_calls(response);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({
+                "command": r#"curl -s -d '{"q":"rust"}' https://example.com/search"#,
+                "note": "see items [1, 2] first",
+                "limit": 5,
+            })
         );
     }
 
