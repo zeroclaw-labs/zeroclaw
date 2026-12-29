@@ -668,7 +668,6 @@ jobs:
         shell: bash
         run: cargo test --locked -p zeroclaw-channels --no-default-features --features voice-wake --target ${{ matrix.target }} --lib voice_wake
         env:
-          RUST_MIN_STACK: 16777216
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
@@ -1841,6 +1840,7 @@ jobs:
           --lib --test integration
           -E 'not binary(integration) or test(/^report_template_tool_test::/)'
         env:
+          RUST_MIN_STACK: 16777216
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
