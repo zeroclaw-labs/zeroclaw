@@ -17856,6 +17856,12 @@ async fn assemble_channel_agent_tools(
     skills: &[zeroclaw_runtime::skills::Skill],
     runtime: Arc<dyn platform::RuntimeAdapter>,
 ) -> ChannelAssembledTools {
+    #[cfg(test)]
+    // The production composition root installs the concrete skills port. Test
+    // binaries do not run that root, so install it before exercising the real
+    // channel assembly path instead of silently falling back to the no-op port.
+    zeroclaw_runtime::install_default_ports();
+
     use zeroclaw_log::Instrument as _;
 
     let agent_attribution = zeroclaw_runtime::agent::AgentAttribution(agent_alias);

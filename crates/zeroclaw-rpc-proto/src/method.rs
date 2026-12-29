@@ -29,6 +29,7 @@ pub enum Method {
     SessionConfigure,
     SessionCancel,
     SessionGitBranch,
+    SessionReloadContext,
     SessionList,
     SessionListAcp,
     SessionMessages,
@@ -138,6 +139,12 @@ pub enum Method {
 
     // Certificates (mTLS client-cert lifecycle)
     CertRenew,
+    /// Redeem the presenting device's refresh grant. Admitted by the
+    /// certificate, not by `initialize`.
+    OidcRefresh,
+    /// Delete the presenting device's refresh grant. Admitted by the
+    /// certificate, not by `initialize`.
+    OidcSignOut,
 
     SopsList,
     SopsGet,
@@ -172,6 +179,7 @@ impl Method {
         (Method::SessionConfigure, "session/configure"),
         (Method::SessionCancel, "session/cancel"),
         (Method::SessionGitBranch, "session/git_branch"),
+        (Method::SessionReloadContext, "session/reload_context"),
         (Method::SessionList, "session/list"),
         (Method::SessionListAcp, "session/list-acp"),
         (Method::SessionMessages, "session/messages"),
@@ -269,6 +277,8 @@ impl Method {
         (Method::QuickstartApply, "quickstart/apply"),
         (Method::QuickstartDismiss, "quickstart/dismiss"),
         (Method::CertRenew, "cert/renew"),
+        (Method::OidcRefresh, "auth/refresh"),
+        (Method::OidcSignOut, "auth/sign_out"),
         (Method::SopsList, "sops/list"),
         (Method::SopsGet, "sops/get"),
         (Method::SopsGraph, "sops/graph"),
@@ -332,6 +342,10 @@ impl Method {
             ),
             M::SessionCancel => (Typed("SessionIdParams"), Typed("SessionCancelResult")),
             M::SessionGitBranch => (Typed("SessionIdParams"), Typed("SessionGitBranchResult")),
+            M::SessionReloadContext => (
+                Typed("SessionIdParams"),
+                Typed("SessionReloadContextResult"),
+            ),
             M::SessionList => (Typed("SessionListParams"), Typed("SessionListResult")),
             M::SessionListAcp => (None, Typed("SessionListResult")),
             M::SessionMessages => (
@@ -474,6 +488,8 @@ impl Method {
 
             // Transport-authenticated certificate renewal
             M::CertRenew => (Untyped, Untyped),
+            M::OidcRefresh => (Typed("OidcDeviceAuthParams"), Typed("OidcRefreshResult")),
+            M::OidcSignOut => (Typed("OidcDeviceAuthParams"), Typed("OidcSignOutResult")),
 
             // SOPs
             M::SopsList => (None, Untyped),

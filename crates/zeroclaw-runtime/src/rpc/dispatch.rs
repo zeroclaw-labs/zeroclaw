@@ -133,6 +133,10 @@ impl MethodAuthzExt for Method {
             // certificate being renewed is still active. Transport-authenticated
             // like initialize.
             M::CertRenew => return MethodAuthz::Handshake,
+            // Device-bound OIDC refresh/sign-out are admitted by the
+            // presenting certificate and device ledger, before a principal
+            // grant exists on the connection.
+            M::OidcRefresh | M::OidcSignOut => return MethodAuthz::Handshake,
 
             M::Status | M::Health => (Resource::System, Verb::Read),
             M::DoctorRun => (Resource::System, Verb::Execute),
@@ -144,9 +148,11 @@ impl MethodAuthzExt for Method {
             M::SessionPrompt | M::SessionSteer | M::SessionRunOnce | M::SessionCompact => {
                 (Resource::Sessions, Verb::Execute)
             }
-            M::SessionConfigure | M::SessionApprove | M::SessionAppend | M::SessionRename => {
-                (Resource::Sessions, Verb::Update)
-            }
+            M::SessionConfigure
+            | M::SessionReloadContext
+            | M::SessionApprove
+            | M::SessionAppend
+            | M::SessionRename => (Resource::Sessions, Verb::Update),
             M::SessionList
             | M::SessionListAcp
             | M::SessionMessages
@@ -4173,6 +4179,18 @@ impl RpcDispatcher {
             self.commit_session_messages(req_id, params).await;
             return;
         }
+        // A notification must not redeem or delete a device grant. Refresh
+        // sends through its reserved frame so the token is never left in an
+        // unguarded buffered response.
+        if matches!(method, Method::OidcRefresh | Method::OidcSignOut) {
+            if is_notification {
+                return;
+            }
+            if method == Method::OidcRefresh {
+                self.commit_oidc_refresh(req_id, params).await;
+                return;
+            }
+        }
         let result = match method {
             // Core
             Method::Initialize => self.handle_initialize(params).await,
@@ -4209,6 +4227,7 @@ impl RpcDispatcher {
             Method::SessionConfigure => self.handle_session_configure(params).await,
             Method::SessionCancel => self.handle_session_cancel(params).await,
             Method::SessionGitBranch => self.handle_session_git_branch(params).await,
+            Method::SessionReloadContext => self.handle_session_reload_context(params).await,
             Method::SessionList => self.handle_session_list(params).await,
             Method::SessionListAcp => self.handle_session_list_acp(params).await,
             Method::SessionMessages => self.handle_session_messages(params).await,
@@ -4372,6 +4391,10 @@ impl RpcDispatcher {
             Method::QuickstartApply => Box::pin(self.handle_quickstart_apply(params)).await,
             Method::QuickstartDismiss => self.handle_quickstart_dismiss(params),
             Method::CertRenew => self.handle_renew_cert(params).await,
+            Method::OidcRefresh => {
+                Err(rpc_err(INTERNAL_ERROR, "device refresh was not dispatched"))
+            }
+            Method::OidcSignOut => self.handle_oidc_sign_out(params).await,
 
             Method::SopsList => self.handle_sops_list(),
             Method::SopsGet => self.handle_sops_get(params),
@@ -4770,6 +4793,364 @@ impl RpcDispatcher {
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("ledger delivery record: {e}")))?;
 
         Ok(response)
+    }
+
+    fn admit_device_oidc(&self, params: &Value) -> Result<(String, String), JsonRpcError> {
+        if self.transport_kind != crate::rpc::transport::TransportKind::Wss
+            || self.peer_cert_fingerprint.is_none()
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+        }
+        let fingerprint = self
+            .peer_cert_fingerprint
+            .clone()
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let parsed: OidcDeviceAuthParams = serde_json::from_value(params.clone())
+            .map_err(|_| rpc_err(INVALID_PARAMS, "invalid device authentication parameters"))?;
+        let Some(alias) = parsed
+            .auth_provider
+            .strip_prefix("oidc.")
+            .filter(|alias| !alias.is_empty())
+        else {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                "invalid device authentication parameters",
+            ));
+        };
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.identity.method != zeroclaw_api::principal::AuthMethod::Oidc)
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+        }
+        Ok((fingerprint, alias.to_owned()))
+    }
+
+    async fn commit_oidc_refresh(&self, id: Value, params: &Value) {
+        let admitted = match self.admit_device_oidc(params) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                self.send_error(id, error.code, &error.message).await;
+                return;
+            }
+        };
+        match self.refresh_admitted_device(id.clone(), admitted).await {
+            Ok(()) => {}
+            Err(error) => self.send_error(id, error.code, &error.message).await,
+        }
+    }
+
+    async fn refresh_admitted_device(
+        &self,
+        id: Value,
+        admitted: (String, String),
+    ) -> Result<(), JsonRpcError> {
+        let (fingerprint, alias) = admitted;
+        let provider = format!("oidc.{alias}");
+        let (refresher, binding, device_id) = self
+            .load_device_refresh_target(&fingerprint, &alias, &provider)
+            .await?;
+        let started = unix_now();
+        let exchange = self.device_refresh_exchange(&alias, &provider, &binding)?;
+        let check = DeviceRefreshCheck {
+            auth: Arc::clone(&self.ctx.auth),
+            provider: provider.clone(),
+        };
+        let attempt = refresher
+            .refresh_bound(&exchange, &check, &binding, &device_id)
+            .await
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?;
+        let access = match attempt {
+            crate::security::auth_provider::RefreshAttempt::Released(access) => access,
+            crate::security::auth_provider::RefreshAttempt::Interrupted
+            | crate::security::auth_provider::RefreshAttempt::NotSent
+            | crate::security::auth_provider::RefreshAttempt::Unknown { exhausted: false }
+            | crate::security::auth_provider::RefreshAttempt::Unverified => {
+                return Err(rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY));
+            }
+            crate::security::auth_provider::RefreshAttempt::Gone
+            | crate::security::auth_provider::RefreshAttempt::Refused { .. }
+            | crate::security::auth_provider::RefreshAttempt::Unknown { exhausted: true } => {
+                return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+            }
+        };
+        let Some(permit) = self.rpc.reserve_frame().await else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        self.ctx.auth.wait_refresh_release_pause().await;
+        let elapsed = unix_now().saturating_sub(started);
+        let auth = Arc::clone(&self.ctx.auth);
+        let config = self.ctx.config.clone();
+        let fingerprint = fingerprint.clone();
+        let alias = alias.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut permit = Some(permit);
+            let send_error_frame = |permit: &mut Option<tokio::sync::mpsc::OwnedPermit<String>>,
+                                    code: i32,
+                                    message: &str| {
+                if let Some(permit) = permit.take() {
+                    let _ = send_device_auth_frame(permit, &id, Err(rpc_err(code, message)));
+                }
+            };
+            let live_refresh_enabled = {
+                let live = config.read();
+                live.secrets.encrypt
+                    && live
+                        .oidc
+                        .get(&alias)
+                        .is_some_and(|entry| entry.device_refresh)
+            };
+            if !live_refresh_enabled {
+                send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
+                return;
+            }
+            auth.with_accepted_generation(|generation| {
+                let verification = access.verification();
+                let now = unix_now();
+                let generation_ok = verification.authority_generation == Some(generation);
+                let expiry_ok = verification
+                    .expires_at
+                    .is_none_or(|expires_at| expires_at > now)
+                    && verification
+                        .revalidate_by
+                        .is_none_or(|revalidate_by| revalidate_by > now);
+                let mut expires_in = access
+                    .expires_in()
+                    .map(|lifetime| lifetime.saturating_sub(elapsed));
+                if let Some(expires_at) = verification.expires_at {
+                    let remaining = expires_at.saturating_sub(now);
+                    expires_in = Some(
+                        expires_in
+                            .map(|lifetime| lifetime.min(remaining))
+                            .unwrap_or(remaining),
+                    );
+                }
+                if let Some(revalidate_by) = verification.revalidate_by {
+                    let remaining = revalidate_by.saturating_sub(now);
+                    expires_in = Some(
+                        expires_in
+                            .map(|lifetime| lifetime.min(remaining))
+                            .unwrap_or(remaining),
+                    );
+                }
+                if !generation_ok || !expiry_ok || expires_in == Some(0) {
+                    send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
+                    return;
+                }
+                let released = refresher.release_to_device(&access, &fingerprint, || {
+                    if let Some(permit) = permit.take() {
+                        let payload = OidcRefreshResult {
+                            access_token: access.access_token().to_owned(),
+                            expires_in,
+                        };
+                        let body = serde_json::to_value(payload)
+                            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY));
+                        let _ = send_device_auth_frame(permit, &id, body);
+                    }
+                });
+                match released {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
+                    }
+                    Err(_) => {
+                        send_error_frame(&mut permit, INTERNAL_ERROR, DEVICE_REFRESH_RETRY);
+                    }
+                }
+            });
+        })
+        .await
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?;
+        Ok(())
+    }
+
+    async fn handle_oidc_sign_out(&self, params: &Value) -> RpcResult {
+        let (fingerprint, alias) = self.admit_device_oidc(params)?;
+        let provider = format!("oidc.{alias}");
+        let principal = self.auth.as_ref().map(|auth| auth.principal.id.clone());
+        let (ledger, secrets) = self
+            .ctx
+            .auth
+            .device_refresh_ledger()
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let taken = tokio::task::spawn_blocking(move || {
+            ledger.take_device_refresh_grant(&fingerprint, &alias, principal.as_ref())
+        })
+        .await
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?;
+        let taken = match taken {
+            crate::security::cert_ledger::DeviceSignOut::Denied => {
+                return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+            }
+            crate::security::cert_ledger::DeviceSignOut::Absent => {
+                return to_result(OidcSignOutResult {});
+            }
+            crate::security::cert_ledger::DeviceSignOut::Taken(grant) => grant,
+        };
+        self.revoke_taken_device_grant(&provider, &taken, &secrets)
+            .await;
+        to_result(OidcSignOutResult {})
+    }
+
+    async fn load_device_refresh_target(
+        &self,
+        fingerprint: &str,
+        alias: &str,
+        provider: &str,
+    ) -> Result<
+        (
+            Arc<crate::security::auth_provider::GrantRefresher>,
+            crate::security::auth_provider::GrantBinding,
+            String,
+        ),
+        JsonRpcError,
+    > {
+        if !self.ctx.config.read().secrets.encrypt {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        let accepted = self
+            .ctx
+            .auth
+            .accepted_oidc_binding(provider)
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        let (ledger, _secrets) = self
+            .ctx
+            .auth
+            .device_refresh_ledger()
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let refresher = self
+            .ctx
+            .auth
+            .device_refresher()
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let fingerprint = fingerprint.to_owned();
+        let alias_for_load = alias.to_owned();
+        let connection_principal = self.auth.as_ref().map(|auth| auth.principal.id.clone());
+        let ledger_for_load = Arc::clone(&ledger);
+        let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+            let entry = ledger_for_load
+                .lookup_by_fingerprint(&fingerprint)?
+                .filter(|entry| {
+                    entry.status == crate::security::cert_ledger::CertStatus::Active
+                        && entry.not_before <= now
+                        && now < entry.not_after
+                })
+                .ok_or_else(|| anyhow::Error::msg("presenting certificate is not active"))?;
+            let grant = ledger_for_load
+                .refresh_grant(&alias_for_load, &entry.device_id)?
+                .ok_or_else(|| anyhow::Error::msg("device refresh grant is absent"))?;
+            Ok((entry.device_id, grant.binding().clone()))
+        })
+        .await
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+        .map_err(|_| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        let (device_id, binding) = loaded;
+        if binding.alias != alias
+            || binding.issuer != accepted.issuer
+            || binding.client_id != accepted.client_id
+            || provider != format!("oidc.{alias}")
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        if connection_principal
+            .as_ref()
+            .is_some_and(|principal| principal != &binding.principal)
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+        }
+        let configured_matches = self.ctx.config.read().oidc.get(alias).is_some_and(|entry| {
+            entry.device_refresh
+                && entry.issuer == binding.issuer
+                && entry.effective_client_id() == binding.client_id
+        });
+        if !configured_matches {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        Ok((refresher, binding, device_id))
+    }
+
+    fn device_refresh_exchange(
+        &self,
+        alias: &str,
+        provider: &str,
+        binding: &crate::security::auth_provider::GrantBinding,
+    ) -> Result<crate::security::auth_provider::Enrollment, JsonRpcError> {
+        let accepted = self
+            .ctx
+            .auth
+            .accepted_oidc_binding(provider)
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        if accepted.issuer != binding.issuer || accepted.client_id != binding.client_id {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        let config = self.ctx.config.read();
+        let entry = config
+            .oidc
+            .get(alias)
+            .filter(|entry| {
+                entry.device_refresh
+                    && entry.issuer == accepted.issuer
+                    && entry.effective_client_id() == accepted.client_id
+            })
+            .cloned()
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        drop(config);
+        crate::security::auth_provider::Enrollment::new(alias, entry)
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))
+    }
+
+    async fn revoke_taken_device_grant(
+        &self,
+        provider: &str,
+        taken: &crate::security::auth_provider::SealedRefreshGrant,
+        secrets: &zeroclaw_config::secrets::SecretStore,
+    ) {
+        let Some(alias) = provider.strip_prefix("oidc.") else {
+            return;
+        };
+        let binding = taken.binding();
+        if binding.alias != alias {
+            return;
+        }
+        let Some(accepted) = self.ctx.auth.accepted_oidc_binding(provider) else {
+            return;
+        };
+        if accepted.issuer != binding.issuer || accepted.client_id != binding.client_id {
+            return;
+        }
+        let config = {
+            let config = self.ctx.config.read();
+            if !config.secrets.encrypt {
+                return;
+            }
+            config
+                .oidc
+                .get(alias)
+                .filter(|entry| {
+                    entry.issuer == accepted.issuer
+                        && entry.effective_client_id() == accepted.client_id
+                })
+                .cloned()
+        };
+        let Some(entry) = config else {
+            return;
+        };
+        let Ok(token) = taken.unseal(secrets) else {
+            return;
+        };
+        let Ok(enrollment) = crate::security::auth_provider::Enrollment::new(alias, entry) else {
+            return;
+        };
+        let _ = enrollment
+            .revoke_refresh_token(token.as_str(), taken.client_auth())
+            .await;
     }
 
     async fn handle_status(&self) -> RpcResult {
@@ -9871,6 +10252,98 @@ impl RpcDispatcher {
             stop_reason: result.stop_reason,
             content: result.content,
             usage,
+        })
+    }
+
+    async fn handle_session_reload_context(&self, params: &Value) -> RpcResult {
+        let req: SessionIdParams = parse_params(params)?;
+        let authorized = self
+            .authorize_session_owner(&req.session_id, Method::SessionReloadContext)
+            .await?;
+        self.ctx.sessions.wait_test_control_pause().await;
+        let expected_generation = self.capture_session_access(&req.session_id).await?;
+        // Fence on the incarnation that was authorized, as `session/configure`
+        // does: a same-ID replacement installed between the ownership check
+        // and the capture above must not be reloaded on this caller's behalf.
+        if authorized
+            .as_ref()
+            .and_then(|record| record.live_generation)
+            .is_some_and(|generation| Some(generation) != expected_generation)
+        {
+            return Err(self.stale_session_incarnation_error());
+        }
+        let Some(agent) = self.ctx.sessions.get_agent(&req.session_id).await else {
+            return to_result(SessionReloadContextResult {
+                session_id: req.session_id,
+                live: false,
+                changed: false,
+            });
+        };
+        self.ensure_session_incarnation(&req.session_id, expected_generation)
+            .await?;
+        // The lookups above awaited, and the gate decided on the grants
+        // stamped at admission. Re-resolve the caller against the policy in
+        // force now: a revoked `sessions:update` refuses the reload, and an
+        // administrator demoted meanwhile is held to ownership again.
+        let grants = self.recheck_authority_after_admission(Method::SessionReloadContext)?;
+        let admitted = self
+            .revalidate_admitted_session(
+                &req.session_id,
+                authorized.as_ref(),
+                self.scoped_principal_id_from(grants.as_ref()).as_deref(),
+            )
+            .await?;
+        self.require_ownership_under(grants.as_ref(), admitted.as_ref())?;
+        let mut guard = agent.try_lock().map_err(|_| {
+            rpc_err(
+                SESSION_BUSY,
+                "a turn is running; reload the context after it finishes",
+            )
+        })?;
+        // Reload exactly the agent that was admitted, under the authority in
+        // force at the effect.
+        let changed = self
+            .ctx
+            .sessions
+            .with_session_effect(&req.session_id, |session| {
+                let session = session
+                    .filter(|s| Arc::ptr_eq(&s.agent, &agent))
+                    .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session was replaced"))?;
+                let _authority = self.session_effect_lease(
+                    Method::SessionReloadContext,
+                    session.owner_principal_id.as_deref(),
+                )?;
+                guard
+                    .reload_personality()
+                    .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Failed to reload context: {e}")))
+            })
+            .await?;
+        drop(guard);
+        to_result(SessionReloadContextResult {
+            session_id: req.session_id,
+            live: true,
+            changed,
+        })
+    }
+
+    async fn handle_session_git_branch(&self, params: &Value) -> RpcResult {
+        let req: SessionIdParams = parse_params(params)?;
+        self.authorize_session_owner(&req.session_id, Method::SessionGitBranch)
+            .await?;
+        let expected_generation = self.capture_session_access(&req.session_id).await?;
+        let cwd = self
+            .ctx
+            .sessions
+            .get_workspace_dir(&req.session_id)
+            .await
+            .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "session not found"))?;
+        self.ensure_session_incarnation(&req.session_id, expected_generation)
+            .await?;
+        let info = crate::rpc::git::head_info(std::path::Path::new(&cwd)).unwrap_or_default();
+        to_result(SessionGitBranchResult {
+            session_id: req.session_id,
+            branch: info.branch,
+            hash: info.hash,
         })
     }
 

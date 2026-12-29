@@ -381,7 +381,13 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
-            native_sessions: None,
+            // Persistence fixtures exercise the same durable session path as
+            // the daemon.  Keeping the repository without its engine source
+            // makes owner resolution fail before the actual authorization
+            // assertion is reached.
+            native_sessions: Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                authority.live_handle(),
+            ))),
             memory: None,
             cost_tracker: None,
             event_tx: None,
