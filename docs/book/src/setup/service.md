@@ -152,6 +152,8 @@ launchctl load ~/Library/LaunchAgents/com.zeroclaw.daemon.plist
 
 Logs go to `<config-dir>/logs/` as `daemon.stdout.log` and `daemon.stderr.log` (for a default install, `~/.zeroclaw/logs/`). Homebrew installs write to `$HOMEBREW_PREFIX/var/zeroclaw/logs/` instead. Each launchd capture file retains recent output within an 8 MiB bound. Reinstall and restart the service after upgrading so the generated LaunchAgent uses bounded capture. `zeroclaw service logs` tails whichever of the two files hold output, so a daemon that only writes to stdout still shows up; `--follow` watches both, so a failure written to `daemon.stderr.log` after startup still reaches a running viewer. When more than one file is shown, `tail` labels each block with a `==> path <==` header.
 
+Log events reach these files only when the daemon runs with `--verbose`, which the installed service does not. On every start the daemon writes one dated line to `daemon.stderr.log` that names the file where the current events are recorded. Log events above that line are from earlier runs; plain warnings directly above it, for example about the config, can belong to the current start.
+
 ### Homebrew-managed
 
 If installed via Homebrew, `brew services` is the preferred interface:

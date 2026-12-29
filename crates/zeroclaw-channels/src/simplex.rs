@@ -717,8 +717,7 @@ impl SimplexChannel {
             ensure!(!draft.cancelled, "simplex_draft_cancelled");
         }
         let is_call = draft.as_ref().is_some_and(|d| !d.scope.is_empty());
-        let suppress_voice =
-            suppress_voice || text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER;
+        let suppress_voice = suppress_voice || is_interrupted_request(text);
         let live_text = draft.as_mut().and_then(|draft| draft.text.as_mut());
         let text_committed = if let (Some(live), Some(id)) = (live_text, draft_id) {
             live.stop().await?;
@@ -1944,7 +1943,7 @@ impl Channel for SimplexChannel {
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
         );
-        if text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER {
+        if is_interrupted_request(text) {
             return Ok(());
         }
         let mut drafts = self.inner.drafts.lock();
@@ -2002,7 +2001,7 @@ impl Channel for SimplexChannel {
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
         );
-        if text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER {
+        if is_interrupted_request(text) {
             return Ok(());
         }
         if let Some(draft) = self.inner.drafts.lock().get_mut(id) {
@@ -2084,6 +2083,11 @@ impl Channel for SimplexChannel {
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+fn is_interrupted_request(text: &str) -> bool {
+    text.trim()
+        == zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-interrupted-request")
 }
 
 fn simplex_progress(phase: &str) -> String {
@@ -3913,6 +3917,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let interrupted =
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-interrupted-request");
+        channel
+            .prepare_voice_draft("17", &draft, &interrupted, true)
+            .await
+            .unwrap();
+        assert!(channel.inner.drafts.lock()[&draft].note.is_none());
         let opener =
             "The opening sentence is long enough to synthesize before the response finishes.";
         channel

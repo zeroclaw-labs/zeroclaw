@@ -113,6 +113,34 @@ when the turn has no safe session scope or is not user-initiated. Generic memory
 loading filters autosave noise and relevance, but does not by itself enforce
 that channel-loop Conversation exclusion.
 
+Maximal marginal relevance (MMR) reranking breaks ties in favor of the
+earlier candidate in relevance order. With `mmr_lambda = 1.0`, a scoreless
+recall keeps the backend's order, so a newest-first list stays newest first
+when the result is limited.
+
+With `rerank_enabled = true` and `rerank_strategy = "external"`, one more
+party sees memory: the endpoint in `[memory.external_rerank]` receives the
+recall query and the text of the candidate memories, after the scope,
+eligibility, content-scan and relevance-floor checks and before the final
+selection. It returns only scores. Without `min_score`, if it times out,
+errors or answers in an unexpected shape, the block is the one the `none`
+strategy renders. With `min_score` set, only candidates it scored at or above
+the floor are injected, so a failed call injects no memories. Either way, a
+warning records the reason and the candidate count without any memory text.
+Point it at a service you would also trust with the memories themselves, such
+as a local llama.cpp server started with `--reranking`.
+
+The endpoint goes through the shared network guard. A cloud metadata or
+link-local address is refused when the config is loaded and again on every
+call. A private, loopback or local host (`127.0.0.1`, `192.168.x.x`,
+`localhost`, a `.local` name) needs `allow_private_endpoint = true`. Each call
+resolves the host once, checks every address it returns, and sends only to
+those addresses, without a proxy and without following redirects. An address
+under one of the deployment's `security.nat64_prefixes` is also judged by the
+IPv4 destination it translates to, so a translated metadata or private address
+is refused like a direct one; if that list does not parse, every call is
+refused.
+
 The provider request can therefore contain recalled memory without making the
 current turn a new memory. Review prompt-assembly changes by asking:
 
@@ -120,6 +148,7 @@ current turn a new memory. Review prompt-assembly changes by asking:
 - whether the query is session-scoped when conversation entries are allowed;
 - whether autosave noise, stale tool-result blocks, and low-relevance entries
   remain filtered;
+- whether anything new receives memory text before the final selection;
 - whether the user or operator can see when older context was removed.
 
 ## Session history and trimming
@@ -179,6 +208,8 @@ file artifact, a receipt, or a log event.
 ## Files and media
 
 Successful `file_write` results preserve the target's existence and byte size observed before the write, together with the byte count written. Previous contents are omitted from ordinary results, model messages, observers, receipts, checkpoints and restored history. The observation is bound to the authorized parent directory but is not an atomic snapshot of the inode replaced by a concurrent external writer.
+
+[Workspace identity history](../agents/multi-agent-setup.md#recover-workspace-instructions) is a separate opt-in operator facility. Before replacement, the authorized tools seal the previous bytes to the workspace recipient with HPKE. Only the CLI accepts the offline recovery key. No historical payload is added to the local diff collector, tool result, model context, session transcript, observer or log. The private journal records the file name, version, timestamp, public key and ciphertext. Its 30-day and 1 MiB limits apply across both files. An atomic update can temporarily require another journal-sized staging file. A subsequent open removes abandoned encrypted staging files. The existing local diff rules below remain independent.
 
 Trusted local native ZeroCode connections can receive temporary execution-time diffs through a separate connection-only notification. Capture requires an effective native `file_read` tool with no exclusion or outstanding read approval, workspace containment and readable-path authorization. It uses a no-follow read through the bound parent directory and skips unreadable files, binary or control-containing text, listed credential filenames and key extensions, Unix files with multiple hard links, and either text over 16 KiB or 1,024 lines. This capture is a read that does not count toward the `file_read` rate limit and emits no observer or audit read event. Failed capture does not fail an authorized write. The per-invocation collector publishes only after a successful replacement and never enters ordinary tool output or event-bus persistence. Before sending `TurnEvent::LocalFileDiff`, the runtime drops the entire pair if `scrub_credentials` changes either the previous or written text. ZeroCode then uses the labelled content preview instead of showing a partially redacted diff. Delivery checks current authority under a short lease and drops private evidence if the bounded writer queue is full. Direct ACP, remote RPC, gateway and channel adapters do not receive this evidence.
 

@@ -755,7 +755,23 @@ impl Tool for ComposioTool {
                     })?;
 
                 let app = args.get("app").and_then(|v| v.as_str());
-                let params = args.get("params").cloned().unwrap_or(json!({}));
+                // `params` is forwarded verbatim as the `arguments` object of
+                // the Composio execute request. A serialized JSON string or
+                // an array would be sent as-is and fail remotely, so reject
+                // it here before any account lookup or network call.
+                let params = match args.get("params") {
+                    None | Some(serde_json::Value::Null) => json!({}),
+                    Some(value) if value.is_object() => value.clone(),
+                    Some(_) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(crate::i18n::get_required_tool_string(
+                                "tool-composio-params-argument",
+                            )),
+                        });
+                    }
+                };
                 let text = args.get("text").and_then(|v| v.as_str());
                 let acct_ref = args.get("connected_account_id").and_then(|v| v.as_str());
 
@@ -1377,6 +1393,30 @@ mod tests {
         let tool = ComposioTool::new("test-key", None, test_security());
         let result = tool.execute(json!({"action": "connect"})).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_params_that_are_not_an_object() {
+        let tool = ComposioTool::new("test-key", None, test_security());
+        for params in [
+            json!("{\"owner\": \"octocat\"}"),
+            json!(["owner", "octocat"]),
+            json!(42),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "execute",
+                    "action_name": "GITHUB_LIST_REPOS",
+                    "params": params,
+                }))
+                .await
+                .unwrap();
+            assert!(!result.success, "params {params} was accepted");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("'params' must be a JSON object keyed by the action's parameter names")
+            );
+        }
     }
 
     #[tokio::test]
