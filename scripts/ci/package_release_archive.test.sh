@@ -398,3 +398,6 @@ expect_verification_failure 'wrong attempt' 'attempt identity differs' verify --
 expect_verification_failure 'nonempty extraction directory' 'extraction directory is not empty' verify --manifest "$verification_manifest" \
   --archive "$verification_archive" --extract-dir "$verification_fixture/extracted" \
   --expected-source fixture-source --expected-target fixture-target --expected-run 101 --expected-attempt 2
+
+# Keep the retry handoff in the same Linux and Windows archive checks.
+"$archive_python" -B "$archive_test_root/scripts/ci/verify_qualification_download_test.py"

@@ -1,7 +1,6 @@
 //! Tool plugin execution: bridges the `tool-plugin` world to the runtime's
 //! `ToolMetadata`/`ToolResult` surface. Fresh store per call, stateless.
 
-use crate::PluginCapability;
 use crate::component::bindings::tool::ToolPlugin;
 use crate::component::bindings::tool::exports::zeroclaw::plugin::tool::ToolResult as WitToolResult;
 use crate::component::{
@@ -11,6 +10,7 @@ use crate::component::{
 use crate::host::AdmittedComponent;
 use crate::instance::PluginInstanceScope;
 use crate::services::PluginHostServices;
+use crate::{PluginCapability, PluginPermission};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -186,7 +186,7 @@ pub async fn call_tool_metadata(plugin: &mut Plugin) -> Result<ToolMetadata> {
     })
 }
 
-/// Invoke the exported tool's `execute`, injecting its non-secret resolved config.
+/// Invoke the exported tool's `execute` with host-reserved arguments.
 pub async fn call_execute(plugin: &mut Plugin, args_json: &[u8]) -> Result<ToolResult> {
     call_tool_execute!(
         plugin,
@@ -198,8 +198,16 @@ pub async fn call_execute(plugin: &mut Plugin, args_json: &[u8]) -> Result<ToolR
                 .data_mut()
                 .public_config()
                 .map_err(anyhow::Error::from)
-                .and_then(|config| inject_config(args_json, &config))
-            {
+                .and_then(|config| {
+                    let state = store.data();
+                    let caller_alias = if state.permission_enabled(PluginPermission::CallerIdentity)
+                    {
+                        state.caller_alias()
+                    } else {
+                        None
+                    };
+                    inject_host_args(args_json, &config, caller_alias)
+                }) {
                 Ok(input) => input,
                 Err(error) => return Ok(Err(error)),
             };
@@ -225,9 +233,12 @@ fn into_tool_result(result: WitToolResult) -> ToolResult {
     }
 }
 
-/// Merge the plugin's public resolved config under the reserved `__config` key,
-/// stripping any caller-supplied `__config` so the section cannot be spoofed.
-fn inject_config(args_json: &[u8], config: &serde_json::Value) -> Result<String> {
+/// Remove reserved fields even when the host has no value to inject.
+fn inject_host_args(
+    args_json: &[u8],
+    config: &serde_json::Value,
+    caller_alias: Option<&str>,
+) -> Result<String> {
     let mut args: serde_json::Value =
         serde_json::from_slice(args_json).context("plugin args are not valid JSON")?;
     let obj = args
@@ -237,6 +248,13 @@ fn inject_config(args_json: &[u8], config: &serde_json::Value) -> Result<String>
     if config.as_object().is_some_and(|config| !config.is_empty()) {
         obj.insert("__config".to_string(), config.clone());
     }
+    obj.remove("__agent");
+    if let Some(alias) = caller_alias {
+        obj.insert(
+            "__agent".to_string(),
+            serde_json::Value::String(alias.to_owned()),
+        );
+    }
     serde_json::to_string(&args).context("failed to serialize plugin input")
 }
 
@@ -245,32 +263,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inject_config_adds_public_config_key() {
+    fn inject_host_args_adds_public_config_key() {
         let config = serde_json::json!({"region": "west"});
-        let out = inject_config(br#"{"prompt":"a sunset"}"#, &config).unwrap();
+        let out = inject_host_args(br#"{"prompt":"a sunset"}"#, &config, None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["prompt"], "a sunset");
         assert_eq!(v["__config"]["region"], "west");
     }
 
     #[test]
-    fn inject_config_empty_leaves_args_untouched() {
-        let out = inject_config(br#"{"prompt":"x"}"#, &serde_json::json!({})).unwrap();
+    fn inject_host_args_empty_leaves_args_untouched() {
+        let out = inject_host_args(br#"{"prompt":"x"}"#, &serde_json::json!({}), None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v.get("__config").is_none());
     }
 
     #[test]
-    fn inject_config_rejects_non_object_args() {
+    fn inject_host_args_rejects_non_object_args() {
         let config = serde_json::json!({"k": "v"});
-        assert!(inject_config(br#"[1,2,3]"#, &config).is_err());
+        assert!(inject_host_args(br#"[1,2,3]"#, &config, None).is_err());
     }
 
     #[test]
-    fn inject_config_strips_caller_supplied_config_when_section_empty() {
-        let out = inject_config(
+    fn inject_host_args_strips_caller_supplied_config_when_section_empty() {
+        let out = inject_host_args(
             br#"{"prompt":"x","__config":{"region":"forged"}}"#,
             &serde_json::json!({}),
+            None,
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -279,23 +298,27 @@ mod tests {
     }
 
     #[test]
-    fn inject_config_overrides_caller_supplied_config_when_section_present() {
+    fn inject_host_args_overrides_caller_supplied_config_when_section_present() {
         let config = serde_json::json!({"region": "real"});
-        let out =
-            inject_config(br#"{"prompt":"x","__config":{"region":"forged"}}"#, &config).unwrap();
+        let out = inject_host_args(
+            br#"{"prompt":"x","__config":{"region":"forged"}}"#,
+            &config,
+            None,
+        )
+        .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["__config"]["region"], "real");
     }
 
     #[test]
-    fn inject_config_preserves_typed_values() {
+    fn inject_host_args_preserves_typed_values() {
         let config = serde_json::json!({
             "enabled": true,
             "limit": 5,
             "labels": ["one", "two"],
             "nested": {"ratio": 1.5}
         });
-        let out = inject_config(br#"{"prompt":"x"}"#, &config).unwrap();
+        let out = inject_host_args(br#"{"prompt":"x"}"#, &config, None).unwrap();
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
 
         assert_eq!(value["__config"], config);

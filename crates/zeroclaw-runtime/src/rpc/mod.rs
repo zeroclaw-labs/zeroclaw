@@ -20,6 +20,9 @@ pub mod types;
 pub mod upload;
 pub mod wss;
 
+#[cfg(test)]
+mod agent_transcript_tests;
+
 /// How long a cancelled listener waits for the connections it accepted to
 /// finish draining before it force-aborts them. Sized above the turn
 /// cancellation grace (`turn::CANCEL_GRACE`, 5 seconds) so a turn that unwinds

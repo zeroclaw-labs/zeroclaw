@@ -2,6 +2,8 @@
 //! Plugins are WebAssembly components loaded via wasmtime that can extend
 //! ZeroClaw with custom tools and channels. Enable with a `plugins-wasm*` feature.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod catalog;
 #[cfg(feature = "plugins-wasmtime")]
 pub mod component;
@@ -168,6 +170,8 @@ pub enum PluginPermission {
     StateWrite,
     /// Can enqueue asynchronous wakeups for operator-granted agent aliases.
     AgentDispatch,
+    /// Can read the executing agent's host-supplied alias in tool arguments.
+    CallerIdentity,
 }
 
 /// Information about a loaded plugin.

@@ -48,6 +48,7 @@ struct NativeTraps {
 
 impl NativeTraps {
     fn arm(config: &mut Config, root: &Path) -> Self {
+        crate::install_default_ports();
         let label = uuid::Uuid::new_v4().simple().to_string();
         // A symlink to the checked-in executable fixture: writing a fresh
         // script in a multithreaded test process can race a concurrent fork.
@@ -437,11 +438,13 @@ async fn exercise(entry: &str, native: bool) -> (Evidence, NativeTraps, tempfile
                 &capabilities,
                 None,
                 AGENT,
-                engine,
+                engine.into(),
                 None,
                 None,
                 None,
                 None,
+                // interactive: trap probes are unattended
+                false,
             )
             .await
             .expect("the owned SOP step assembles");
@@ -579,6 +582,7 @@ async fn assemble_native_compat(
     );
     let assembled = crate::tools::scoped::ScopedToolRegistry::assemble_prepared(
         crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config,
             agent_alias: AGENT,
             security: &security,

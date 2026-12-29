@@ -42,7 +42,7 @@ pub(crate) fn list_click_index(
     scroll_offset: usize,
     item_count: usize,
 ) -> Option<usize> {
-    // The List block has a 1-cell top border.
+    // The list reserves one row at the top and bottom for its frame or insets.
     let inner_top = list_area.y + 1;
     let inner_bottom = list_area.y + list_area.height.saturating_sub(1);
     if mouse_row < inner_top || mouse_row >= inner_bottom {
@@ -51,6 +51,41 @@ pub(crate) fn list_click_index(
     let row_in_list = (mouse_row - inner_top) as usize;
     let idx = scroll_offset + row_in_list;
     if idx < item_count { Some(idx) } else { None }
+}
+
+/// Resolve a click against the rendered list body, excluding its heading,
+/// insets and rows that have scrolled out of view.
+pub(crate) fn visible_list_index(
+    col: u16,
+    row: u16,
+    inner: Rect,
+    offset: usize,
+    count: usize,
+) -> Option<usize> {
+    if !in_rect(col, row, inner) {
+        return None;
+    }
+    let index = offset.saturating_add(usize::from(row - inner.y));
+    (index < count).then_some(index)
+}
+
+/// Resolve a click inside a framed or inset panel list (`panel_area`),
+/// excluding its top heading, bottom inset, left inset, and right scroll-track
+/// column.
+pub(crate) fn panel_list_click_index(
+    col: u16,
+    row: u16,
+    panel_area: Rect,
+    offset: usize,
+    count: usize,
+) -> Option<usize> {
+    visible_list_index(
+        col,
+        row,
+        panel_area.inner(ratatui::layout::Margin::new(1, 1)),
+        offset,
+        count,
+    )
 }
 
 /// Compute a new selection index after a scroll event, clamped to
@@ -281,5 +316,17 @@ mod tests {
         assert!(help_hint_click(area.x + 5, bottom, area), "within hint");
         assert!(!help_hint_click(area.x + 20, bottom, area), "past hint");
         assert!(!help_hint_click(area.x, bottom - 1, area), "wrong row");
+    }
+
+    #[test]
+    fn panel_list_click_index_excludes_insets_and_scroll_track() {
+        use super::panel_list_click_index;
+        let area = Rect::new(4, 2, 20, 6);
+        assert_eq!(panel_list_click_index(4, 3, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(23, 3, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 2, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 7, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 3, area, 2, 10), Some(2));
+        assert_eq!(panel_list_click_index(22, 6, area, 2, 10), Some(5));
     }
 }

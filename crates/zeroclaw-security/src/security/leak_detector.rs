@@ -322,6 +322,42 @@ impl LeakDetector {
         }
     }
 
+    // PEM-encoded private keys
+    const PRIVATE_KEYS: [(&'static str, &'static str, &'static str); 4] = [
+        (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+            "RSA private key",
+        ),
+        (
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----END EC PRIVATE KEY-----",
+            "EC private key",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+            "Private key",
+        ),
+        (
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----END OPENSSH PRIVATE KEY-----",
+            "OpenSSH private key",
+        ),
+    ];
+
+    /// Complete PEM blocks have already been redacted. A remaining opener
+    /// marks a suffix that is unsafe to send to a streaming provider.
+    pub fn hold_unfinished_private_keys(redacted: &mut String) {
+        if let Some(start) = Self::PRIVATE_KEYS
+            .iter()
+            .filter_map(|(begin, _, _)| redacted.find(begin))
+            .min()
+        {
+            redacted.truncate(start);
+        }
+    }
+
     /// Check for private keys.
     fn check_private_keys(
         &self,
@@ -330,35 +366,15 @@ impl LeakDetector {
         patterns: &mut Vec<String>,
         redactions: &mut Vec<Redaction>,
     ) {
-        // PEM-encoded private keys
-        let key_patterns = [
-            (
-                "-----BEGIN RSA PRIVATE KEY-----",
-                "-----END RSA PRIVATE KEY-----",
-                "RSA private key",
-            ),
-            (
-                "-----BEGIN EC PRIVATE KEY-----",
-                "-----END EC PRIVATE KEY-----",
-                "EC private key",
-            ),
-            (
-                "-----BEGIN PRIVATE KEY-----",
-                "-----END PRIVATE KEY-----",
-                "Private key",
-            ),
-            (
-                "-----BEGIN OPENSSH PRIVATE KEY-----",
-                "-----END OPENSSH PRIVATE KEY-----",
-                "OpenSSH private key",
-            ),
-        ];
-
-        for (begin, end, name) in key_patterns {
+        for (begin, end, name) in Self::PRIVATE_KEYS {
             let mut search_from = 0;
             let mut matched = false;
 
-            while let Some(start_offset) = content[search_from..].find(begin) {
+            // `search_from` and `end_scan_from` are always a match position
+            // plus the matched ASCII marker's length, so `get` never misses.
+            while let Some(start_offset) =
+                content.get(search_from..).and_then(|rest| rest.find(begin))
+            {
                 let start_idx = search_from + start_offset;
                 search_from = start_idx + begin.len();
                 if is_span_protected(&(start_idx..search_from), protected_spans) {
@@ -368,7 +384,9 @@ impl LeakDetector {
                 let end_search_from = start_idx + begin.len();
                 let mut end_scan_from = end_search_from;
                 let end_idx = loop {
-                    let Some(end_offset) = content[end_scan_from..].find(end) else {
+                    let Some(end_offset) =
+                        content.get(end_scan_from..).and_then(|rest| rest.find(end))
+                    else {
                         break None;
                     };
                     let candidate_end = end_scan_from + end_offset;
@@ -552,26 +570,22 @@ impl LeakDetector {
 /// Extract candidate tokens by splitting on characters outside the
 /// alphanumeric + common credential character set.
 fn extract_candidate_tokens(content: &str) -> Vec<CandidateToken<'_>> {
+    let is_separator =
+        |ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/'));
     let mut tokens = Vec::new();
-    let mut start = None;
+    let mut offset = 0;
 
-    for (idx, ch) in content.char_indices() {
-        let is_token_char = ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/');
-        if is_token_char {
-            start.get_or_insert(idx);
-        } else if let Some(token_start) = start.take() {
+    // Each piece is a run of token characters followed by at most one
+    // separator, so trimming the separator leaves exactly the token.
+    for piece in content.split_inclusive(is_separator) {
+        let value = piece.trim_end_matches(is_separator);
+        if !value.is_empty() {
             tokens.push(CandidateToken {
-                value: &content[token_start..idx],
-                span: token_start..idx,
+                value,
+                span: offset..offset + value.len(),
             });
         }
-    }
-
-    if let Some(token_start) = start {
-        tokens.push(CandidateToken {
-            value: &content[token_start..],
-            span: token_start..content.len(),
-        });
+        offset += piece.len();
     }
 
     tokens
@@ -660,7 +674,7 @@ fn is_path_segment_like(segment: &str) -> bool {
 }
 
 fn is_dated_slug_segment(segment: &str) -> bool {
-    starts_with_iso_date(segment) && segment[10..].bytes().any(|b| b.is_ascii_lowercase())
+    starts_with_iso_date(segment) && segment.bytes().skip(10).any(|b| b.is_ascii_lowercase())
 }
 
 fn is_env_root_segment(segment: &str) -> bool {
@@ -719,9 +733,11 @@ fn collect_regex_redactions(
     for mat in regex.find_iter(content) {
         let span = mat.start()..mat.end();
         for unprotected in unprotected_subspans(span, protected_spans) {
-            if !content[unprotected.clone()]
-                .bytes()
-                .any(|b| b.is_ascii_alphanumeric())
+            // A byte test needs no character boundary; the span is in range
+            // because it lies inside a regex match on `content`.
+            if !content.as_bytes()[unprotected.clone()]
+                .iter()
+                .any(u8::is_ascii_alphanumeric)
             {
                 continue;
             }

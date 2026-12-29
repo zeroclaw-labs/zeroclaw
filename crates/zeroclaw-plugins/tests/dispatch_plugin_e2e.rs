@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
-use zeroclaw_api::tool::Tool as _;
+use zeroclaw_api::tool::{Tool as _, ToolExecutionContext};
 use zeroclaw_plugins::component::PluginLimits;
 use zeroclaw_plugins::config::{PluginConfigResolver, resolve_plugin_config};
 use zeroclaw_plugins::instance::PluginInstanceScope;
@@ -82,7 +82,10 @@ fn limits() -> PluginLimits {
 /// the host would be allowed to grant, and the scope decides what it did.
 fn manifest(requests_dispatch: bool) -> PluginManifest {
     let permissions = if requests_dispatch {
-        vec![PluginPermission::AgentDispatch]
+        vec![
+            PluginPermission::AgentDispatch,
+            PluginPermission::CallerIdentity,
+        ]
     } else {
         Vec::new()
     };
@@ -218,6 +221,93 @@ async fn dispatch_granted_invokes_wake_backend_with_caller_alias() {
             prompt: "check crossbar".to_string(),
         }],
         "the store must forward its host-owned alias and the guest's request unchanged"
+    );
+}
+
+#[tokio::test]
+async fn caller_identity_is_granted_and_scoped_to_the_effective_tool_call() {
+    let backend = RecordingWake::accepting();
+    let tool = tool(
+        "shared",
+        true,
+        vec![
+            PluginPermission::AgentDispatch,
+            PluginPermission::CallerIdentity,
+        ],
+        &backend,
+    )
+    .unwrap()
+    .with_caller_alias("parent");
+    let probe = serde_json::json!({
+        "target": "target", "prompt": "inspect", "inspect_caller": true, "__agent": "forged"
+    });
+    let first = ToolExecutionContext::default().with_agent_alias(Some("Child-One"));
+    let second = ToolExecutionContext::default().with_agent_alias(Some("child-two"));
+    let anonymous = ToolExecutionContext::default();
+    // These calls share the same adapter, as with inherited bounded tools.
+    let (first, second, anonymous) = tokio::join!(
+        tool.execute_with_context(probe.clone(), &first),
+        tool.execute_with_context(probe.clone(), &second),
+        tool.execute_with_context(probe.clone(), &anonymous),
+    );
+    assert_eq!(first.unwrap().output.as_str(), r#""Child-One""#);
+    assert_eq!(second.unwrap().output.as_str(), r#""child-two""#);
+    assert_eq!(anonymous.unwrap().output.as_str(), "absent");
+    assert_eq!(
+        tool.execute(probe).await.unwrap().output.as_str(),
+        r#""parent""#,
+        "direct embedding calls keep their explicit alias"
+    );
+
+    let child = ToolExecutionContext::default().with_agent_alias(Some("child"));
+    let wake = tool
+        .execute_with_context(
+            serde_json::json!({"target": "target", "prompt": "wake", "__agent": "forged"}),
+            &child,
+        )
+        .await
+        .unwrap();
+    assert!(wake.success);
+    assert_eq!(backend.recorded()[0].caller_alias.as_deref(), Some("child"));
+}
+
+#[tokio::test]
+async fn caller_identity_is_stripped_when_ungranted_or_no_host_alias_exists() {
+    let backend = RecordingWake::accepting();
+    let probe = serde_json::json!({
+        "target": "target", "prompt": "inspect", "inspect_caller": true, "__agent": "forged"
+    });
+    let ungranted = tool(
+        "shared",
+        true,
+        vec![PluginPermission::AgentDispatch],
+        &backend,
+    )
+    .unwrap()
+    .with_caller_alias("host");
+    let context = ToolExecutionContext::default().with_agent_alias(Some("turn-agent"));
+    assert_eq!(
+        ungranted
+            .execute_with_context(probe.clone(), &context)
+            .await
+            .unwrap()
+            .output
+            .as_str(),
+        "absent"
+    );
+    let granted = tool(
+        "shared",
+        true,
+        vec![
+            PluginPermission::AgentDispatch,
+            PluginPermission::CallerIdentity,
+        ],
+        &backend,
+    )
+    .unwrap();
+    assert_eq!(
+        granted.execute(probe).await.unwrap().output.as_str(),
+        "absent"
     );
 }
 

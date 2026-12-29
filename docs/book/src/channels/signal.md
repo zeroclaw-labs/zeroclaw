@@ -51,9 +51,19 @@ limit, is removed from the reply, logged, and counted in a short note appended
 to the message.
 
 Signal sends a forwarded file and any comment added to it as two separate
-messages. To have them answered as one, set `[channels] debounce_ms`; large
-files may need a longer window because the file arrives only after it has
-downloaded.
+messages. To give only the Signal alias named `inbox` time to collect both
+parts, set its inbound window in milliseconds. Quote the key so the dot
+stays part of the channel name.
+
+```toml
+[channels.debounce_ms_by_alias]
+"signal.inbox" = 3500
+```
+
+Other aliases keep their existing windows. Omit the entry or set it to
+zero to use the global `[channels] debounce_ms` on Signal. A batch keeps
+all its attachments in arrival order. A file that finishes downloading
+after the window expires starts another turn.
 
 ## Start and check
 

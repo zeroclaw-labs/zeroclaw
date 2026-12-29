@@ -608,7 +608,9 @@ impl NextcloudTalkChannel {
     /// Truncate text to the Nextcloud Talk character limit (UTF-8 char boundary safe).
     fn truncate_to_nc_limit(text: &str) -> &str {
         match text.char_indices().nth(NC_MAX_MESSAGE_LENGTH) {
-            Some((end, _)) => &text[..end],
+            // `end` comes from `char_indices`, so `get` cannot miss; the empty
+            // fallback still fits the limit.
+            Some((end, _)) => text.get(..end).unwrap_or_default(),
             None => text,
         }
     }

@@ -29,62 +29,57 @@ pub fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
             body.clone()
         };
 
-        if full.len() <= max_chars {
+        if full.len() <= max_chars || body.trim().is_empty() {
             chunks.push(Chunk {
                 index: chunks.len(),
                 content: full.trim().to_string(),
                 heading: heading.clone(),
             });
         } else {
-            // Split on paragraphs (blank lines)
-            let paragraphs = split_on_blank_lines(&body);
-            let mut current = heading
+            // Buffer only body text. A heading belongs with the next paragraph
+            // or line group and must never trigger a flush on its own.
+            let mut prefix = heading
                 .as_deref()
                 .map_or_else(String::new, |h| format!("{h}\n"));
-
-            for para in paragraphs {
-                if current.len() + para.len() > max_chars && !current.trim().is_empty() {
-                    chunks.push(Chunk {
-                        index: chunks.len(),
-                        content: current.trim().to_string(),
-                        heading: heading.clone(),
-                    });
-                    current = heading
-                        .as_deref()
-                        .map_or_else(String::new, |h| format!("{h}\n"));
+            let body_limit = if prefix.len() < max_chars {
+                max_chars - prefix.len()
+            } else {
+                max_chars
+            };
+            let mut emit = |part: &str| {
+                let content = if prefix.is_empty() {
+                    part.trim().to_string()
+                } else {
+                    format!("{prefix}{}", part.trim_end())
+                };
+                chunks.push(Chunk {
+                    index: chunks.len(),
+                    content,
+                    heading: heading.clone(),
+                });
+                // Include an oversized heading only on the first part.
+                if prefix.len() >= max_chars {
+                    prefix.clear();
                 }
+            };
 
-                if para.len() > max_chars {
-                    // Paragraph too big — split on lines
-                    if !current.trim().is_empty() {
-                        chunks.push(Chunk {
-                            index: chunks.len(),
-                            content: current.trim().to_string(),
-                            heading: heading.clone(),
-                        });
-                        current = heading
-                            .as_deref()
-                            .map_or_else(String::new, |h| format!("{h}\n"));
-                    }
-                    for line_chunk in split_on_lines(&para, max_chars) {
-                        chunks.push(Chunk {
-                            index: chunks.len(),
-                            content: line_chunk.trim().to_string(),
-                            heading: heading.clone(),
-                        });
+            let mut current = String::new();
+            for para in split_on_blank_lines(&body) {
+                if !current.is_empty() && current.len() + para.len() > body_limit {
+                    emit(&current);
+                    current.clear();
+                }
+                if para.len() > body_limit {
+                    for part in split_on_lines(&para, body_limit) {
+                        emit(&part);
                     }
                 } else {
                     current.push_str(&para);
                     current.push('\n');
                 }
             }
-
-            if !current.trim().is_empty() {
-                chunks.push(Chunk {
-                    index: chunks.len(),
-                    content: current.trim().to_string(),
-                    heading: heading.clone(),
-                });
+            if !current.is_empty() {
+                emit(&current);
             }
         }
     }
@@ -235,6 +230,47 @@ mod tests {
             if chunk.heading.is_some() {
                 assert_eq!(chunk.heading.as_deref(), Some("## Big Section"));
             }
+        }
+    }
+
+    #[test]
+    fn split_datasheet_preserves_empty_sections_and_all_body_lines() {
+        let body = format!("start\n\n{}\nend", "value\n".repeat(12));
+        let text = format!("# Empty\n## Data\n{body}\n# Last");
+        let chunks = chunk_markdown(&text, 8);
+        assert_eq!(chunks.first().unwrap().content, "# Empty");
+        assert_eq!(chunks.last().unwrap().content, "# Last");
+        let mut lines = Vec::new();
+        for chunk in &chunks[1..chunks.len() - 1] {
+            assert_eq!(chunk.heading.as_deref(), Some("## Data"));
+            let content = chunk
+                .content
+                .strip_prefix("## Data\n")
+                .expect("heading must stay with the body");
+            assert!(chunk.content.len() <= 32);
+            lines.extend(content.lines().filter(|line| !line.is_empty()));
+        }
+        assert!(
+            lines
+                .into_iter()
+                .eq(body.lines().filter(|line| !line.is_empty()))
+        );
+    }
+
+    #[test]
+    fn split_datasheet_keeps_an_oversized_heading_once() {
+        let heading = "## Long heading";
+        for budget in [0, 2] {
+            let chunks = chunk_markdown(&format!("{heading}\nfirst\nsecond"), budget);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].content, format!("{heading}\nfirst"));
+            assert_eq!(chunks[1].content, "second");
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk.heading.as_deref() == Some(heading))
+            );
+            assert_eq!(chunk_markdown(heading, budget)[0].content, heading);
         }
     }
 

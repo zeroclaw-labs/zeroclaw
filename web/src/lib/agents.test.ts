@@ -138,6 +138,16 @@ test('memory backend label shows only the inherited marker when the value is unk
   });
 });
 
+test('memory backend label names a removed install-wide backend like the daemon does', () => {
+  assert.deepEqual(memoryBackendDisplay('sqlite', 'lucid.default', 'inherited'), {
+    state: 'inherit',
+    selector: 'sqlite',
+    owns: false,
+    effective: 'lucid',
+    label: 'lucid (inherited)',
+  });
+});
+
 test('memory backend label mirrors the daemon fallback for an unknown install-wide kind', () => {
   assert.deepEqual(memoryBackendDisplay('sqlite', 'custom.default', 'inherited'), {
     state: 'inherit',
@@ -149,7 +159,7 @@ test('memory backend label mirrors the daemon fallback for an unknown install-wi
 });
 
 test('memory backend label treats every inert selector as inherited', () => {
-  for (const selector of ['postgres', 'qdrant', 'lucid']) {
+  for (const selector of ['postgres', 'qdrant']) {
     assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
       state: 'inert',
       selector,

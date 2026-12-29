@@ -1,4 +1,4 @@
-use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process};
+use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process, token_after};
 use anyhow::{Result, bail};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
@@ -126,14 +126,10 @@ impl Tunnel for PinggyTunnel {
                     );
                     // Pinggy prints tunnel URLs like: https://xxxxx.a.free.pinggy.link
                     // Skip non-tunnel URLs (e.g. dashboard.pinggy.io promo links).
-                    if let Some(idx) = l.find("https://") {
-                        let url_part = &l[idx..];
-                        let end = url_part
-                            .find(|c: char| c.is_whitespace())
-                            .unwrap_or(url_part.len());
-                        let candidate = &url_part[..end];
+                    if let Some(rest) = token_after(&l, "https://") {
+                        let candidate = format!("https://{rest}");
                         if candidate.contains(".pinggy.link") {
-                            public_url = candidate.to_string();
+                            public_url = candidate;
                             break;
                         }
                     }

@@ -1071,14 +1071,21 @@ impl LineChannel {
                 .nth(chunk_limit)
                 .map_or(remaining.len(), |(i, _)| i);
 
-            let split_at = remaining[..hard_end]
+            // `hard_end` comes from `char_indices` and `split_at` sits just
+            // past an ASCII newline or space, so both are char boundaries.
+            // The fallback keeps the whole rest as the last chunk.
+            let window = remaining.get(..hard_end).unwrap_or(remaining);
+            let split_at = window
                 .rfind('\n')
-                .or_else(|| remaining[..hard_end].rfind(' '))
+                .or_else(|| window.rfind(' '))
                 .map(|p| p + 1)
                 .unwrap_or(hard_end);
 
-            chunks.push(format!("{}\n(continued)", &remaining[..split_at]));
-            remaining = remaining[split_at..].trim_start();
+            let (chunk, rest) = remaining
+                .split_at_checked(split_at)
+                .unwrap_or((remaining, ""));
+            chunks.push(format!("{chunk}\n(continued)"));
+            remaining = rest.trim_start();
         }
 
         chunks

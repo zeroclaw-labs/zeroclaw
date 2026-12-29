@@ -191,12 +191,8 @@ pub(crate) fn background() -> Color {
 /// `None` when the theme inherits the terminal (`background == Reset`),
 /// so the caller can skip the backdrop entirely.
 pub(crate) fn backdrop_style() -> Option<Style> {
-    let bg = active().background;
-    if bg == Color::Reset {
-        None
-    } else {
-        Some(Style::default().bg(bg))
-    }
+    let fill = fill_style();
+    fill.bg.map(|_| fill)
 }
 
 pub(crate) fn title_style() -> Style {
@@ -299,6 +295,18 @@ pub(crate) fn selection_highlight(focused: bool, preserve_fg: bool) -> Style {
         (true, true) => selected_bg_style(),
         (false, false) => selected_inactive_style(),
         (false, true) => selected_inactive_bg_style(),
+    }
+}
+
+/// Border of the composer while it owns the keyboard. When the theme does
+/// not define a palette, the foreground already tracks the terminal default,
+/// so bold is enough to show focus.
+pub(crate) fn input_border_style() -> Style {
+    let t = active_raw();
+    if t.background == Color::Reset {
+        title_style().add_modifier(Modifier::BOLD)
+    } else {
+        title_style()
     }
 }
 
@@ -426,11 +434,6 @@ pub(crate) fn thought_style() -> Style {
         .add_modifier(Modifier::ITALIC)
 }
 
-/// Overlay border/title accent (session list, rename, approval).
-pub(crate) fn overlay_border_style() -> Style {
-    Style::default().fg(active().heading)
-}
-
 /// Approval overlay border (warning tone).
 pub(crate) fn approval_border_style() -> Style {
     Style::default().fg(active().warn)
@@ -443,16 +446,84 @@ pub(crate) fn list_highlight_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// A bordered content panel with a themed border and an optional themed
-/// title. The single source of truth for pane chrome so borders never
-/// drift back to the terminal default.
+/// Theme-tinted background for navigation, lists and secondary surfaces.
+pub(crate) fn panel_surface_style() -> Style {
+    let t = active();
+    if t.background == Color::Reset {
+        return body_style();
+    }
+    let raw = active_raw();
+    let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) = (raw.background, raw.selection_bg) else {
+        return fill_style();
+    };
+    let mix = |base: u8, accent: u8| ((u16::from(base) * 3 + u16::from(accent)) / 4) as u8;
+    Style::default()
+        .fg(t.body)
+        .bg(crate::color_depth::downgrade(Color::Rgb(
+            mix(r, sr),
+            mix(g, sg),
+            mix(b, sb),
+        )))
+}
+
+/// A title occupies the first row. Padding keeps the same inset as the prompt
+/// and leaves the last column free for scrolling or resizing, without a frame.
+pub(crate) fn workspace_block(
+    title: impl Into<ratatui::text::Line<'static>>,
+) -> ratatui::widgets::Block<'static> {
+    use ratatui::widgets::{Block, Padding};
+    Block::default()
+        .title(title)
+        .padding(Padding::new(1, 1, 0, 1))
+        .style(fill_style())
+}
+
+/// Keep one cell of space on every side, including on untitled lists. Mouse
+/// and scroll handlers use the same inner rectangle as the old framed panels.
 pub(crate) fn panel_block(title: &str) -> ratatui::widgets::Block<'static> {
+    let title = title.trim();
+    if title.is_empty() {
+        return ratatui::widgets::Block::default()
+            .padding(ratatui::widgets::Padding::uniform(1))
+            .style(fill_style());
+    }
+    workspace_block(ratatui::text::Span::styled(
+        format!(" {title}"),
+        title_style(),
+    ))
+}
+
+pub(crate) fn drawer_block(title: &str) -> ratatui::widgets::Block<'static> {
+    panel_block(title).style(panel_surface_style())
+}
+
+/// Sub-tabs have fixed gaps: mouse routing uses their display width too.
+pub(crate) const TAB_GAP: &str = "   ";
+
+pub(crate) fn subtab_style(selected: bool) -> Style {
+    if !selected {
+        return dim_style();
+    }
+    let palette = active();
+    if palette.selection_bg == palette.background {
+        title_style().add_modifier(Modifier::REVERSED)
+    } else {
+        selected_style()
+    }
+}
+
+/// A framed popup sharing the composer's active outline (`input_border_style`)
+/// and solid theme canvas fill so interactive pickers (session, directory, file
+/// attachment) separate cleanly from the conversation behind them.
+pub(crate) fn outlined_popup_block(title: &str) -> ratatui::widgets::Block<'static> {
     let mut block = ratatui::widgets::Block::default()
         .borders(ratatui::widgets::Borders::ALL)
-        .border_style(dim_style());
+        .border_style(input_border_style())
+        .style(fill_style());
+    let title = title.trim();
     if !title.is_empty() {
         block = block.title(ratatui::text::Span::styled(
-            title.to_string(),
+            format!(" {title} "),
             title_style(),
         ));
     }
@@ -490,18 +561,28 @@ pub(crate) fn fill_style() -> Style {
     }
 }
 
-/// Bottom bar / status bar background: dim foreground on theme background.
-/// Used by the mode tab bar, status bar, and info bar so they share a
-/// consistent muted look that grounds the chrome without competing with
-/// the content area.
-pub(crate) fn bar_style() -> Style {
+/// A quieter version of the selection surface for persistent chrome. Mix
+/// before quantizing so the same palette works on light and low-color terminals.
+pub(crate) fn surface_style() -> Style {
+    let t = active_raw();
+    let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) = (t.background, t.selection_bg) else {
+        return body_style();
+    };
+    let mix = |a: u8, b: u8| ((u16::from(a) * 2 + u16::from(b)) / 3) as u8;
+    let surface = Color::Rgb(mix(r, sr), mix(g, sg), mix(b, sb));
+    body_style().bg(crate::color_depth::downgrade(surface))
+}
+
+/// Keep the active mode distinct even when the terminal supplies both colors.
+pub(crate) fn active_tab_style() -> Style {
     let t = active();
-    let s = Style::default().fg(t.dim);
-    if t.background == Color::Reset {
-        s
-    } else {
-        s.bg(t.background)
+    if t.title == t.background {
+        return title_style().add_modifier(Modifier::REVERSED);
     }
+    Style::default()
+        .fg(t.background)
+        .bg(t.title)
+        .add_modifier(Modifier::BOLD)
 }
 
 #[cfg(test)]
@@ -519,6 +600,43 @@ mod tests {
         assert_eq!(t.warn, Color::Rgb(255, 220, 80));
         assert_eq!(t.selection_bg, Color::Rgb(30, 60, 100));
         assert_eq!(t.tool, Color::Rgb(180, 140, 255));
+    }
+
+    #[test]
+    fn surface_style_stays_legible_without_a_background() {
+        // The inherited terminal theme has no canvas to blend with; the chrome
+        // must not invent one.
+        let _guard = set_active_for_test(fallback_theme());
+        let _ = surface_style();
+    }
+
+    #[test]
+    fn active_tab_style_keeps_the_glyph_distinct_in_terminal_theme() {
+        // With every role reset, an inverted pill keeps the active mode
+        // visible without borrowing a color the theme does not define.
+        let _guard = set_active_for_test(fallback_theme());
+        assert!(active_tab_style().add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn panel_surfaces_are_quiet_and_use_theme_safe_backgrounds() {
+        let _guard = set_active_for_test(theme_by_name("icy_blue").expect("icy_blue registered"));
+        let area = ratatui::layout::Rect::new(4, 2, 24, 12);
+        for palette in [
+            default_theme(),
+            theme_by_name("operator_light").unwrap(),
+            fallback_theme(),
+        ] {
+            set_active(palette);
+            let block = drawer_block("Agents");
+            let inner = ratatui::layout::Rect::new(5, 3, 22, 10);
+            assert_eq!(block.inner(area), inner);
+            assert_eq!(panel_block("").inner(area), inner);
+            assert_eq!(panel_block("Title").inner(area), inner);
+            let surface = panel_surface_style();
+            assert_eq!(surface.fg, Some(active().body));
+            assert_eq!(surface.bg.is_none(), palette.background == Color::Reset);
+        }
     }
 
     #[test]

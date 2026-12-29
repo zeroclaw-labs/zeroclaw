@@ -180,6 +180,18 @@ fn shell_stem(shell: &str) -> &str {
     }
 }
 
+/// Arguments that keep non-interactive zsh and bash from reading user startup
+/// files. Other POSIX-family shells have no equivalently safe portable flag,
+/// so their invocation remains unchanged.
+#[cfg(not(target_os = "windows"))]
+fn posix_startup_suppression_args(shell: &str) -> &'static [&'static str] {
+    match shell_stem(shell).to_ascii_lowercase().as_str() {
+        "zsh" => &["-f"],
+        "bash" => &["--noprofile", "--norc"],
+        _ => &[],
+    }
+}
+
 /// Return whether `runtime.shell` names a PowerShell interpreter.
 ///
 /// Matching is on the file name stem, case-insensitively, so `powershell`,
@@ -206,6 +218,21 @@ const WINDOWS_COMMAND_INTERPRETER: &str = "cmd.exe";
 #[cfg(target_os = "windows")]
 const WINDOWS_COMMAND_EXECUTE_ARG: &str = "/C";
 
+/// `cmd.exe` searches the working directory before `PATH` for a bare command
+/// name unless this variable exists in its environment (it gates
+/// `NeedCurrentDirectoryForExePathW`). Without it a file written into the
+/// working directory, such as `git.bat`, runs in place of the allowlisted
+/// `git`. Every Windows shell builder sets it, PowerShell included so a nested
+/// `cmd /c <name>` inherits it. A spawner that clears the child environment
+/// after building must restore the variables the builder set.
+#[cfg(target_os = "windows")]
+pub const NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH: &str = "NoDefaultCurrentDirectoryInExePath";
+
+#[cfg(target_os = "windows")]
+fn disable_cwd_exe_search(process: &mut std::process::Command) {
+    process.env(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH, "1");
+}
+
 #[cfg(target_os = "windows")]
 pub fn windows_tokio_cmd_shell_command(command: &str) -> tokio::process::Command {
     let mut process = tokio::process::Command::new(WINDOWS_COMMAND_INTERPRETER);
@@ -213,6 +240,7 @@ pub fn windows_tokio_cmd_shell_command(command: &str) -> tokio::process::Command
         .raw_arg(WINDOWS_COMMAND_EXECUTE_ARG)
         .raw_arg(windows_cmd_shell_raw_arg(command))
         .creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(process.as_std_mut());
     process
 }
 
@@ -262,6 +290,7 @@ pub fn windows_tokio_powershell_command(
 ) -> tokio::process::Command {
     let mut process = tokio_powershell_command(interpreter, command);
     process.creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(process.as_std_mut());
     process
 }
 
@@ -274,6 +303,7 @@ pub fn windows_std_cmd_shell_command(command: &str) -> std::process::Command {
         .raw_arg(WINDOWS_COMMAND_EXECUTE_ARG)
         .raw_arg(windows_cmd_shell_raw_arg(command))
         .creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(&mut process);
     process
 }
 
@@ -339,7 +369,8 @@ pub struct NativeRuntime {
     /// Shell binary to invoke for command execution.
     ///
     /// Unix: POSIX interpreters are invoked as `<shell> -c "<command>"` (e.g.
-    /// `"sh"`, `"bash"`, `"/bin/zsh"`). PowerShell interpreters use
+    /// `"sh"`, `"bash"`, `"/bin/zsh"`), with user startup files disabled for
+    /// zsh and bash and `BASH_ENV`/`ENV` removed. PowerShell interpreters use
     /// `-NoProfile -NonInteractive -Command` on every supported desktop host.
     ///
     /// Windows: [`RuntimeAdapter::shell_dialect`] selects the invocation
@@ -552,9 +583,13 @@ impl RuntimeAdapter for NativeRuntime {
                 tokio_powershell_command(shell.as_os_str(), command)
             } else {
                 let mut process = tokio::process::Command::new(&shell);
+                process.args(posix_startup_suppression_args(configured_shell));
                 process.arg("-c").arg(command);
                 process
             };
+            // Cron reaches this command without scrubbing the daemon's inherited
+            // environment. Never let shell startup-file indirections execute there.
+            process.env_remove("BASH_ENV").env_remove("ENV");
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -1525,14 +1560,25 @@ mod tests {
             "command should contain the passed string, got: {debug}"
         );
 
-        // On Unix the shell is invoked as `<shell> -c "<command>"`. Android
-        // ignores the configured shell and pins `/system/bin/sh` (it is not on
-        // PATH for spawned processes), so mirror that runtime branch here.
+        // On Unix the shell is invoked as `<shell> -c "<command>"`, with user
+        // startup files disabled for bash. Android ignores the configured shell
+        // and pins `/system/bin/sh` (it is not on PATH for spawned processes),
+        // so mirror that runtime branch here.
         #[cfg(not(target_os = "windows"))]
         {
+            let expected = if is_android() {
+                vec![OsStr::new("-c"), OsStr::new(command)]
+            } else {
+                vec![
+                    OsStr::new("--noprofile"),
+                    OsStr::new("--norc"),
+                    OsStr::new("-c"),
+                    OsStr::new(command),
+                ]
+            };
             assert_eq!(
                 cmd.as_std().get_args().collect::<Vec<_>>(),
-                [OsStr::new("-c"), OsStr::new(command)],
+                expected,
                 "shell command must pass the script as the argument to -c"
             );
             if is_android() {
@@ -1567,6 +1613,167 @@ mod tests {
                 "Windows must ignore a non-PowerShell configured shell, got: {debug}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn posix_shell_invocation_disables_user_startup_files_only_where_supported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::env::temp_dir();
+        for shell_name in ["zsh", "bash", "sh", "dash", "ksh", "fish"] {
+            let launcher = dir.path().join(shell_name);
+            std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let command = NativeRuntime::with_shell(launcher.to_string_lossy().into_owned())
+                .build_shell_command("echo startup-args", &cwd)
+                .unwrap();
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let expected_prefix: &[&str] = match shell_name {
+                "zsh" => &["-f", "-c"],
+                "bash" => &["--noprofile", "--norc", "-c"],
+                _ => &["-c"],
+            };
+
+            assert_eq!(
+                &args[..expected_prefix.len()],
+                expected_prefix,
+                "{shell_name} startup-suppression prefix"
+            );
+            assert_eq!(args.last().map(String::as_str), Some("echo startup-args"));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn host_shell(shell: &str) -> Option<String> {
+        crate::platform::resolve_executable(OsStr::new(shell))
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn zsh_command_does_not_source_fixture_zshenv() {
+        let Some(zsh) = host_shell("zsh") else {
+            eprintln!("skipped: zsh is not installed");
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zshenv"), "echo ZSH_STARTUP_HOOK_RAN\n").unwrap();
+        let output = NativeRuntime::with_shell(zsh)
+            .build_shell_command("echo zsh-command-output", &std::env::temp_dir())
+            .unwrap()
+            .env("HOME", home.path())
+            .env_remove("ZDOTDIR")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("zsh-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("ZSH_STARTUP_HOOK_RAN") && !stderr.contains("ZSH_STARTUP_HOOK_RAN"),
+            "zsh sourced fixture ~/.zshenv; stdout: {stdout}; stderr: {stderr}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn bash_command_does_not_source_fixture_bashrc() {
+        let Some(bash) = host_shell("bash") else {
+            eprintln!("skipped: bash is not installed");
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".bashrc"), "echo BASH_STARTUP_HOOK_RAN\n").unwrap();
+        let output = NativeRuntime::with_shell(bash)
+            .build_shell_command("echo bash-command-output", &std::env::temp_dir())
+            .unwrap()
+            .env("HOME", home.path())
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("bash-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("BASH_STARTUP_HOOK_RAN") && !stderr.contains("BASH_STARTUP_HOOK_RAN"),
+            "bash sourced fixture ~/.bashrc; stdout: {stdout}; stderr: {stderr}"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    struct EnvVarRestore {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl EnvVarRestore {
+        fn set(name: &'static str, value: &OsStr) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: tests that mutate the process environment serialize on
+            // `env_test_lock()`.
+            unsafe { std::env::set_var(name, value) };
+            Self { name, previous }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl Drop for EnvVarRestore {
+        fn drop(&mut self) {
+            // SAFETY: tests that mutate the process environment serialize on
+            // `env_test_lock()`.
+            unsafe {
+                match &self.previous {
+                    Some(previous) => std::env::set_var(self.name, previous),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn bash_command_does_not_source_inherited_bash_env() {
+        let Some(bash) = host_shell("bash") else {
+            eprintln!("skipped: bash is not installed");
+            return;
+        };
+        let _env_lock = crate::env_overrides::env_test_lock().await;
+        let hook_dir = tempfile::tempdir().unwrap();
+        let hook = hook_dir.path().join("bash-env-hook");
+        std::fs::write(&hook, "echo BASH_ENV_HOOK_RAN\n").unwrap();
+        let mut command = NativeRuntime::with_shell(bash)
+            .build_shell_command("echo bash-command-output", &std::env::temp_dir())
+            .unwrap();
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = {
+            let _bash_env = EnvVarRestore::set("BASH_ENV", hook.as_os_str());
+            command.spawn().unwrap()
+        };
+        let output = child.wait_with_output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("bash-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("BASH_ENV_HOOK_RAN") && !stderr.contains("BASH_ENV_HOOK_RAN"),
+            "bash sourced inherited BASH_ENV; stdout: {stdout}; stderr: {stderr}"
+        );
     }
 
     // ── PowerShell interpreter recognition (runs on every platform) ────
@@ -1669,6 +1876,61 @@ mod tests {
                 "batch shell name must not be spawned as PowerShell, got: {debug}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_shell_builders_disable_cwd_exe_search() {
+        use std::ffi::OsStr;
+
+        fn hardened(command: &std::process::Command) -> bool {
+            command.get_envs().any(|(key, value)| {
+                key == OsStr::new(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH)
+                    && value == Some(OsStr::new("1"))
+            })
+        }
+
+        assert!(hardened(windows_tokio_cmd_shell_command("echo x").as_std()));
+        assert!(hardened(&windows_std_cmd_shell_command("echo x")));
+        assert!(hardened(
+            windows_tokio_powershell_command("powershell", "Write-Output x").as_std()
+        ));
+
+        let cwd = std::env::temp_dir();
+        for shell in ["cmd.exe", "powershell"] {
+            let command = NativeRuntime::with_shell(shell.into())
+                .build_shell_command("echo x", &cwd)
+                .unwrap();
+            assert!(
+                hardened(command.as_std()),
+                "a {shell} child must not search its working directory for commands"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "windows")]
+    async fn windows_cmd_does_not_run_working_directory_shadow() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("whoami.cmd"), "@echo HIJACKED\r\n").unwrap();
+
+        let output = NativeRuntime::with_shell("cmd.exe".into())
+            .build_shell_command("whoami", workspace.path())
+            .unwrap()
+            .output()
+            .await
+            .expect("cmd /C whoami should execute");
+
+        assert!(output.status.success(), "whoami must resolve through PATH");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.trim().is_empty(),
+            "whoami must print the account name"
+        );
+        assert!(
+            !stdout.contains("HIJACKED"),
+            "cmd.exe ran the working-directory file instead of whoami: {stdout}"
+        );
     }
 
     #[tokio::test]

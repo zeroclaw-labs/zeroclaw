@@ -531,25 +531,26 @@ fn percent_decode_uri_path(input: &str) -> Result<String, ()> {
 }
 
 fn strip_file_uri_path(raw: &str) -> Option<Result<String, ()>> {
-    if !raw
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
-    {
+    let (scheme, mut rest) = raw.split_at_checked(5)?;
+    if !scheme.eq_ignore_ascii_case("file:") {
         return None;
     }
-    let mut rest = &raw[5..];
     if let Some(after_slashes) = rest.strip_prefix("//") {
         let auth_end = after_slashes
             .find(['/', '?', '#'])
             .unwrap_or(after_slashes.len());
-        let host = &after_slashes[..auth_end];
+        // `find` returns a char boundary, so this split always succeeds; a
+        // URI it could not split is rejected.
+        let Some((host, after_host)) = after_slashes.split_at_checked(auth_end) else {
+            return Some(Err(()));
+        };
         if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
             return Some(Err(()));
         }
-        rest = &after_slashes[auth_end..];
+        rest = after_host;
     }
-    if let Some(suffix_idx) = rest.find(['?', '#']) {
-        rest = &rest[..suffix_idx];
+    if let Some((path, _)) = rest.split_once(['?', '#']) {
+        rest = path;
     }
     let decoded = match percent_decode_uri_path(rest) {
         Ok(s) => s,

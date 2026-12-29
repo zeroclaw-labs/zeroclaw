@@ -517,6 +517,7 @@ mod tests {
     fn row(pane: PaneKind, id: &str, alias: &str, focused: bool) -> SidebarSessionSummary {
         SidebarSessionSummary {
             session_id: id.to_string(),
+            session_name: None,
             agent_alias: alias.to_string(),
             message_count: 3,
             status: SidebarStatus::Ready,
@@ -542,7 +543,8 @@ mod tests {
         let loaded = reopened.load().expect("saved list loads");
         assert_eq!(loaded, snapshot);
 
-        let (chat, code) = loaded.resume_entries(crate::chat::MAX_TRACKED_SESSIONS_PER_PANE);
+        let (chat, code) =
+            loaded.resume_entries(crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE);
         let ids = |entries: &[ResumeEntry]| {
             entries
                 .iter()
@@ -849,7 +851,7 @@ mod tests {
         let (chat, code) = outcome
             .snapshot
             .unwrap()
-            .resume_entries(crate::chat::MAX_TRACKED_SESSIONS_PER_PANE);
+            .resume_entries(crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE);
         let ids: Vec<_> = chat.iter().map(|entry| entry.session_id.as_str()).collect();
         assert_eq!(ids, ["jsonl-chat", "older-chat"]);
         assert!(code.is_empty());

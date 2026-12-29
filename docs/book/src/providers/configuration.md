@@ -16,8 +16,9 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `uri`: full endpoint override. Leave unset to use the family's endpoint resolver.
 - `model`: model identifier sent to the provider.
 - `temperature`: optional sampling temperature.
-- `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers.
-- `max_tokens`: optional response length cap.
+- `top_p`, `top_k`, and `min_p`: optional advanced sampling parameters for OpenAI-compatible providers (including `custom`), OpenAI, OpenAI Responses, and OpenRouter. `top_p` (`0.0..=1.0`) sets nucleus sampling, `top_k` (`>= 0`, where `0` disables top-K filtering on backends like llama.cpp and OpenRouter) limits candidate tokens, and `min_p` (`0.0..=1.0`) sets the minimum probability threshold relative to the top token. Leave unset to omit each field from request bodies.
+- `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) gives a non-streamed request 600 seconds, the default of Anthropic's own SDKs, because a reply up to its default `max_tokens` can take minutes; an `anthropic` entry with a custom `uri` keeps 120, as before.
+- `max_tokens`: optional response length cap. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) sends 32,000, because the Messages API requires a value and counts thinking tokens against it. An `anthropic` entry with a custom `uri` (another vendor's Anthropic-compatible API, such as MiniMax or Z.AI, or a gateway) sends 4,096, because that endpoint's output limit isn't known; set `max_tokens` to raise it. `bedrock` sends 4,096.
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
 - `fallback`: ordered list of other dotted provider aliases to try after this alias fails.
@@ -130,8 +131,9 @@ thinking_passthrough = true
   snapshot dates, `-latest`) resolve to the same shape as the bare name.
   When the runtime requests a display mode, the snake_case `display` key
   rides on both shapes
-  (`omitted`, `updates`, `summarized`); with no display requested the key
-  is omitted entirely.
+  (`omitted`, `updates`, `summarized`, `titles`); with no display requested
+  the key is omitted entirely. The passthrough adds no `anthropic-beta`
+  header, so the gateway must send the one the display mode needs.
 - **Escape hatch**: for shapes this feature does not cover, `provider_extra`
   still merges arbitrary top-level JSON into every request body, including a
   static `thinking` object, at your own risk, with no response handling.
@@ -140,6 +142,46 @@ thinking_passthrough = true
 
 - Native extended thinking on the Anthropic provider: #10542.
 - Request-body escape hatch: `provider_extra` above; [reference](../reference/config.md#providers).
+
+## Consolidation tool forcing
+
+[Memory consolidation](../architecture/memory-payload-lifecycle.md#consolidation-extraction)
+uses one internal `extract_consolidation` tool as an output envelope. It never
+dispatches that tool as an action. Forced extraction currently uses the native
+Anthropic path on factory-verified endpoints for models that accept forced tool
+choice, using the adapter's default thinking settings with server-side model
+fallbacks disabled.
+Other models, providers, and unverified custom endpoints use prompt-guided
+extraction, even when they support ordinary native tools. An unwired tool-choice
+override does not establish forcing support.
+
+The model-aware `supports_forced_tool_choice` query defaults to false. Model
+pins and routers resolve it for the actual selected model. Reliable requires
+every reachable eligible route to support it. Vision overrides preserve it.
+Native extraction scopes `TOOL_CHOICE_OVERRIDE` to `any`, supplies just the
+extraction tool, and requests a single tool round. An unexpected or duplicate
+tool call fails validation instead of executing.
+
+The native tool schema is mechanically projected from the canonical memory
+schema. The projection omits the dialect annotation, cross-field conditional,
+and nullable type constraints that the provider cleaner would otherwise
+narrow. Applicable string bounds and enums remain. Every returned candidate
+must still pass the complete canonical schema, including nullability and the
+kind/update dependency, before Rust decoding.
+
+Initial extraction, one schema repair in the same mode, adapter recovery,
+transport retries, and availability failover share a total allowance of two
+client generation submissions. Recovery retains its configured order within
+that allowance. A retry or failover can use the final submission, leaving none
+for schema repair. Invalid output then uses the safe history fallback. A provider
+error saves fallback history before returning to the caller with a fixed error
+summary and the original cause retained. The allowance does not count work
+performed internally by remote providers or gateways.
+
+Providers that cannot enforce the allowance decline extraction without submitting
+generation requests. CLI adapters and the directly constructed native Ollama
+adapter use history fallback and return a fixed-context error. Configured
+Ollama and GLM routes use Compatible and support bounded extraction.
 
 ## Field resolution order
 
@@ -207,7 +249,8 @@ Several providers accept OAuth or subscription-style tokens instead of raw API k
 
 - **Anthropic / Claude**: Console API keys and tokens generated by `claude setup-token` for Claude Max go in `api_key` on `[providers.models.anthropic.<alias>]`. In Quickstart, pick `api_key` or `setup_token`; the saved provider entry is still the canonical `anthropic` slot.
 - **OpenAI Codex subscription**: run `zeroclaw auth login --model-provider openai-codex` (or import an existing Codex CLI login with `--import ~/.codex/auth.json`), then set `requires_openai_auth = true` and leave `api_key` unset on `[providers.models.openai.<alias>]`; the runtime reads ZeroClaw's stored `openai-codex` auth profile.
-- **Gemini CLI** (retired): `[providers.models.gemini_cli.<alias>]` fails validation with migration guidance. Use `antigravity_cli` or `gemini` with an API key instead; see [Gemini CLI](./catalog.md#gemini-cli-slot-gemini_cli-retired).
+- **Gemini OAuth (`gemini` slot)**: set `auth_mode = "o_auth"` on `[providers.models.gemini.<alias>]` and run `zeroclaw auth login --model-provider gemini` (add `--profile <alias>` for named profiles or `--import <path>` to import existing credentials). Set `oauth_mode = "per_user_quota"` (default when `oauth_client_secret` is unset) with an allowlisted Desktop `oauth_client_id` to use Google's 30-day personal Google AI Ultra pilot via PKCE + RFC 9449 DPoP (`POST /v1beta/interactions:createPerUserQuota`); note Google's pilot Unpaid Services data terms. Leave `oauth_mode = "code_assist"` only for licensed Gemini Code Assist Standard/Enterprise accounts.
+- **Gemini CLI** (retired): `[providers.models.gemini_cli.<alias>]` fails validation with migration guidance. Use `antigravity_cli` or `gemini` with an API key or `per_user_quota` OAuth instead; see [Gemini CLI](./catalog.md#gemini-cli-slot-gemini_cli-retired).
 - **Antigravity CLI**: `[providers.models.antigravity_cli.<alias>]` runs `agy acp` (ACP over stdio). `auth_method` defaults to `gemini_api_key`, which sends the typed alias `api_key` only inside the ACP `authenticate` request; `agent_platform` uses Application Default Credentials; `oauth_business` is an explicit opt-in that reuses a Gemini Enterprise sign-in and is refused unless Antigravity reports a business tier; `oauth_personal` is refused because Google's terms do not permit personal sign-in inside third-party harnesses. Each alias gets an isolated Antigravity state directory, so a personal sign-in in `~/.gemini` is never reused. See [Antigravity CLI](./catalog.md#antigravity-cli-slot-antigravity_cli).
 - **Grok Build CLI**: `[providers.models.grok_cli.<alias>]` shells out through the documented `grok agent stdio` ACP surface. The assembled prompt is JSON-RPC on stdin, never argv or a prompt file. Auth uses the CLI login cache by default. For API-key auth, either set the typed alias `api_key` (placed in the child's `XAI_API_KEY` at spawn) or export `XAI_API_KEY` into the daemon environment and add `env_passthrough = ["XAI_API_KEY"]` to the alias; configuring both is rejected. An existing absolute `working_directory` is required and defines both the child cwd and ACP session boundary. The child environment is cleared before spawn, and `env_passthrough` defaults to empty. Other provider-owned `XAI_*` names and all `GROK_*` names are rejected. ZeroClaw defaults to `--sandbox strict`, `--permission-mode dontAsk`, an empty built-in tool set, and fail-closed ACP permission responses. `extra_args` is the explicit per-alias opt-in for relaxing those controls. The bypass flags `--always-approve`, `--dangerously-skip-permissions`, `--yolo`, and `--permission-mode=bypassPermissions` make the headless ACP client select `allow_once`; other permission modes continue to select `reject_once`. ACP transport/model/session/cwd flags plus positional and short arguments are reserved; unknown value-taking long options use `--flag=value`. Alias `vision = true` only opts ZeroClaw into sending ACP image blocks; Grok still advertises `promptCapabilities.image = false` through 0.2.118 and does not reliably use the image content - leave unset for production; see [ACP vision / image input](./catalog.md#acp-vision--image-input-current-grok-build-behavior).
 - **Qwen / MiniMax**: set `auth_mode = "o_auth"` on the alias entry plus the relevant `oauth_*` fields (see [env-vars → OAuth and CLI-path fields](../reference/env-vars.md#oauth-and-cli-path-fields)).
@@ -259,12 +302,14 @@ output headroom. The fields have separate owners:
 - `runtime_profiles.astra.max_tool_iterations` limits the agentic tool loop, while `max_history_messages` separately bounds retained complete user turns, including their tool exchanges. The channel sender cache retains its separate row-based limit.
 - `runtime.reasoning_effort` is the global provider-facing reasoning level.
   ZeroClaw currently accepts `minimal`, `low`, `medium`, `high`, and `xhigh`.
-  Astra's public API accepts `low`, `medium`, `high`, `xhigh`, and `max`, so use
-  a shared value until [max reasoning support](https://github.com/zeroclaw-labs/zeroclaw/issues/10705)
-  lands.
+  A runtime profile with `thinking.native_thinking = true` can override it
+  per request, including mapping `max` to the model's highest supported
+  effort. Literal global `max` validation remains separate:
+  [#10705](https://github.com/zeroclaw-labs/zeroclaw/issues/10705).
 
-Do not set provider `temperature` for Astra. The Responses adapter forwards a
-configured value and does not repair unsupported sampling parameters. Keep API
+Do not set provider `temperature` for Astra on the global/default path. That
+path forwards a configured value. A successfully mapped profile reasoning
+effort omits optional temperature when reasoning is enabled. Keep API
 validation errors distinct from account, usage-tier, region, or backend access
 restrictions.
 
@@ -290,6 +335,128 @@ active-response steering in
 programmatic tool calling in
 [#10707](https://github.com/zeroclaw-labs/zeroclaw/issues/10707). These are
 proposals until their ZeroClaw implementations and provider routes are verified.
+
+## Per-profile native reasoning effort (OpenAI)
+
+Use the existing thinking configuration to select native effort per runtime
+profile. No configuration migration is required:
+
+```toml
+[runtime_profiles.fast.thinking]
+default_level = "low"
+native_thinking = true
+
+[runtime_profiles.deep.thinking]
+default_level = "max"
+native_thinking = true
+```
+
+Profiles can share the same `openai` provider alias and endpoint. With native
+thinking enabled, the selected level overrides the global reasoning effort for
+that request. Otherwise, the provider's existing global/default behavior stays
+in effect. CLI turns use an inline directive when present, then the profile
+default. Channels use an inline directive, then the session override, then the
+profile default. Resetting a channel session restores its profile default.
+Direct Agent/RPC turns use the profile default resolved
+when the Agent is constructed. Recreate or reconnect existing Agent/RPC
+sessions after changing those defaults. This does not add directives or session
+overrides to that surface.
+
+Mapping takes place after routing and fallback select the actual model:
+
+| Profile level | Native effort |
+| --- | --- |
+| `off` | `none`, or the lowest supported effort |
+| `minimal`, `low`, `medium`, `high` | Matching effort, otherwise the next supported higher effort, capped at the maximum |
+| `max` | Highest supported effort |
+
+All six levels propagate independently of token budgets. Existing prompt and
+temperature selection, other providers' native budgets, and configuration
+serialization retain their behavior. On OpenAI wire requests that successfully
+map to enabled reasoning, the adapter omits optional temperature to avoid an
+unsupported sampling parameter. Mapping to `none` preserves temperature.
+
+This applies to the OpenAI family's Responses API, native Chat Completions and
+Codex subscription route, including OpenAI aliases with endpoint overrides.
+Responses sends `reasoning.effort`; Chat Completions sends `reasoning_effort`.
+Azure, `custom`, other compatible providers and other vendors sharing these
+adapters retain their existing behavior and raw-body override precedence.
+
+Capabilities use exact verified model IDs and documented snapshots. Public API
+sets come from the [OpenAI model documentation](https://developers.openai.com/api/docs/models);
+the native Codex subscription endpoint discovers supported efforts from its
+account-scoped model catalog. If catalog discovery is unavailable or the model
+is absent, it uses the verified subscription sets from the
+[official Codex catalog](https://github.com/openai/codex/blob/6aaf2a86b198bb0ee8f9d995e79155ad5c7f6357/codex-rs/models-manager/models.json).
+Custom Codex endpoints use only the verified subscription sets. The public
+and subscription sets can differ for the same model ID. Catalog entries with
+no recognized fixed effort preserve the configured or default effort. Client
+modes such as `ultra` and `persistent` are excluded from profile-level mapping. Chat Completions with tools maps only verified combinations.
+For models such as GPT-5.4, GPT-5.5, and GPT-5.6 that limit Chat Completions
+tools to `reasoning_effort = "none"`, this is the only mapped effort when
+tools are present. Use `wire_api = "responses"` to combine tools and reasoning.
+See the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses#additional-differences).
+On the public API, GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol map `off`
+to `low`. Use Responses for tool calling. See the
+[OpenAI deployment checklist](https://developers.openai.com/api/docs/guides/deployment-checklist).
+The GPT-6.3 Astra mapping uses fixed reasoning levels from the
+[OpenAI model specification](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and the
+[Codex model catalog](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/models-manager/models.json).
+Account access is still required independently of the capability mapping.
+
+Unknown/non-reasoning models, undocumented suffixes and unsupported API/tool
+combinations preserve global/default behavior. An INFO diagnostic reports
+`requested_level`, selected provider/model, `effective_effort`, `outcome =
+"unmapped"` and the reason. DEBUG diagnostics report exact/substituted mappings
+and whether a configured global effort was overridden. Diagnostics contain an
+endpoint-override boolean, never the endpoint URL or request content.
+
+The level follows tool rounds, summaries, recovery and streaming requests.
+Independent delegates use their target profile, including its native opt-out;
+bounded delegates inherit the caller level, including background and parallel
+workers. A live SOP step that switches agents uses the executing agent's profile
+level and native-thinking setting. A step on the same agent keeps the caller's
+level. Both keep the caller's native token budget.
+
+Single-call delegates carry only the level through their existing
+call path. They add no prompt, temperature or token-budget policy. Auxiliary
+one-shot calls do not inherit the turn's native level. Direct Agent response
+caching is bypassed for every explicit native override, including budgetless
+levels, to prevent cross-profile reuse. This applies to direct Agent and RPC
+turns even when the selected provider or model ignores the profile's native
+thinking level. A turn that would otherwise hit the response cache can make
+an extra provider request, increasing latency and potentially incurring
+additional token charges.
+
+For RPC and gateway WebSocket sessions, native Anthropic Messages requests
+to Claude Sonnet 5.5 and Opus 5.5 also use the opted-in profile level.
+ZeroClaw sends it as `output_config.effort`. The `off`, `minimal`, and
+`low` levels use `low`, the lowest effort for these models. The
+`medium`, `high`, and `max` levels map directly. These models do not
+accept disabled thinking. See [Anthropic's effort guide](https://platform.claude.com/docs/en/build-with-claude/effort).
+
+This mapping leaves the prompt prefix, sampling temperature, and thinking
+block settings in their existing paths. Models outside this set retain
+their existing request settings. When a buffered request includes a
+server-side fallback outside this set, ZeroClaw leaves effort selection
+to the existing provider policy because the request has one effort value
+for all its candidates. Other routes, including gateway HTTP/SSE, ACP,
+Matrix, CLI, cron, and delegation, keep their existing behavior.
+
+Adding or changing top-level effort can invalidate existing Anthropic
+prompt-cache entries even when the system prefix stays byte-identical.
+Keep the level stable across cached turns where possible.
+
+To roll back per-profile effort, set `native_thinking = false` on the affected
+profile. This restores the global/default wire behavior without changing the
+profile's configured level. Apply the change through the runtime's existing
+reload or restart lifecycle, including recreating existing Agent/RPC sessions.
+The same toggle controls existing native token budgets for other providers.
+For a mixed-provider profile, revert the feature if those budgets must remain
+enabled while restoring the previous OpenAI behavior.
+Reverting the feature also requires reverting Rust
+request-constructor updates described in the [custom-provider guide](./custom.md#rust-request-construction).
 
 ## Container-friendly overrides
 
@@ -355,7 +522,14 @@ level has a native token budget (`high` or `max`). Accepted values:
   response path. Readable thinking progress is surfaced live while the
   model works; the signed reasoning payload is retained separately for
   history replay and never shown.
-- `summarized`: same streaming behavior, requesting summarized thinking.
+- `summarized`: same streaming behavior, requesting summarized thinking. On
+  Claude Opus 5.6 and Sonnet 5.6 each summary arrives only after the reasoning
+  in its block has ended.
+- `titles`: short status lines that say what Claude is working on, streamed
+  while it thinks, in place of the summary. The request carries the
+  `thinking-display-titles-2026-12-01` beta instead. A block can have no title,
+  and requests that do not stream behave like `omitted`. See
+  [Thinking titles](https://platform.claude.com/docs/en/build-with-claude/thinking/titles).
 
 ```toml
 [runtime_profiles.deep.thinking]
@@ -368,10 +542,60 @@ Set `runtime_profile = "deep"` in an existing agent entry to use this
 example. If the agent already selects a runtime profile, put the
 thinking settings in that profile instead.
 
-The setting requires an Anthropic account enrolled in the
-`thinking-display-updates` beta; without enrollment the API rejects the
+`omitted`, `updates`, and `summarized` require an Anthropic account enrolled in
+the `thinking-display-updates` beta; without enrollment the API rejects the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
+
+## Per-turn reasoning effort (OpenAI-style providers)
+
+`runtime.reasoning_effort` fixes one effort for every request. With
+`native_thinking = true`, a turn whose thinking level differs from
+`default_level` also sends a matching effort to the `openai` Responses,
+Azure OpenAI, OpenAI-compatible, and Codex subscription providers. A turn
+gets a different level from an inline `/think:<level>` directive, a
+`/thinking <level>` session override, or a delegate agent's own thinking
+config.
+
+| Thinking level   | Reasoning effort |
+|------------------|------------------|
+| `off`, `minimal` | `minimal`        |
+| `low`            | `low`            |
+| `medium`         | `medium`         |
+| `high`           | `high`           |
+| `max`            | `xhigh`          |
+
+```toml
+[runtime]
+reasoning_effort = "medium"
+
+[runtime_profiles.default.thinking]
+default_level = "medium"
+native_thinking = true
+```
+
+With this profile, `/think:max` sends `xhigh` for that turn on the Azure
+OpenAI, OpenAI-compatible, and Codex subscription providers, and turns at
+`medium` send the configured `runtime.reasoning_effort` unchanged. Requests
+from configs without `native_thinking` are unchanged on those providers.
+
+The native `openai` Responses provider is different: it already maps the
+turn's thinking level, including `default_level`, through its model
+profile. A default-level turn can therefore replace `runtime.reasoning_effort`
+with the profile's effort for that level; for example, `default_level = "medium"`
+sends `medium` even when `runtime.reasoning_effort = "high"`.
+
+The per-turn effort is fitted to the model: only GPT-5 base models keep
+`minimal` (others get `low`), and only GPT-5.2 and later or `*-codex-max`
+models keep `xhigh` (others get `high`). `gpt-5.1-codex-mini` accepts only
+`medium` and `high`, so lower efforts become `medium`; `gpt-5-pro` accepts
+only `high`, and the GPT-5.2 and later Pro models start at `medium`, so
+lower efforts become `medium`. The Codex provider applies the same model
+bounds for its subscription models. A per-turn
+effort is only sent to OpenAI reasoning models (o-series and GPT-5, except
+`gpt-5*-chat-latest`); other models keep the configured effort, and
+OpenAI-compatible providers with `reasoning_effort_passthrough` forward it
+to any model.
 
 ## Prompt cache passthrough (chat-completions gateways)
 
@@ -683,7 +907,31 @@ deployment = "gpt-4o-prod"
 api_version = "2024-10-21"
 ```
 
-The `resource`, `deployment`, and `api_version` values live in this typed config, they are not read from Azure-specific environment variables. Use `uri` only when you need to override the computed endpoint completely.
+Set `auth_method` per alias. Existing aliases default to `api_key`. To use
+Microsoft Entra ID, grant the selected identity the **Cognitive Services OpenAI
+User** role on the Azure OpenAI resource and omit `api_key`.
+
+```toml
+[providers.models.azure.workload]
+auth_method = "workload_identity"
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "gpt-4o-prod"
+api_version = "2024-10-21"
+```
+
+| Method | Setup |
+| --- | --- |
+| `managed_identity` | Enable managed identity on App Service, Azure Functions, or an Azure VM. App Service and Functions use the platform-provided `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`. VMs use IMDS. Set `managed_identity_client_id` for a user-assigned identity. Metadata requests connect directly even when a proxy is configured. |
+| `workload_identity` | Configure federation and provide `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`. Optionally set `AZURE_AUTHORITY_HOST` to an HTTPS origin. ZeroClaw rereads the projected assertion on each token exchange and uses the configured Azure provider proxy for the exchange. |
+| `azure_cli` | Install Azure CLI 2.54.0 or later and run `az login` as the user running ZeroClaw. This mode is intended for local development. |
+
+Quickstart accepts the same auth methods and Azure deployment settings.
+Identity aliases can also appear in a provider's `fallback` list. ZeroClaw
+requests Cognitive Services tokens, keeps them in memory per alias, and starts
+refreshing them about five minutes before expiry. To switch back to API-key
+authentication, set `auth_method = "api_key"`, configure `api_key`, and remove
+`managed_identity_client_id` if present.
 
 ### Amazon Bedrock
 

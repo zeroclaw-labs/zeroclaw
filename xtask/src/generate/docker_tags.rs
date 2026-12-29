@@ -130,15 +130,20 @@ mod tests {
             .split_once("publish-relay:")
             .expect("publish-relay job must exist");
         // Stop at the next job so we only assert against this job's block.
-        let relay = relay.split("\n  scan-relay:").next().unwrap_or(relay);
+        let relay = relay.split("\n  scan:").next().unwrap_or(relay);
 
         assert!(
-            relay.contains("ref: ${{ inputs.release_ref || github.ref }}"),
-            "publish-relay must check out the release ref, not the triggering ref"
+            relay.contains("needs: [matrix]")
+                && relay.contains("ref: ${{ needs.matrix.outputs.source_sha }}"),
+            "publish-relay must check out the commit used to resolve the image matrix"
         );
+        let (_, tags) = relay
+            .split_once("        id: tags\n")
+            .expect("relay tag step");
+        let tags = tags.split("\n      - ").next().unwrap();
         assert!(
-            relay.contains("RELEASE_REF: ${{ inputs.release_ref }}")
-                && relay.contains("-zerorelay:${RELEASE_REF}"),
+            tags.contains("RELEASE_REF: ${{ inputs.release_ref }}")
+                && tags.contains("-zerorelay:${RELEASE_REF}"),
             "publish-relay must derive its pinned tag from inputs.release_ref"
         );
     }

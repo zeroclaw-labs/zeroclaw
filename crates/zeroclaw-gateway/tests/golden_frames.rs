@@ -311,6 +311,7 @@ fn fixture_config(root: &Path, provider_url: &str) -> Config {
             runtime_profile: "fixture".into(),
             memory: AgentMemoryConfig {
                 backend: MemoryBackendKind::None,
+                ..Default::default()
             },
             workspace: AgentWorkspaceConfig {
                 path: Some(workspace),

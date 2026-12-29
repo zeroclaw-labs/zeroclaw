@@ -458,10 +458,16 @@ fn split_tweet_text(text: &str, max_len: usize) -> Vec<String> {
 
         // Find last space within limit.
         let limit = remaining.floor_char_boundary(max_len);
-        let split_at = remaining[..limit].rfind(' ').unwrap_or(limit);
+        let window = remaining.get(..limit).unwrap_or(remaining);
+        let split_at = window.rfind(' ').unwrap_or(limit);
 
-        chunks.push(remaining[..split_at].to_string());
-        remaining = remaining[split_at..].trim_start();
+        // `split_at` is a char boundary: from `floor_char_boundary` or an
+        // ASCII space. The fallback keeps the whole rest as the last chunk.
+        let (chunk, rest) = remaining
+            .split_at_checked(split_at)
+            .unwrap_or((remaining, ""));
+        chunks.push(chunk.to_string());
+        remaining = rest.trim_start();
     }
 
     chunks

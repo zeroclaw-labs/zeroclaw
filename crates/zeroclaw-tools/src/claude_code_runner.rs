@@ -165,7 +165,7 @@ impl Tool for ClaudeCodeRunnerTool {
         }
 
         // Generate a unique session ID
-        let session_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        let session_id: String = uuid::Uuid::new_v4().to_string().chars().take(8).collect();
         let session_name = self.session_name(&session_id);
 
         // Build the hook URL for Claude Code to POST events to

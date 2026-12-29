@@ -180,35 +180,38 @@ impl WebSearchTool {
             ))
         })?;
 
-        // The parser's message quotes the offending line, which may be the
-        // credential itself, so only a stable code and the line number leave
-        // this function.
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let line = toml_error_line(&contents, &e);
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(autom_config_parse_attrs(&self.config_path, line)),
-                "web_search: failed to parse config for Autom"
-            );
-            let path = self.config_path.display().to_string();
-            let location = line.map_or_else(String::new, |line| {
-                let line = line.to_string();
-                get_required_tool_string_with_args(
-                    "tool-web-search-tool-error-autom-config-parse-line",
-                    &[("line", &line)],
-                )
-            });
-            anyhow::Error::msg(get_required_tool_string_with_args(
-                "tool-web-search-tool-error-autom-config-parse",
-                &[
-                    ("path", &path),
-                    ("error_code", AUTOM_CONFIG_PARSE_ERROR_CODE),
-                    ("location", &location),
-                ],
-            ))
-        })?;
+        // Through the loader, as the daemon reads the file. The parser's
+        // message quotes the offending line, which may be the credential
+        // itself, so only a stable code and the line number leave this
+        // function.
+        let config =
+            crate::config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+                let line = crate::config_file::toml_error(&e)
+                    .and_then(|parse_error| toml_error_line(&contents, parse_error));
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(autom_config_parse_attrs(&self.config_path, line)),
+                    "web_search: failed to parse config for Autom"
+                );
+                let path = self.config_path.display().to_string();
+                let location = line.map_or_else(String::new, |line| {
+                    let line = line.to_string();
+                    get_required_tool_string_with_args(
+                        "tool-web-search-tool-error-autom-config-parse-line",
+                        &[("line", &line)],
+                    )
+                });
+                anyhow::Error::msg(get_required_tool_string_with_args(
+                    "tool-web-search-tool-error-autom-config-parse",
+                    &[
+                        ("path", &path),
+                        ("error_code", AUTOM_CONFIG_PARSE_ERROR_CODE),
+                        ("location", &location),
+                    ],
+                ))
+            })?;
         Ok(Some(config))
     }
 
@@ -396,6 +399,16 @@ impl WebSearchTool {
             results_header(query, engine.label()),
             blocks,
         ))
+    }
+}
+
+#[cfg(test)]
+impl WebSearchTool {
+    /// `<engine label>:<key>` as one Autom search would resolve them, for the
+    /// re-read tests the providers share in the parent module.
+    pub(super) fn resolve_autom_engine_and_key(&self) -> anyhow::Result<String> {
+        self.resolve_autom_request()
+            .map(|(engine, key)| format!("{}:{key}", engine.label()))
     }
 }
 

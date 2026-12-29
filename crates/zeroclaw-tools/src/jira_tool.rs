@@ -1256,13 +1256,28 @@ impl Tool for JiraTool {
                     .get("assignee")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
-                let labels: Option<Vec<String>> = args.get("labels").and_then(|v| {
-                    v.as_array().map(|arr| {
+                // A non-array value (e.g. a bare "bug" string) or a non-string
+                // item used to be dropped silently, creating the issue without
+                // the requested labels.
+                let labels: Option<Vec<String>> = match args.get("labels") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_array().and_then(|arr| {
                         arr.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                });
+                            .map(|x| x.as_str().map(String::from))
+                            .collect::<Option<Vec<String>>>()
+                    }) {
+                        Some(ls) => Some(ls),
+                        None => {
+                            return Ok(ToolResult {
+                                success: false,
+                                output: ToolOutput::default(),
+                                error: Some(
+                                    "create_ticket 'labels' must be an array of strings".into(),
+                                ),
+                            });
+                        }
+                    },
+                };
                 let parent_key = args
                     .get("parent_key")
                     .and_then(|v| v.as_str())
@@ -1560,9 +1575,12 @@ fn parse_inline(text: &str, mentions: &HashMap<String, (String, String)>) -> Vec
             let email = clean_email(&raw);
             // Compute the end position of `email` within `raw` via pointer
             // arithmetic so the suffix is correct even when leading chars were
-            // stripped by clean_email.
+            // stripped by clean_email. `email` is a sub-slice of `raw`, so
+            // `email_end` is a char boundary and the split always succeeds.
             let email_end = (email.as_ptr() as usize - raw.as_ptr() as usize) + email.len();
-            let suffix = &raw[email_end..];
+            let suffix = raw
+                .split_at_checked(email_end)
+                .map_or("", |(_, suffix)| suffix);
             if email.contains('@') {
                 if let Some((account_id, display_name)) = mentions.get(email) {
                     if !current.is_empty() {
@@ -2932,6 +2950,49 @@ mod tests {
             output["browse_url"].as_str().unwrap(),
             format!("{}/browse/PROJ-99", server.uri())
         );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn create_ticket_rejects_non_array_labels_without_posting() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "10042",
+                "key": "PROJ-99"
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let tool = test_tool_with_base_url(
+            server.uri(),
+            Some("test@example.com".into()),
+            "test-token",
+            vec!["create_ticket"],
+        );
+        for labels in [json!("bug"), json!(["bug", 7]), json!({"name": "bug"})] {
+            let result = tool
+                .execute(json!({
+                    "action": "create_ticket",
+                    "project_key": "PROJ",
+                    "issue_type": "Task",
+                    "summary": "My new task",
+                    "labels": labels
+                }))
+                .await
+                .unwrap();
+            assert!(!result.success, "labels {labels} should be rejected");
+            assert!(
+                result.error.as_deref().unwrap_or("").contains("labels"),
+                "unexpected error for {labels}: {:?}",
+                result.error
+            );
+        }
         server.verify().await;
     }
 

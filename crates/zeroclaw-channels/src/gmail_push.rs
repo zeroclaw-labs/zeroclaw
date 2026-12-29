@@ -730,14 +730,13 @@ pub fn extract_header(msg: &GmailMessage, name: &str) -> Option<String> {
 
 /// Extract the plain email address from a `From` header value like `"Name <email@example.com>"`.
 pub fn extract_email_from_header(from: &str) -> String {
-    if let Some(start) = from.find('<') {
-        // Use rfind to find the matching '>' after '<', preventing panic
-        // when malformed headers have '>' before '<'.
-        if let Some(end) = from.rfind('>')
-            && end > start + 1
-        {
-            return from[start + 1..end].to_string();
-        }
+    // The address runs from the first '<' to the last '>' after it; a
+    // malformed header with '>' only before '<' falls through to the trim.
+    if let Some((_, after_open)) = from.split_once('<')
+        && let Some((address, _)) = after_open.rsplit_once('>')
+        && !address.is_empty()
+    {
+        return address.to_string();
     }
     from.trim().to_string()
 }

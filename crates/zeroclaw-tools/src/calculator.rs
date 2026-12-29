@@ -150,6 +150,8 @@ impl Tool for CalculatorTool {
             other => Err(format!("Unknown function: {other}")),
         };
 
+        let result = result.and_then(reject_non_finite);
+
         match result {
             Ok(output) => {
                 let value = output
@@ -211,6 +213,20 @@ fn extract_values(args: &serde_json::Value, min_len: usize) -> Result<Vec<f64>, 
         }
     }
     Ok(nums)
+}
+
+/// Turn an overflowed or undefined result (`inf`, `-inf`, `NaN`) into an
+/// error instead of reporting it as a successful calculation.  The structured
+/// output cannot carry these values either: `serde_json` encodes a non-finite
+/// `f64` as `null`.
+fn reject_non_finite(output: String) -> Result<String, String> {
+    match output.parse::<f64>() {
+        Ok(n) if !n.is_finite() => Err(crate::i18n::get_required_tool_string_with_args(
+            "tool-calculator-error-non-finite",
+            &[("value", &output)],
+        )),
+        _ => Ok(output),
+    }
 }
 
 fn format_num(n: f64) -> String {
@@ -303,7 +319,12 @@ fn calc_round(args: &serde_json::Value) -> Result<String, String> {
         return Err(format!("decimals must be at most {MAX_ROUND_DECIMALS}"));
     }
     let multiplier = 10_f64.powi(decimals as i32);
-    Ok(format_num((x * multiplier).round() / multiplier))
+    let scaled = x * multiplier;
+    if !scaled.is_finite() {
+        // A value this large has no fractional digits left to round.
+        return Ok(format_num(x));
+    }
+    Ok(format_num(scaled.round() / multiplier))
 }
 
 fn calc_log(args: &serde_json::Value) -> Result<String, String> {
@@ -529,6 +550,47 @@ mod tests {
             .unwrap();
         assert!(result.success);
         assert_eq!(result.output, "25");
+    }
+
+    #[tokio::test]
+    async fn test_non_finite_results_are_errors() {
+        let tool = CalculatorTool::new();
+        let cases = [
+            json!({"function": "pow", "a": -8.0, "b": 0.5}),
+            json!({"function": "pow", "a": 10.0, "b": 400.0}),
+            json!({"function": "exp", "x": 1000.0}),
+            json!({"function": "multiply", "values": [1e200, 1e200]}),
+            json!({"function": "add", "values": [1.7e308, 1.7e308]}),
+            json!({"function": "divide", "values": [1e300, 1e-300]}),
+            json!({"function": "variance", "values": [-1e300, 1e300]}),
+        ];
+        for args in cases {
+            let result = tool.execute(args.clone()).await.unwrap();
+            assert!(
+                !result.success,
+                "{args} should fail, got {:?}",
+                result.output
+            );
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not a finite number")),
+                "{args}: {:?}",
+                result.error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_round_large_value_keeps_value() {
+        let tool = CalculatorTool::new();
+        let result = tool
+            .execute(json!({"function": "round", "x": 1e300, "decimals": 10}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.output.as_str().parse::<f64>().unwrap(), 1e300);
     }
 
     #[tokio::test]

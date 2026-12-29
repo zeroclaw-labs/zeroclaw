@@ -9,7 +9,7 @@ use crate::services::PluginHostServices;
 use async_trait::async_trait;
 use serde_json::Value;
 use zeroclaw_api::attribution::{Attributable, Role, ToolKind, ToolProvenance};
-use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_api::tool::{Tool, ToolExecutionContext, ToolResult};
 
 /// A tool backed by a WASM plugin function.
 pub struct WasmTool {
@@ -26,10 +26,8 @@ pub struct WasmTool {
     /// service rather than a resolved allowlist so an operator's config edit
     /// applies on the next request without rebuilding the tool.
     egress: Option<crate::egress::EgressHostService>,
-    /// The host-owned alias of the agent whose turn runs this tool, when one
-    /// does. Forwarded to each store the tool builds so the guest's `dispatch`
-    /// import cannot misattribute a wake to an agent that never asked for it.
-    /// `None` is the metadata/verification case: no turn, no caller.
+    /// Optional alias for direct calls from a trusted embedding host. A
+    /// scoped turn always supplies its own identity, even when absent.
     caller_alias: Option<String>,
 }
 
@@ -87,12 +85,8 @@ impl WasmTool {
         self
     }
 
-    /// Attach the host-owned alias of the agent whose turn runs this tool.
-    ///
-    /// Without one, a `dispatch` call from the guest reports no caller, which
-    /// the runtime treats as "no agent turn behind this call". Omission is
-    /// therefore safe: it never widens attribution, it only declines to claim
-    /// one.
+    /// Attach a trusted host alias for direct execution outside a turn scope.
+    /// Agent turns always take precedence, including turns with no alias.
     #[must_use]
     pub fn with_caller_alias(mut self, alias: impl Into<String>) -> Self {
         self.caller_alias = Some(alias.into());
@@ -195,17 +189,21 @@ impl Tool for WasmTool {
     async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
         let args_json = serde_json::to_vec(&args)?;
         self.services.resolve_config(&self.scope)?;
-        // The authority handle travels to the fresh store; the *decision* is not
-        // read here. It is read inside the hooks, per request. The caller alias
-        // travels the same way: it is the host's attribution for this turn, not
-        // a value the guest can substitute.
+        // A bounded delegate can inherit the same tool object as its parent.
+        // Only the current execution context can identify that call's agent.
+        // An explicitly unscoped agent turn must never fall back to a binding.
+        let caller_alias = match ToolExecutionContext::current() {
+            Some(context) => context.agent_alias().map(str::to_owned),
+            None => self.caller_alias.clone(),
+        };
+        // Egress decisions still resolve inside the hooks, per request.
         let mut plugin = runtime::create_plugin_with_egress_and_caller(
             &self.component,
             &self.scope,
             &self.services,
             self.limits,
             self.egress.clone(),
-            self.caller_alias.clone(),
+            caller_alias,
         )
         .await?;
         runtime::call_execute(&mut plugin, &args_json).await

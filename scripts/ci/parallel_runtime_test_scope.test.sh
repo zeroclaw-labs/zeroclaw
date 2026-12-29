@@ -44,8 +44,8 @@ expect_skip() {
     fi
 }
 
-expect_run "runtime source" "all" \
-    "crates/zeroclaw-runtime/src/agent/loop_.rs"
+expect_run "kernel source" "all" \
+    "crates/zeroclaw-kernel/src/agent/loop_.rs"
 expect_run "channel source" "channels" \
     "crates/zeroclaw-channels/src/orchestrator/mod.rs"
 expect_run "workspace manifest" "all" "Cargo.toml"
@@ -112,6 +112,8 @@ PATH="${mock_dir}:$PATH" \
     bash "$gate" >/dev/null
 
 expect_cargo_log "default scope" \
+    'test --locked --quiet -p zeroclaw-kernel --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-channels --lib --no-run' \
@@ -125,6 +127,8 @@ PATH="${mock_dir}:$PATH" \
     bash "$gate" >/dev/null
 
 expect_cargo_log "empty scope" \
+    'test --locked --quiet -p zeroclaw-kernel --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-channels --lib --no-run' \

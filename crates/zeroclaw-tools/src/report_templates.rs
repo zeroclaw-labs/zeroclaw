@@ -65,19 +65,24 @@ fn substitute(template: &str, vars: &HashMap<String, String>) -> String {
     let mut i = 0;
 
     while i < len {
-        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            // Find the closing `}}`.
-            if let Some(close) = template[i + 2..].find("}}") {
-                let key = &template[i + 2..i + 2 + close];
-                if let Some(value) = vars.get(key) {
-                    result.push_str(value);
-                } else {
-                    // Unknown placeholder: emit as-is.
-                    result.push_str(&template[i..i + 2 + close + 2]);
-                }
-                i += 2 + close + 2;
-                continue;
+        // `{{` is two ASCII bytes, so `i + 2` is a char boundary and the
+        // split always succeeds. Then find the closing `}}`.
+        if i + 1 < len
+            && bytes[i] == b'{'
+            && bytes[i + 1] == b'{'
+            && let Some((_, after_open)) = template.split_at_checked(i + 2)
+            && let Some((key, _)) = after_open.split_once("}}")
+        {
+            if let Some(value) = vars.get(key) {
+                result.push_str(value);
+            } else {
+                // Unknown placeholder: emit as-is.
+                result.push_str("{{");
+                result.push_str(key);
+                result.push_str("}}");
             }
+            i += 2 + key.len() + 2;
+            continue;
         }
         result.push(template.as_bytes()[i] as char);
         i += 1;

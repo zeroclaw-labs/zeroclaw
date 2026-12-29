@@ -15,13 +15,13 @@ and `builtin_skills` to its runtime profile (see [Skills](skills.md)).
 
 | Setup | Configuration | Tools sent | Fixed tokens per call |
 |---|---|---|---|
-| Full (default) | none | 43 | 11,883 |
-| Minimal | `[tools] optional = []` | 11 | 2,898 |
-| Shell only | `allowed_tools = ["shell"]` | 1 | 804 |
-| Full, with the built-in guide | `builtin_skills = true` | 44 | 12,152 |
-| Minimal, with the built-in guide | minimal plus `builtin_skills = true` | 11 | 4,344 |
-| Shell only, with the built-in guide | shell only plus `builtin_skills = true` | 1 | 2,250 |
-| Shell only, guide on demand | `allowed_tools = ["shell", "read_skill"]` plus `builtin_skills = true` | 2 | 1,075 |
+| Full (default) | none | 43 | 11,887 |
+| Minimal | `[tools] optional = []` | 11 | 2,902 |
+| Shell only | `allowed_tools = ["shell"]` | 1 | 803 |
+| Full, with the built-in guide | `builtin_skills = true` | 44 | 12,134 |
+| Minimal, with the built-in guide | minimal plus `builtin_skills = true` | 11 | 3,745 |
+| Shell only, with the built-in guide | shell only plus `builtin_skills = true` | 1 | 1,646 |
+| Shell only, guide on demand | `allowed_tools = ["shell", "read_skill"]` plus `builtin_skills = true` | 2 | 1,051 |
 
 "Fixed tokens" counts the tool definitions and system prompt of the first
 request in a turn, with the o200k tokenizer, on a bare agent with no workspace
@@ -63,8 +63,8 @@ allowed_tools = ["shell"]
 - **The built-in guide** is worth trying for agents whose job is operating
   ZeroClaw, but measure it on your own tasks first. In the
   [configuration test](#the-built-in-guide-on-configuration-tasks) below,
-  agents without it did as well or better on every model, with far fewer
-  input tokens.
+  agents did as well without it, and it added about 850 tokens to every
+  request.
 
 Shell-only agents depend on the [command policy](#shell-only-and-the-command-policy).
 Read that section before choosing it.
@@ -118,19 +118,21 @@ with the same limits as above.
 
 | Model | Guide inlined | No guide | Guide on demand |
 |---|---|---|---|
-| `gpt-6.2-sol` | 12/12 | 11/12, −71% | 12/12, +13% |
-| `claude-opus-5-5` | 7/12 | 10/12, −88% | 9/12, +34% |
-| Qwen3.8-27B | 9/12 | 12/12, −59% | 6/12, +19% |
+| `gpt-6.2-sol` | 11/12 | 12/12, −1% | 10/12, +29% |
+| Qwen3.8-27B | 8/12 | 10/12, −26% | 10/12, −2% |
 
 Each cell gives the tasks passed and the change in total input tokens against
-the guide inlined. With the guide, agents usually started from
-`zeroclaw config schema`, which describes every possible key and its default
-rather than this installation's values. Without it, most read the config file
-first. Every failed run had at least one file write refused by the command
-policy below: most of `claude-opus-5-5`'s failures had the right answer in the
-final reply, while most of Qwen's ended with a wrong answer or none. Measured
-on 2026-12-09; the per-run results and analysis are in
-[zeroclaw-ab](https://github.com/zeroclaw-labs/zeroclaw-ab/tree/main/findings/2026-12-builtin-guide).
+the guide inlined. With the guide, agents started by reading this
+installation's values with `zeroclaw config list` or `get`. An earlier version
+of the guide sent them to `zeroclaw config schema` first, which describes every
+possible key and its default rather than this installation's values. On the
+same build, the current guide used 55% fewer input tokens than that version on
+these tasks with `gpt-6.2-sol` and 53% fewer with Qwen3.8-27B, and took less
+time. Every failed run had at least one file write refused by the command
+policy below. Measured on 2026-12-10; the per-run results and analysis are in
+[zeroclaw-ab](https://github.com/zeroclaw-labs/zeroclaw-ab/tree/main/findings/2026-12-guide-rewrite),
+and the earlier version's results, including `claude-opus-5-5`, are in
+[the first test](https://github.com/zeroclaw-labs/zeroclaw-ab/tree/main/findings/2026-12-builtin-guide).
 
 ## Shell-only and the command policy
 

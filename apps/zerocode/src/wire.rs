@@ -167,6 +167,10 @@ pub enum SelectorChoice<T> {
     Fresh(T),
 }
 
+/// Memory backend for a fresh quickstart memory selection. It only travels
+/// from zerocode to the daemon (`quickstart/apply`); the picker builds its
+/// options from these variants, never from daemon data, so no daemon reply
+/// is parsed into this type.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryBackendKind {
@@ -176,7 +180,6 @@ pub enum MemoryBackendKind {
     Postgres,
     Qdrant,
     Markdown,
-    Lucid,
 }
 
 // ── Config explorer wire shapes ────────────────────────────────
@@ -222,7 +225,7 @@ impl PropKind {
     }
 }
 
-/// Alias namespace for `PropKind::AliasRef` fields. Wire mirror of
+/// Alias namespace for reference scalars and arrays. Wire mirror of
 /// `zeroclaw_config::traits::AliasSource`; zerocode does not depend on
 /// `zeroclaw-config`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,6 +241,7 @@ pub enum AliasSource {
     SkillBundles,
     KnowledgeBundles,
     McpBundles,
+    McpServers,
 }
 
 /// Schema-defined config tab grouping. Mirrors
@@ -639,6 +643,18 @@ mod plan_wire_tests {
         assert!(v.get("activeForm").is_none());
         let back: PlanEntry = serde_json::from_value(v).unwrap();
         assert_eq!(back, entry);
+    }
+}
+
+#[cfg(test)]
+mod alias_source_wire_tests {
+    use super::AliasSource;
+
+    #[test]
+    fn mcp_servers_alias_source_round_trips() {
+        let source: AliasSource = serde_json::from_str("\"mcp_servers\"").unwrap();
+        assert_eq!(source, AliasSource::McpServers);
+        assert_eq!(serde_json::to_string(&source).unwrap(), "\"mcp_servers\"");
     }
 }
 

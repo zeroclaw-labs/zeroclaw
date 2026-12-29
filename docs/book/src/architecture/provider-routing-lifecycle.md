@@ -48,13 +48,36 @@ For a production alias, the factory flattens the configured graph depth-first. T
 2. That profile's `fallback_models`, in order, only when an effective primary model exists.
 3. Each `fallback` profile, in order, including that profile's own primary or unpinned entry, eligible fallback models, and nested fallback profiles.
 
-For each materialized entry, `ReliableModelProvider` attempts the request up to `provider_retries + 1` times. A retryable error normally stays on the entry and applies bounded backoff. A retryable rate limit places that provider profile on an in-memory cooldown and advances when another entry exists. Most non-retryable errors advance immediately; context-window errors have method-specific handling and can return early for runtime recovery. A successful response ends the walk; if every entry fails, the wrapper returns an aggregated error with the attempt failures.
+For each materialized entry, `ReliableModelProvider` attempts the request up to `provider_retries + 1` times. A retryable error normally stays on the entry and applies bounded backoff. A retryable rate limit places that provider profile on an in-memory cooldown and advances only when a distinct candidate (a different provider profile, allowed for the turn, not ruled out by a terminal failure, and not cooling down) is still reachable, or when the error states when the quota resets; otherwise it retries in place without a cooldown. A cooldown does not skip the provider when it is the only one allowed for the turn. Most non-retryable errors advance immediately; context-window errors have method-specific handling and can return early for runtime recovery. A successful response ends the walk; if every entry fails, the wrapper returns an aggregated error with the attempt failures.
 
 Materialization order and effective execution order can differ after a rate limit. A profile's primary and `fallback_models` entries share one cooldown key, so a `429` on the primary can cause the remaining same-profile models to be skipped while the cooldown is active.
 
 The global `reliability.api_keys` pool is not a working failover mechanism today. The wrapper selects and logs an alternate key after a retryable rate limit, but the `ModelProvider` trait cannot apply that key to the constructed provider, so the retry still uses the original credential. [Issue #9190](https://github.com/zeroclaw-labs/zeroclaw/issues/9190) tracks the repair. Use distinct fallback profiles or an external routing service when credential-level failover is required.
 
 Empty completions receive the same bounded retry treatment instead of immediately becoming a blank assistant turn.
+
+Callers that need a cumulative generation limit can pass one
+`GenerationAttemptBudget` through `ProviderDispatch::chat_with_attempt_budget`.
+The caller owns the allowance. Adapters spend it immediately before generation
+I/O, and repairs, internal retries and configured failover share the same
+handle. A budget of two can therefore be consumed by an initial request and its
+transport retry, leaving no slot for a repair or another provider. Request
+construction and authentication do not spend slots. Failed or cancelled sends
+retain their debit because the server may have received the request.
+
+This bounded non-streaming entry point disables hidden HTTP retries and
+automatic redirects and preserves the selected native or prompt tool protocol.
+Unsupported adapters decline before generation, allowing
+Reliable to try another eligible configured candidate. Exhaustion is terminal
+for the operation. The CLI adapters and the directly constructed native Ollama
+adapter currently decline this entry point. Configured Ollama and GLM use the
+supported Compatible adapter. Ordinary chat and streaming keep their existing
+recovery policies. No runtime consumer is switched to bounded execution by the
+provider API addition itself.
+
+The allowance counts client submissions. Anthropic server-side fallback and
+gateway-internal routing can perform additional remote work behind one
+submission, so this API does not promise an inference-execution or billing cap.
 
 Invalid fallback declarations have two different boundaries. Dangling references, cycles, over-depth edges, blank model IDs, and duplicate primary models are reported and pruned as described in [Provider configuration](../providers/configuration.md#misconfiguration). A fallback profile that resolves but cannot supply its required credential or cannot be constructed fails provider initialization rather than silently changing the route.
 
@@ -64,8 +87,8 @@ Streaming deliberately has a narrower retry contract than non-streaming calls:
 
 1. `ReliableModelProvider` chooses the first ordered entry that supports the requested stream capabilities and is not cooling down.
 2. It opens that stream once. It does not switch entries after the stream has started.
-3. The concrete provider parser translates its protocol's completion semantics into `Final` or an error. Most guarded SSE parsers require their configured completion signal. Anthropic currently also treats EOF after a non-empty `message_delta.stop_reason` as complete even if `message_stop` was not observed; [PR #9447](https://github.com/zeroclaw-labs/zeroclaw/pull/9447) proposes requiring `message_stop`, but that change is not landed.
-4. The runtime consumes and sanitizes stream events. If the stream fails before immutable event output is visible, the runtime retries the whole call through the non-streaming path, which re-enters the full reliability walk.
+3. The concrete provider parser translates its protocol's completion semantics into `Final` or an error. Guarded SSE parsers require their configured completion signal. For Anthropic, `message_stop` ends the stream but does not make a `max_tokens` response complete. A cap cannot authorize a tool call or replay after output or tool activity. Eligible pre-output recovery uses the selected Reliable entry; observing billable usage does not grant recovery permission or make a rejected result successful.
+4. The runtime consumes and sanitizes stream events. A recoverable failure before delivery may switch to non-streaming dispatch under the existing reliability policy. For an eligible Anthropic output limit, the retry continues from the verified nested route: it tries eligible inner alternatives before moving to outer alternatives. It can retry the same physical route only when every selected reliability layer has no other allowed candidate.
 5. If text, reasoning, or pre-executed tool events have already reached an immutable event sink, interruption becomes `StreamInterruptedAfterOutput`. The runtime does not replay the request. Only text already forwarded to the consumer becomes persisted partial assistant text.
 6. Cancellation never becomes an automatic provider retry. Cancellation before forwarded text aborts the turn. Cancellation after forwarded text preserves that partial assistant text; reasoning-only or pre-executed-tool output does not by itself become persisted partial assistant text on cancellation.
 

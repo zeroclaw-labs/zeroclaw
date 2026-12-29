@@ -3,8 +3,11 @@
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -69,13 +72,85 @@ def smoke(path):
     subprocess.run(["bash", "scripts/desktop/smoke-dashboard.sh", path], check=True)
 
 
+def timings_dir():
+    return Path(os.environ["RUNNER_TEMP"]) / "sidecar-timings"
+
+
+def targets(job):
+    return [SLICES[name][0] for name in (SLICES if job == "serial" else [job])]
+
+
+def measure(command):
+    # This mode runs in a fresh interpreter for each invocation. Cargo is
+    # the only child, so RUSAGE_CHILDREN does not include an earlier slice.
+    import resource
+
+    job = os.environ["GITHUB_JOB"]
+    target = command[command.index("--target") + 1]
+    if target not in targets(job) or command[:2] not in (["cargo", "run"], ["cargo", "build"]):
+        raise ValueError("Unexpected sidecar timing command")
+    phase = "compile" if command[1] == "build" else "resolve"
+    root = timings_dir()
+    if phase == "compile":
+        # Cargo overwrites this alias during the second serial build.
+        html = Path("target/cargo-timings/cargo-timing.html")
+        if html.exists() or html.is_symlink():
+            raise ValueError("Stale Cargo timing report")
+        command = [*command, "--timings"]
+    start = time.monotonic_ns()
+    result = subprocess.run(command)
+    wall_ms = (time.monotonic_ns() - start) // 1_000_000
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    # Darwin reports ru_maxrss in bytes. It is not aggregate process-tree RSS.
+    rss = usage.ru_maxrss if sys.platform == "darwin" and usage.ru_maxrss > 0 else None
+    row = dict(target=target, phase=phase, wall_ms=wall_ms,
+               cpu_ms=round((usage.ru_utime + usage.ru_stime) * 1000), maxrss_bytes=rss)
+    if phase == "compile":
+        name = f"{job}-{target}.html"
+        # Preserve the report itself even if Cargo uses a relative alias.
+        shutil.copyfile(html, root / name)
+        html.unlink()
+        row.update(html=name, sha256=digest(root / name))
+    with (root / "phases.jsonl").open("a", encoding="utf-8") as stream:
+        print(json.dumps(row), file=stream)
+
+
+def timing_rows(context, job, receipt):
+    rows = receipt["rows"]
+    if receipt != dict(context, producer=job, rows=rows):
+        raise ValueError("Unexpected timing source, dashboard or attempt")
+    expected = [(target, phase) for target in targets(job) for phase in ("resolve", "compile")]
+    if [(r["target"], r["phase"]) for r in rows] != expected:
+        raise ValueError("Missing, repeated or out-of-order sidecar phase")
+    for row in rows:
+        fields = {"target", "phase", "wall_ms", "cpu_ms", "maxrss_bytes"}
+        if row["phase"] == "compile":
+            fields.update(("html", "sha256"))
+            if (row["html"] != f"{job}-{row['target']}.html"
+                    or not re.fullmatch("[0-9a-f]{64}", row["sha256"])):
+                raise ValueError("Invalid Cargo timing report reference")
+        if set(row) != fields:
+            raise ValueError("Unexpected timing fields")
+        for key in ("wall_ms", "cpu_ms", "maxrss_bytes"):
+            value = row[key]
+            if key == "maxrss_bytes" and value is None:
+                continue
+            if type(value) is not int or value < 0:
+                raise ValueError("Invalid sidecar measurement")
+    return rows
+
+
 def build(context, job):
     if context["dashboard"] != dashboard_digest(DASHBOARD):
         raise ValueError("Unexpected dashboard contents")
+    root = timings_dir()
+    root.mkdir()
     target = UNIVERSAL if job == "serial" else SLICES[job][0]
     subprocess.run(
         ["bash", "scripts/desktop/prepare-kernel.sh", "--target", target,
-         "--distribution", "dist", "--features", "embedded-web"],
+         "--distribution", "dist", "--features", "embedded-web", "--trial-timings"],
         env=dict(os.environ, CARGO_PROFILE="release", ZEROCLAW_KERNEL_PATH=""),
         check=True,
     )
@@ -86,6 +161,15 @@ def build(context, job):
         check_arch(kernel, [SLICES[job][1]])
         output("receipt", json.dumps(slice_receipt(context, job, kernel), sort_keys=True))
         output("slice", kernel)
+    rows = [json.loads(line) for line in (root / "phases.jsonl").read_text().splitlines()]
+    receipt = dict(context, producer=job, rows=rows)
+    reports = {row["html"]: row["sha256"] for row in timing_rows(context, job, receipt)
+               if row["phase"] == "compile"}
+    if {p.name: digest(p) for p in root.glob("*.html")} != reports:
+        raise ValueError("Mismatched Cargo timing reports")
+    encoded = json.dumps(receipt, sort_keys=True)
+    (root / "timings.json").write_text(encoded + "\n", encoding="utf-8")
+    output("timings", encoded)
 
 
 def join(context, receipts):
@@ -143,6 +227,8 @@ def report(context, jobs):
     parallel = elapsed("Join and smoke")
     work = sum(runner(name) for name in ("Arm slice", "Intel slice", "Join and smoke"))
     overhead = parallel - max(stage("Arm slice"), stage("Intel slice"))
+    phases = {job: timing_rows(context, job, json.loads(os.environ[f"{job.upper()}_TIMINGS"]))
+              for job in ("serial", "arm", "intel")}
     print("## macOS sidecar trial")
     print(f"\nSource `{context['source']}`, run {context['run']}, attempt {context['attempt']}\n")
     print("| Method | Seconds from dashboard completion | macOS job-seconds |")
@@ -151,6 +237,15 @@ def report(context, jobs):
     print(f"| Parallel | {parallel} | {work} |")
     print(f"\nElapsed seconds saved: {serial - parallel}.")
     print(f"Parallel seconds outside the longer slice stage: {overhead}.")
+    print("\n| Job | Target | Cargo phase | Wall s | CPU s | Max RSS MiB |")
+    print("| --- | --- | --- | ---: | ---: | ---: |")
+    for job, rows in phases.items():
+        for row in rows:
+            rss = row["maxrss_bytes"]
+            memory = f"{rss / 2**20:.1f}" if rss is not None else "unavailable"
+            print(f"| {job} | {row['target']} | {row['phase']} | "
+                  f"{row['wall_ms'] / 1000:.3f} | {row['cpu_ms'] / 1000:.3f} | {memory} |")
+    print("\nMax RSS is Darwin's child resource statistic. Concurrent memory usage may differ.")
 
 
 def main(mode):
@@ -176,4 +271,7 @@ def main(mode):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "measure":
+        measure(sys.argv[2:])
+    else:
+        main(sys.argv[1])

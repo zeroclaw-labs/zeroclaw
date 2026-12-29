@@ -19,6 +19,11 @@ struct ChannelCompileSpec {
 // in the config crate's canonical channel inventory and that keys do not drift.
 const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
     ChannelCompileSpec {
+        schema_name: Some("XMPP"),
+        type_keys: &["xmpp"],
+        compiled: cfg!(feature = "channel-xmpp"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("Telegram"),
         type_keys: &["telegram"],
         compiled: cfg!(feature = "channel-telegram"),
@@ -37,6 +42,16 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("Mattermost"),
         type_keys: &["mattermost"],
         compiled: cfg!(feature = "channel-mattermost"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Microsoft Teams"),
+        type_keys: &["msteams"],
+        compiled: cfg!(feature = "channel-msteams"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Zulip"),
+        type_keys: &["zulip"],
+        compiled: cfg!(feature = "channel-zulip"),
     },
     ChannelCompileSpec {
         schema_name: Some("iMessage"),
@@ -67,6 +82,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("Linq"),
         type_keys: &["linq"],
         compiled: cfg!(feature = "channel-linq"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Sendblue"),
+        type_keys: &["sendblue"],
+        compiled: cfg!(feature = "channel-sendblue"),
     },
     ChannelCompileSpec {
         schema_name: Some("NextCloud Talk"),
@@ -162,6 +182,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("VoiceWake"),
         type_keys: &["voice-wake", "voice_wake"],
         compiled: cfg!(feature = "voice-wake"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Speech-to-Speech"),
+        type_keys: &["speech_to_speech", "speech-to-speech"],
+        compiled: cfg!(feature = "channel-speech-to-speech"),
     },
     ChannelCompileSpec {
         schema_name: Some("MQTT"),

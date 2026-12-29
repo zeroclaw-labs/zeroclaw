@@ -30,12 +30,12 @@ async fn interactive_agent_honors_runtime_profile_memory_recall_limit() {
     }
     // Seeding never contacts the provider; each run rewrites the config with
     // its own mock's address.
-    write_config(&config_dir, "http://127.0.0.1:9", None);
+    write_config(&config_dir, "http://127.0.0.1:9", None, false);
     seed_memories(&config_dir).await;
 
     // The limited run goes first, so it reads exactly the seeded store.
-    let limited = first_turn_request(&config_dir, &home, Some(1)).await;
-    let control = first_turn_request(&config_dir, &home, None).await;
+    let limited = first_turn_request(&config_dir, &home, Some(1), false).await;
+    let control = first_turn_request(&config_dir, &home, None, false).await;
 
     // Control: the default limit injects both memories, which proves both
     // reach the REPL's recall and pass the relevance floor.
@@ -73,9 +73,47 @@ async fn interactive_agent_honors_runtime_profile_memory_recall_limit() {
     eprintln!("memory entries: control={control_entries:?} limited={limited_entries:?}");
 }
 
+/// With `auto_save` on, the REPL stores the turn's own input before
+/// recall. That row matches the turn best and must not take the only slot
+/// of `memory_recall_limit = 1`, leaving the block empty.
+#[tokio::test]
+async fn interactive_autosave_does_not_displace_the_only_recalled_memory() {
+    let root = tempfile::tempdir().expect("temporary test root");
+    let config_dir = root.path().join("config");
+    let home = root.path().join("home");
+    for dir in [&config_dir, &home] {
+        std::fs::create_dir(dir).expect("create a test directory");
+    }
+    write_config(&config_dir, "http://127.0.0.1:9", None, true);
+    seed_memories(&config_dir).await;
+
+    let limited = first_turn_request(&config_dir, &home, Some(1), true).await;
+    let limited_message = last_user_message(&limited);
+    let limited_entries = memory_entries(&limited_message);
+    assert_eq!(
+        limited_entries.len(),
+        1,
+        "with auto_save on, memory_recall_limit = 1 must still inject one stored \
+         memory; got {} memory entries in:\n{limited_message}",
+        limited_entries.len()
+    );
+    assert!(
+        [ALPHA, BRAVO]
+            .iter()
+            .any(|marker| limited_entries[0].contains(marker)),
+        "the injected entry must be a seeded memory, not the turn's own input:\n{limited_message}"
+    );
+}
+
 /// Writes the install config. `recall_limit` sets the agent's runtime-profile
-/// `memory_recall_limit`; `None` leaves the default.
-fn write_config(config_dir: &Path, provider_uri: &str, recall_limit: Option<usize>) {
+/// `memory_recall_limit`; `None` leaves the default. `auto_save` sets
+/// `memory.auto_save`.
+fn write_config(
+    config_dir: &Path,
+    provider_uri: &str,
+    recall_limit: Option<usize>,
+    auto_save: bool,
+) {
     let recall_limit = recall_limit
         .map(|limit| format!("memory_recall_limit = {limit}\n"))
         .unwrap_or_default();
@@ -89,11 +127,10 @@ locale = "en"
 provider_retries = 0
 provider_backoff_ms = 0
 
-# Autosave stores the turn's own text before recall, where it would take a
-# recall slot and then be dropped from the block. The 0.0 floor keeps every
-# recalled entry: BM25 scores over two rows are not a stable relevance signal.
+# The 0.0 floor keeps every recalled entry: BM25 scores over two rows are
+# not a stable relevance signal.
 [memory]
-auto_save = false
+auto_save = {auto_save}
 min_relevance_score = 0.0
 
 [risk_profiles.default]
@@ -152,6 +189,7 @@ async fn first_turn_request(
     config_dir: &Path,
     home: &Path,
     recall_limit: Option<usize>,
+    auto_save: bool,
 ) -> serde_json::Value {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -176,7 +214,7 @@ async fn first_turn_request(
         })
         .mount(&server)
         .await;
-    write_config(config_dir, &server.uri(), recall_limit);
+    write_config(config_dir, &server.uri(), recall_limit, auto_save);
 
     // The child starts from an empty environment: an inherited `ZEROCLAW_*`
     // variable overrides the fixture config (`ZEROCLAW_memory__auto_save`, for

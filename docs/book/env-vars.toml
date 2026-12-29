@@ -82,6 +82,11 @@ value = "..."
 group = "example"
 
 [[var]]
+path = "channels.sendblue.home.signing_secret"
+value = "..."
+group = "example"
+
+[[var]]
 path = "channels.nextcloud_talk.home.webhook_secret"
 value = "..."
 group = "example"
@@ -156,6 +161,12 @@ group = "bridge_sh"
 prefix = "export "
 
 [[var]]
+path = "providers.models.llmtr.home.api_key"
+value = "\"$LLMTR_API_KEY\""
+group = "bridge_sh"
+prefix = "export "
+
+[[var]]
 path = "storage.qdrant.home.url"
 value = "\"$QDRANT_URL\""
 group = "bridge_sh"
@@ -193,6 +204,13 @@ assign = " = "
 [[var]]
 path = "providers.models.nearai.tee.api_key"
 value = "$env:NEARAI_API_KEY"
+group = "bridge_ps"
+prefix = "$env:"
+assign = " = "
+
+[[var]]
+path = "providers.models.llmtr.home.api_key"
+value = "$env:LLMTR_API_KEY"
 group = "bridge_ps"
 prefix = "$env:"
 assign = " = "

@@ -1,0 +1,11 @@
+[package]
+name = "mcp-echo-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Dependency-free stdio MCP server used to test ZeroClaw's MCP client (initialize, tools/list, tools/call)."
+
+[[bin]]
+name = "mcp-echo-fixture"
+path = "src/main.rs"
+

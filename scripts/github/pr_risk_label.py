@@ -708,6 +708,7 @@ def strict_test_only_proof(
     api: Any,
     base_sha: str,
     head_sha: str,
+    merge_base_sha: str | None,
 ) -> tuple[bool, str]:
     high_rust_files = [
         item
@@ -754,7 +755,10 @@ def strict_test_only_proof(
 
         path = normalize_path(item.get("filename"))
         try:
-            base_source = source_text(api.get_source(path, base_sha))
+            # The old side of GitHub's three-dot PR diff starts at the merge-base.
+            if merge_base_sha is None:
+                merge_base_sha = api.get_merge_base(base_sha, head_sha)
+            base_source = source_text(api.get_source(path, merge_base_sha))
             head_source = source_text(api.get_source(path, head_sha))
             base_lines = base_source.splitlines()
             head_lines = head_source.splitlines()
@@ -851,6 +855,7 @@ def classify(
     api: Any,
     base_sha: str,
     head_sha: str,
+    merge_base_sha: str | None,
 ) -> dict[str, Any]:
     evidence: list[dict[str, Any]] = []
     high_match = False
@@ -868,7 +873,7 @@ def classify(
     exception = False
     detail = "not applicable"
     if high_match:
-        exception, detail = strict_test_only_proof(files, policy.high_globs, api, base_sha, head_sha)
+        exception, detail = strict_test_only_proof(files, policy.high_globs, api, base_sha, head_sha, merge_base_sha)
         proposed = "risk:medium" if exception else HIGH_LABEL
     elif all(all(is_low_path(path) for path in item_paths(item)) for item in files):
         proposed = "risk:low"
@@ -1053,7 +1058,7 @@ def evaluate(api: Any, pr_number: int, policy_path: Path) -> dict[str, Any]:
     raw_files = api.paginate(repository_path(api.repository, f"pulls/{pr_number}/files"), changed_file_count)
     merge_base_sha = api.get_merge_base(base_sha, head_sha) if has_removed_files(raw_files) else None
     files = validate_files(raw_files, changed_file_count, head_sha, merge_base_sha)
-    classification = classify(files, policy, api, base_sha, head_sha)
+    classification = classify(files, policy, api, base_sha, head_sha, merge_base_sha)
 
     latest_pr = api.get_pull(pr_number)
     latest_head, latest_base, latest_labels, latest_file_count = parse_pr_metadata(latest_pr)

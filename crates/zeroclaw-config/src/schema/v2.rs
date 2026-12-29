@@ -71,15 +71,19 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "discord",
     "slack",
     "mattermost",
+    "msteams",
+    "zulip",
     "webhook",
     "imessage",
     "matrix",
     "signal",
     "whatsapp",
     "linq",
+    "sendblue",
     "nextcloud_talk",
     "email",
     "gmail_push",
+    "xmpp",
     "lark",
     "line",
     "dingtalk",
@@ -96,6 +100,7 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "git",
     "voice_call",
     "voice_wake",
+    "speech_to_speech",
     "mqtt",
     "amqp",
     "filesystem",
@@ -383,7 +388,9 @@ impl V2Config {
         // all collapse into V3 [storage.<backend>.<alias>].
         fold_v2_storage_subsystems(&mut passthrough);
 
-        if let Some(channels_value) = channels {
+        // If both spellings are present, keep `channels_config` in
+        // passthrough so the existing duplicate-spelling checks can reject it.
+        if let Some(channels_value) = channels.or_else(|| passthrough.remove("channels_config")) {
             let mut peer_groups_for_fold = match passthrough.remove("peer_groups") {
                 Some(toml::Value::Table(t)) => t,
                 _ => toml::Table::new(),
@@ -1963,7 +1970,7 @@ fn fold_channel_peer_auth_into_peer_groups(
         "imessage" => Some("allowed_contacts"),
         "signal" => Some("allowed_from"),
         "whatsapp" => Some("allowed_numbers"),
-        "linq" | "email" | "gmail_push" => Some("allowed_senders"),
+        "linq" | "sendblue" | "email" | "gmail_push" => Some("allowed_senders"),
         "nostr" => Some("allowed_pubkeys"),
         _ => None,
     }) else {

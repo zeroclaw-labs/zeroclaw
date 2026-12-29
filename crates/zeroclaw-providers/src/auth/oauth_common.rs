@@ -175,7 +175,7 @@ pub(super) fn is_structured_callback_input(input: &str, expected_path: &str) -> 
         .and_then(|authority_and_path| {
             authority_and_path
                 .find('/')
-                .map(|index| &authority_and_path[index..])
+                .and_then(|index| authority_and_path.get(index..))
         })
         .unwrap_or(target);
     let has_callback_param = query.split('&').any(|param| {

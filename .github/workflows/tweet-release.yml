@@ -4,6 +4,10 @@ on:
   # Called by release workflows AFTER all publish steps (docker, crates, website) complete.
   workflow_call:
     inputs:
+      reviewed_changelog:
+        description: "Use the reviewed file from the verified Stable checkout"
+        required: true
+        type: boolean
       release_tag:
         description: "Stable release tag (e.g. v0.3.0)"
         required: true
@@ -108,12 +112,23 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         shell: bash
         env:
+          REVIEWED_CHANGELOG: ${{ inputs.reviewed_changelog }}
           RELEASE_TAG: ${{ inputs.release_tag || '' }}
           RELEASE_URL: ${{ inputs.release_url || '' }}
           MANUAL_TEXT: ${{ inputs.tweet_text || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          # Stable just verified the public body. Compose from the same immutable
+          # checkout, even when only this downstream job is retried.
+          read_notes() {
+            if [[ "$REVIEWED_CHANGELOG" == true ]]; then
+              cat CHANGELOG-next.md
+            else
+              gh release view "$RELEASE_TAG" --json body --jq .body
+            fi
+          }
 
           # The last STABLE release (exclude betas): the range the counts and
           # the legacy fallback cover the whole beta cycle with.
@@ -125,7 +140,7 @@ jobs:
           if [ -n "$MANUAL_TEXT" ]; then
             TWEET="$MANUAL_TEXT"
           elif NOTES_FILE="$(mktemp)" \
-            && gh release view "$RELEASE_TAG" --json body --jq .body > "$NOTES_FILE" 2>/dev/null \
+            && read_notes > "$NOTES_FILE" 2>/dev/null \
             && [ -s "$NOTES_FILE" ]; then
             # Preferred: the release author's "## In brief" section from the
             # published release notes (CHANGELOG-next.md), with the counts and
@@ -136,15 +151,27 @@ jobs:
             if ! TWEET="$(scripts/ci/release_post_text.sh \
                 --notes "$NOTES_FILE" --tag "$RELEASE_TAG" --prev "$PREV_STABLE" \
                 --site-feed https://www.zeroclaw.com/blog/rss.xml --fallback-link "$RELEASE_URL")"; then
+              if [[ "$REVIEWED_CHANGELOG" == true ]]; then
+                echo "::error::Cannot compose from the verified release notes."
+                exit 1
+              fi
               echo "::warning::Release notes for ${RELEASE_TAG} carry no In brief or Highlights section; using the commit list"
               TWEET=""
             fi
           else
+            if [[ "$REVIEWED_CHANGELOG" == true ]]; then
+              echo "::error::Cannot compose from the verified release notes."
+              exit 1
+            fi
             echo "::warning::Could not read the release notes for ${RELEASE_TAG}; using the commit list"
             TWEET=""
           fi
 
           if [ -z "$TWEET" ]; then
+            if [[ "$REVIEWED_CHANGELOG" == true ]]; then
+              echo "::error::Empty announcement from the reviewed changelog."
+              exit 1
+            fi
             RANGE="${PREV_STABLE:+${PREV_STABLE}..}${RELEASE_TAG}"
 
             # Extract ALL features since the last stable release

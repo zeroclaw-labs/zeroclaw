@@ -94,7 +94,7 @@ pub trait HelpContext {
 // ── CtxBar ────────────────────────────────────────────────────────────────────
 
 use ratatui::{
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -111,7 +111,7 @@ pub struct CtxBar {
     /// Preemptive-trim budget: the point where history trimming triggers.
     pub max_tokens: Option<u64>,
     /// Model's full context window. When present it is the bar denominator, and
-    /// `max_tokens` is drawn as a marker (`|`) inside the bar. When absent the
+    /// `max_tokens` is drawn as a marker (`◆`) inside the bar. When absent the
     /// bar falls back to filling toward `max_tokens` (legacy behavior).
     pub model_window: Option<u64>,
 }
@@ -171,7 +171,7 @@ impl CtxBar {
                 if let Some(pos) = marker_pos
                     && let Some(cell) = cells.get_mut(pos.min(bar_width.saturating_sub(1)))
                 {
-                    *cell = '\u{2502}'; // │ trim-budget marker
+                    *cell = '◆'; // trim-budget marker
                 }
                 let bar: String = cells.into_iter().collect();
                 let approx = self.approx_marker();
@@ -191,16 +191,13 @@ impl CtxBar {
             _ => return None,
         };
 
-        let color = match pct_opt {
-            Some(p) if p >= 90.0 => Color::Red,
-            Some(p) if p >= 75.0 => Color::Yellow,
-            _ => Color::DarkGray,
+        let style = match pct_opt {
+            Some(p) if p >= 90.0 => crate::theme::status_error_style(),
+            Some(p) if p >= 75.0 => crate::theme::warn_style(),
+            _ => crate::theme::dim_style(),
         };
 
-        Some(Paragraph::new(Line::from(Span::styled(
-            text,
-            Style::default().fg(color),
-        ))))
+        Some(Paragraph::new(Line::from(Span::styled(text, style))))
     }
 }
 
@@ -241,7 +238,7 @@ mod context_bar_tests {
             Some(200_000),
         ));
         assert!(rendered.contains("100,000 / 200,000"));
-        assert!(rendered.contains('│'));
+        assert!(rendered.contains('◆'));
         assert!(rendered.contains("50%"));
     }
 
@@ -249,7 +246,7 @@ mod context_bar_tests {
     fn missing_model_window_keeps_legacy_budget_denominator() {
         let rendered = render(CtxBar::new(Some(16_000), None, Some(32_000), None));
         assert!(rendered.contains("16,000 /  32,000"));
-        assert!(!rendered.contains('│'));
+        assert!(!rendered.contains('◆'));
         assert!(rendered.contains("50%"));
     }
 
@@ -453,14 +450,67 @@ pub(crate) fn truncate_to_width(s: &str, width: usize) -> String {
     out
 }
 
-// ── PickerModal ─────────────────────────────────────────────────────────────
+// ── Panel lists and pickers ──────────────────────────────────────────────────
 
 use ratatui::{
     Frame,
     layout::Rect,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState},
+    widgets::{Clear, List, ListItem, ListState, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use unicode_width::UnicodeWidthStr;
+
+/// One visual language for the chat track and scrollable mode lists.
+pub(crate) fn vertical_scrollbar() -> Scrollbar<'static> {
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("░"))
+        .track_style(crate::theme::dim_style())
+        .thumb_symbol("█")
+        .thumb_style(crate::theme::body_style())
+}
+
+/// Single-line lists have a one-row heading and bottom inset. Use the offset
+/// Ratatui actually settled on, not the selected index. No text column is lost.
+pub(crate) fn render_panel_list(
+    frame: &mut Frame,
+    list: List<'_>,
+    area: Rect,
+    state: &mut ListState,
+) {
+    let count = list.len();
+    frame.render_stateful_widget(list, area, state);
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    render_scroll_track(frame, inner, count, state.offset());
+}
+
+/// Keep the scroll state in sync with the visible rows when the selected
+/// detail changes or a terminal resize makes more content fit.
+pub(crate) fn render_scrolled_lines(
+    frame: &mut Frame,
+    inner: Rect,
+    lines: Vec<Line<'_>>,
+    scroll: &mut u16,
+) {
+    let para = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+    let count = para.line_count(inner.width.max(1));
+    *scroll = usize::from(*scroll).min(count.saturating_sub(inner.height.into())) as u16;
+    frame.render_widget(para.scroll((*scroll, 0)), inner);
+    render_scroll_track(frame, inner, count, usize::from(*scroll));
+}
+
+/// Paint in the right inset, outside the text and its mouse targets.
+pub(crate) fn render_scroll_track(frame: &mut Frame, inner: Rect, count: usize, offset: usize) {
+    let height = usize::from(inner.height);
+    if inner.is_empty() || count <= height || inner.right() >= frame.area().right() {
+        return;
+    }
+    let track = Rect::new(inner.right(), inner.y, 1, inner.height);
+    let mut scroll = ScrollbarState::new(count - height + 1)
+        .viewport_content_length(height)
+        .position(offset.min(count - height));
+    frame.render_stateful_widget(vertical_scrollbar(), track, &mut scroll);
+}
 
 pub struct PickerModal<'a> {
     title: &'a str,
@@ -507,14 +557,7 @@ impl<'a> PickerModal<'a> {
 
         frame.render_widget(Clear, modal_rect);
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(crate::theme::overlay_border_style())
-            .style(crate::theme::fill_style())
-            .title(Span::styled(
-                format!(" {} ", self.title),
-                crate::theme::heading_style(),
-            ));
+        let block = crate::theme::outlined_popup_block(self.title);
 
         let items: Vec<ListItem> = self
             .items

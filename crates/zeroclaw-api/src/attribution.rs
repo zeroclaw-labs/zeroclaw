@@ -109,11 +109,14 @@ pub enum ChannelKind {
     Mattermost,
     #[strum(serialize = "mochat")]
     MoChat,
+    #[strum(serialize = "msteams")]
+    MsTeams,
     NextcloudTalk,
     Nostr,
     Notion,
     Qq,
     Reddit,
+    Sendblue,
     Signal,
     Slack,
     Telegram,
@@ -122,6 +125,7 @@ pub enum ChannelKind {
     /// deserialize.
     Twitch,
     Twitter,
+    SpeechToSpeech,
     VoiceCall,
     VoiceWake,
     /// Retained after the WATI channel was removed so historical
@@ -135,7 +139,9 @@ pub enum ChannelKind {
     Wechat,
     WhatsappBusiness,
     WhatsappWeb,
+    Zulip,
     Plugin,
+    Xmpp,
 }
 
 impl ChannelKind {
@@ -381,7 +387,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
-    Lucid,
+    Mariadb,
     None,
     Plugin,
 }
@@ -483,11 +489,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speech_to_speech_channel_kind_as_wire() {
+        assert_eq!(ChannelKind::SpeechToSpeech.as_wire(), "speech_to_speech");
+    }
+
+    #[test]
     fn channel_kind_snake_case() {
         assert_eq!(<&'static str>::from(ChannelKind::Telegram), "telegram");
         assert_eq!(
             <&'static str>::from(ChannelKind::WhatsappBusiness),
             "whatsapp_business"
+        );
+        assert_eq!(ChannelKind::Xmpp.as_wire(), "xmpp");
+    }
+
+    #[test]
+    fn xmpp_attribution_round_trips_as_a_string() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct StoredAttribution {
+            #[serde(with = "super::channel_kind_opt_serde")]
+            channel_type: Option<ChannelKind>,
+        }
+
+        let attribution = StoredAttribution {
+            channel_type: Some(ChannelKind::Xmpp),
+        };
+        let encoded = serde_json::to_string(&attribution).unwrap();
+        assert_eq!(encoded, r#"{"channel_type":"xmpp"}"#);
+        assert_eq!(
+            serde_json::from_str::<StoredAttribution>(&encoded).unwrap(),
+            attribution
         );
     }
 

@@ -1,15 +1,10 @@
-use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process};
+use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process, token_after};
 use anyhow::{Result, bail};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 
 fn extract_tunnel_url(line: &str) -> Option<String> {
-    let idx = line.find("https://")?;
-    let url_part = &line[idx..];
-    let end = url_part
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(url_part.len());
-    let candidate = &url_part[..end];
+    let candidate = format!("https://{}", token_after(line, "https://")?);
 
     let is_tunnel_line = line.contains("Visit it at")
         || line.contains("Route at")
@@ -20,7 +15,7 @@ fn extract_tunnel_url(line: &str) -> Option<String> {
         || candidate.contains("developers.cloudflare.com");
 
     if is_tunnel_line || is_tunnel_domain || !is_docs_url {
-        Some(candidate.to_string())
+        Some(candidate)
     } else {
         None
     }

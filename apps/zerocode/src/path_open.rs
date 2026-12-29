@@ -164,16 +164,21 @@ fn recognized_path_ranges_with(
     let probe_exists = |path: &str| !is_automount_path(path) && exists(path);
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();
     let mut search_from = 0;
-    while let Some(found) = text[search_from..].find(['/', '~']) {
+    while let Some(found) = text
+        .get(search_from..)
+        .and_then(|unsearched| unsearched.find(['/', '~']))
+    {
         let start = search_from + found;
         search_from = start + 1;
-        let rest = &text[start..];
+        let Some((before, rest)) = text.split_at_checked(start) else {
+            break;
+        };
         let tilde = rest.starts_with("~/");
         if !tilde && !rest.starts_with('/') {
             continue;
         }
         let has_left_boundary = start == 0
-            || text[..start].chars().next_back().is_some_and(|ch| {
+            || before.chars().next_back().is_some_and(|ch| {
                 ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"' | '`')
             });
         if !has_left_boundary {
@@ -200,18 +205,26 @@ fn recognized_path_ranges_with(
                 break;
             }
             let expand = |shown: &str| match (tilde, home) {
-                (true, Some(home)) => format!("{}{}", home.trim_end_matches('/'), &shown[1..]),
+                (true, Some(home)) => format!(
+                    "{}{}",
+                    home.trim_end_matches('/'),
+                    shown.strip_prefix('~').unwrap_or(shown)
+                ),
                 _ => shown.to_string(),
             };
             let end = trim_trailing_punctuation(text, start, word_end);
             // A real name may end in punctuation (`report!`), so the exact
             // word wins over its sentence-trimmed form.
-            let exact = &text[start..word_end];
+            let Some(exact) = text.get(start..word_end) else {
+                break;
+            };
             if end < word_end && !exact.contains('\u{2026}') && probe_exists(&expand(exact)) {
                 best = Some((word_end, expand(exact)));
                 continue;
             }
-            let candidate = &text[start..end];
+            let Some(candidate) = text.get(start..end) else {
+                continue;
+            };
             if candidate.len() < 2 || candidate.contains('\u{2026}') {
                 continue;
             }
@@ -264,12 +277,13 @@ fn word_ends(text: &str, start: usize) -> impl Iterator<Item = usize> + '_ {
         if cursor >= text.len() {
             return None;
         }
-        let rest = &text[cursor..];
-        let word_start = cursor + (rest.len() - rest.trim_start().len());
+        let rest = text.get(cursor..)?;
+        let word = rest.trim_start();
+        let word_start = cursor + (rest.len() - word.len());
         if word_start >= text.len() {
             return None;
         }
-        let end = text[word_start..]
+        let end = word
             .find(char::is_whitespace)
             .map_or(text.len(), |offset| word_start + offset);
         cursor = end;
@@ -277,21 +291,22 @@ fn word_ends(text: &str, start: usize) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-fn trim_trailing_punctuation(text: &str, start: usize, mut end: usize) -> usize {
-    while let Some(ch) = text[start..end].chars().next_back() {
+fn trim_trailing_punctuation(text: &str, start: usize, end: usize) -> usize {
+    let mut kept = text.get(start..end).unwrap_or_default();
+    while let Some(ch) = kept.chars().next_back() {
         let trim = match ch {
             '.' | ',' | ';' | ':' | '\'' | '"' | '`' | '>' | '!' | '?' => true,
-            ')' => unbalanced(&text[start..end], '(', ')'),
-            ']' => unbalanced(&text[start..end], '[', ']'),
-            '}' => unbalanced(&text[start..end], '{', '}'),
+            ')' => unbalanced(kept, '(', ')'),
+            ']' => unbalanced(kept, '[', ']'),
+            '}' => unbalanced(kept, '{', '}'),
             _ => false,
         };
         if !trim {
             break;
         }
-        end -= ch.len_utf8();
+        kept = kept.strip_suffix(ch).unwrap_or_default();
     }
-    end
+    start + kept.len()
 }
 
 /// True when `text` closes more `close` brackets than it opens.
@@ -339,8 +354,9 @@ struct ExistsProbe {
 struct ExistsState {
     entries: HashMap<String, (bool, Instant)>,
     pending: HashSet<String>,
-    /// A lookup was skipped because every slot was busy. The next finished
-    /// check bumps `generation` so the skipped path is asked for again.
+    /// A lookup with no cached answer was skipped because every slot was busy.
+    /// The next finished check bumps `generation` so the skipped path is asked
+    /// for again.
     starved: bool,
 }
 
@@ -367,7 +383,14 @@ impl ExistsProbe {
             return exists;
         }
         if !state.pending.contains(path) && state.pending.len() >= MAX_PENDING_CHECKS {
-            state.starved = true;
+            // Only a path with no answer yet needs a retry. A stale answer is
+            // still shown and gets refreshed on a later draw; asking for a
+            // retry here would make every check that frees a slot trigger
+            // another full rescan whenever more paths are stale than there are
+            // slots, so the pane never goes idle.
+            if cached.is_none() {
+                state.starved = true;
+            }
         } else if !state.pending.contains(path) {
             state.pending.insert(path.to_string());
             let owned = path.to_string();
@@ -608,6 +631,28 @@ mod tests {
         assert_eq!(found, vec![(5, 16, "/tmp/report".to_string())]);
     }
 
+    #[test]
+    fn paths_among_non_ascii_text_keep_byte_ranges() {
+        let text = "見て ~/日本/x.txt, then (/tmp/é(1)). 語/no 🙂/tmp/x";
+        let found = ranges(
+            text,
+            &["/Users/me/日本/x.txt", "/tmp/é(1)", "/no", "/tmp/x"],
+        );
+        let home = text.find('~').unwrap();
+        let tmp = text.find("/tmp/é").unwrap();
+        assert_eq!(
+            found,
+            vec![
+                (
+                    home,
+                    home + "~/日本/x.txt".len(),
+                    "/Users/me/日本/x.txt".to_string()
+                ),
+                (tmp, tmp + "/tmp/é(1)".len(), "/tmp/é(1)".to_string()),
+            ]
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn automount_candidates_never_reach_the_existence_check() {
@@ -699,6 +744,53 @@ mod tests {
         assert!(!probe.lookup("/fast/file"), "retry schedules the check");
         probe.wait_idle();
         assert!(probe.lookup("/fast/file"));
+    }
+
+    #[test]
+    fn a_stale_lookup_skipped_while_busy_does_not_trigger_a_retry() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let probe: &'static ExistsProbe =
+            Box::leak(Box::new(ExistsProbe::new(Box::new(move |path| {
+                if path.starts_with("/slow/") {
+                    let _ = release_rx.lock().unwrap().recv();
+                    return false;
+                }
+                true
+            }))));
+        assert!(!probe.lookup("/fast/file"));
+        probe.wait_idle();
+        assert!(probe.lookup("/fast/file"));
+        let expired = Instant::now()
+            .checked_sub(EXISTS_CACHE_TTL + Duration::from_secs(1))
+            .unwrap();
+        probe
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("/fast/file")
+            .unwrap()
+            .1 = expired;
+        let generation = probe.generation.load(Ordering::Acquire);
+
+        for idx in 0..MAX_PENDING_CHECKS {
+            assert!(!probe.lookup(&format!("/slow/{idx}")));
+        }
+        assert!(
+            probe.lookup("/fast/file"),
+            "a stale answer is still shown while every slot is busy"
+        );
+
+        for _ in 0..MAX_PENDING_CHECKS {
+            release_tx.send(()).unwrap();
+        }
+        probe.wait_idle();
+        assert_eq!(
+            probe.generation.load(Ordering::Acquire),
+            generation,
+            "checks that change nothing must not ask the pane to redraw"
+        );
     }
 
     #[test]

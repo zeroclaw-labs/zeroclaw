@@ -271,8 +271,14 @@ impl RedditChannel {
         // for DMs reply to the author.
         let reply_target =
             if item.message_type.as_deref() == Some("comment_reply") || item.parent_id.is_some() {
-                // For comment replies, the recipient is the parent fullname
-                item.parent_id.clone().unwrap_or_else(|| name.to_string())
+                // Reply under the inbox item itself. Its `parent_id` is the
+                // thing it answered (usually the bot's own comment), so
+                // replying there would land beside the user's comment.
+                if name.is_empty() {
+                    item.parent_id.clone().unwrap_or_default()
+                } else {
+                    name.to_string()
+                }
             } else {
                 // For DMs, reply to the author
                 author.to_string()
@@ -518,9 +524,37 @@ mod tests {
         let msg = ch.parse_item(&item).unwrap();
         assert_eq!(msg.sender, "user1");
         assert_eq!(msg.content, "hello bot");
-        assert_eq!(msg.reply_target, "t1_parent1");
+        assert_eq!(msg.reply_target, "t1_abc123");
         assert_eq!(msg.channel, "reddit");
         assert_eq!(msg.id, "reddit_t1_abc123");
+    }
+
+    #[test]
+    fn comment_reply_targets_the_incoming_comment_not_its_parent() {
+        // `parent_id` of an inbox comment is the thing it answered (here the
+        // bot's own comment, or the post for a top-level mention). Replying
+        // there would put the bot's answer beside the user's comment.
+        let ch = make_channel();
+        for (kind, parent) in [
+            ("comment_reply", "t1_botcomment"),
+            ("username_mention", "t3_post1"),
+        ] {
+            let item = RedditItemData {
+                name: Some("t1_usercomment".into()),
+                author: Some("user1".into()),
+                body: Some("hello bot".into()),
+                subject: None,
+                parent_id: Some(parent.into()),
+                link_id: Some("t3_post1".into()),
+                subreddit: Some("rust".into()),
+                created_utc: Some(1_700_000_000.0),
+                new: Some(true),
+                message_type: Some(kind.into()),
+                context: None,
+            };
+            let msg = ch.parse_item(&item).unwrap();
+            assert_eq!(msg.reply_target, "t1_usercomment", "{kind}");
+        }
     }
 
     #[test]

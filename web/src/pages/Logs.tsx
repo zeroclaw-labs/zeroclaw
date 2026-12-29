@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, Pause, Play, Plus, RefreshCw, X } from 'lucide-react';
-import { apiFetch } from '@/lib/api';
-import type { LogEvent, LogsQueryParams, LogsResponse } from '@/lib/api';
+import { getLogs } from '@/lib/api';
+import type { LogEvent, LogsQueryParams } from '@/lib/api';
 import { usePolling } from '@/hooks/usePolling';
 import { Badge, Button, PageHeader } from '@/components/ui';
 import { t } from '@/lib/i18n';
@@ -132,23 +132,6 @@ function buildQueryParams(
   return params;
 }
 
-function fetchLogs(params: LogsQueryParams): Promise<LogsResponse> {
-  const usp = new URLSearchParams();
-  const { field_eq, ...rest } = params;
-  for (const [key, value] of Object.entries(rest)) {
-    if (value === undefined || value === null || value === '') continue;
-    usp.set(key, String(value));
-  }
-  if (field_eq) {
-    for (const [key, value] of Object.entries(field_eq)) {
-      if (value === undefined || value === null || value === '') continue;
-      usp.set(key, value);
-    }
-  }
-  const qs = usp.toString();
-  return apiFetch<LogsResponse>(`/api/logs${qs ? `?${qs}` : ''}`);
-}
-
 export default function Logs() {
   const [filter, setFilter] = useState<FilterState>(DEFAULT_FILTER);
   const [loadedFilter, setLoadedFilter] = useState<FilterState | null>(null);
@@ -189,9 +172,13 @@ export default function Logs() {
   daemonStartedAtRef.current = daemonStartedAt;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const loadedFilterRef = useRef(loadedFilter);
+  loadedFilterRef.current = loadedFilter;
   // A new initial load invalidates pending pages and polls, including a
   // manual refresh of the same filter.
   const loadSeqRef = useRef(0);
+  // The filter whose latest first-page request failed, until the next one starts.
+  const failedFilterRef = useRef<FilterState | null>(null);
 
   const mergeNewer = useCallback((incoming: LogEvent[]) => {
     if (incoming.length === 0) return;
@@ -212,6 +199,7 @@ export default function Logs() {
     const seq = ++loadSeqRef.current;
     const requestedFilter = filterRef.current;
     const isCurrent = () => seq === loadSeqRef.current && requestedFilter === filterRef.current;
+    failedFilterRef.current = null;
     setLoading(true);
     setLoadingOlder(false);
     setError(null);
@@ -219,7 +207,7 @@ export default function Logs() {
       const sinceTs = requestedFilter.sinceDaemonStart
         ? daemonStartedAtRef.current || undefined
         : undefined;
-      const response = await fetchLogs(buildQueryParams(requestedFilter, { sinceTs }));
+      const response = await getLogs(buildQueryParams(requestedFilter, { sinceTs }));
       if (!isCurrent()) return;
       setEvents(response.events);
       setLoadedFilter(requestedFilter);
@@ -236,7 +224,10 @@ export default function Logs() {
       setAttributionKeys(response.attribution_keys ?? []);
       setDaemonStartedAt(response.daemon_started_at);
     } catch (err) {
-      if (isCurrent()) setError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) {
+        failedFilterRef.current = requestedFilter;
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (isCurrent()) setLoading(false);
     }
@@ -264,7 +255,7 @@ export default function Logs() {
         ? newest['@timestamp']
         : daemonStartedAtRef.current || undefined;
       try {
-        const response = await fetchLogs(
+        const response = await getLogs(
           buildQueryParams(requestedFilter, { sinceTs }),
         );
         if (isStale() || seq !== loadSeqRef.current || requestedFilter !== filterRef.current) return;
@@ -292,6 +283,19 @@ export default function Logs() {
     },
     POLL_INTERVAL_MS,
     [tick],
+  );
+  // Polling above waits for the current filter's first page. When that request
+  // failed, ask for it again on the same interval so the list fills in by
+  // itself once the gateway answers. Its deps never change, so a failed retry
+  // waits for the next interval instead of firing again at once.
+  usePolling(
+    () => {
+      const current = filterRef.current;
+      if (pausedRef.current || failedFilterRef.current !== current) return;
+      if (loadedFilterRef.current !== current) void initialLoad();
+    },
+    POLL_INTERVAL_MS,
+    [initialLoad],
   );
 
   const loadOlder = useCallback(async () => {
@@ -321,7 +325,7 @@ export default function Logs() {
         params.until_ts = cursorOlderLegacy![0];
         params.until_id = cursorOlderLegacy![1];
       }
-      const response = await fetchLogs(params);
+      const response = await getLogs(params);
       if (!isCurrent()) return;
       setEvents((prev) => {
         const byId = new Map<string, LogEvent>();

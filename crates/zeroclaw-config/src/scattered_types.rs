@@ -9,49 +9,20 @@ use zeroclaw_macros::Configurable;
 
 // ── Agent config types ──────────────────────────────────────────
 
-/// How deeply the model should reason for a given message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    Off,
-    Minimal,
-    Low,
-    #[default]
-    Medium,
-    High,
-    Max,
-}
+pub use zeroclaw_api::model_provider::ThinkingLevel;
 
 impl HasPropKind for ThinkingLevel {
     const PROP_KIND: PropKind = PropKind::Enum;
 }
 
-impl ThinkingLevel {
-    pub fn from_str_insensitive(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "off" | "none" => Some(Self::Off),
-            "minimal" | "min" => Some(Self::Minimal),
-            "low" => Some(Self::Low),
-            "medium" | "med" | "default" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "max" | "maximum" => Some(Self::Max),
-            _ => None,
-        }
-    }
+/// Configuration-owned token-budget policy for a neutral thinking level.
+pub trait ThinkingLevelBudget {
+    /// Default native token budget, when the level has a budget policy.
+    fn default_budget_tokens(&self) -> Option<u32>;
+}
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
-        }
-    }
-
-    pub fn default_budget_tokens(&self) -> Option<u32> {
+impl ThinkingLevelBudget for ThinkingLevel {
+    fn default_budget_tokens(&self) -> Option<u32> {
         match self {
             Self::Off | Self::Minimal | Self::Low | Self::Medium => None,
             Self::High => Some(10_000),
@@ -64,10 +35,10 @@ pub use zeroclaw_api::model_provider::{
     MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS, NativeThinkingParams,
 };
 
-/// User-facing control for Anthropic's `thinking.display` beta
-/// (`thinking-display-updates-2026-08-18`), which shapes how thinking blocks
-/// come back: omitted, as progress updates, or summarized. `Off` (the default)
-/// leaves the field out of requests entirely, matching pre-beta behavior.
+/// User-facing control for Anthropic's `thinking.display` field, which shapes
+/// how thinking blocks come back: omitted, as progress updates, summarized, or
+/// as short titles. `Off` (the default) leaves the field out of requests
+/// entirely, matching pre-beta behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +48,7 @@ pub enum ThinkingDisplayMode {
     Omitted,
     Updates,
     Summarized,
+    Titles,
 }
 
 impl HasPropKind for ThinkingDisplayMode {
@@ -92,6 +64,7 @@ impl ThinkingDisplayMode {
             Self::Omitted => Some(zeroclaw_api::model_provider::ThinkingDisplay::Omitted),
             Self::Updates => Some(zeroclaw_api::model_provider::ThinkingDisplay::Updates),
             Self::Summarized => Some(zeroclaw_api::model_provider::ThinkingDisplay::Summarized),
+            Self::Titles => Some(zeroclaw_api::model_provider::ThinkingDisplay::Titles),
         }
     }
 }
@@ -103,7 +76,9 @@ impl ThinkingDisplayMode {
 pub struct ThinkingConfig {
     #[serde(default)]
     pub default_level: ThinkingLevel,
-    /// Enables provider-native thinking parameters when the selected level has a budget.
+    /// Enables provider-native thinking. Budgeted levels retain their token
+    /// budgets; supported OpenAI models receive reasoning effort for every level.
+    /// Other OpenAI-style providers get a per-turn effort for non-default levels.
     #[serde(default)]
     pub native_thinking: bool,
     #[serde(default)]
@@ -127,7 +102,7 @@ impl Default for ThinkingConfig {
 
 impl ThinkingConfig {
     pub fn budget_tokens_for(&self, level: ThinkingLevel) -> Option<u32> {
-        // Guard: only levels that have a built-in budget can use native thinking.
+        // Only budgeted levels can use the token-budget payload.
         let default = level.default_budget_tokens()?;
         Some(
             self.budget_tokens
@@ -135,6 +110,22 @@ impl ThinkingConfig {
                 .copied()
                 .unwrap_or(default),
         )
+    }
+
+    /// Per-turn `reasoning_effort` for OpenAI-style providers. Set only with
+    /// `native_thinking` and for a level other than `default_level`, whose
+    /// turns keep `runtime.reasoning_effort` or the provider's default.
+    pub fn reasoning_effort_for(&self, level: ThinkingLevel) -> Option<&'static str> {
+        if !self.native_thinking || level == self.default_level {
+            return None;
+        }
+        Some(match level {
+            ThinkingLevel::Off | ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Max => "xhigh",
+        })
     }
 
     pub fn warn_unknown_budget_keys(&self) {
@@ -172,8 +163,18 @@ pub struct HistoryPrunerConfig {
     pub enabled: bool,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: usize,
+    /// No effect; nothing reads it. Use `max_history_messages` to keep recent turns.
+    ///
+    /// The key is still accepted so existing configs keep loading. To bound
+    /// context by size instead, use `max_context_tokens` or
+    /// `context_compact_ratio`.
     #[serde(default = "default_keep_recent")]
     pub keep_recent: usize,
+    /// No effect; nothing reads it. Use `keep_tool_context_turns` instead.
+    ///
+    /// The key is still accepted so existing configs keep loading.
+    /// `keep_tool_context_turns` sets how many earlier turns keep their tool
+    /// calls and results.
     #[serde(default = "default_collapse")]
     pub collapse_tool_results: bool,
 }
@@ -349,13 +350,16 @@ fn default_tool_result_retrim_chars() -> usize {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.context_compression"]
 pub struct ContextCompressionConfig {
-    /// The runtime context compressor was removed; no runtime execution path
-    /// consumes this flag, so setting it to `true` currently has no effect.
-    /// Defaults to `false` to match actual runtime behavior;
-    /// `Config::collect_warnings` reads an explicit `true` only to report
-    /// `context_compression_unsupported`.
+    /// Turn-end summary compaction: once a turn's input reaches
+    /// `threshold_ratio` of the context budget, older whole turns are replaced
+    /// by one model-written summary instead of being dropped. Applies to agent
+    /// sessions and the interactive CLI; channel conversations still trim
+    /// without summarizing. Uses the agent's own model. A failed summary
+    /// leaves history to the regular budget trim. Default: `false`.
     #[serde(default = "default_cc_enabled")]
     pub enabled: bool,
+    /// Fraction of the context budget (`(0, 1]`) at which summary compaction
+    /// fires. Falls back to the model window when the budget is `0`.
     #[serde(default = "default_threshold_ratio")]
     pub threshold_ratio: f64,
     #[serde(default = "default_protect_first_n")]
@@ -364,10 +368,14 @@ pub struct ContextCompressionConfig {
     pub protect_last_n: usize,
     #[serde(default = "default_cc_max_passes")]
     pub max_passes: u32,
+    /// Upper bound on the summary text kept in history.
     #[serde(default = "default_summary_max_chars")]
     pub summary_max_chars: usize,
+    /// Upper bound on the transcript sent to the summarizer; the oldest text
+    /// is cut first.
     #[serde(default = "default_source_max_chars")]
     pub source_max_chars: usize,
+    /// Deadline for the summarizer call; `0` disables it.
     #[serde(default = "default_cc_timeout_secs")]
     pub timeout_secs: u64,
     /// Summarizer provider as a `<type>.<alias>` reference into `providers.models`.
@@ -375,6 +383,7 @@ pub struct ContextCompressionConfig {
     pub summary_provider: crate::providers::ModelProviderRef,
     #[serde(default = "default_identifier_policy")]
     pub identifier_policy: String,
+    /// Per-tool-result cap inside the summarizer transcript.
     #[serde(default = "default_tool_result_retrim_chars")]
     pub tool_result_retrim_chars: usize,
     #[serde(default)]
@@ -584,15 +593,36 @@ pub struct EmailConfig {
     pub smtp_host: Option<String>,
     #[serde(default = "default_smtp_port")]
     pub smtp_port: u16,
+    /// Connect to SMTP over implicit TLS (SMTPS, usually port 465). When
+    /// both this and `smtp_starttls` are `false`, SMTP is plain text.
     #[serde(default = "default_true")]
     pub smtp_tls: bool,
+    /// Connect to SMTP in plain text and upgrade with STARTTLS, which must
+    /// succeed before credentials are sent (typically port 587, e.g.
+    /// `smtp.office365.com`). Takes precedence over `smtp_tls`.
+    #[serde(default)]
+    pub smtp_starttls: bool,
+    /// Absolute path to a PEM-encoded CA certificate or bundle to trust in
+    /// addition to the bundled web PKI roots, for IMAP and for SMTP over TLS
+    /// (a mail server signed by a private CA). Shell expansion (e.g. `~`) is
+    /// not performed.
+    ///
+    /// Certificate and hostname verification remain enabled. The path must
+    /// name a regular file no larger than 1 MiB; a missing, unreadable,
+    /// empty, oversized, non-regular, or invalid file fails the connection
+    /// rather than falling back to the default roots. Plain-text SMTP
+    /// (`smtp_tls = false` and `smtp_starttls = false`) does not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert_path: Option<String>,
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[serde(default)]
     pub smtp_password: Option<String>,
     pub username: String,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub password: String,
     /// From identity for outbound mail. Optional for the same reason as
     /// `smtp_host`: outbound sending requires both, and inbound-only channels
@@ -626,6 +656,13 @@ pub struct EmailConfig {
     /// When true, the daemon observes new mail but never modifies any IMAP flag.
     #[serde(default)]
     pub observer_mode: bool,
+    /// Hosts whose `https` images may appear in the HTML part of outbound
+    /// mail (a listed domain also covers its subdomains). Any other remote
+    /// image is reduced to its alt text, since the reader's mail client would
+    /// fetch it. Inline attachments (`cid:`) are always allowed. Empty by
+    /// default.
+    #[serde(default)]
+    pub html_image_domains: Vec<String>,
     /// When true, a reply quotes the message it answers below the agent's
     /// text, the way mail clients do: an `On <date>, <sender> wrote:` line,
     /// then the original as `>` lines in the plain-text part and as a
@@ -655,6 +692,8 @@ impl Default for EmailConfig {
             smtp_host: None,
             smtp_port: default_smtp_port(),
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             smtp_username: None,
             smtp_password: None,
             username: String::new(),
@@ -668,6 +707,7 @@ impl Default for EmailConfig {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         }
     }
@@ -752,10 +792,13 @@ pub struct GmailPushConfig {
     pub label_filter: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_token: String,
     #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: String,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -798,6 +841,7 @@ pub struct ClawdTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: String,
     pub connection_id: String,
     pub from_number: String,
@@ -805,6 +849,7 @@ pub struct ClawdTalkConfig {
     pub allowed_destinations: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -867,6 +912,8 @@ pub struct VoiceCallConfig {
     #[serde(default)]
     pub model_provider: VoiceProvider,
     pub account_id: String,
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub auth_token: String,
     pub from_number: String,
     #[serde(default = "default_webhook_port")]
@@ -1097,11 +1144,7 @@ mod tests {
         assert_eq!(ThinkingLevel::Max.default_budget_tokens(), Some(50_000));
     }
 
-    // The runtime context compressor was removed; nothing reads
-    // `context_compression` at runtime anymore, so the default must be
-    // `false` (a `true` default would mislead users into thinking the
-    // knob does something). See `context_compression_unsupported` in
-    // `schema.rs` for the companion validation warning.
+    // Summary compaction spends extra model calls, so it stays opt-in.
     #[test]
     fn context_compression_config_defaults_to_disabled() {
         assert!(!ContextCompressionConfig::default().enabled);
@@ -1110,5 +1153,112 @@ mod tests {
     #[test]
     fn thinking_level_default_is_medium() {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Medium);
+    }
+
+    #[test]
+    fn reasoning_effort_for_maps_levels_only_with_native_thinking() {
+        let config = ThinkingConfig {
+            default_level: ThinkingLevel::High,
+            native_thinking: true,
+            ..ThinkingConfig::default()
+        };
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Off),
+            Some("minimal")
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Minimal),
+            Some("minimal")
+        );
+        assert_eq!(config.reasoning_effort_for(ThinkingLevel::Low), Some("low"));
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Medium),
+            Some("medium")
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::High),
+            None,
+            "the default level keeps the provider's configured effort"
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Max),
+            Some("xhigh")
+        );
+
+        let prompt_only = ThinkingConfig {
+            native_thinking: false,
+            ..config
+        };
+        assert_eq!(prompt_only.reasoning_effort_for(ThinkingLevel::Max), None);
+    }
+
+    #[test]
+    fn thinking_profiles_save_and_reload_every_native_level_without_changing_budgets() {
+        use crate::schema::{Config, RuntimeProfileConfig};
+        let mut config = Config::default();
+        for level in [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Max,
+        ] {
+            config.runtime_profiles.insert(
+                level.as_str().into(),
+                RuntimeProfileConfig {
+                    thinking: ThinkingConfig {
+                        default_level: level,
+                        native_thinking: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let reloaded: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (name, profile) in config.runtime_profiles {
+            let actual = &reloaded.runtime_profiles[&name].thinking;
+            assert_eq!(actual.default_level, profile.thinking.default_level);
+            assert_eq!(actual.native_thinking, profile.thinking.native_thinking);
+            assert_eq!(
+                actual.budget_tokens_for(actual.default_level),
+                profile
+                    .thinking
+                    .budget_tokens_for(profile.thinking.default_level)
+            );
+        }
+    }
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn thinking_level_schema_variants_retain_the_existing_values() {
+        assert_eq!(
+            crate::helpers::enum_variants::<ThinkingLevel>(),
+            "off, minimal, low, medium, high, max"
+        );
+        let _: zeroclaw_api::model_provider::ThinkingLevel = ThinkingLevel::Low;
+    }
+
+    /// The exported schema marks these `#[secret]` fields `x-secret`, which the
+    /// generated config reference reads to show them as secrets.
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn voice_call_and_gmail_push_credentials_are_x_secret_in_the_schema() {
+        let voice = schemars::schema_for!(VoiceCallConfig).to_value();
+        assert_eq!(
+            voice["properties"]["auth_token"]["x-secret"],
+            serde_json::json!(true),
+            "channels.voice_call.<alias>.auth_token"
+        );
+        let gmail = schemars::schema_for!(GmailPushConfig).to_value();
+        assert_eq!(
+            gmail["properties"]["webhook_secret"]["x-secret"],
+            serde_json::json!(true),
+            "channels.gmail_push.<alias>.webhook_secret"
+        );
     }
 }

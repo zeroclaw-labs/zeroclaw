@@ -110,12 +110,14 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 
 ### Plugins
 
+- **Tool caller identity** — WASM tools can request `caller_identity` to receive the executing agent's alias in the host-reserved `__agent` field. Wake attribution uses the same call identity, rather than an inherited tool object's owner.
 - **`dispatch.wake`** — An operator-authorized tool plugin can start an asynchronous turn on a target agent, with rate limits, a target allowlist and at most two hops. Experimental, behind `@unstable` in `wit/v0` (#12440).
 - **The turn-completion WIT interface** is available for review. Delivery of these events remains pending (#12823).
 - **`plugin info` and `plugin list --verify`** report packages that strict signature mode refused (#13102, closes #11817).
 
 ### Security
 
+- Ratify and implement the canonical `sandbox_policy` filesystem contract (RFC #6996, #7821): one resolver feeding application-layer path guards, legacy-field compatibility mapping, always-on default write guardrails with per-entry exceptions, subagent/bounded-delegation narrowing over effective capability sets, and removal of inert network fields. Legacy `allowed_roots` now derives a real write allowlist under unrestricted profiles, with a one-time upgrade warning naming the affected profile and the restoring edit.
 - **Shell path checks now cover arguments containing `://`.** The shell tool applies workspace and forbidden-path checks to those arguments. See [GHSA-c465-588p-7gpc](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/GHSA-c465-588p-7gpc).
 - **Dependency advisories**
   - Wasmtime 48.0.11 addresses 17 advisories, including two critical ones (#13066). The earlier 48.0.9 and 48.0.10 updates covered RUSTSEC-2026-0566 through -0573 and RUSTSEC-2026-0587 (#12577, #12610). Rebuild precompiled `.cwasm` components for 48.0.11. The `.wasm` format is unchanged.
@@ -142,6 +144,8 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
   - Write-only workspace grants no longer allow uploads and edits (#12151, closes #12144).
   - `glob_search` applies the allowed-root check to `~/` and drive-letter patterns (#13120, closes #13116).
   - Unix credential files and macOS user-state directories are forbidden by default (#13076, closes #12139).
+  - Agent-spawned zsh and bash commands skip user startup files (#12937, closes #12138).
+    Native shell commands also remove inherited `BASH_ENV` and `ENV` startup hooks. Fresh default path policies forbid shell startup files. Existing serialized `forbidden_paths` lists are unchanged; add those entries manually if desired.
   - MCP tool arguments go through `forbidden_paths` and `workspace_only` (#12800, closes #12799).
   - The Windows private-directory check accepts the token owner as well as the user (#13097).
 - **Network and untrusted input**
@@ -204,6 +208,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 |---|---|
 | Source builds | The version stamp refreshes after a commit on a branch with packed refs (#12471) |
 | Release builds | Repeat packaging runs use separate staging directories (#12468). The web bundle hash handles filenames that need escaping (#12470) |
+| Observability | Remove `zeroclaw.turn_id` and `duration_s` from OTel LLM metric attributes to prevent cardinality overflow. Both remain available on tracing spans; affected metric queries need updating (#13320). |
 | Installation | The generated Windows guide reads the current prebuilt installer (#12571) |
 | macOS | The release workflow retries notarization and stapling of the desktop installer (#12575) |
 | Providers | Gemini honours `timeout_secs` (#13229) and `max_tokens` (#12851) |
@@ -212,6 +217,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 | Providers | Azure OpenAI honours output caps (#12861) and receives user images (#12874) |
 | Providers | MiniMax M4 receives the configured reasoning effort (#13189) |
 | Providers | Anthropic requests with thinking no longer fail after history is shortened (#12479) or after a reply cut off mid-thought (#12509) |
+| Providers | Native Anthropic replies cut short by the output token limit are reported as incomplete. To allow longer replies, raise `max_tokens` on the provider profile (#9447) |
 | Providers | Tool-result images reach the model on OpenAI Responses (#12105, closes #12104) and OpenRouter (#12780, closes #12774) |
 | Providers | Replayed history pairs damaged tool results with the right call and name (#12781, #12704, closes #12665) |
 | Providers | The model is told when a follow-up carries no new image (#11875, closes #11554) |
@@ -344,6 +350,12 @@ The config file still uses `schema_version = 4`. Review retired settings before 
 
 ### Checks that can stop a working setup
 
+- **Sandbox policy is now enforced at the application layer immediately (RFC #6996, #7821).** `sandbox_policy` on a risk profile is the canonical filesystem model: `deny_read`/`allow_read`/`deny_write` are checked by file, search, and Git tools even when no OS sandbox backend is active. Three intentional narrowing changes ship with it:
+  - **Default write guardrails are always on.** A default deny-write list (shell configs, Git control surfaces, `.env`, `.mcp.json`, editor/agent control directories, and ZeroClaw's own `config.toml`, `.secret_key`, `auth-profiles.json`, `IDENTITY.md`, `SOUL.md`, `shared/skills/`) blocks writes that previously succeeded. There is deliberately no switch that disables the whole list; relax one entry at a time with `sandbox_policy.guardrail_exceptions = [".vscode/settings.json"]` (a non-empty list emits a WARN).
+  - **Legacy `allowed_roots` now derives a write allowlist.** A profile with `workspace_only = false` (including `Full` autonomy) and a non-empty `allowed_roots` previously meant "extra roots, writes unrestricted elsewhere"; the canonical resolver now confines writes to the workspace, `/tmp`, and the listed roots. The first start after upgrade warns once, naming the profile; to restore the old behavior, remove `allowed_roots` or set an explicit `sandbox_policy.allow_write`.
+  - **Explicit `allow_write` is authoritative over `workspace_only`.** `workspace_only` now scopes only the implicit workspace grant; an explicit canonical `allow_write` (including an explicit `[]`) replaces it — name `"."` in the list to keep the workspace writable.
+  - Network-shaped `sandbox_policy` fields (`allowed_domains`, `denied_domains`, `allow_unix_sockets`, raw `bubblewrap_args`) are rejected at parse time instead of being silently ignored; they return with the separately reviewed network-policy RFC.
+  - Rollback for a blocked write: add the specific path to `guardrail_exceptions`, or revert the deployment — no persisted-data migration is involved.
 - **Unattended runs follow the risk profile's approvals** (#12809). On a supervised profile, cron jobs, heartbeats and `spawn_subagent` children cannot call tools outside `auto_approve`. An `always_ask` tool requires a person to approve it.
   - Review the tools required for each job and add only those intended for unattended use to `risk_profiles.<alias>.auto_approve`.
 - **The built-in `zeroclaw` documentation skill is off by default** (#13203, closes #13197).

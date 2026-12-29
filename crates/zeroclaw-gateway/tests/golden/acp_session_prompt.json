@@ -112,7 +112,7 @@
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
-              "text": "ACP ",
+              "text": "ACP",
               "type": "text"
             },
             "sessionUpdate": "agent_message_chunk"
@@ -130,7 +130,7 @@
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
-              "text": "reply ",
+              "text": " reply",
               "type": "text"
             },
             "sessionUpdate": "agent_message_chunk"
@@ -148,7 +148,7 @@
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
-              "text": "from ",
+              "text": " from",
               "type": "text"
             },
             "sessionUpdate": "agent_message_chunk"
@@ -166,7 +166,7 @@
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
-              "text": "the ",
+              "text": " the",
               "type": "text"
             },
             "sessionUpdate": "agent_message_chunk"
@@ -184,7 +184,7 @@
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
-              "text": "fixture.",
+              "text": " fixture.",
               "type": "text"
             },
             "sessionUpdate": "agent_message_chunk"

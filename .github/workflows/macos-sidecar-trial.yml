@@ -26,14 +26,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
           toolchain: 1.98.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
       - run: cargo web build
       - id: web
         run: python3 -I scripts/github/macos_sidecar.py web
       - id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trial-dashboard-${{ github.run_attempt }}
           path: web/dist/
@@ -48,13 +48,14 @@ jobs:
     outputs: &slice-outputs
       artifact: ${{ steps.upload.outputs.artifact-id }}
       receipt: ${{ steps.stage.outputs.receipt }}
+      timings: ${{ steps.stage.outputs.timings }}
     steps: &build
       - *checkout
       - name: Require a specific dashboard artifact
         env:
           WEB_ID: ${{ needs.web.outputs.artifact }}
         run: '[[ "$WEB_ID" =~ ^[1-9][0-9]*$ ]]'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.web.outputs.artifact }}
           merge-multiple: true
@@ -70,11 +71,20 @@ jobs:
         run: python3 -I scripts/github/macos_sidecar.py build
       - id: upload
         if: steps.stage.outputs.slice != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trial-${{ github.job }}-${{ github.run_attempt }}
           path: ${{ steps.stage.outputs.slice }}
           compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Save phase measurements and Cargo reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sidecar-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sidecar-timings/timings.json
+            ${{ runner.temp }}/sidecar-timings/*.html
           if-no-files-found: error
           retention-days: 1
 
@@ -91,6 +101,8 @@ jobs:
     runs-on: macos-15
     needs: web
     timeout-minutes: 240
+    outputs:
+      timings: ${{ steps.stage.outputs.timings }}
     steps: *build
 
   join:
@@ -106,12 +118,12 @@ jobs:
           INTEL_ID: ${{ needs.intel.outputs.artifact }}
         run: |
           [[ "$ARM_ID" =~ ^[1-9][0-9]*$ && "$INTEL_ID" =~ ^[1-9][0-9]*$ && "$ARM_ID" != "$INTEL_ID" ]]
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.arm.outputs.artifact }}
           merge-multiple: true
           path: slices/arm
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.intel.outputs.artifact }}
           merge-multiple: true
@@ -126,7 +138,7 @@ jobs:
 
   report:
     name: Compare elapsed and runner time
-    needs: [web, serial, join]
+    needs: [web, arm, intel, serial, join]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -142,4 +154,7 @@ jobs:
       - name: Verify the dashboard attempt and compare the timings
         env:
           WEB_RECEIPT: ${{ needs.web.outputs.receipt }}
+          SERIAL_TIMINGS: ${{ needs.serial.outputs.timings }}
+          ARM_TIMINGS: ${{ needs.arm.outputs.timings }}
+          INTEL_TIMINGS: ${{ needs.intel.outputs.timings }}
         run: python3 -I scripts/github/macos_sidecar.py report < "$RUNNER_TEMP/jobs.json" >> "$GITHUB_STEP_SUMMARY"

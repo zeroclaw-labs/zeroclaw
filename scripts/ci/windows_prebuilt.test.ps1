@@ -13,6 +13,23 @@ function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
+function Invoke-BatchSetup($StartInfo, [int]$ExpectedExit) {
+    $process = [Diagnostics.Process]::Start($StartInfo)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) {
+            & taskkill.exe /PID $process.Id /T /F | Out-Null
+            throw 'Batch entrypoint timed out'
+        }
+        $output = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        Assert ($process.ExitCode -eq $ExpectedExit) "Expected batch exit ${ExpectedExit}: $output"
+        return $output
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Invoke-RestMethod {
     param([string]$Uri)
     Assert ($Uri -eq 'https://api.github.com/repos/zeroclaw-labs/zeroclaw/releases/latest') 'Unexpected release request'
@@ -163,18 +180,43 @@ function Invoke-WebRequest {
     # Do not inherit a permissive policy from the test runner into the real batch launch.
     $start.EnvironmentVariables['PSExecutionPolicyPreference'] = 'Restricted'
     $start.EnvironmentVariables.Remove('PSModulePath')
-    $process = [Diagnostics.Process]::Start($start)
-    $outputTask = $process.StandardOutput.ReadToEndAsync()
-    $errorTask = $process.StandardError.ReadToEndAsync()
-    Assert ($process.WaitForExit(30000)) 'Batch entrypoint timed out'
-    $output = $outputTask.GetAwaiter().GetResult() + $errorTask.GetAwaiter().GetResult()
-    Assert ($process.ExitCode -eq 1) "Batch must return failure: $output"
+    $output = Invoke-BatchSetup $start 1
     Assert ($output.Contains('SHA256 mismatch') -and $output.Contains('Setup failed.')) "Batch did not propagate the checksum failure: $output"
     Assert (-not $output.Contains('UNEXPECTED_')) "Batch attempted a fallback or side effect: $output"
     Assert ([IO.File]::ReadAllText($batchExisting) -eq 'existing install') 'Batch changed the existing install'
     Assert (@(Get-ChildItem -LiteralPath $batchBin).Count -eq 1) 'Batch extracted an unverified archive'
-    $process.Dispose()
     Write-Host 'PASS setup.bat --prebuilt under Restricted policy: checksum mismatch, exit 1, no extraction, source fallback or PATH write'
+    # USERPROFILE redirects files, but HKCU still belongs to the signed-in user.
+    # Only exercise the real registry on a disposable GitHub-hosted Windows VM.
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $raw = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        $saved = $key.GetValue('Path', $null, $raw)
+        if ($null -ne $saved) { $kind = $key.GetValueKind('Path') }
+        try {
+            # Stub only the download and binary. Run the unmodified batch entrypoint.
+            [IO.File]::WriteAllText((Join-Path $batchScripts 'install_windows_prebuilt.ps1'), 'exit 0')
+            [IO.File]::WriteAllText((Join-Path $stubs 'zeroclaw.cmd'), "@echo zeroclaw fixture`r`n@exit /b 0`r`n")
+            $start.EnvironmentVariables['PATH'] = "$stubs;C:\process-only;$env:PATH"
+            $longPath = ((1..80 | ForEach-Object { "C:\existing tools\bin$_" }) -join ';') + ';C:\tail'
+            $key.SetValue('Path', $longPath, [Microsoft.Win32.RegistryValueKind]::String)
+            $bin = Join-Path $batchProfile '.zeroclaw\bin'
+            $output = Invoke-BatchSetup $start 0
+            Assert (-not $output.Contains('UNEXPECTED_')) 'Batch used an unexpected tool'
+            Assert ($key.GetValue('Path', $null, $raw) -ceq "$bin;$longPath") 'User PATH lost entries or inherited process PATH'
+
+            # The same entry with quotes and a trailing separator must not be added twice.
+            $present = '"{0}\";{1}' -f $bin, $longPath
+            $key.SetValue('Path', $present, [Microsoft.Win32.RegistryValueKind]::String)
+            $null = Invoke-BatchSetup $start 0
+            Assert ($key.GetValue('Path', $null, $raw) -ceq $present) 'Batch duplicated or rewrote an existing bin entry'
+        } finally {
+            if ($null -eq $saved) { $key.DeleteValue('Path', $false) }
+            else { $key.SetValue('Path', $saved, $kind) }
+            $key.Dispose()
+        }
+        Write-Host 'PASS setup.bat user PATH: preserved long value, excluded process entries, avoided duplicate bin'
+    }
     Write-Host "PASS $count checksum cases, explicit tag and 3 invalid tags; all network calls mocked"
 } finally {
     $env:TEMP = $originalTemp

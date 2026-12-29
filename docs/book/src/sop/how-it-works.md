@@ -69,6 +69,8 @@ graph LR
 
    </div>
 
+   A definition that does not load, for example because `SOP.toml` does not parse, is named together with the reason by `sop list` and `sop validate`, and both commands exit with an error.
+
 4. Trigger runs via configured event sources, or manually from an agent turn with `sop_execute`.
 
 ## Renaming a SOP
@@ -123,13 +125,15 @@ daemon that already loaded the old definition keeps running it until it reloads
 its SOPs, and run history, audit records, and anything else that captured the old
 name keeps the old name.
 
-Authoring writes are serialized. Creating, saving, deleting, and renaming all
-take an advisory lock on a `.sop-authoring.lock` file in the SOP root before
-touching anything, so two of them cannot interleave even across processes: the
-CLI writing into a root a running daemon also authors into waits its turn rather
-than racing it. An authoring call that cannot take the lock within ten seconds
-fails rather than queueing indefinitely. Reads are not serialized. Every file an
-authoring call writes is replaced through an atomic rename, so a reader never
+Applying a proposal takes the same advisory lock as creating, saving, deleting,
+or renaming an SOP. The lock file, `.sop-authoring.lock` in the SOP root,
+coordinates writers across processes. After acquiring the lock,
+`sop_workshop apply` checks whether the target has changed since capture. If
+another writer updated it while the proposal was waiting, the proposal becomes
+stale and the edit is preserved.
+An authoring call that cannot acquire the lock within ten seconds fails.
+
+Reads are not serialized. Each file is replaced through an atomic rename, so a reader never
 sees a truncated or half-written file. A save writes two files, `SOP.toml` and
 `SOP.md`, one after the other, so a reader that runs during a save can briefly
 see the manifest from one revision and the steps from the other, and a reader

@@ -115,6 +115,28 @@ retry.
 - `use_markdown_blocks`: render replies with Slack Block Kit formatting for
   richer layout. Turn off for plain text.
 
+## Link previews
+
+Slack previews links in messages that apps post, unless the post says
+otherwise. A cron job that delivers to Slack can say otherwise for its own
+messages, with `unfurl_links` and `unfurl_media` on its `delivery` table. They
+become `chat.postMessage`'s fields of the same names:
+
+```toml
+# An enabled agent claims this id in its `cron_jobs`, as for any declared job.
+[cron.inbox-digest]
+job_type = "agent"
+prompt = "Summarize new mail"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U123", unfurl_links = false, unfurl_media = false }
+```
+
+Set both to `false` to turn previews off. ZeroClaw usually posts message text
+as Block Kit blocks, and Slack suppresses previews in a message with blocks only
+when both fields are `false`. Leave a field out to keep Slack's default. Other
+channels ignore both fields, and config validation warns when a job sets them
+for one.
+
 ## Messages from other apps
 
 Slack delivers Workflow Builder steps and other app posts as
@@ -157,6 +179,13 @@ The setting has no live reload: change it, then restart the channel.
 `draft_update_interval_ms` controls how often the streaming draft is edited
 (raise it if Slack rate-limits the edits), and `cancel_reaction` sets an emoji
 users can react with to cancel an in-flight reply.
+
+`stream_reasoning` controls what that draft shows while the model is generating:
+`off` (default) leaves the draft unchanged, `status` shows a liveness-only thinking
+line, and `full` shows the model's raw reasoning as a quoted block above the
+in-progress answer. It is only effective with `stream_drafts = true`. Reasoning is
+draft-only chrome: the finalized reply is rewritten from the answer alone and never
+contains it.
 
 ## Troubleshooting
 

@@ -17,7 +17,9 @@ use std::time::Duration;
 use zeroclaw_api::model_provider::{ModelProvider, strip_think_tags};
 use zeroclaw_api::tool_carrier::is_tool_result_carrier;
 use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model;
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
+use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::redact::scrub_for_export;
 use zeroclaw_infra::session_backend::SessionBackend;
 use zeroclaw_providers::ProviderDispatch;
@@ -92,9 +94,21 @@ pub(crate) enum TitlePlan {
     Done,
 }
 
+/// Each backend checks the identity of the transcript that supplied the excerpt.
+enum TitleTarget {
+    Legacy {
+        backend: Arc<dyn SessionBackend>,
+        transcript: Option<i64>,
+    },
+    Acp {
+        store: Arc<AcpSessionStore>,
+        row_id: i64,
+    },
+}
+
 /// One title request, ready to run off the WebSocket task.
 pub(crate) struct TitleRequest {
-    backend: Arc<dyn SessionBackend>,
+    target: TitleTarget,
     session_key: String,
     session_id: String,
     route: TitleRoute,
@@ -105,7 +119,7 @@ pub(crate) struct TitleRequest {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TitleOutcome {
     Stored(String),
-    /// A rename, an earlier title or a delete reached the session first.
+    /// A rename, an earlier title, a reset or a delete reached the session first.
     Superseded,
     /// The model answered with nothing usable as a title.
     Unusable,
@@ -148,12 +162,55 @@ pub(crate) fn plan_title<'a>(
         return TitlePlan::NotYet;
     };
     TitlePlan::Request(TitleRequest {
-        backend: Arc::clone(backend),
+        target: TitleTarget::Legacy {
+            transcript: backend.transcript_token(session_key),
+            backend: Arc::clone(backend),
+        },
         session_key: session_key.to_string(),
         session_id: session_id.to_string(),
         route,
         excerpt,
     })
+}
+
+/// Title an operator WebChat from its committed ACP transcript. The live
+/// setting and provider selection are read immediately before dispatch.
+pub(crate) async fn request_acp_title(
+    store: Arc<AcpSessionStore>,
+    session_id: &str,
+    live_config: &LiveConfigHandle,
+    events: &tokio::sync::broadcast::Sender<serde_json::Value>,
+    provider_ref: &str,
+    model: &str,
+) -> anyhow::Result<()> {
+    let reader = Arc::clone(&store);
+    let id = session_id.to_owned();
+    let Some(source) = tokio::task::spawn_blocking(move || {
+        reader.operator_webchat_title_source(&id, SOURCE_USER_MESSAGES)
+    })
+    .await??
+    else {
+        return Ok(());
+    };
+    let Some(excerpt) = title_excerpt(source.user_messages.iter().map(String::as_str)) else {
+        return Ok(());
+    };
+    let config = live_config.read().clone();
+    if !config.gateway.session_titles {
+        return Ok(());
+    }
+    let request = TitleRequest {
+        target: TitleTarget::Acp {
+            store,
+            row_id: source.row_id,
+        },
+        session_key: crate::gateway_session_key(session_id),
+        session_id: session_id.to_owned(),
+        route: TitleRoute::for_turn(&config, &source.agent_alias, provider_ref, model),
+        excerpt,
+    };
+    request.run(&config, events).await;
+    Ok(())
 }
 
 impl TitleRequest {
@@ -194,13 +251,28 @@ impl TitleRequest {
         let Some(title) = clean_title(&answer) else {
             return TitleOutcome::Unusable;
         };
-        match self
-            .backend
-            .set_generated_session_title(&self.session_key, &title)
-        {
+        match self.store_title(&title).await {
             Ok(true) => TitleOutcome::Stored(title),
             Ok(false) => TitleOutcome::Superseded,
             Err(error) => TitleOutcome::StoreFailed(error.to_string()),
+        }
+    }
+
+    async fn store_title(&self, title: &str) -> anyhow::Result<bool> {
+        match &self.target {
+            TitleTarget::Legacy {
+                backend,
+                transcript,
+            } => Ok(backend.set_generated_session_title(&self.session_key, title, *transcript)?),
+            TitleTarget::Acp { store, row_id } => {
+                let store = Arc::clone(store);
+                let row_id = *row_id;
+                let title = title.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    store.set_operator_webchat_title(row_id, &title)
+                })
+                .await?
+            }
         }
     }
 
@@ -298,8 +370,8 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.ends_with(':'))?;
-    let line = match line.get(..6) {
-        Some(label) if label.eq_ignore_ascii_case("title:") => &line[6..],
+    let line = match line.split_at_checked(6) {
+        Some((label, rest)) if label.eq_ignore_ascii_case("title:") => rest,
         _ => line,
     };
     let line: String = line
@@ -338,8 +410,8 @@ fn shorten(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let kept: String = text.chars().take(max.saturating_sub(1)).collect();
-    let kept = match kept.rfind(char::is_whitespace) {
-        Some(space) if space >= kept.len() * 2 / 3 => &kept[..space],
+    let kept = match kept.rsplit_once(char::is_whitespace) {
+        Some((head, _)) if head.len() >= kept.len() * 2 / 3 => head,
         _ => kept.as_str(),
     };
     format!("{}…", kept.trim_end())
@@ -510,6 +582,51 @@ mod tests {
         let meta = backend.get_session_metadata(KEY).unwrap();
         assert_eq!(meta.name.as_deref(), Some("Billing DB"));
         assert_eq!(meta.title, None);
+    }
+
+    #[tokio::test]
+    async fn a_title_that_arrives_after_a_reset_is_discarded() {
+        let (_tmp, backend) = backend_with_turn();
+        let pending = request(&backend);
+        assert_eq!(backend.clear_messages(KEY).unwrap(), 2);
+
+        let outcome = pending
+            .run_with(&answering("Postgres migration"), "test-model", None)
+            .await;
+
+        assert_eq!(outcome, TitleOutcome::Superseded);
+        assert_eq!(listed_title(&backend), None);
+
+        // The cleared session is titled from its own next messages.
+        backend.append(KEY, &ChatMessage::user(OPENING)).unwrap();
+        assert!(matches!(plan(&backend, true), TitlePlan::Request(_)));
+    }
+
+    #[tokio::test]
+    async fn a_title_still_lands_when_a_later_turn_rewrites_the_transcript() {
+        let (_tmp, backend) = backend_with_turn();
+        let pending = request(&backend);
+        let later_turn = [
+            ChatMessage::user(OPENING),
+            ChatMessage::assistant("Start with a dry run."),
+            ChatMessage::user("And the rollback plan?"),
+            ChatMessage::assistant("Keep the old cluster for a week."),
+        ];
+        assert!(
+            backend
+                .replace_conversation_state_if_exists(KEY, &later_turn, false)
+                .unwrap()
+        );
+
+        let outcome = pending
+            .run_with(&answering("Postgres migration"), "test-model", None)
+            .await;
+
+        assert_eq!(outcome, TitleOutcome::Stored("Postgres migration".into()));
+        assert_eq!(
+            listed_title(&backend).as_deref(),
+            Some("Postgres migration")
+        );
     }
 
     #[tokio::test]

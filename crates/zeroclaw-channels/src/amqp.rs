@@ -535,11 +535,9 @@ fn interpolate(template: &str, json: &serde_json::Value) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
 
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('}') {
-            let key = &after[..close];
+    while let Some((head, after)) = rest.split_once('{') {
+        out.push_str(head);
+        if let Some((key, tail)) = after.split_once('}') {
             match dotted_get(json, key) {
                 Some(value) => out.push_str(&str_of_value(value)),
                 None => {
@@ -548,9 +546,10 @@ fn interpolate(template: &str, json: &serde_json::Value) -> String {
                     out.push('}');
                 }
             }
-            rest = &after[close + 1..];
+            rest = tail;
         } else {
-            out.push_str(&rest[open..]);
+            out.push('{');
+            out.push_str(after);
             return out;
         }
     }
