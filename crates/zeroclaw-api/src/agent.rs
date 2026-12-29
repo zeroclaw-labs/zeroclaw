@@ -201,8 +201,10 @@ pub enum TurnEvent {
         period: BudgetWarningPeriod,
     },
     /// Per-attempt token usage and cost. A turn may emit several events for a
-    /// call when the provider reports server-side fallback attempts. `None`
-    /// means "unavailable for this attempt", not zero.
+    /// call when the provider reports server-side fallback attempts. Missing
+    /// token counts are unavailable, not zero. A zero event cost can mean
+    /// either known zero or unpriced usage; the event alone cannot distinguish
+    /// them. A missing event cost is unavailable.
     /// The `provider_ref` and `model` identify the attempt for cost
     /// attribution; context limits remain those of the dispatched route.
     ///
@@ -238,6 +240,10 @@ pub enum TurnEvent {
         /// when the provider did not establish one. Vision or reliable
         /// fallback may select a model different from the turn-start model.
         model: String,
+        /// Model selected on `provider_ref` for follow-up requests, only when
+        /// the accepted reply did not establish a serving model. In that case
+        /// `model` is a display label. Never use this field for accounting.
+        accepted_route_model: Option<String>,
         /// Whether this usage event corresponds to the semantically accepted
         /// response (`true`) or a rejected attempt (`false`). Rejected
         /// attempts are billing-only telemetry; they do not update the accepted

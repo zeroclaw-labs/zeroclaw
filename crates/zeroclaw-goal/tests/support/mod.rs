@@ -1,9 +1,10 @@
-//! In-memory protocol fixtures. SQLite semantics are tested by VT85 in runtime.
+//! In-memory protocol fixtures. Runtime host tests cover SQLite semantics.
 
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use tokio::sync::oneshot;
 use zeroclaw_api::task::{TaskKind, TaskRecord, TaskStatus};
 use zeroclaw_goal::{
     GoalAccountingState, GoalExecutionScope, GoalPauseState, GoalTaskRecord, GoalTaskRegistry,
@@ -38,6 +39,7 @@ pub enum PauseWinner {
 
 #[derive(Default)]
 pub struct RegistryState {
+    pub projection_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<Result<()>>)>,
     pub task: Option<TaskRecord>,
     pub goal: Option<GoalTaskRecord>,
     pub intents: Vec<(GoalControlIntent, IntentState)>,
@@ -50,6 +52,8 @@ pub struct RegistryState {
     pub restart_pause_failed: Option<Arc<tokio::sync::Semaphore>>,
     pub fail_lookup_after_restart_pause: bool,
     pub lookup_failed: Option<Arc<tokio::sync::Semaphore>>,
+    pub fail_next_settlement: bool,
+    pub settlement_attempts: Vec<GoalControlIntentSettlement>,
     pub settlement_wait: Option<Arc<tokio::sync::Semaphore>>,
     pub settlement_entered: Option<Arc<tokio::sync::Semaphore>>,
     pub transitions: Vec<&'static str>,
@@ -180,7 +184,8 @@ impl GoalTaskRegistry for Registry {
         settlement: GoalControlIntentSettlement,
     ) -> Result<GoalTransitionResult> {
         let (wait, entered) = {
-            let state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap();
+            state.settlement_attempts.push(settlement.clone());
             (
                 state.settlement_wait.clone(),
                 state.settlement_entered.clone(),
@@ -193,7 +198,7 @@ impl GoalTaskRegistry for Registry {
             wait.acquire().await?.forget();
         }
         let mut state = self.0.lock().unwrap();
-        if state.fail_settlement {
+        if std::mem::take(&mut state.fail_next_settlement) || state.fail_settlement {
             return Err(anyhow::Error::new(CleanupFault(
                 "fixture intent settlement unavailable",
             )));
@@ -235,6 +240,18 @@ impl GoalTaskRegistry for Registry {
         bail!("fixture forbids observational lookup as control authority")
     }
     async fn get_goal_task(&self, id: &str) -> Result<Option<GoalTaskRecord>> {
+        let gate = {
+            let mut state = self.0.lock().unwrap();
+            if state.transitions.is_empty() {
+                None
+            } else {
+                state.projection_gate.take()
+            }
+        };
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.await??;
+        }
         let mut state = self.0.lock().unwrap();
         if state.fail_failed_goal_projection_once
             && state
