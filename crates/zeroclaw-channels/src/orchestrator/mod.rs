@@ -752,7 +752,6 @@ struct ChannelRuntimeContext {
     temperature: Option<f64>,
     auto_save_memory: bool,
     max_tool_iterations: usize,
-    min_relevance_score: f64,
     conversation_histories: ConversationHistoryMap,
     history_crumb_flags: HistoryCrumbMap,
     pending_new_sessions: PendingNewSessionSet,
@@ -18815,7 +18814,6 @@ pub async fn start_channels_with_history(
             temperature,
             auto_save_memory: config.memory.auto_save,
             max_tool_iterations: config.effective_max_tool_iterations(agent_alias.as_str()),
-            min_relevance_score: config.memory.min_relevance_score,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -19567,7 +19565,6 @@ fn test_channel_ctx() -> Arc<ChannelRuntimeContext> {
         temperature: Some(0.0),
         auto_save_memory: false,
         max_tool_iterations: 5,
-        min_relevance_score: 0.0,
         conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
@@ -23309,7 +23306,6 @@ temperature = 0.3
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 0,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -24265,7 +24261,6 @@ temperature = 0.3
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -24805,7 +24800,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -24914,7 +24908,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -25039,7 +25032,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -26893,7 +26885,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -27001,7 +26992,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -30881,7 +30871,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -31054,7 +31043,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -31793,7 +31781,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -32004,7 +31991,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -32195,7 +32181,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -32398,7 +32383,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -32983,7 +32967,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -33208,7 +33191,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -33371,7 +33353,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -33694,7 +33675,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -33833,7 +33813,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -33994,7 +33973,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34138,7 +34116,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34267,7 +34244,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34414,7 +34390,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34986,7 +34961,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -35981,7 +35955,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36503,7 +36476,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36627,7 +36599,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 12,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36761,7 +36732,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 3,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -38253,7 +38223,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -38466,7 +38435,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -38889,7 +38857,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39055,7 +39022,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39228,7 +39194,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39449,7 +39414,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39683,7 +39647,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39831,7 +39794,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -40553,7 +40515,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41283,7 +41244,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41428,7 +41388,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41565,7 +41524,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41702,7 +41660,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -42126,7 +42083,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -43711,7 +43667,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -50342,7 +50297,6 @@ api_key = "other-key"
     async fn render_for_sessions(
         mem: &dyn zeroclaw_memory::Memory,
         user_msg: &str,
-        min_relevance_score: f64,
         session_ids: &[Option<&str>],
     ) -> String {
         zeroclaw_runtime::agent::memory_inject::render_memory_context(
@@ -50562,7 +50516,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -50755,7 +50708,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -51453,7 +51405,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -51953,7 +51904,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -52139,7 +52089,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -56264,7 +56213,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -56406,7 +56354,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -56585,7 +56532,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -56907,7 +56853,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -57074,7 +57019,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -57233,7 +57177,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -57412,7 +57355,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -58653,7 +58595,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
