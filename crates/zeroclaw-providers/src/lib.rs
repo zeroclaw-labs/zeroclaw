@@ -2472,6 +2472,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("droprouter", "DropRouter", false),
             ("synap402", "Synap", false),
             ("gmicloud", "GMI Cloud", false),
+            ("xindu", "Xindu", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3289,6 +3290,97 @@ model = "{MODEL}"
         assert!(
             create_model_provider("gmicloud", Some("provider-test-credential")).is_ok(),
             "GMI Cloud should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn xindu_provider_lists_models_and_chats_with_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "deepseek-v3.2";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "xindu" && provider.display_name == "Xindu" && !provider.local
+        }));
+        assert_eq!(
+            default_model_provider_url("xindu"),
+            Some("https://xindu.xyz/v1")
+        );
+
+        let server = MockServer::start().await;
+        let base_url = format!("{}/v1", server.uri());
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.xindu.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.xindu["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    {"id": MODEL},
+                    {"id": "gpt-5.4-mini"},
+                    {"id": "claude-sonnet-4-6"},
+                    {"id": "gemini-2.5-flash"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Xindu ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let configured = create_model_provider_from_ref_with_model(&config, "xindu.default")
+            .expect("Xindu should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![
+                "claude-sonnet-4-6".to_owned(),
+                MODEL.to_owned(),
+                "gemini-2.5-flash".to_owned(),
+                "gpt-5.4-mini".to_owned(),
+            ]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Ping.", MODEL, None)
+                .await
+                .unwrap(),
+            "Xindu ready."
+        );
+    }
+
+    #[test]
+    fn resolve_xindu_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("XINDU_API_KEY", Some("  xindu-env-key  "));
+        assert!(resolve_model_provider_credential("xindu", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("xindu", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
         );
     }
 
@@ -5084,6 +5176,10 @@ model = "{MODEL}"
         assert_eq!(
             default_model_provider_url("bf16"),
             Some("https://api.bf16.ai/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("xindu"),
+            Some("https://xindu.xyz/v1")
         );
     }
 
