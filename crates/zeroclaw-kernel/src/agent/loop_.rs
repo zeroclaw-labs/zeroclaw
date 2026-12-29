@@ -17160,6 +17160,10 @@ This is an example, not an invocation."#;
                     ChatMessage::assistant("earlier answer"),
                 ],
             )?;
+        } else {
+            // The legacy compatibility loader expects an existing file; the
+            // first interactive turn still starts from an empty transcript.
+            std::fs::write(&path, "[]")?;
         }
         config.memory.auto_save = false;
         config.memory.min_relevance_score = 0.0;
