@@ -2202,6 +2202,12 @@ pub async fn handle_delete_map_key(
     };
     let working = _cfg_guard.current_config();
     if let Some(kind) = zeroclaw_config::alias_refs::alias_kind_for_map_path(&q.path) {
+        if let Some(message) = unsupported_delete_cascade_message(&kind) {
+            return error_response(
+                ConfigApiError::new(ConfigApiCode::OpNotSupported, message)
+                    .with_path(format!("{}.{}", q.path, q.key)),
+            );
+        }
         return delete_config_cascade(
             &state, &principal, working, &kind, &q.path, &q.key, _cfg_guard,
         )

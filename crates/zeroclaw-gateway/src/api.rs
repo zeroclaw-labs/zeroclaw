@@ -1469,10 +1469,16 @@ pub async fn handle_api_cost(
     }
 
     if let Some(id) = conversation {
-        // `id` is the chat's session id, never its storage key, so a leading
-        // `gw_` is part of the id. WebSocket turns record `gw_<id>`; RPC and
-        // ACP turns record `<id>`.
-        let keys = vec![id];
+        // Older gateway turns were attributed under `gw_<id>`, while the
+        // unified session format uses the bare session id. Keep the read path
+        // tolerant during the migration window: a bare request includes both
+        // spellings, while an explicitly prefixed request remains exact.
+        let prefixed = format!("gw_{id}");
+        let keys = if id.starts_with("gw_") {
+            vec![id]
+        } else {
+            vec![id, prefixed.as_str()]
+        };
         let stats = match &state.cost_tracker {
             Some(tracker) => match tracker.get_conversation_stats(&keys) {
                 Ok(stats) => stats,
