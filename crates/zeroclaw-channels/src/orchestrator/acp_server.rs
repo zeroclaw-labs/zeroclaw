@@ -8390,7 +8390,7 @@ mod tests {
             let base = config
                 .providers
                 .models
-                .ensure("openai", "test-provider")
+                .ensure("custom", "test-provider")
                 .expect("profile");
             base.uri = Some(format!("{}/v1", endpoint.uri()));
             base.api_key = Some("test-key".into());
@@ -8404,7 +8404,7 @@ mod tests {
                 .agents
                 .get_mut("test-agent")
                 .expect("agent")
-                .model_provider = "openai.test-provider".into();
+                .model_provider = "custom.test-provider".into();
             config
                 .risk_profiles
                 .get_mut("default")
