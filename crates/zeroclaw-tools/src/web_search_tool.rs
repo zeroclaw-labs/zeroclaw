@@ -9355,6 +9355,7 @@ searchapi_api_key = "searchapi-from-disk"
 tinyfish_api_key = "tinyfish-from-disk"
 specstream_api_key = "specstream-from-disk"
 perplexity_api_key = "perplexity-from-disk"
+aimlapi_api_key = "aimlapi-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -9393,6 +9394,7 @@ perplexity_api_key = "perplexity-from-disk"
             ("tinyfish", required(tool.resolve_tinyfish_api_key())),
             ("specstream", required(tool.resolve_specstream_api_key())),
             ("perplexity", required(tool.resolve_perplexity_api_key())),
+            ("aimlapi", required(tool.resolve_aimlapi_api_key())),
         ]
     }
 

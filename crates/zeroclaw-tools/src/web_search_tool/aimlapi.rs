@@ -109,32 +109,34 @@ impl WebSearchTool {
 
         // Deliberately not `format!("{e}")`: the parser's message quotes the
         // offending source line, which may be the credential itself.
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let line = toml_error_line(&contents, &e);
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(config_parse_attrs(&self.config_path, line)),
-                "web_search: failed to parse config for AI/ML API key"
-            );
-            let path = self.config_path.display().to_string();
-            let location = line.map_or_else(String::new, |line| {
-                let line = line.to_string();
-                get_required_tool_string_with_args(
-                    "tool-web-search-tool-error-aimlapi-config-parse-line",
-                    &[("line", &line)],
-                )
-            });
-            anyhow::Error::msg(get_required_tool_string_with_args(
-                "tool-web-search-tool-error-aimlapi-config-parse",
-                &[
-                    ("path", &path),
-                    ("error_code", CONFIG_PARSE_ERROR_CODE),
-                    ("location", &location),
-                ],
-            ))
-        })?;
+        let config =
+            crate::config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+                let line = crate::config_file::toml_error(&e)
+                    .and_then(|err| toml_error_line(&contents, err));
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(config_parse_attrs(&self.config_path, line)),
+                    "web_search: failed to parse config for AI/ML API key"
+                );
+                let path = self.config_path.display().to_string();
+                let location = line.map_or_else(String::new, |line| {
+                    let line = line.to_string();
+                    get_required_tool_string_with_args(
+                        "tool-web-search-tool-error-aimlapi-config-parse-line",
+                        &[("line", &line)],
+                    )
+                });
+                anyhow::Error::msg(get_required_tool_string_with_args(
+                    "tool-web-search-tool-error-aimlapi-config-parse",
+                    &[
+                        ("path", &path),
+                        ("error_code", CONFIG_PARSE_ERROR_CODE),
+                        ("location", &location),
+                    ],
+                ))
+            })?;
 
         let raw_key = config
             .web_search
