@@ -2510,6 +2510,10 @@ impl GitOperationsTool {
             "--no-ext-diff",
             "--no-textconv",
             "--unified=3",
+            // Pin the header prefixes the hunk parser expects, overriding
+            // repository `diff.noprefix` / `diff.mnemonicPrefix`.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ];
         if cached {
             git_args.push("--cached");
@@ -2537,7 +2541,7 @@ impl GitOperationsTool {
                     current_hunk = serde_json::Map::new();
                 }
                 if let Some(path) = Self::diff_git_header_path(line) {
-                    current_file = path.to_string();
+                    current_file = path;
                     current_hunk.insert("file".to_string(), json!(current_file));
                 }
             } else if line.starts_with("@@ ") {
@@ -2585,16 +2589,74 @@ impl GitOperationsTool {
     /// Paths may contain spaces, so the line cannot be split on whitespace.
     /// When both sides name the same path (everything but renames and
     /// copies) the two halves are identical; otherwise fall back to the
-    /// last ` b/` separator.
-    fn diff_git_header_path(line: &str) -> Option<&str> {
+    /// last ` b/` separator. Git C-quotes a side whose path has control
+    /// characters, `"`, `\`, or (under `core.quotePath`) non-ASCII bytes,
+    /// so a quoted destination is decoded.
+    fn diff_git_header_path(line: &str) -> Option<String> {
         let rest = line.strip_prefix("diff --git ")?;
-        if let Some((old, new)) = rest.split_at_checked(rest.len() / 2)
-            && let (Some(old), Some(new)) = (old.strip_prefix("a/"), new.strip_prefix(" b/"))
-            && old == new
-        {
-            return Some(new);
+        let new = if rest.starts_with('"') {
+            let (_, used) = Self::unquote_git_path(rest)?;
+            rest.get(used..)?.strip_prefix(' ')?
+        } else if rest.ends_with('"') {
+            rest.get(rest.rfind(" \"b/")? + 1..)?
+        } else {
+            if let Some((old, new)) = rest.split_at_checked(rest.len() / 2)
+                && let (Some(old), Some(new)) = (old.strip_prefix("a/"), new.strip_prefix(" b/"))
+                && old == new
+            {
+                return Some(new.to_string());
+            }
+            return rest.rsplit_once(" b/").map(|(_, new)| new.to_string());
+        };
+        if new.starts_with('"') {
+            let (path, used) = Self::unquote_git_path(new)?;
+            if used != new.len() {
+                return None;
+            }
+            path.strip_prefix("b/").map(str::to_string)
+        } else {
+            new.strip_prefix("b/").map(str::to_string)
         }
-        rest.rsplit_once(" b/").map(|(_, new)| new)
+    }
+
+    /// Decode a C-style quoted path as Git prints it (`"b/caf\303\251"`),
+    /// returning the path and the number of bytes the quoted form spans.
+    fn unquote_git_path(s: &str) -> Option<(String, usize)> {
+        let bytes = s.as_bytes();
+        if bytes.first() != Some(&b'"') {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut i = 1;
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), i + 1)),
+                b'\\' => {
+                    let esc = *bytes.get(i + 1)?;
+                    if esc.is_ascii_digit() {
+                        out.push(u8::from_str_radix(s.get(i + 1..i + 4)?, 8).ok()?);
+                        i += 4;
+                        continue;
+                    }
+                    out.push(match esc {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b't' => b'\t',
+                        b'n' => b'\n',
+                        b'v' => 0x0b,
+                        b'f' => 0x0c,
+                        b'r' => b'\r',
+                        other => other,
+                    });
+                    i += 2;
+                }
+                _ => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        None
     }
 
     async fn git_log(
@@ -8769,6 +8831,54 @@ mod tests {
         assert!(!hunks.is_empty(), "{parsed}");
         for hunk in hunks {
             assert_eq!(hunk["file"], "release notes.txt", "{parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_diff_decodes_quoted_file_names() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt", "r\u{e9}sum\u{e9} \"v2\".txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["config", "core.quotePath", "true"]);
+        std::fs::write(root.join("notes.txt"), "changed").unwrap();
+        std::fs::write(root.join("r\u{e9}sum\u{e9} \"v2\".txt"), "changed").unwrap();
+
+        let tool = test_tool(&root);
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let mut files: Vec<&str> = parsed["hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hunk| hunk["file"].as_str().unwrap())
+            .collect();
+        files.dedup();
+        assert_eq!(
+            files,
+            ["notes.txt", "r\u{e9}sum\u{e9} \"v2\".txt"],
+            "{parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_diff_keeps_file_names_when_repository_disables_prefixes() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["config", "diff.noprefix", "true"]);
+        std::fs::write(root.join("notes.txt"), "changed").unwrap();
+
+        let tool = test_tool(&root);
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let hunks = parsed["hunks"].as_array().unwrap();
+        assert!(!hunks.is_empty(), "{parsed}");
+        for hunk in hunks {
+            assert_eq!(hunk["file"], "notes.txt", "{parsed}");
         }
     }
 
