@@ -896,6 +896,50 @@ where
     anyhow::bail!("{}", human.into())
 }
 
+/// Rows across the keyed list sections (`plugins.entries`, `mcp.servers`,
+/// ...). `config patch` creates a missing row; the daemon's property writes
+/// never do.
+#[cfg(feature = "agent-runtime")]
+fn keyed_list_rows(config: &Config) -> usize {
+    Config::map_key_sections()
+        .into_iter()
+        .filter(|section| {
+            section.kind == zeroclaw_config::traits::MapKeyKind::List
+                && section.natural_key.is_some()
+        })
+        .filter_map(|section| config.get_map_keys(section.path))
+        .map(|keys| keys.len())
+        .sum()
+}
+
+/// Whether the daemon's config methods take the write of `value` to `path`
+/// that the CLI staged on `config`. They refuse to overwrite a secret with an
+/// empty or masked value. The field info is
+/// looked up the way the daemon looks it up.
+#[cfg(feature = "agent-runtime")]
+fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
+    let info = config.prop_fields().into_iter().find(|f| f.name == path);
+    zeroclaw_runtime::rpc::dispatch::secret_write_refusal(info.as_ref(), path, value).is_none()
+}
+
+/// Whether the daemon can commit a `config patch` as one `config/set-many`
+/// batch: every staged write is one it can replay, and the batch is neither
+/// empty nor over its cap. The CLI saves any other patch itself.
+#[cfg(feature = "agent-runtime")]
+fn patch_batch_is_delegatable(entries: usize, replayable: bool) -> bool {
+    replayable
+        && (1..=zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES)
+            .contains(&entries)
+}
+
+/// The API error for an authorization edit that failed a `config patch`, in
+/// the daemon or before a local save: a rejection as invalid params, a
+/// refusal of the principal the daemon bound, or a policy that would not
+/// compile, is a validation verdict (no code names a permission denial, and
+/// a refusal is a verdict on this edit, not a server fault); a `test` op the
+/// running daemon's live configuration could not be checked against is an
+/// unsupported op on its path; any other rejection, and an edit whose outcome
+/// is unknown (which names the property to check), is internal.
 #[cfg(feature = "agent-runtime")]
 fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
     use config_publication::CommitFailure;
@@ -9493,6 +9537,154 @@ fn async_main(command: clap::Command) -> Result<()> {
         .thread_stack_size(8 * 1024 * 1024)
         .build()?
         .block_on(async_main_inner(command))
+}
+
+const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set for a command that runs until it is stopped. Its last events should
+/// also survive the machine going down, so its exit syncs the log as well as
+/// writing what is queued.
+static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the log writer a bounded time to write what is queued for it. The
+/// writer is a detached thread: without this, a process that returns from
+/// `main` or calls `std::process::exit` ends with those events unwritten.
+/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
+/// is all the time an exit spends on the log. The exception is a process
+/// that restarts itself, which also drains before it starts its successor
+/// (`respawn_if_requested_after_log_drain`).
+fn settle_log_before_exit() -> Result<()> {
+    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
+    } else {
+        // Written, not synced: that is enough to outlive the process, and a
+        // sync here would cost every short-lived command a disk flush.
+        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
+    }
+}
+
+fn flush_log_before_exit() {
+    if let Err(err) = settle_log_before_exit() {
+        warn_log_incomplete(&err);
+    }
+}
+
+fn warn_log_incomplete(err: &anyhow::Error) {
+    use std::io::Write as _;
+    let error = format!("{err:#}");
+    // Best effort: `eprintln!` panics when stderr is closed, and this runs
+    // on the way to an exit whose status must stay what was asked for.
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}",
+        ta(
+            "cli-log-flush-at-exit-failed",
+            &[("error", &error)],
+            "warning: the trace log may be missing events: {$error}",
+        )
+    );
+}
+
+/// `std::process::exit` for code that can run after the log writer is
+/// installed. Every such call sits in a command that needs the agent runtime.
+/// The runtime is still up here, so this covers what was recorded before the
+/// call and not what another task records after it.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_log_flush(code: i32) -> ! {
+    flush_log_before_exit();
+    std::process::exit(code)
+}
+
+/// Start this process's successor, if an in-app upgrade asked for one. The
+/// successor writes to the same log, so this process's backlog goes in
+/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
+/// appending and trimming for as long as that backlog lasts. Best effort.
+/// The successor is started whether or not the backlog got through, and
+/// before anything is said about it: a stderr that nobody reads can block.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn respawn_if_requested_after_log_drain() {
+    if !zeroclaw_runtime::restart::respawn_requested() {
+        return;
+    }
+    let drained = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
+    zeroclaw_runtime::restart::respawn_if_requested();
+    if let Err(err) = drained {
+        warn_log_incomplete(&err);
+    }
+}
+
+/// The message, as key and English text, for a saved config patch whose
+/// notice failed to be written or synced.
+#[cfg(feature = "agent-runtime")]
+const NOTICE_NOT_FLUSHED: (&str, &str) = (
+    "cli-config-patch-notice-flush-failed",
+    "Config patch was saved, but its notice could not be flushed",
+);
+
+/// The message for a saved config patch after which something about the log
+/// failed, when nothing says that it was the notice.
+#[cfg(feature = "agent-runtime")]
+const LOG_UNCONFIRMED: (&str, &str) = (
+    "cli-config-patch-log-unconfirmed",
+    "Config patch was saved, but the trace log could not be confirmed complete",
+);
+
+/// What the notice path of `config patch` makes of its two answers: the
+/// drain before the notice was recorded, and the flush after.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug)]
+enum NoticeOutcome {
+    /// The notice is written and synced, and nothing else needs saying.
+    Flushed,
+    /// The notice is written and synced. What was logged before it was not
+    /// written, or could not be confirmed. The command succeeds with the
+    /// warning every command gives when it cannot settle its log.
+    FlushedAfterEarlierFailure(anyhow::Error),
+    /// The command fails, with this message and cause.
+    Failed {
+        message: (&'static str, &'static str),
+        cause: anyhow::Error,
+    },
+}
+
+/// The notice is blamed (`NOTICE_NOT_FLUSHED`) only when the writer's own
+/// answer to the flush says that a write or the sync failed, and the drain
+/// before it had been answered, so that the failure is not something left
+/// over from before the notice. A flush that fails otherwise, or after a
+/// drain that went unanswered, fails the command with `LOG_UNCONFIRMED`.
+#[cfg(feature = "agent-runtime")]
+fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
+    let is_unconfirmed =
+        |err: &anyhow::Error| err.downcast_ref::<zeroclaw_log::Unconfirmed>().is_some();
+    match (earlier, notice) {
+        (Ok(()), Ok(())) => NoticeOutcome::Flushed,
+        (Err(earlier), Ok(())) => NoticeOutcome::FlushedAfterEarlierFailure(earlier),
+        (Ok(()), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: notice,
+        },
+        // Both are said, the notice's own first.
+        (Err(earlier), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&earlier) || is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
+        },
+    }
+}
+
+/// `exit_after_log_flush` for a command that has printed its error on stderr
+/// as one JSON document: no warning line follows it there.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_quiet_log_flush(code: i32) -> ! {
+    let _ = settle_log_before_exit();
+    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
