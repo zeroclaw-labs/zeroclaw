@@ -788,7 +788,7 @@ mod context {
 
     use std::{collections::HashSet, sync::Arc};
 
-    use matrix_sdk::ruma::{OwnedEventId, events::room::message::MessageType};
+    use matrix_sdk::ruma::{OwnedEventId, UserId, events::room::message::MessageType};
     use tokio::sync::RwLock;
 
     pub(super) fn format_preamble(sender: &str, body: &str) -> String {
@@ -817,6 +817,39 @@ mod context {
         thread_id: OwnedEventId,
     ) {
         threads_seen.write().await.insert(thread_id);
+    }
+
+    /// Strips only a recognizable legacy rich-reply fallback. Newer clients
+    /// omit it, so leading Markdown quotes alone do not identify a fallback.
+    pub(super) fn strip_reply_fallback(body: &str) -> &str {
+        let Some(header) = body.lines().next().and_then(|line| line.strip_prefix("> ")) else {
+            return body;
+        };
+        let header = header.strip_prefix("* ").unwrap_or(header);
+        let Some((sender, quoted)) = header
+            .strip_prefix('<')
+            .and_then(|header| header.split_once('>'))
+        else {
+            return body;
+        };
+        if UserId::parse(sender).is_err() || !(quoted.is_empty() || quoted.starts_with(' ')) {
+            return body;
+        }
+
+        let mut rest = body;
+        while rest.starts_with("> ") {
+            let Some((_, tail)) = rest.split_once('\n') else {
+                return body;
+            };
+            rest = tail;
+        }
+        let Some(reply) = rest
+            .strip_prefix('\n')
+            .or_else(|| rest.strip_prefix("\r\n"))
+        else {
+            return body;
+        };
+        if reply.trim().is_empty() { body } else { reply }
     }
 
     pub(super) fn body_for(msg: &MessageType) -> String {
@@ -2541,7 +2574,7 @@ mod inbound {
                 room::{
                     encrypted::OriginalSyncRoomEncryptedEvent,
                     member::{MembershipState, StrippedRoomMemberEvent},
-                    message::{MessageType, OriginalSyncRoomMessageEvent},
+                    message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
                 },
             },
             serde::Raw,
@@ -3246,7 +3279,18 @@ mod inbound {
             return Ok(());
         }
 
+        let reply_target = extract_in_reply_to(&raw);
         let body = ctx_mod::body_for(&ev.content.msgtype);
+        // A thread's compatibility relation is not a rich reply.
+        let is_thread_fallback = matches!(
+            ev.content.relates_to.as_ref(),
+            Some(Relation::Thread(thread)) if thread.is_falling_back
+        );
+        let body = if reply_target.is_some() && !is_thread_fallback {
+            ctx_mod::strip_reply_fallback(&body).to_owned()
+        } else {
+            body
+        };
         let sender = ev.sender.as_str();
         let room_id = room.room_id().as_str();
         let allowed_peers = (ctx.peer_resolver)();
@@ -3311,7 +3355,6 @@ mod inbound {
 
         // Fetch the reply parent at most once for the mention_only gate and
         // the parent-media path below (Room::event always hits the homeserver).
-        let reply_target = extract_in_reply_to(&raw);
         let mut cached_reply_parent = None;
 
         if ctx.config.mention_only && is_group_room(&room).await {
@@ -9409,6 +9452,104 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn reply_fallback_is_stripped_from_forwarded_content() {
+            let parent = text_event(
+                "$parent:localhost",
+                "first line\nsecond line",
+                serde_json::Value::Null,
+            );
+            let reply = text_event(
+                "$reply:localhost",
+                "> <@bob:localhost> first line\n> second line\n\nwhat about this?",
+                serde_json::json!({ "m.in_reply_to": { "event_id": "$parent:localhost" } }),
+            );
+            let forwarded = forward_events(
+                &parent,
+                &[reply],
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].content, "what about this?",
+                "the quoted reply fallback must not reach the agent"
+            );
+        }
+
+        #[tokio::test]
+        async fn reply_fallback_free_quotes_reach_agent_unchanged() {
+            let parent = text_event("$parent:localhost", "parent text", serde_json::Value::Null);
+            let bodies = [
+                "> quoted text\n\nExplain the quote.",
+                "> quote-only message",
+            ];
+            let replies: Vec<_> = bodies
+                .iter()
+                .enumerate()
+                .map(|(index, body)| {
+                    text_event(
+                        &format!("$quoted-reply-{index}:localhost"),
+                        body,
+                        serde_json::json!({ "m.in_reply_to": { "event_id": "$parent:localhost" } }),
+                    )
+                })
+                .collect();
+            let forwarded = forward_events(
+                &parent,
+                &replies,
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            for (message, body) in forwarded.iter().zip(bodies) {
+                assert_eq!(message.content, body);
+            }
+        }
+
+        #[tokio::test]
+        async fn thread_reply_fallback_flag_preserves_user_quotes() {
+            let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
+            let cases = [
+                (true, "> thread quote", "> thread quote"),
+                (
+                    true,
+                    "> <@test_user:localhost> authored quote\n\nExplain the quote.",
+                    "> <@test_user:localhost> authored quote\n\nExplain the quote.",
+                ),
+                (
+                    false,
+                    "> <@test_user:localhost> parent text\n\n> reply quote",
+                    "> reply quote",
+                ),
+            ];
+            let replies: Vec<_> = cases
+                .iter()
+                .enumerate()
+                .map(|(index, (is_falling_back, body, _))| {
+                    text_event(
+                        &format!("$thread-quote-{index}:localhost"),
+                        body,
+                        serde_json::json!({
+                            "rel_type": "m.thread",
+                            "event_id": "$root:localhost",
+                            "m.in_reply_to": { "event_id": "$root:localhost" },
+                            "is_falling_back": is_falling_back,
+                        }),
+                    )
+                })
+                .collect();
+            let threads_seen = Arc::new(TokioRwLock::new(HashSet::from([
+                matrix_sdk::ruma::owned_event_id!("$root:localhost"),
+            ])));
+            let forwarded = forward_events(&root, &replies, threads_seen).await;
+
+            for (message, (_, _, expected)) in forwarded.iter().zip(cases) {
+                assert_eq!(message.content, expected);
+                assert_eq!(message.thread_ts.as_deref(), Some("$root:localhost"));
+            }
+        }
+
+        #[tokio::test]
         async fn thread_command_reaches_runtime_without_root_preamble() {
             let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
             let in_thread =
@@ -14927,6 +15068,57 @@ mod tests {
             }));
             let id = extract_in_reply_to(&r).expect("some");
             assert_eq!(id.as_str(), "$parent:server");
+        }
+
+        #[test]
+        fn reply_fallback_strip_follows_spec() {
+            use super::super::context::strip_reply_fallback;
+            assert_eq!(
+                strip_reply_fallback("> <@a:s> quoted\n> more\n\nreply"),
+                "reply"
+            );
+            // Only the leading quote block is the fallback.
+            assert_eq!(
+                strip_reply_fallback("> <@a:s> quoted\n\nreply\n> not fallback"),
+                "reply\n> not fallback"
+            );
+            assert_eq!(strip_reply_fallback("no fallback"), "no fallback");
+            assert_eq!(strip_reply_fallback(">no space"), ">no space");
+        }
+
+        #[test]
+        fn reply_fallback_strip_preserves_quotes_and_incomplete_fallbacks() {
+            use super::super::context::strip_reply_fallback;
+
+            for body in [
+                "> quoted text\n\nExplain the quote.",
+                "> quote-only message",
+                "> <not-a-matrix-user> quoted text\n\nReply",
+                "> <@test_user:localhost> quoted text\nReply without a separator",
+                "> <@test_user:localhost> quote-only message",
+                "> <@test_user:localhost> quoted text\n\n",
+                "> <@test_user:localhost> quoted text\n\n \t\n",
+            ] {
+                assert_eq!(strip_reply_fallback(body), body, "body: {body:?}");
+            }
+        }
+
+        #[test]
+        fn reply_fallback_strip_keeps_reply_quotes_and_legacy_emotes() {
+            use super::super::context::strip_reply_fallback;
+
+            assert_eq!(
+                strip_reply_fallback("> <@test_user:localhost> parent\n\n> reply quote"),
+                "> reply quote"
+            );
+            assert_eq!(
+                strip_reply_fallback("> * <@test_user:localhost> waves\n\nReply"),
+                "Reply"
+            );
+            assert_eq!(
+                strip_reply_fallback("> <@test_user:localhost> parent\r\n> more\r\n\r\nReply"),
+                "Reply"
+            );
         }
 
         #[test]

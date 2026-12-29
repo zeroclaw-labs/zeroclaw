@@ -3427,6 +3427,42 @@ pub struct CommentLlmModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── DropRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DropRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl DropRouterEndpoint {
+    /// Canonical DropRouter endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `DropRouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://droprouter.com/v1";
+}
+
+impl ModelEndpoint for DropRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.droprouter"]
+pub struct DropRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -4817,6 +4853,7 @@ impl_default_family_endpoint! {
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
     CommentLlmModelProviderConfig,
+    DropRouterModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
@@ -7649,7 +7686,7 @@ pub enum PiperTtsEndpoint {
 impl TtsEndpoint for PiperTtsEndpoint {
     fn uri(&self) -> &'static str {
         match self {
-            Self::LocalDefault => "http://127.0.0.1:5000/v1/audio/speech",
+            Self::LocalDefault => "http://127.0.0.1:5000/synthesize",
         }
     }
 }
@@ -38960,10 +38997,13 @@ service_scopes = ["api://zeroclaw/.default"]
     #[cfg(unix)]
     fn write_fake_op(bin_dir: &Path, script: &str) -> PathBuf {
         let op_path = bin_dir.join("op");
-        std::fs::write(&op_path, script).expect("write fake op");
-        let mut perms = std::fs::metadata(&op_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&op_path, perms).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&op_path)
+            .status()
+            .expect("write fake op");
+        assert!(written.success(), "writing fake op failed");
         op_path
     }
 

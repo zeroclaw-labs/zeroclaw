@@ -1901,6 +1901,9 @@ fn conversation_history_key_in_scope(
     if msg.channel == "zulip" {
         return zulip_history_key(msg, channel_scope);
     }
+    if msg.channel == "bluesky" {
+        return bluesky_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
         // and follow-ups share one sender+room session unless the alias opted
@@ -1992,6 +1995,34 @@ fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope:
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
+}
+
+/// History key for a Bluesky conversation.
+///
+/// The reply target is `uri|cid`, or `uri|cid|root_uri|root_cid` for a post
+/// inside a thread. Joined into the default key shape, two AT URIs and two
+/// CIDs push the session filename past the usual 255-byte limit, and every
+/// post has its own URI, so no two posts would ever share history anyway.
+/// Key on the thread root instead (the post's own URI when it starts the
+/// thread) plus the sender, hashed like [`zulip_history_key`]; delivery keeps
+/// using the full `reply_target`.
+fn bluesky_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut parts = msg.reply_target.split('|');
+    let uri = parts.next().unwrap_or_default();
+    let root = parts.nth(1).filter(|root| !root.is_empty()).unwrap_or(uri);
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{root}:{}:{sender}",
+        channel_scope.len(),
+        root.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
 }
 
 /// History key with every channel's default thread semantics. Runtime paths
@@ -9228,6 +9259,7 @@ fn spawn_scoped_typing_task(
 
         loop {
             tokio::select! {
+                biased;
                 () = stop_signal.cancelled() => break,
                 _ = interval.tick() => {
                     if let Err(e) = channel.start_typing(&recipient).await {
@@ -9384,7 +9416,8 @@ async fn stop_matrix_single_message_typing_scope(mut scope: MatrixSingleMessageT
 }
 
 struct ScopedTypingTask {
-    cancellation_token: CancellationToken,
+    // Aborting a turn skips pause(). Let the worker run stop_typing() on its way out.
+    stop_on_drop: tokio_util::sync::DropGuard,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -9416,7 +9449,7 @@ impl ScopedTypingController {
             cancellation_token.clone(),
         );
         *task = Some(ScopedTypingTask {
-            cancellation_token,
+            stop_on_drop: cancellation_token.drop_guard(),
             handle,
         });
     }
@@ -9424,7 +9457,7 @@ impl ScopedTypingController {
     async fn pause(&self) {
         let task = self.task.lock().await.take();
         if let Some(task) = task {
-            task.cancellation_token.cancel();
+            drop(task.stop_on_drop);
             log_worker_join_result(task.handle.await);
         }
     }
@@ -47048,6 +47081,44 @@ api_key = "other-key"
         assert_eq!(stops, 1, "stop_typing should be called once");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn aborting_a_channel_message_stops_typing_without_another_refresh() {
+        let channel = Arc::new(RecordingChannel::default());
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            Arc::new(SlowModelProvider {
+                delay: Duration::from_secs(60),
+            }),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+        );
+        let turn = ::zeroclaw_spawn::spawn!(process_channel_message(
+            ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                explicitly_addressed: true,
+                ..message_sent_hook_test_message()
+            },
+            CancellationToken::new(),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.start_typing_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn should start typing");
+
+        // A generation that fails to drain on reload has its message tasks aborted.
+        turn.abort();
+        assert!(turn.await.unwrap_err().is_cancelled());
+        let interval = Duration::from_secs(CHANNEL_TYPING_REFRESH_INTERVAL_SECS);
+        tokio::time::sleep(interval * 2).await;
+        assert_eq!(channel.stop_typing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(channel.start_typing_calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn matrix_single_message_typing_stops_before_draft_delivery() {
         let channel_impl = Arc::new(DraftRecordingChannel::matrix(
@@ -50749,6 +50820,61 @@ api_key = "other-key"
         assert_ne!(key, conversation_history_key(&msg("deploy/v1", "11")));
         assert_eq!(key, conversation_history_key(&msg("deploy/v1", "10")));
         assert!(key.starts_with("zulip_work_conv_"), "{key}");
+    }
+
+    #[test]
+    fn bluesky_thread_replies_share_one_bounded_history_key() {
+        let post =
+            |rkey: &str| format!("at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.feed.post/{rkey}");
+        let cid = |tag: &str| format!("bafyrei{tag}{}", "a".repeat(52 - tag.len()));
+        let msg = |uri: String, reply_target: String, sender: &str| {
+            zeroclaw_api::channel::ChannelMessage {
+                id: "bluesky_1".into(),
+                sender: sender.into(),
+                reply_target,
+                content: "hi".into(),
+                channel: "bluesky".into(),
+                channel_alias: Some("main".into()),
+                timestamp: 1,
+                thread_ts: Some(uri),
+                ..Default::default()
+            }
+        };
+        let reply = |rkey: &str, root: &str, sender: &str| {
+            let target = format!("{}|{}|{}|{}", post(rkey), cid(rkey), post(root), cid(root));
+            msg(post(rkey), target, sender)
+        };
+        let handle = "someone-with-a-long-handle.bsky.social";
+
+        let top = msg(
+            post("3lroot0000000"),
+            format!("{}|{}", post("3lroot0000000"), cid("3lroot0000000")),
+            handle,
+        );
+        let first = reply("3lreply111111", "3lroot0000000", handle);
+        let second = reply("3lreply222222", "3lroot0000000", handle);
+
+        let key = conversation_history_key(&first);
+        assert_eq!(key, sanitize_session_key(&key));
+        assert!(
+            format!("{key}.jsonl").len() <= 255,
+            "{} bytes: {key}",
+            key.len()
+        );
+        assert_eq!(key, conversation_history_key(&second));
+        assert_eq!(key, conversation_history_key(&top));
+        assert_ne!(
+            key,
+            conversation_history_key(&reply(
+                "3lreply111111",
+                "3lroot0000000",
+                "other.bsky.social"
+            ))
+        );
+        assert_ne!(
+            key,
+            conversation_history_key(&reply("3lreply111111", "3lroot9999999", handle))
+        );
     }
 
     #[test]
