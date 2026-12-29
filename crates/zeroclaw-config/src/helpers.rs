@@ -1,6 +1,6 @@
 //! Property helpers used by the `Configurable` derive macro and the `zeroclaw config` CLI.
 
-use crate::toml_read::from_toml_value;
+use crate::toml_read::{ReadError, from_toml_value};
 use crate::traits::{ConfigTab, CredentialSurfaceClass, PropFieldInfo, PropKind};
 
 pub fn route_hashmap_path<'a, 'k, I>(
@@ -431,7 +431,8 @@ pub fn serde_set_prop<T: serde::Serialize + serde::de::DeserializeOwned>(
         };
         table.insert(serde_name.clone(), parsed);
     }
-    let candidate: T = from_toml_value(toml::Value::Table(through_toml_text(&table)?))?;
+    let candidate: T = from_toml_value(toml::Value::Table(through_toml_text(&table)?))
+        .map_err(ReadError::into_toml_error)?;
     // A finite `f64` can still overflow a narrower field (`f32`) when it is
     // deserialized, which stores infinity. Refuse it as `parse_prop_value`
     // refuses non-finite text, and keep the value already set.
@@ -1254,6 +1255,18 @@ mod tests {
         enable(&mut same_key_twice).unwrap_err();
         assert!(!same_key_twice.enabled);
         assert_eq!(same_key_twice.name, "original");
+    }
+
+    #[test]
+    fn set_prop_refusal_is_a_toml_error() {
+        let mut config = crate::schema::Config::default();
+        let error = config.set_prop("gateway.port", "65536").unwrap_err();
+        let error = error.downcast_ref::<toml::de::Error>().unwrap();
+        assert_eq!(
+            error.message(),
+            "invalid value: integer `65536`, expected u16"
+        );
+        assert!(error.to_string().contains("in `port`"), "{error}");
     }
 
     #[test]

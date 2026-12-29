@@ -5,6 +5,7 @@
 //! through [`from_toml_value`] instead of `toml::from_str`,
 //! `toml::Value::try_into` or `serde_path_to_error`, which are three more.
 
+use std::convert::Infallible;
 use std::fmt;
 
 use serde::de::value::StringDeserializer;
@@ -96,10 +97,51 @@ impl ReadError {
                 | Segment::Index(_) => None,
             })
             .collect();
-        if keys.is_empty() {
-            return de::Error::custom(&self.0.message);
+        let document = keys.iter().rev().fold(Value::Boolean(false), |value, key| {
+            Value::Table(toml::Table::from_iter([((*key).to_string(), value)]))
+        });
+        let refusal = Refusal {
+            message: &self.0.message,
+            depth: keys.len(),
+        };
+        match refusal.deserialize(document) {
+            Ok(never) => match never {},
+            Err(error) => error,
         }
-        de::Error::custom(format_args!("{}\nin `{}`", self.0.message, keys.join(".")))
+    }
+}
+
+/// Fails with `message` once `depth` tables down. `toml` records the keys of
+/// an error only while it reads, and gives no way to add them afterwards.
+struct Refusal<'a> {
+    message: &'a str,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for Refusal<'_> {
+    type Value = Infallible;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Infallible, D::Error> {
+        if self.depth == 0 {
+            return Err(de::Error::custom(self.message));
+        }
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Refusal<'_> {
+    type Value = Infallible;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Infallible, A::Error> {
+        map.next_key::<de::IgnoredAny>()?;
+        map.next_value_seed(Refusal {
+            depth: self.depth - 1,
+            ..self
+        })
     }
 }
 
@@ -412,11 +454,7 @@ mod tests {
             (Err(error), Err(expected)) => {
                 let path = error.path();
                 assert_eq!(path, expected.path().to_string(), "{value}");
-                assert_eq!(
-                    error.into_toml_error().to_string(),
-                    expected.into_inner().to_string(),
-                    "{value}"
-                );
+                assert_eq!(error.into_toml_error(), expected.into_inner(), "{value}");
                 Some(path)
             }
             (read, expected) => panic!("{:?} against {:?} for {value}", read.err(), expected.err()),
