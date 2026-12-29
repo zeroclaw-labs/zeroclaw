@@ -1233,7 +1233,7 @@ pub(super) fn stream_events(
                 match result {
                     Ok(event) => {
                         if !matches!(event, StreamEvent::Final) {
-                            observe_adapter_event(&event).await.map_err(stop)?;
+                            observe_adapter_event(&event).await.map_err(capture_error)?;
                         }
                         Ok(event)
                     }
