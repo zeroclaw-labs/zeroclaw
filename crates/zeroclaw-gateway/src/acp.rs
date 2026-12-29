@@ -3,7 +3,7 @@
 use super::AppState;
 use axum::{
     extract::{
-        Query, State, WebSocketUpgrade,
+        Extension, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::HeaderMap,
