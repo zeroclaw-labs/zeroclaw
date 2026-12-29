@@ -33967,6 +33967,7 @@ mod tests {
         config: zeroclaw_config::schema::Config,
         event_tx: Option<tokio::sync::broadcast::Sender<Value>>,
     ) -> (RpcDispatcher, Arc<crate::rpc::session::SessionStore>) {
+        crate::install_default_ports();
         use zeroclaw_infra::session_queue::SessionActorQueue;
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
