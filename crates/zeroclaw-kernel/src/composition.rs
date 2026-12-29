@@ -890,8 +890,18 @@ pub mod test_support {
     pub const VISION_REFUSAL: &str = "this source does not serve the vision route";
     pub const VISION_REPLY: &str = "vision stub reply";
 
-    /// A tiny valid PNG as an image marker, for image-bearing turns.
-    pub const IMAGE_TURN: &str = "describe this image [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
+    /// Plain text used by vision fixtures; media is carried by the structured
+    /// attachment on [`image_turn_message`], never encoded in this text.
+    pub const IMAGE_TEXT: &str = "describe this image";
+
+    pub fn image_turn_message() -> zeroclaw_api::model_provider::ChatMessage {
+        zeroclaw_api::model_provider::ChatMessage::user(IMAGE_TEXT).with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                target: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            },
+        ])
+    }
 
     /// Serves session starts with the text-only [`StubProvider`], records
     /// every vision-route request, and either refuses the route or serves it

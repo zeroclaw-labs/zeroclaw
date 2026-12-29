@@ -86,7 +86,7 @@ fn review_test_history() -> Vec<ChatMessage> {
 #[tokio::test]
 async fn skill_review_routes_vision_through_the_turns_binding() {
     use crate::composition::test_support::{
-        IMAGE_TURN, VisionRouteProviders, capabilities_with_providers, counting_endpoint,
+        VisionRouteProviders, capabilities_with_providers, counting_endpoint, image_turn_message,
     };
     use crate::observability::noop::NoopObserver;
 
@@ -132,7 +132,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
             capabilities: ProviderCapabilities::default(),
         };
         let mut history = review_test_history();
-        history[1] = ChatMessage::user(IMAGE_TURN);
+        history[1] = image_turn_message();
         let review_config = zeroclaw_config::schema::SkillImprovementConfig {
             enabled: true,
             cooldown_secs: 0,

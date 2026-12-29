@@ -11132,7 +11132,7 @@ mod tests {
     #[cfg(any())]
     async fn an_agentic_delegate_asks_the_owners_source_for_the_vision_route() {
         use crate::composition::test_support::{
-            IMAGE_TURN, StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
+            IMAGE_TEXT, StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
             capabilities_with_providers,
         };
 
@@ -11187,7 +11187,7 @@ mod tests {
                         "custom",
                         "delegate-test-model",
                         &StubProvider,
-                        IMAGE_TURN,
+                        IMAGE_TEXT,
                         None,
                     )
                     .await;

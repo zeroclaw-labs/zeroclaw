@@ -25840,7 +25840,7 @@ mod capability_entry_point_tests {
     #[cfg(any())]
     async fn process_message_asks_the_supplied_source_for_the_vision_route() {
         use crate::composition::test_support::{
-            IMAGE_TURN, VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers,
+            IMAGE_TEXT, VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers,
         };
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -25884,7 +25884,7 @@ mod capability_entry_point_tests {
             capabilities_with_providers(Arc::clone(&providers) as _),
             Some(principal.clone()),
             "test-agent",
-            IMAGE_TURN,
+            IMAGE_TEXT,
             None,
             TurnOrigin::SubTurn,
             None,
