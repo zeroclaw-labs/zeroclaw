@@ -2554,6 +2554,7 @@ mod tests {
                 .route("/api/status", get(status))
                 .route("/api/agents/available", get(agents_available))
                 .route("/ws/chat", get(crate::ws::handle_ws_chat))
+                .route("/acp", get(crate::acp::handle_ws_acp))
                 .with_state(self.state.clone())
                 .layer(Extension(self.core.clone()))
                 .layer(axum::middleware::from_fn_with_state(
@@ -3981,7 +3982,10 @@ mod tests {
     /// demotion, the frame never reaches the conversation, and the
     /// conversation is closed, not deleted.
     async fn a_narrowed_grant_closes_the_chat(change: impl FnOnce(&mut PermissionProfileConfig)) {
-        let fixture = Fixture::new().await;
+        let fixture = Fixture::with_config(|config| {
+            config.channels.session_persistence = true;
+        })
+        .await;
         let addr = serve(fixture.router()).await;
         let (alice, _) = fixture.sign_in("alice").await;
         let (mut socket, core_id) = chat_in(addr, &alice, "web-1").await;
@@ -5696,7 +5700,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_conversation_ends_with_its_socket() {
-        let fixture = Fixture::new().await;
+        let fixture = Fixture::with_config(|config| {
+            config.channels.session_persistence = true;
+        })
+        .await;
         let addr = serve(fixture.router()).await;
         let (alice, _) = fixture.sign_in("alice").await;
         let mut socket = open_chat(addr, &alice, "support", "web-1")

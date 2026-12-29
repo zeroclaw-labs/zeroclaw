@@ -3161,7 +3161,7 @@ pub(crate) mod tests {
     async fn api_cost_adds_the_requested_conversations_totals() {
         let temp = tempfile::tempdir().unwrap();
         let config = zeroclaw_config::schema::Config::default();
-        let ledger = temp.path().join("state").join("costs.jsonl");
+        let ledger = zeroclaw_infra::cost_ledger::resolve_path(temp.path(), "jsonl").unwrap();
         std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
         let lines: String = ["gw_chat-1", "chat-1", "gw_gw_chat-1", "gw_chat-2", ""]
             .into_iter()

@@ -29526,9 +29526,14 @@ BTC is currently around $65,000 based on latest tool output."#
                 let inner = Arc::make_mut(&mut ctx);
                 inner.conversation_histories.lock().unwrap().clear();
                 inner.history_crumb_flags.lock().unwrap().clear();
-                inner.native_sessions = Some(Arc::new(
-                    zeroclaw_session_host::NativeSessionHub::new(inner.live_config.clone()),
+                let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                    inner.live_config.clone(),
                 ));
+                source
+                    .sessions()
+                    .await
+                    .expect("initialize native session source");
+                inner.native_sessions = Some(source);
 
                 let before = channel.sent_messages.lock().await.len();
                 let finals_before = channel.final_send_calls.load(Ordering::SeqCst);
@@ -33126,9 +33131,14 @@ BTC is currently around $65,000 based on latest tool output."#
         let inner = Arc::get_mut(&mut runtime_ctx).unwrap();
         inner.workspace_dir = Arc::new(tmp.path().to_owned());
         inner.provider_runtime_options.zeroclaw_dir = Some(tmp.path().to_owned());
-        inner.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+        let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
             inner.live_config.clone(),
-        )));
+        ));
+        source
+            .sessions()
+            .await
+            .expect("initialize native session source");
+        inner.native_sessions = Some(source);
 
         process_channel_message(
             runtime_ctx,
