@@ -2015,11 +2015,19 @@ fn synthesize_agent_brains(
             // dot-free and the URL lands in `uri`. Without this,
             // `split_once('.')` would tokenize at a URL dot like the one
             // inside `api.z.ai`.
-            let (provider_type, colon_url) = split_colon_url_provider(&raw_provider);
+            let (raw_type, colon_url) = split_colon_url_provider(&raw_provider);
+            // File the entry under the canonical V3 family, as the
+            // `[providers.models]` migration does (`grok` → `xai`,
+            // `anthropic-custom` → `anthropic`); a V2-only spelling has no
+            // typed slot and the entry would be dropped on deserialize.
+            let (provider_type, _, extras) = normalize_provider_type(&raw_type, "default");
             let provider_alias = format!("agent_{}", alias);
             let mut entry = toml::Table::new();
             if let Some(url) = colon_url {
                 entry.insert("uri".to_string(), toml::Value::String(url));
+            }
+            for (field, value) in extras {
+                entry.entry(field.to_string()).or_insert(value);
             }
             if let Some(m) = model {
                 entry.insert("model".to_string(), m);

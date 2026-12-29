@@ -1520,6 +1520,30 @@ default_model = "local-model"
 }
 
 #[test]
+fn agent_inline_brain_provider_synonym_lands_in_canonical_family() {
+    // V2 accepted `grok` for xAI; the V3 typed slots only know `xai`. The
+    // synthesized brain entry must be filed there, or the agent's
+    // model/api_key are silently dropped and its `model_provider` dangles.
+    let raw = r#"
+schema_version = 2
+
+[agents.coder]
+provider = "grok"
+model = "grok-3"
+api_key = "xai-agent-key"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 agent brain migrates");
+    let agent = cfg.agents.get("coder").expect("agents.coder present");
+    assert_eq!(agent.model_provider, "xai.agent_coder");
+    let entry = cfg
+        .providers
+        .models
+        .find("xai", "agent_coder")
+        .expect("providers.models.xai.agent_coder synthesized");
+    assert_eq!(entry.model.as_deref(), Some("grok-3"));
+}
+
+#[test]
 fn agent_inline_brain_colon_url_provider_splits_into_uri() {
     // Per-agent colon-URL: synthesize_agent_brains used the raw string as
     // the V3 outer provider key. Same dot-bearing-key bug — must split.
@@ -1544,8 +1568,8 @@ api_key = "sk-zai-agent"
         .split_once('.')
         .expect("model_provider must split cleanly on the type/alias dot");
     assert_eq!(
-        type_key, "anthropic-custom",
-        "type segment must be the dot-free prefix, not the colon-URL form"
+        type_key, "anthropic",
+        "type segment must be the canonical family of the dot-free prefix, not the colon-URL form"
     );
     assert_eq!(alias_key, "agent_researcher");
     assert!(
@@ -1553,8 +1577,8 @@ api_key = "sk-zai-agent"
         "the URL must not bleed into the alias segment, got alias `{alias_key}`"
     );
 
-    let synthesized = lookup_dotted(&v3, "providers.models.anthropic-custom.agent_researcher")
-        .expect("providers.models.anthropic-custom.agent_researcher synthesized");
+    let synthesized = lookup_dotted(&v3, "providers.models.anthropic.agent_researcher")
+        .expect("providers.models.anthropic.agent_researcher synthesized");
     assert_eq!(
         synthesized.get("uri").and_then(toml::Value::as_str),
         Some("https://api.z.ai/api/anthropic"),
