@@ -2631,15 +2631,20 @@ fn rename_route_provider_field(new_providers: &mut toml::Table, routes_key: &str
             renamed += 1;
         }
         // V3's `model_provider` is a dotted alias (`<type>.<alias>`). V2
-        // wrote a bare provider type (e.g. `"openai"`); promote it to
-        // `"openai.default"` so V3 deserialize and the dangling-reference
-        // validator both see a real `model_providers.<type>.<alias>` ref.
+        // wrote a provider key (e.g. `"openai"`, `"grok"`,
+        // `"custom:https://..."`); map it to the same `<family>.<alias>`
+        // slot `alias_provider_models` files that key under, so V3
+        // deserialize and the dangling-reference validator both see a real
+        // `model_providers.<type>.<alias>` ref.
         if let Some(toml::Value::String(s)) = t.get_mut("model_provider")
             && !s.is_empty()
-            && !s.contains('.')
         {
-            *s = format!("{s}.default");
-            promoted += 1;
+            let (raw_type, url) = split_colon_url_provider(s);
+            let (family, alias, _) = normalize_provider_type(&raw_type, "default");
+            if url.is_some() || !s.contains('.') || family != raw_type {
+                *s = format!("{family}.{alias}");
+                promoted += 1;
+            }
         }
     }
     if renamed > 0 {

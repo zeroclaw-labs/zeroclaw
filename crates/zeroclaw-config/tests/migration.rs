@@ -1642,6 +1642,57 @@ model_provider = "openai.default"
 }
 
 #[test]
+fn v2_model_routes_provider_synonyms_point_at_migrated_alias() {
+    // Provider keys V2 accepted under another spelling are filed under their
+    // canonical family by the V3 step (`grok` → `xai`, a `custom:` URL →
+    // `custom`). A route naming the same key must follow it there instead of
+    // pointing at a `grok.default` slot that no longer exists.
+    let raw = r#"
+schema_version = 2
+
+[providers.models.grok]
+api_key = "xai-key"
+model = "grok-3"
+
+[providers.models."custom:https://llm.example.com/v1"]
+api_key = "custom-key"
+model = "local-model"
+
+[[model_routes]]
+hint = "fast"
+provider = "grok"
+model = "grok-3-mini"
+
+[[model_routes]]
+hint = "local"
+provider = "custom:https://llm.example.com/v1"
+model = "local-model"
+
+[agents.default]
+model_provider = "xai.default"
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 model_routes migrate");
+    let route = |hint: &str| {
+        cfg.model_routes
+            .iter()
+            .find(|r| r.hint == hint)
+            .unwrap_or_else(|| panic!("{hint} route"))
+            .model_provider
+            .clone()
+    };
+    assert_eq!(route("fast"), "xai.default");
+    assert_eq!(route("local"), "custom.default");
+    assert!(
+        cfg.providers.models.find("xai", "default").is_some(),
+        "the grok profile is migrated to providers.models.xai.default"
+    );
+    assert!(
+        cfg.providers.models.find("custom", "default").is_some(),
+        "the custom URL profile is migrated to providers.models.custom.default"
+    );
+}
+
+#[test]
 fn v2_embedding_routes_provider_field_renamed_to_model_provider() {
     let raw = r#"
 schema_version = 2
