@@ -151,6 +151,11 @@ current turn a new memory. Review prompt-assembly changes by asking:
 - whether anything new receives memory text before the final selection;
 - whether the user or operator can see when older context was removed.
 
+The interactive CLI keeps the injected block for the current request and
+its retries. It removes that block before retaining the turn for the next
+request or saving the session file. User-authored text and the assistant's
+reply remain part of the transcript.
+
 ## Session history and trimming
 
 Session history is the continuity record for a conversation. It can include
