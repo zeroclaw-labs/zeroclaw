@@ -19,7 +19,7 @@ fn run_zeroclaw(config_dir: &std::path::Path, args: &[&str], env: &[(&str, &str)
 }
 
 /// Shape that `migrate_file_in_place` treats as already current (see its noop test).
-const CURRENT_CONFIG: &str = "schema_version = 4\n[tools]\noptional = []\n";
+const CURRENT_CONFIG: &str = "schema_version = 5\n[tools]\noptional = []\n";
 
 #[test]
 fn config_migrate_already_current_prints_retired_env_warning() {

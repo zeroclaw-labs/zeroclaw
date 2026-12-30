@@ -29,7 +29,7 @@ fn config(dir: &tempfile::TempDir, server: &MockServer) -> Config {
 }
 
 fn vector(v: [i32; 2]) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({"data": [{"embedding": v}]}))
+    ResponseTemplate::new(200).set_body_json(json!({"data": [{"index": 0, "embedding": v}]}))
 }
 
 async fn seed(cfg: &Config, server: &MockServer) -> Result<Arc<dyn Memory>> {

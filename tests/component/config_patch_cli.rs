@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use zeroclaw::gateway::{self, AppState};
 #[cfg(feature = "gateway")]
 use zeroclaw_api::attribution::Attributable;
+use zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
 use zeroclaw_config::schema::Config;
 #[cfg(feature = "gateway")]
 use zeroclaw_memory::NoneMemory;
@@ -350,11 +351,13 @@ fn config_set_and_patch_persist_a2a_peers() {
     let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
-        r#"schema_version = 4
+        format!(
+            r#"schema_version = {CURRENT_SCHEMA_VERSION}
 [[a2a.client.peers]]
 name = "existing"
 base_url = "http://localhost:9000"
-"#,
+"#
+        ),
     )
     .unwrap();
 
@@ -673,7 +676,7 @@ fn config_dir_with_unwritable_trace_log() -> tempfile::TempDir {
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            "schema_version = 4\n\n[observability]\nlog_persistence = \"rolling\"\n\
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\n[observability]\nlog_persistence = \"rolling\"\n\
              log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n"
         ),
     )
