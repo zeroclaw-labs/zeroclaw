@@ -134,13 +134,11 @@ impl MemoryPreamble {
             MemoryPlacement::Suffix => content.strip_suffix(&self.preamble).unwrap_or(content),
         }
     }
-}
 
-impl MemoryPreamble {
     /// Remove this turn's recalled context from its recorded user row.
     ///
     /// The caller must preserve or remap `index` through history trims. A
-    /// missing row, non-user role, or mismatched prefix leaves history unchanged;
+    /// missing row, non-user role, or mismatched placement leaves history unchanged;
     /// this method never searches other rows. Returns whether bytes were removed.
     pub fn strip_from_history(&self, history: &mut [ChatMessage]) -> bool {
         let Some(message) = history.get_mut(self.index) else {
@@ -149,10 +147,7 @@ impl MemoryPreamble {
         if message.role != "user" {
             return false;
         }
-        let stripped = crate::agent::memory_inject::strip_memory_context_preamble(
-            &message.content,
-            Some(&self.preamble),
-        );
+        let stripped = self.strip_from(&message.content);
         if stripped.len() == message.content.len() {
             return false;
         }
@@ -175,12 +170,26 @@ mod memory_preamble_lifetime_tests {
         let untouched = history[0].clone();
         let record = MemoryPreamble {
             preamble: "recalled\n\n".into(),
+            placement: MemoryPlacement::Prefix,
             index: 1,
         };
         assert!(record.strip_from_history(&mut history));
         assert_eq!(history[0].content, untouched.content);
         assert_eq!(history[1].content, "original");
         assert_eq!(history[2].content, "candidate");
+    }
+
+    #[test]
+    fn recorded_memory_strips_only_the_injected_suffix() {
+        let mut history = [ChatMessage::user("memory original memory")];
+        let record = MemoryPreamble {
+            preamble: " memory".into(),
+            placement: MemoryPlacement::Suffix,
+            index: 0,
+        };
+        assert!(record.strip_from_history(&mut history));
+        assert_eq!(history[0].content, "memory original");
+        assert!(!record.strip_from_history(&mut history));
     }
 
     #[test]
@@ -197,6 +206,7 @@ mod memory_preamble_lifetime_tests {
             let before = serde_json::to_value(&history).unwrap();
             let record = MemoryPreamble {
                 preamble: "recalled\n\n".into(),
+                placement: MemoryPlacement::Prefix,
                 index,
             };
             assert!(!record.strip_from_history(&mut history));
@@ -215,6 +225,7 @@ mod memory_preamble_lifetime_tests {
         ];
         let mut record = Some(MemoryPreamble {
             preamble: "recalled\n\n".into(),
+            placement: MemoryPlacement::Prefix,
             index: 3,
         });
         let mut breadcrumb = false;
@@ -248,6 +259,7 @@ mod memory_preamble_lifetime_tests {
         ];
         let mut record = Some(MemoryPreamble {
             preamble: "recalled\n\n".into(),
+            placement: MemoryPlacement::Prefix,
             index: 1,
         });
         let mut breadcrumb = false;
@@ -2482,20 +2494,24 @@ fn run_tool_call_loop_impl<'a>(
         let goal_tool_batch_started = goal_tool_batch_started.unwrap_or(&local_tool_batch_started);
         let policy = p.exec.security.cloned().map(Arc::new);
         let store = link_provenance_for_turn(p.exec.config, None);
-        let result = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+        let ingress = p.ingress.clone();
+        let result = zeroclaw_api::TOOL_LOOP_INGRESS
             .scope(
-                store,
-                zeroclaw_providers::with_video_read_policy(
-                    policy,
-                    Box::pin(run_tool_call_loop_body(
-                        p,
-                        initial_ingress,
-                        seed_reported_usage,
-                        repetition_guard,
-                        bridge_profile_effort,
-                        &mut phase,
-                        goal_tool_batch_started,
-                    )),
+                Some(ingress),
+                zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                    store,
+                    zeroclaw_providers::with_video_read_policy(
+                        policy,
+                        Box::pin(run_tool_call_loop_body(
+                            p,
+                            initial_ingress,
+                            seed_reported_usage,
+                            repetition_guard,
+                            bridge_profile_effort,
+                            &mut phase,
+                            goal_tool_batch_started,
+                        )),
+                    ),
                 ),
             )
             .await;
@@ -7052,7 +7068,7 @@ pub async fn drive_live_sop_actions(
                                     memory: None,
                                     ingress: IngressContext {
                                         transport: transport.clone(),
-                                        ..IngressContext::sub_turn()
+                                        ..IngressContext::derived_or_sub_turn()
                                     },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
