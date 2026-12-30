@@ -37257,65 +37257,6 @@ mod tests {
         dispatcher
     }
 
-    fn make_supervised_generation_dispatcher(
-        config: zeroclaw_config::schema::Config,
-    ) -> (RpcDispatcher, Arc<std::sync::atomic::AtomicUsize>) {
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-
-        crate::agent::loop_::register_approval_channel_map_fn(Box::new(|_| HashMap::new()));
-        let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let clear_count = Arc::clone(&clears);
-        let control = Arc::new(crate::daemon::ChannelGenerationControl::new(Some(
-            Arc::new(move || {
-                clear_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }),
-        )));
-        let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = crate::LiveConfigAuthority::for_tests(config);
-        let data_dir = authority.live_handle().read().data_dir.clone();
-        let acp_session_store = Some(Arc::new(
-            zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir)
-                .expect("supervised test ACP store"),
-        ));
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(
-            16,
-            Arc::new(SessionActorQueue::new(4, 10, 60)),
-        ));
-        let (reload_tx, _) = tokio::sync::watch::channel(false);
-        let ctx = Arc::new(RpcContext {
-            config: authority.live_handle(),
-            config_authority: authority.clone(),
-            agent_lifecycle: authority.agent_lifecycle(),
-            channel_generation_control: Some(control),
-            channel_available: |_| false,
-            config_commit_pause: None,
-            sessions,
-            session_backend: None,
-            gateway_sessions: None,
-            memory: None,
-            cost_tracker: None,
-            event_tx: None,
-            event_history: None,
-            subscriptions: Arc::new(crate::rpc::subscription::SubscriptionHub::new()),
-            reload_tx: Some(reload_tx),
-            gateway_shutdown_tx: None,
-            approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
-            tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
-            acp_session_store,
-            expect_both_session_stores: false,
-            sop_engine: None,
-            sop_driver_handles: None,
-            sop_audit: None,
-            hooks: None,
-            cert_audit: None,
-            auth,
-        });
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-supervised-generation".to_string());
-        dispatcher.set_authenticated_for_test();
-        (dispatcher, clears)
-    }
-
     fn make_secret_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
         let mut cfg = zeroclaw_config::schema::Config {
             config_path: tmp.path().join("config.toml"),
@@ -43518,7 +43459,6 @@ mod tests {
             sessions: Arc::clone(&sessions),
             native_sessions: None,
             channel_available: |_| false,
-            session_backend: None,
             gateway_sessions: None,
             memory: None,
             cost_tracker: None,
@@ -43710,7 +43650,6 @@ mod tests {
             sessions: Arc::clone(&sessions),
             native_sessions: None,
             channel_available: |_| false,
-            session_backend: None,
             gateway_sessions: None,
             memory: None,
             cost_tracker: None,

@@ -1296,26 +1296,19 @@ mod tests {
     fn assert_native_tool_pairs_intact(history: &[ChatMessage]) {
         let mut pending: Option<String> = None;
         for message in history {
-            if message.role == "assistant"
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
-                && let Some(calls) = value.get("tool_calls").and_then(|calls| calls.as_array())
-            {
+            if message.role == "assistant" && !message.tool_calls.is_empty() {
                 assert!(
                     pending.is_none(),
                     "tool call started before the previous result: {history:?}"
                 );
-                pending = calls
-                    .first()
-                    .and_then(|call| call.get("id"))
-                    .and_then(|id| id.as_str())
-                    .map(str::to_string);
+                pending = message.tool_calls.first().map(|call| call.id.clone());
                 continue;
             }
             if message.role == "tool" {
-                let value: serde_json::Value =
-                    serde_json::from_str(&message.content).expect("tool row is JSON");
-                let id = value["tool_call_id"]
-                    .as_str()
+                let id = message
+                    .tool_result
+                    .as_ref()
+                    .map(|result| result.tool_call_id.as_str())
                     .expect("tool row carries tool_call_id");
                 assert_eq!(
                     pending.as_deref(),

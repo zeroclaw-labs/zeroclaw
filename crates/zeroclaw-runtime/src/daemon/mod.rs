@@ -1158,7 +1158,7 @@ pub async fn run_with_authority(
 
         Some(std::sync::Arc::new(RpcContext {
             channel_available: registry.channel_available.unwrap_or(|_| false),
-            gateway_sessions: gateway_sessions.clone(),
+            gateway_sessions: Some(gateway_sessions.clone()),
             #[cfg(test)]
             config_commit_pause: None,
             config: live_config_authority.live_handle(),
