@@ -19,7 +19,7 @@ zeroclaw service uninstall   # remove it
 
 The platform-specific backends are implemented in `crates/zeroclaw-service/src/`. You don't have to think about them, but knowing what they produce helps when debugging.
 
-### Passing shell environment variables
+## Passing shell environment variables
 
 On systemd and launchd, pass a comma-separated list of environment variable names to copy their current shell values into the generated service file:
 
