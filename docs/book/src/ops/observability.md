@@ -18,9 +18,23 @@ install keeps the newest 200 events in a rolling JSONL at
 `~/.zeroclaw/data/state/runtime-trace.jsonl`, which holds up to 250 between
 trims, and the dashboard's Logs page works without further configuration.
 
+On a running supervised daemon, a published edit to
+`observability.log_persistence_max_entries` takes effect when the rolling
+writer next appends a row. If an edit is being published at that moment, the
+row trims nothing and a later one applies the limit. The same 25% trim margin
+applies. Lowering the limit can discard earlier rows, and raising it cannot
+restore them. Changing the destination or switching persistence modes still
+requires a reload. Until then the open log keeps the last limit read for it.
+
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
-Persistence is not a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
+Persistence is not a transactional audit guarantee. Ordinary and metadata-only events go to the Observer bridge, native OTLP queue and live stream before the persistence queue. For captured tool I/O the writer first offers persistence and pins the destinations under the reload guard, then invokes the other sinks. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
+
+### Tool executor events
+
+For every tool, `log_tool_io = "off"` or a match in `log_tool_io_denylist` omits `input`, `output` and `error` from the shared executor's structured events. The tool name and call ID remain. In the default `redacted` mode, each credential-scrubbed field over `log_tool_io_truncate_bytes` (40,960 bytes by default) becomes a string excerpt with `<field>_truncated` and `<field>_original_bytes` attributes. Smaller fields keep their JSON types. `full` still scrubs credentials but does not truncate. A writer replacement between capture and admission, including while waiting for queue space, drops the prepared fields, even if the new policy is identical. This setting does not filter messages independently emitted by tool implementations or configure the separate `otel_tool_io` span attributes.
+
+The optional Observer bridge projects these log records **after** the capture policy is applied. The executor also calls `Observer::record_event` directly: its `ToolCallStart` and `ToolCall` callbacks can still carry arguments even with `log_tool_io = "off"`. Do not rely on the log setting to suppress arguments at a direct Observer.
 
 ### Archive rotation (`log_persistence = "rotating"`)
 
@@ -539,6 +553,14 @@ at a time, converts those rows to schema-2, and atomically replaces the
 active file. Malformed rows remain in the file and trigger a warning
 during the rewrite. With no legacy rows, the file stays untouched.
 See [Logging architecture](../architecture/logging.md#schema-migration-is-an-active-file-rewrite) for the detection and rewrite details.
+
+A migration (or a `rolling` trim) cut short by a kill can leave its temp file
+in the `.zeroclaw-log-staging` directory inside the log directory; a start (or
+a config reload) removes it once it is at least 30 minutes old and no live
+process holds it, as described in
+[Logging architecture](../architecture/logging.md#orphaned-temp-files-are-swept-when-the-writer-starts).
+Temp files that earlier versions left next to the log are not removed
+automatically; the same page says how to remove them by hand.
 
 If migration fails, the daemon logs a `warn` and continues writing v2
 appends; the old v1 rows remain readable by tools that still

@@ -27,7 +27,13 @@ impl Tool for ReceiptTool {
         assert!(current.success, "{:?}", current.error);
         assert_eq!(
             current.output.lines().next().unwrap(),
-            format!("Current session: {SESSION_ID}")
+            format!("Current session: rpc_{SESSION_ID}")
+        );
+        assert_eq!(
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
+                .with(Clone::clone)
+                .as_deref(),
+            Some(SESSION_ID)
         );
         Ok(ToolResult {
             success: true,

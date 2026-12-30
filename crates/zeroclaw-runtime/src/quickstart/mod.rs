@@ -171,17 +171,22 @@ impl std::fmt::Display for QuickstartError {
     }
 }
 
+/// Supplied by the host: the channels crate depends on the runtime, not vice versa.
+pub type ChannelAvailable = fn(&str) -> bool;
+
 pub fn validate_only(
     submission: &BuilderSubmission,
     config: &Config,
+    available: ChannelAvailable,
 ) -> Result<(), Vec<QuickstartError>> {
-    validate_only_with_surface(submission, config, Surface::Web)
+    validate_only_with_surface(submission, config, Surface::Web, available)
 }
 
 pub fn validate_only_with_surface(
     submission: &BuilderSubmission,
     config: &Config,
     surface: Surface,
+    available: ChannelAvailable,
 ) -> Result<(), Vec<QuickstartError>> {
     let ctx = RunCtx::new(surface);
     let mut staged = config.clone();
@@ -191,6 +196,7 @@ pub fn validate_only_with_surface(
     apply_into(
         &mut staged,
         submission,
+        available,
         &mut staged_files,
         &mut errors,
         Some(&ctx),
@@ -261,8 +267,9 @@ pub struct StagedQuickstartApply {
 pub async fn apply(
     submission: BuilderSubmission,
     config: &mut Config,
+    available: ChannelAvailable,
 ) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
-    apply_with_surface(submission, config, Surface::Web).await
+    apply_with_surface(submission, config, Surface::Web, available).await
 }
 
 /// One-shot quickstart application for callers that own a private
@@ -274,8 +281,9 @@ pub async fn apply_with_surface(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
+    available: ChannelAvailable,
 ) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
-    apply_with_surface_checked(submission, config, surface, &|_| Ok(())).await
+    apply_with_surface_checked(submission, config, surface, available, &|_| Ok(())).await
 }
 
 /// One-shot application with a policy compile check before persistence.
@@ -283,9 +291,10 @@ pub async fn apply_with_surface_checked(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
+    available: ChannelAvailable,
     staged_check: &(dyn Fn(&Config) -> Result<(), String> + Sync),
 ) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
-    let staged = stage_apply_checked(submission, config, surface, staged_check)?;
+    let staged = stage_apply_checked(submission, config, surface, available, staged_check)?;
     complete_staged_apply(staged).await
 }
 
@@ -299,8 +308,9 @@ pub fn stage_apply(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
+    available: ChannelAvailable,
 ) -> Result<StagedQuickstartApply, Vec<QuickstartError>> {
-    stage_apply_checked(submission, config, surface, &|_| Ok(()))
+    stage_apply_checked(submission, config, surface, available, &|_| Ok(()))
 }
 
 /// Compile the staged authorization policy before any persistent write.
@@ -308,6 +318,7 @@ pub fn stage_apply_checked(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
+    available: ChannelAvailable,
     staged_check: &(dyn Fn(&Config) -> Result<(), String> + Sync),
 ) -> Result<StagedQuickstartApply, Vec<QuickstartError>> {
     let ctx = RunCtx::new(surface);
@@ -325,6 +336,7 @@ pub fn stage_apply_checked(
     let applied = apply_into(
         config,
         &submission,
+        available,
         &mut staged_files,
         &mut errors,
         Some(&ctx),
@@ -880,12 +892,9 @@ pub fn resolve_model_provider_type(type_key: &str) -> Option<(&'static str, bool
 ///
 /// The two `*_types` lists are populated from the canonical sources
 /// (`zeroclaw_providers::list_model_providers()` for providers,
-/// `cfg.channels.channels()` for channel kinds). Adding a new entry in
-/// either source automatically lights up here — no Quickstart code
-/// change required. This is the DRY contract the plan calls out under
-/// "Reads the per-provider field map at render time so adding a
-/// provider in the schema doesn't require Quickstart code changes."
-pub fn snapshot_state(cfg: &Config) -> QuickstartState {
+/// `cfg.channels.channels()` for channel kinds). The host restricts the
+/// schema inventory to channels available in this binary.
+pub fn snapshot_state(cfg: &Config, available: ChannelAvailable) -> QuickstartState {
     let model_provider_types = zeroclaw_providers::list_model_providers()
         .into_iter()
         .map(|info| QuickstartTypeOption {
@@ -897,7 +906,11 @@ pub fn snapshot_state(cfg: &Config) -> QuickstartState {
                 .map(|preset| preset.preset_name.to_string()),
         })
         .collect();
-    let channel_types = build_channel_type_options(&cfg.channels);
+    let channel_types = build_channel_type_options(&cfg.channels, available);
+    let channels: Vec<_> = collect_aliased_refs(&cfg.channels)
+        .into_iter()
+        .filter(|reference| configured_channel_type(cfg, reference).is_some_and(available))
+        .collect();
     QuickstartState {
         quickstart_completed: cfg.onboard_state.quickstart_completed,
         agents: cfg.agents.keys().cloned().collect(),
@@ -907,11 +920,12 @@ pub fn snapshot_state(cfg: &Config) -> QuickstartState {
             .map(|preset| preset.preset_name.to_string())
             .unwrap_or_default(),
         model_providers: cfg.resolve_alias_source(AliasSource::ModelProviders),
-        channels: collect_aliased_refs(&cfg.channels),
-        unassigned_channels: collect_aliased_refs(&cfg.channels)
-            .into_iter()
+        unassigned_channels: channels
+            .iter()
             .filter(|ch| cfg.agent_for_channel(ch).is_none())
+            .cloned()
             .collect(),
+        channels,
         storage: collect_aliased_refs(&cfg.storage),
         model_provider_types,
         channel_types,
@@ -934,7 +948,7 @@ fn memory_kind_keys() -> Vec<String> {
             // to compile until the contributor decides whether the new backend
             // belongs in the quickstart picker.
             match k {
-                M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::None => (),
+                M::Sqlite | M::Markdown | M::Postgres | M::Mariadb | M::Qdrant | M::None => (),
             }
             serde_json::to_value(k)
                 .ok()
@@ -946,10 +960,12 @@ fn memory_kind_keys() -> Vec<String> {
 
 fn build_channel_type_options(
     channels_cfg: &zeroclaw_config::schema::ChannelsConfig,
+    available: ChannelAvailable,
 ) -> Vec<QuickstartTypeOption> {
     channels_cfg
         .channels()
         .into_iter()
+        .filter(|info| available(info.kind))
         .map(|info| QuickstartTypeOption {
             kind: info.kind.to_string(),
             display_name: info.name.to_string(),
@@ -1058,7 +1074,11 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
                 };
                 (
                     format!("providers.models.{provider_type}"),
-                    MODEL_PROVIDER_ESSENTIALS,
+                    if provider_type == "azure" {
+                        AZURE_PROVIDER_ESSENTIALS
+                    } else {
+                        MODEL_PROVIDER_ESSENTIALS
+                    },
                     NO_ESSENTIAL_EXTRAS,
                     NO_ESSENTIAL_EXTRAS,
                     codex_auth_preselected,
@@ -1142,7 +1162,7 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             // Everything else in the essentials list is required to actually
             // issue a request.
             required: !optional_extras.contains(&field_path)
-                && !matches!(field_path, "uri" | "api_key"),
+                && !matches!(field_path, "uri" | "api_key" | "managed_identity_client_id"),
             default,
         });
     }
@@ -1167,6 +1187,14 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
 /// without. `model` comes last for model providers: the model catalog
 /// is listed from the endpoint and credentials asked before it.
 const MODEL_PROVIDER_ESSENTIALS: &[&str] = &[QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri", "model"];
+const AZURE_PROVIDER_ESSENTIALS: &[&str] = &[
+    "auth_method",
+    "api_key",
+    "managed_identity_client_id",
+    "resource",
+    "deployment",
+    "model",
+];
 const CHANNEL_ESSENTIALS: &[&str] = &["bot_token", "token", "webhook_url", "allowed_users"];
 const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "bot_token",
@@ -1251,14 +1279,95 @@ fn auth_mode_descriptor(
     })
 }
 
+// Both WhatsApp transports share the persisted family. The saved instance,
+// not the spelling of a submitted reference, determines its backend.
+fn configured_channel_type<'a>(config: &Config, reference: &'a str) -> Option<&'a str> {
+    let (family, alias) = split_ref(reference)?;
+    let (family, _) = resolve_channel_quickstart_type(family);
+    if family == "whatsapp"
+        && config
+            .channels
+            .whatsapp
+            .get(alias)
+            .is_some_and(|entry| entry.backend_type() == "web")
+    {
+        Some("whatsapp-web")
+    } else {
+        Some(family)
+    }
+}
+
+fn check_channel_availability(
+    config: &Config,
+    submission: &BuilderSubmission,
+    available: ChannelAvailable,
+    errors: &mut Vec<QuickstartError>,
+    ctx: Option<&RunCtx>,
+) {
+    let mut check = |kind: &str, field: String| {
+        if !kind.is_empty() && !available(kind) {
+            errors.push(QuickstartError::for_surface(
+                ctx,
+                QuickstartStep::Channels,
+                field,
+                format!("channel type `{kind}` is not compiled into this binary"),
+                "cli-quickstart-error-channel-not-compiled",
+                &[("kind", kind)],
+            ));
+        }
+    };
+    let mut fresh_refs = std::collections::HashSet::new();
+    for (idx, choice) in submission.channels.iter().enumerate() {
+        match choice {
+            SelectorChoice::Fresh(entry) => {
+                let kind = entry.channel_type.trim();
+                check(kind, format!("channels[{idx}].channel_type"));
+                if !submission.peer_groups.is_empty() {
+                    let (family, _) = resolve_channel_quickstart_type(kind);
+                    fresh_refs.insert(format!("{family}.{}", entry.alias.trim()));
+                }
+            }
+            SelectorChoice::Existing(reference) => {
+                if let Some(kind) = configured_channel_type(config, reference) {
+                    check(kind, format!("channels[{idx}]"));
+                }
+            }
+        }
+    }
+    for (idx, group) in submission.peer_groups.iter().enumerate() {
+        let Some(reference) = canonical_quickstart_channel_ref(&group.channel) else {
+            continue;
+        };
+        // Saved instances determine the backend. Fresh instances were checked
+        // above, before WhatsApp Web and Cloud collapse to the same family.
+        let Some((family, alias)) = split_ref(&reference) else {
+            continue;
+        };
+        let kind = if channel_exists(config, family, alias) {
+            configured_channel_type(config, &reference)
+        } else if fresh_refs.contains(&reference) {
+            None
+        } else {
+            split_ref(group.channel.trim()).map(|(kind, _)| kind)
+        };
+        if let Some(kind) = kind {
+            check(kind, format!("peer_groups[{idx}].channel"));
+        }
+    }
+}
+
 fn apply_into(
     config: &mut Config,
     submission: &BuilderSubmission,
+    available: ChannelAvailable,
     staged_files: &mut Vec<StagedPersonalityWrite>,
     errors: &mut Vec<QuickstartError>,
     ctx: Option<&RunCtx>,
 ) -> Option<AppliedAgent> {
-    if !validate_runtime_profile_choice(config, &submission.runtime_profile, errors, ctx) {
+    check_channel_availability(config, submission, available, errors, ctx);
+    if !errors.is_empty()
+        || !validate_runtime_profile_choice(config, &submission.runtime_profile, errors, ctx)
+    {
         return None;
     }
     let provider_ref = apply_model_provider(config, &submission.model_provider, errors, ctx)?;
@@ -1666,6 +1775,21 @@ fn apply_model_provider(
                     ));
                     return None;
                 }
+            }
+            if provider_type == "azure"
+                && let Some(profile) = config.providers.models.azure.get(&choice.alias)
+                && let Err(err) = profile.validate_auth(&choice.alias)
+            {
+                let err = err.to_string();
+                errors.push(QuickstartError::for_surface(
+                    ctx,
+                    QuickstartStep::ModelProvider,
+                    "",
+                    format!("Azure authentication config rejected before persistence: {err}"),
+                    "cli-quickstart-error-auth-validation",
+                    &[("err", &err)],
+                ));
+                return None;
             }
             // Auto-populate context_window from provider's /models endpoint if supported.
             // Silently ignores failures (falls back to config default).
@@ -2743,11 +2867,35 @@ mod tests {
     };
     use zeroclaw_config::schema::Config;
 
+    fn all_channels(_: &str) -> bool {
+        true
+    }
+
     #[test]
-    fn channel_type_options_cover_every_schema_channel() {
+    fn memory_kind_keys_exclude_mariadb() {
+        let kinds = memory_kind_keys();
+        let expected: Vec<String> = ["sqlite", "markdown", "postgres", "qdrant", "none"]
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect();
+        assert_eq!(kinds, expected);
+        assert!(
+            !kinds.iter().any(|kind| kind == "mariadb"),
+            "MariaDB must stay out of fresh onboarding: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn channel_type_options_follow_compiled_schema_order() {
         let cfg = Config::default();
-        let picker = build_channel_type_options(&cfg.channels);
-        let schema = cfg.channels.channels();
+        let available = |kind: &str| matches!(kind, "telegram" | "discord" | "whatsapp-web");
+        let picker = build_channel_type_options(&cfg.channels, available);
+        let schema: Vec<_> = cfg
+            .channels
+            .channels()
+            .into_iter()
+            .filter(|info| available(info.kind))
+            .collect();
         assert_eq!(
             picker.len(),
             schema.len(),
@@ -2771,8 +2919,144 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_matrix_is_hidden_and_rejected_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        cfg.channels
+            .matrix
+            .insert("saved".into(), Default::default());
+        let available = |kind: &str| kind != "matrix";
+        let state = snapshot_state(&cfg, available);
+        assert!(
+            !state
+                .channel_types
+                .iter()
+                .any(|option| option.kind == "matrix")
+        );
+        assert!(!state.channels.contains(&"matrix.saved".into()));
+        assert!(!state.unassigned_channels.contains(&"matrix.saved".into()));
+        let native = snapshot_state(&cfg, all_channels);
+        assert!(
+            native
+                .channel_types
+                .iter()
+                .any(|option| option.kind == "matrix")
+        );
+        assert!(native.unassigned_channels.contains(&"matrix.saved".into()));
+
+        let mut fresh = fresh_submission("bot");
+        fresh
+            .channels
+            .push(SelectorChoice::Fresh(fresh_channel("matrix", "new", &[])));
+        let mut existing = fresh_submission("bot");
+        existing
+            .channels
+            .push(SelectorChoice::Existing("matrix.saved".into()));
+        let mut peer = fresh_submission("bot");
+        peer.peer_groups
+            .push(zeroclaw_config::presets::QuickstartPeerGroup {
+                name: "group".into(),
+                channel: "matrix.saved".into(),
+                external_peers: vec![],
+                ignore: vec![],
+            });
+        let mut missing = peer.clone();
+        missing.peer_groups[0].channel = "matrix.missing".into();
+        missing
+            .agent
+            .personality_files
+            .push(QuickstartPersonalityFile {
+                filename: "IDENTITY.md".into(),
+                content: "identity".into(),
+            });
+        for (submission, field) in [
+            (fresh, "channels[0].channel_type"),
+            (existing, "channels[0]"),
+            (peer, "peer_groups[0].channel"),
+            (missing, "peer_groups[0].channel"),
+        ] {
+            let errors = validate_only(&submission, &cfg, available).unwrap_err();
+            assert_eq!(errors[0].field, field);
+            let errors = stage_apply(submission, &mut cfg, Surface::Tui, available)
+                .err()
+                .expect("unavailable channels must not stage");
+            assert_eq!(errors[0].field, field);
+            assert!(cfg.agents.is_empty());
+            assert!(cfg.risk_profiles.is_empty());
+            assert!(!cfg.onboard_state.quickstart_completed);
+            assert!(!cfg.agent_workspace_dir("bot").exists());
+        }
+        let unrelated = fresh_submission("bot");
+        assert!(stage_apply(unrelated, &mut cfg, Surface::Tui, available).is_ok());
+        assert!(cfg.channels.matrix.contains_key("saved"));
+    }
+
+    #[test]
+    fn whatsapp_availability_distinguishes_saved_backends() {
+        let mut cfg = Config::default();
+        cfg.channels
+            .whatsapp
+            .insert("cloud".into(), Default::default());
+        cfg.channels.whatsapp.insert(
+            "web".into(),
+            zeroclaw_config::schema::WhatsAppConfig {
+                session_path: Some("session".into()),
+                ..Default::default()
+            },
+        );
+        let web_only = |kind: &str| matches!(kind, "whatsapp-web" | "whatsapp_web");
+        let state = snapshot_state(&cfg, web_only);
+        assert_eq!(state.unassigned_channels, ["whatsapp.web"]);
+        let mut submission = fresh_submission("bot");
+        submission
+            .channels
+            .push(SelectorChoice::Existing("whatsapp.cloud".into()));
+        assert_eq!(
+            validate_only(&submission, &cfg, web_only).unwrap_err()[0].field,
+            "channels[0]"
+        );
+        let cloud_only = |kind: &str| kind == "whatsapp";
+        submission.channels[0] = SelectorChoice::Existing("whatsapp.web".into());
+        assert_eq!(
+            validate_only(&submission, &cfg, cloud_only).unwrap_err()[0].field,
+            "channels[0]"
+        );
+        validate_only(&submission, &cfg, web_only).unwrap();
+        submission.channels.clear();
+        submission
+            .peer_groups
+            .push(zeroclaw_config::presets::QuickstartPeerGroup {
+                name: "group".into(),
+                channel: "whatsapp_web.web".into(),
+                external_peers: vec![],
+                ignore: vec![],
+            });
+        assert_eq!(
+            validate_only(&submission, &cfg, cloud_only).unwrap_err()[0].field,
+            "peer_groups[0].channel"
+        );
+        submission.peer_groups[0].channel = "whatsapp.fresh".into();
+        submission
+            .channels
+            .push(SelectorChoice::Fresh(fresh_channel(
+                "whatsapp_web",
+                "fresh",
+                &[],
+            )));
+        assert_eq!(
+            validate_only(&submission, &cfg, cloud_only).unwrap_err()[0].field,
+            "channels[0].channel_type"
+        );
+        validate_only(&submission, &cfg, web_only).unwrap();
+    }
+
+    #[test]
     fn provider_runtime_defaults_follow_canonical_provider_recommendations() {
-        let snapshot = snapshot_state(&Config::default());
+        let snapshot = snapshot_state(&Config::default(), all_channels);
 
         let local = snapshot
             .model_provider_types
@@ -2842,7 +3126,7 @@ mod tests {
         cfg.create_map_key("providers.models.anthropic", "alpha")
             .unwrap();
 
-        let snapshot = snapshot_state(&cfg);
+        let snapshot = snapshot_state(&cfg, all_channels);
 
         assert_eq!(
             snapshot.model_providers,
@@ -2942,7 +3226,14 @@ mod tests {
         submission.model_provider = SelectorChoice::Fresh(choice);
         let mut staged = Vec::new();
         let mut errors = Vec::new();
-        let applied = apply_into(&mut cfg, &submission, &mut staged, &mut errors, None);
+        let applied = apply_into(
+            &mut cfg,
+            &submission,
+            all_channels,
+            &mut staged,
+            &mut errors,
+            None,
+        );
         (cfg, applied, errors)
     }
 
@@ -2964,13 +3255,30 @@ mod tests {
     }
 
     #[test]
+    fn existing_mariadb_memory_storage_ref_is_accepted() {
+        let mut cfg = Config::default();
+        cfg.storage.mariadb.insert(
+            "default".into(),
+            zeroclaw_config::schema::MariadbStorageConfig::default(),
+        );
+        let choice = SelectorChoice::Existing("mariadb.default".to_string());
+        let mut errors = Vec::new();
+
+        let applied = apply_memory(&mut cfg, &choice, &mut errors, None);
+
+        assert!(errors.is_empty(), "apply_memory errors: {errors:?}");
+        assert_eq!(applied.as_deref(), Some("mariadb.default"));
+        assert_eq!(cfg.memory.backend, "mariadb.default");
+    }
+
+    #[test]
     fn memory_storage_refs_from_snapshot_are_accepted() {
         let mut cfg = Config::default();
         cfg.storage.postgres.insert(
             "default".into(),
             zeroclaw_config::schema::PostgresStorageConfig::default(),
         );
-        let snapshot = snapshot_state(&cfg);
+        let snapshot = snapshot_state(&cfg, all_channels);
 
         assert!(
             snapshot
@@ -3002,7 +3310,14 @@ mod tests {
         let submission = fresh_submission("bot");
         let mut staged = Vec::new();
         let mut errors = Vec::new();
-        let applied = apply_into(&mut cfg, &submission, &mut staged, &mut errors, None);
+        let applied = apply_into(
+            &mut cfg,
+            &submission,
+            all_channels,
+            &mut staged,
+            &mut errors,
+            None,
+        );
         assert!(errors.is_empty(), "apply_into errors: {errors:?}");
         assert!(applied.is_some(), "apply_into should yield an agent");
         // The submission carries the snake field key `api_key` and it must
@@ -3172,14 +3487,14 @@ mod tests {
     fn validate_only_passes_on_fresh_submission() {
         let cfg = Config::default();
         let submission = fresh_submission("bot");
-        validate_only(&submission, &cfg).expect("fresh submission validates");
+        validate_only(&submission, &cfg, all_channels).expect("fresh submission validates");
     }
 
     #[test]
     fn validate_only_rejects_blank_agent_name() {
         let cfg = Config::default();
         let submission = fresh_submission("");
-        let errors = validate_only(&submission, &cfg).unwrap_err();
+        let errors = validate_only(&submission, &cfg, all_channels).unwrap_err();
         assert!(
             errors
                 .iter()
@@ -3195,7 +3510,7 @@ mod tests {
             zeroclaw_config::schema::AliasedAgentConfig::default(),
         );
         let submission = fresh_submission("bot");
-        let errors = validate_only(&submission, &cfg).unwrap_err();
+        let errors = validate_only(&submission, &cfg, all_channels).unwrap_err();
         assert!(errors.iter().any(|e| e.step == QuickstartStep::Agent));
     }
 
@@ -3204,7 +3519,7 @@ mod tests {
         let cfg = Config::default();
         let mut submission = fresh_submission("bot");
         submission.risk_profile = SelectorChoice::Fresh("does-not-exist".into());
-        let errors = validate_only(&submission, &cfg).unwrap_err();
+        let errors = validate_only(&submission, &cfg, all_channels).unwrap_err();
         assert!(errors.iter().any(|e| e.step == QuickstartStep::RiskProfile));
     }
 
@@ -3216,7 +3531,7 @@ mod tests {
         let mut submission = fresh_submission("bot");
         submission.runtime_profile = SelectorChoice::Fresh("does-not-exist".into());
 
-        let errors = apply(submission, &mut cfg).await.unwrap_err();
+        let errors = apply(submission, &mut cfg, all_channels).await.unwrap_err();
 
         assert!(
             errors
@@ -3239,7 +3554,7 @@ mod tests {
         let mut submission = fresh_submission("bot");
         submission.runtime_profile = SelectorChoice::Existing("missing".into());
 
-        let errors = apply(submission, &mut cfg).await.unwrap_err();
+        let errors = apply(submission, &mut cfg, all_channels).await.unwrap_err();
 
         assert!(
             errors
@@ -3260,10 +3575,69 @@ mod tests {
         for p in zeroclaw_config::presets::RISK_PRESETS {
             let mut submission = fresh_submission("bot");
             submission.risk_profile = SelectorChoice::Fresh(p.preset_name.into());
-            validate_only(&submission, &cfg).unwrap_or_else(|e| {
+            validate_only(&submission, &cfg, all_channels).unwrap_or_else(|e| {
                 panic!("risk preset `{}` failed validate: {e:?}", p.preset_name)
             });
         }
+    }
+
+    #[test]
+    fn quickstart_saves_keyless_azure_alias() {
+        use zeroclaw_config::schema::AzureOpenAiAuthMethod;
+
+        let fields = field_shape(FieldSection::ModelProvider, "azure");
+        let auth = fields
+            .iter()
+            .find(|field| field.key == "auth_method")
+            .unwrap();
+        assert!(
+            auth.enum_variants
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|value| value == "managed_identity")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.key == "api_key" && !field.required)
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.key == "managed_identity_client_id" && !field.required)
+        );
+        for required in ["resource", "deployment"] {
+            assert!(
+                fields
+                    .iter()
+                    .any(|field| field.key == required && field.required)
+            );
+        }
+
+        let mut config = Config::default();
+        let mut errors = Vec::new();
+        let alias = apply_model_provider(
+            &mut config,
+            &SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "azure".into(),
+                alias: "work".into(),
+                model: "gpt-4o".into(),
+                fields: std::collections::HashMap::from([
+                    ("auth_method".into(), "managed_identity".into()),
+                    ("resource".into(), "example-resource".into()),
+                    ("deployment".into(), "example-deployment".into()),
+                ]),
+            }),
+            &mut errors,
+            None,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(alias.as_deref(), Some("azure.work"));
+        let profile = &config.providers.models.azure["work"];
+        assert_eq!(profile.auth_method, AzureOpenAiAuthMethod::ManagedIdentity);
+        assert!(profile.base.api_key.is_none());
+        profile.validate_auth("work").unwrap();
     }
 
     #[test]
@@ -3512,7 +3886,7 @@ mod tests {
         };
         config.save().await.unwrap();
         let mut config = config;
-        super::apply(submission, &mut config)
+        super::apply(submission, &mut config, all_channels)
             .await
             .expect("apply should succeed");
         (dir, config)
@@ -3538,6 +3912,7 @@ mod tests {
             fresh_submission("bot"),
             &mut config,
             Surface::Tui,
+            all_channels,
             &|_staged| Err("authorization policy does not compile".to_string()),
         )
         .await
@@ -3557,6 +3932,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickstart_apply_rejects_invalid_azure_identity_before_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let before = std::fs::read(&config.config_path).unwrap();
+        let mut submission = fresh_submission("bot");
+        submission.model_provider = SelectorChoice::Fresh(ModelProviderChoice {
+            provider_type: "azure".into(),
+            alias: "work".into(),
+            model: "gpt-4o".into(),
+            fields: std::collections::HashMap::from([
+                ("auth_method".into(), "managed_identity".into()),
+                ("resource".into(), "example.resource".into()),
+                ("deployment".into(), "example-deployment".into()),
+            ]),
+        });
+
+        let errors = apply_with_surface(submission, &mut config, Surface::Cli, all_channels)
+            .await
+            .expect_err("an invalid Azure identity alias must be rejected");
+
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::ModelProvider
+                    && error
+                        .message
+                        .contains("providers.models.azure.work.resource")
+            }),
+            "{errors:?}"
+        );
+        assert_eq!(std::fs::read(&config.config_path).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn quickstart_apply_still_persists_a_valid_submission() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config {
@@ -3570,6 +3983,7 @@ mod tests {
             fresh_submission("bot"),
             &mut config,
             Surface::Tui,
+            all_channels,
             &|_staged| Ok(()),
         )
         .await
@@ -3620,7 +4034,7 @@ mod tests {
 
         let mut submission = fresh_submission("bot");
         submission.runtime_profile = SelectorChoice::Existing("small-laptop".into());
-        super::apply(submission, &mut config)
+        super::apply(submission, &mut config, all_channels)
             .await
             .expect("apply should reuse existing runtime profile");
 
@@ -4067,7 +4481,7 @@ mod tests {
         let mut submission = fresh_submission("bot");
         submission.channels = vec![SelectorChoice::Existing("webhook.selected".into())];
 
-        let errors = apply_with_surface(submission, &mut config, Surface::Cli)
+        let errors = apply_with_surface(submission, &mut config, Surface::Cli, all_channels)
             .await
             .expect_err("an existing same-port webhook must be rejected");
 
@@ -4102,9 +4516,14 @@ mod tests {
         config.save().await.unwrap();
         let before = std::fs::read_to_string(&config.config_path).unwrap();
 
-        let errors = apply_with_surface(fresh_submission("bot"), &mut config, Surface::Cli)
-            .await
-            .expect_err("invalid auth must prevent Quickstart persistence");
+        let errors = apply_with_surface(
+            fresh_submission("bot"),
+            &mut config,
+            Surface::Cli,
+            all_channels,
+        )
+        .await
+        .expect_err("invalid auth must prevent Quickstart persistence");
 
         assert!(errors.iter().any(|error| {
             error.step == QuickstartStep::Agent
@@ -4192,7 +4611,7 @@ mod tests {
             &[("secret", "shared-secret")],
         ))];
 
-        let errors = validate_only_with_surface(&submission, &cfg, Surface::Cli)
+        let errors = validate_only_with_surface(&submission, &cfg, Surface::Cli, all_channels)
             .expect_err("duplicate enabled webhook port must be rejected");
 
         assert!(
@@ -4216,7 +4635,7 @@ mod tests {
             &[("secret", "")],
         ))];
 
-        let errors = validate_only_with_surface(&submission, &cfg, Surface::Cli)
+        let errors = validate_only_with_surface(&submission, &cfg, Surface::Cli, all_channels)
             .expect_err("empty webhook secret must be rejected");
 
         assert!(
@@ -4244,7 +4663,8 @@ mod tests {
                 "telegram", "ops", &fields,
             ))];
 
-            let errors = validate_only(&submission, &cfg).expect_err("token must be rejected");
+            let errors =
+                validate_only(&submission, &cfg, all_channels).expect_err("token must be rejected");
             assert!(errors.iter().any(|error| {
                 error.step == QuickstartStep::Channels
                     && error.field == "channels[0].fields.bot_token"
@@ -4270,7 +4690,8 @@ mod tests {
                 "discord", "ops", &fields,
             ))];
 
-            let errors = validate_only(&submission, &cfg).expect_err("token must be rejected");
+            let errors =
+                validate_only(&submission, &cfg, all_channels).expect_err("token must be rejected");
             assert!(errors.iter().any(|error| {
                 error.step == QuickstartStep::Channels
                     && error.field == "channels[0].fields.bot_token"
@@ -4347,7 +4768,14 @@ mod tests {
         let mut staged = Vec::new();
         let mut errors = Vec::new();
 
-        let applied = apply_into(&mut cfg, &submission, &mut staged, &mut errors, None);
+        let applied = apply_into(
+            &mut cfg,
+            &submission,
+            all_channels,
+            &mut staged,
+            &mut errors,
+            None,
+        );
 
         assert!(errors.is_empty(), "apply_into errors: {errors:?}");
         assert!(applied.is_some());
@@ -4980,7 +5408,7 @@ mod tests {
 
         // Staging is pure preparation: nothing on disk changes, so the
         // destination blocker above survives into the commit phase.
-        let staged = stage_apply(submission, &mut working, Surface::Tui)
+        let staged = stage_apply(submission, &mut working, Surface::Tui, all_channels)
             .expect("a valid submission must stage cleanly");
         let revision = commit
             .next_revision()

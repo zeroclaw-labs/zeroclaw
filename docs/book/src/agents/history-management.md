@@ -17,6 +17,14 @@ next user message. Trimming therefore does not split a tool call from its
 result. A user message whose text happens to begin with `[Tool results]` is
 treated as part of the turn before it, not as a new turn.
 
+## Recalled memory in interactive sessions
+
+The interactive CLI sends recalled memory to the model for the current turn,
+including retries. Before reusing the chat history or saving it with
+`--session-state-file`, the CLI removes the block it inserted into that turn's
+user message. Text you typed or quoted stays in the history. This does not
+rewrite messages saved by earlier versions.
+
 ## Whole-turn retention
 
 `history_trim::trim_to_recent_turns` enforces the token budget.
@@ -174,12 +182,15 @@ With `context_compression.enabled = true` in the runtime profile, the oldest
 turns are summarized instead of dropped. After a turn's final answer, if the
 provider-reported input tokens (or the estimate, whichever is larger; the
 estimate alone when the response carries no usage) reach `threshold_ratio` of
-the token budget, the runtime:
+the token budget, or if the conversation already holds more complete turns
+than `max_history_messages`, the runtime:
 
-1. Keeps the newest turns that fit within 80% of that threshold, after reserving
-   room for the system prompt, tool schemas and the summary. The newest turn is
-   always kept. When the provider reports more tokens than the estimate, the
-   kept tail shrinks in proportion.
+1. When the token trigger fired, keeps the newest turns that fit within 80% of
+   that threshold, after reserving room for the system prompt, tool schemas
+   and the summary. When the turn-count trigger fired, keeps the newest 80% of
+   `max_history_messages` turns. If both fired, keeps the smaller of those
+   tails. The newest turn is always kept. When the provider reports more
+   tokens than the estimate, the token-trigger tail shrinks in proportion.
 2. Sends the older whole turns to the turn's own model as a plain-text
    transcript, with no tool definitions, so every provider accepts it. Tool
    results are cut to `tool_result_retrim_chars`, and the transcript is limited
@@ -188,17 +199,21 @@ the token budget, the runtime:
 3. Replaces those turns with one summary row in the breadcrumb slot. A later
    compaction passes the existing summary back as `<previous-summary>` so the
    model updates it rather than starting over; there is never more than one
-   summary row. The summary is capped at `summary_max_chars`.
+   summary row. The summary is capped at `summary_max_chars`. The later
+   whole-turn count trim keeps that summary row, and interactive CLI plus
+   structured Agent session restore keep it when the persisted breadcrumb
+   provenance flag is restored with the transcript.
 4. Emits `HistoryTrimmed` with the summarized reason.
 
 The summary call is metered and budget-gated like any other model call, honors
 turn cancellation, and gives up after `timeout_secs` (`0` disables the
 deadline). If it fails, times out, is cancelled or returns nothing, history is
-left unchanged and the regular token-budget trim runs as before. That trim
-always runs after compaction and remains the hard bound.
+left unchanged and the regular token-budget trim and later turn-count trim run
+as before. Those trims remain the hard bound.
 
-When the token budget is `0`, the threshold applies to the model's configured
-context window; with an unknown window compaction does not run.
+When the token budget is `0`, the token threshold applies to the model's
+configured context window; with an unknown window the token trigger does not
+run. The turn-count trigger still runs whenever compaction is enabled.
 
 Compaction applies to structured agent sessions and the interactive CLI, which
 both keep the rewritten history for the next turn. Channel conversations,
@@ -264,6 +279,90 @@ Tool-result length limits are separate. `max_tool_result_chars` bounds an
 individual result when it is recorded; it does not trim conversation history.
 Provider-side context enforcement is also separate, though a provider overflow
 can trigger the runtime's reactive token-budget trim.
+
+## Scheduled jobs bound to a conversation
+
+An agent cron job with `session_target = "main"` belongs to the conversation
+it was created from. When `cron_add` creates such a job during a channel turn,
+the runtime records that conversation beside the job. The record comes from
+the turn the tool call is running in. No tool argument can set or change it,
+and it does not appear in what `cron_list` or the cron API return.
+
+Each scheduled run of a bound job then does two things:
+
+- It loads the conversation's history as context, between the system prompt
+  and the job's own message, in the same cleaned form a channel turn sends.
+  When the history ends with a message nobody has answered yet, the job's
+  message is joined to it, as consecutive user messages are in a channel
+  turn. Work after the run (skill creation and skill review) still sees only
+  the job's own message: the earlier text stays with the turn it came from.
+- When the run completes with something to say, it appends one exchange to
+  the conversation: the job's message, prefixed `[cron:<id> <name>]`, and the
+  reply. The append goes through the writer the channel's own turns use, so
+  nothing is lost when a channel turn is in progress at the same moment, and
+  the next message in that conversation sees what the job said.
+
+The binding selects history only. Where the result is delivered is still the
+job's `delivery` settings, and the job gains no access to any other
+conversation or to another agent's conversations. Four rules keep it that
+way:
+
+- **Manual runs.** A manual run returns the job's output to whoever triggered
+  it, so it uses the conversation only when it is triggered from that same
+  conversation (`cron_run` during one of its turns). Triggered anywhere else,
+  including the gateway and RPC, the job runs without the conversation.
+- **Output.** A run's output can repeat what was said in the conversation, so
+  the agent's cron tools show it only there. `cron_runs` leaves out the
+  output of every run tied to a conversation (any `persistence` other than
+  `not_bound`) and marks it `output_withheld`, unless the call is made from
+  the conversation the job is bound to. `cron_list` and the answer of
+  `cron_update` do the same for a bound job's `last_output` and mark it
+  `last_output_withheld`. When a job loses its binding, its `last_output` is
+  cleared, and the output of its earlier bound runs stays withheld from every
+  conversation. A run that started before the binding was removed leaves no
+  `last_output` behind. Status, timing and the outcome fields stay visible
+  everywhere. Rescheduling or
+  resuming a bound job from elsewhere keeps the binding and can make it run
+  sooner, but its output still reaches only the conversation and the job's
+  delivery target. The operator surfaces (the CLI, the gateway cron API and
+  RPC) show run output in full.
+- **Edits.** Changing what a bound job is told, what it may use, or where its
+  output goes (`prompt`, `name`, `delivery`, `model`, `allowed_tools`,
+  `uses_memory`, `session_target`) from anywhere other than its conversation
+  removes the binding. Pausing, resuming, and rescheduling keep it.
+- **Ownership.** The conversation belongs to the agent the job is stored
+  under, on the channel it arrived on. If configuration later hands the job
+  to a different agent, or hands that channel to a different agent, the job
+  no longer reaches the conversation.
+
+A `main` job with no recorded conversation still runs, without conversation
+context. That covers jobs declared in configuration (declaring an existing
+job there removes its binding), jobs created outside a channel conversation
+(the gateway, the CLI, ACP), jobs created before this behaviour existed, jobs
+switched to `main` by `cron_update`, and jobs that lost their binding to an
+edit. The runtime does not pick a conversation on
+the job's behalf. `isolated` jobs are never bound.
+
+A run that finishes while a channel turn is still in progress in the same
+conversation lands between that turn's message and its reply. Both are kept;
+the conversation then reads as the two exchanges interleaved, as it does when
+two channel turns overlap.
+
+Each run records the result in the `persistence` field of its run record:
+
+| Value | Meaning |
+| --- | --- |
+| `not_bound` | No conversation applies to this run. |
+| `persisted` | The run's exchange was appended to the conversation it ran with. |
+| `skipped` | The run had its conversation but left nothing to record: it failed, or it deliberately said nothing (`NO_REPLY`, or an empty reply). |
+| `failed` | A conversation is recorded for the job, but it could not be reached before the run or written after it: the agent is not serving that channel in this process, the job now runs under a different agent, or the history could not be read or written. |
+
+The scheduler and the channels start independently. For the first 60 seconds
+after the scheduler starts, a scheduled run of a bound job waits for the
+agent's channels to start serving, so a job that is overdue when the daemon
+starts still runs with its conversation. After that window a run does not
+wait: if the agent's channels are not serving, it runs without the
+conversation and records `failed`.
 
 ## Settings with no effect
 

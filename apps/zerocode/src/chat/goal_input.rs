@@ -236,7 +236,9 @@ impl Chat {
             return;
         };
         let incarnation = Arc::clone(&state.resync_incarnation);
-        let releases_launch_barrier = goal_command_starts_execution(&command);
+        // ACP cannot launch a Goal and must still receive plan notices.
+        let releases_launch_barrier =
+            self.pane_kind == PaneKind::Chat && goal_command_starts_execution(&command);
         if releases_launch_barrier {
             *self
                 .goal_launch_pending

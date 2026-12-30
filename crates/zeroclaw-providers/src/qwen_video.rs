@@ -20,13 +20,42 @@ pub async fn with_video_read_policy<F: std::future::Future>(
 pub(crate) fn current_read_policy() -> Option<Arc<SecurityPolicy>> {
     VIDEO_READ_POLICY.try_with(Clone::clone).ok().flatten()
 }
+use zeroclaw_api::media::MarkerKind;
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::tool_carrier::is_tool_result_carrier;
+use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 
 // Qwen's compatible API documents raw Base64 video files strictly below 7 MB.
 const MAX_VIDEO_BYTES: usize = 7_000_000 - 1;
 const PREFIX: &str = "[VIDEO:";
 const DATA_PREFIX: &str = "data:video/mp4;base64,";
+
+// Keep failure recovery and request preparation on the same literal grammar.
+fn next_video_marker(content: &str) -> Option<(&str, &str, &str)> {
+    let (before, after) = content.split_once(PREFIX)?;
+    let (source, rest) = after.split_once(']')?;
+    Some((before, source, rest))
+}
+
+/// Remove complete video marker candidates from a failed user prompt.
+///
+/// The caller owns the failed-turn and user-role boundary (including tool
+/// carrier classification). Do not load files or attempt codec validation:
+/// a provider may reject a clip whose local container check succeeded.
+pub fn strip_video_markers(content: String) -> (String, usize) {
+    let mut remaining = content.as_str();
+    let mut text = String::new();
+    let mut count = 0;
+    while let Some((before, _, rest)) = next_video_marker(remaining) {
+        text.push_str(before);
+        remaining = rest;
+        count += 1;
+    }
+    if count == 0 {
+        return (content, 0);
+    }
+    text.push_str(remaining);
+    (text.trim().to_string(), count)
+}
 
 pub(crate) fn supports_model(model: &str) -> bool {
     // Keep the transport scoped to documented video-capable model families.
@@ -61,22 +90,59 @@ pub(crate) async fn prepare_messages(
     model: &str,
 ) -> Vec<PreparedVideoMessage> {
     let mut remaining_bytes = MAX_VIDEO_BYTES;
+    let current_tools = crate::multimodal::current_turn_tool_result_indices(messages);
     let mut prepared = Vec::with_capacity(messages.len());
-    for message in messages.iter().rev() {
+    for (index, message) in messages.iter().enumerate().rev() {
         let mut result = PreparedVideoMessage {
             text: message.content.clone(),
             videos: Vec::new(),
         };
+        if let Some(mut carrier) = classify(&message.role, &message.content) {
+            if !carrier.declared
+                || !carrier
+                    .attachments
+                    .iter()
+                    .any(|a| a.kind == MarkerKind::Video)
+            {
+                prepared.push(result);
+                continue;
+            }
+            let mut attachments = Vec::with_capacity(carrier.attachments.len());
+            for mut attachment in std::mem::take(&mut carrier.attachments) {
+                if attachment.kind != MarkerKind::Video {
+                    attachments.push(attachment);
+                    continue;
+                }
+                let unavailable = if !current_tools.contains(&index) {
+                    Some("video omitted from an earlier user turn".to_string())
+                } else if !supports_model(model) {
+                    Some("Qwen model does not support video-file input".to_string())
+                } else {
+                    match load_video(&attachment.target, remaining_bytes).await {
+                        Ok(bytes) => {
+                            remaining_bytes -= bytes.len();
+                            attachment.target = format!("{DATA_PREFIX}{}", STANDARD.encode(bytes));
+                            attachments.push(attachment);
+                            None
+                        }
+                        Err(error) => Some(format!("video unavailable: {error:#}")),
+                    }
+                };
+                if let Some(notice) = unavailable {
+                    carrier.text.push_str(&format!("\n[tool {notice}]"));
+                }
+            }
+            result.text = rebuild_carrier(&message.role, &message.content, &carrier, &attachments);
+            prepared.push(result);
+            continue;
+        }
         if message.role == "user"
             && !is_tool_result_carrier(&message.role, &message.content)
             && supports_model(model)
         {
             let mut remaining = message.content.as_str();
             let mut text = String::new();
-            while let Some((before, after)) = remaining.split_once(PREFIX) {
-                let Some((source, rest)) = after.split_once(']') else {
-                    break;
-                };
+            while let Some((before, source, rest)) = next_video_marker(remaining) {
                 text.push_str(before);
                 match load_video(source.trim(), remaining_bytes).await {
                     Ok(bytes) => {
@@ -125,7 +191,7 @@ async fn load_video(source: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     };
     ensure!(bytes.len() <= limit, "Qwen video input exceeds byte budget");
     // This checks the MP4 container signature, not codec decodability.
-    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+    if !zeroclaw_api::media::is_mp4_container(&bytes) {
         bail!("Qwen video input is not an MP4 container");
     }
     Ok(bytes)
@@ -205,6 +271,20 @@ mod tests {
     use super::*;
 
     const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+
+    #[test]
+    fn strip_video_markers_preserves_non_candidates_and_surrounding_text() {
+        let input = "before [VIDEO:rel.mp4] after [video:/literal.mp4] [VIDEO:unterminated";
+        let (text, count) = strip_video_markers(input.to_string());
+        assert_eq!(count, 1);
+        assert_eq!(
+            text,
+            "before  after [video:/literal.mp4] [VIDEO:unterminated"
+        );
+        let (unchanged, count) = strip_video_markers(text.clone());
+        assert_eq!(count, 0);
+        assert_eq!(unchanged, text);
+    }
 
     #[tokio::test]
     async fn video_input_validation_is_bounded_and_checks_container() {

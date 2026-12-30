@@ -181,34 +181,6 @@ async fn control_intent_v12_migration_preserves_existing_rows_and_reopens() {
     );
 }
 
-fn restore_v15_objective_schema(store: &SqliteTaskStore) {
-    let db = store.conn.lock();
-    let table_sql: String = db
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE name = 'goal_control_intents'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let old_sql = table_sql.replace(",'set_objective'", "");
-    assert_ne!(old_sql, table_sql);
-    db.execute_batch(&format!(
-        "DROP TRIGGER trg_goal_tasks_objective_revision;
-         ALTER TABLE goal_tasks DROP COLUMN objective_revision;
-         CREATE TRIGGER trg_goal_tasks_objective_immutable BEFORE UPDATE OF objective
-             ON goal_tasks WHEN NEW.objective IS NOT OLD.objective
-             BEGIN SELECT RAISE(ABORT, 'Goal objective is immutable'); END;
-         ALTER TABLE goal_control_intents RENAME TO fixture_intents;
-         {old_sql};
-         INSERT INTO goal_control_intents SELECT * FROM fixture_intents;
-         DROP TABLE fixture_intents;
-         CREATE INDEX idx_goal_control_intents_session_state ON goal_control_intents(session_id, state);
-         CREATE INDEX idx_goal_control_intents_boot ON goal_control_intents(owner_boot_id);
-         PRAGMA user_version = 15;"
-    ))
-    .unwrap();
-}
-
 fn audit_rows(store: &SqliteTaskStore) -> Vec<Vec<rusqlite::types::Value>> {
     let db = store.conn.lock();
     let mut rows = db

@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -74,8 +74,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: platform-test
           cache-on-failure: true
@@ -97,6 +97,13 @@ jobs:
           mkdir -p "$bin"
           tar zxf "$archive" -C "$bin"
           case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
+      # The Windows registry command tests need the native argv recorder
+      # example, which cargo nextest run does not build on its own. Without
+      # it they fail with 'build registry_argv_fixture example'.
+      - name: Build Windows registry argv fixture
+        if: matrix.name == 'Windows'
+        shell: bash
+        run: cargo build --locked -p zeroclaw-plugins --example registry_argv_fixture
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast

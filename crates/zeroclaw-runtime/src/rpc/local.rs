@@ -191,8 +191,10 @@ async fn connect_client(path: &std::path::Path) -> std::io::Result<tokio::net::U
     tokio::net::UnixStream::connect(path).await
 }
 
+/// Open the client end of the named pipe at `path`, waiting out a server
+/// that is between instances. A pipe nobody serves fails with `NotFound`.
 #[cfg(windows)]
-async fn connect_client(
+pub async fn connect_client(
     path: &std::path::Path,
 ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
@@ -4436,9 +4438,9 @@ mod tests {
             let supervisor = ctx.goal_runtime.supervisor(SID).await.unwrap();
             let outcome = tokio::time::timeout(Duration::from_secs(2), supervisor.drain(&scope))
                 .await
-                .expect("original budget-fenced worker must drain")
+                .expect("original worker must drain after pausing for budget")
                 .unwrap();
-            assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::Fenced);
+            assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::BudgetPaused);
             let paused = registry
                 .current_goal_for_session(&key)
                 .await
@@ -5126,9 +5128,14 @@ mod tests {
             (None, None)
         };
         let original_generation = ctx.sessions.get_generation(SID).await.unwrap();
-        let (registry, control, audit_gate) = if matches!(
+        let competing_start = matches!(
             completion,
             GoalBoundaryCompletion::AuditFailureCompetingStart
+        );
+        let (registry, control, audit_gate) = if matches!(
+            completion,
+            GoalBoundaryCompletion::AuditFailure
+                | GoalBoundaryCompletion::AuditFailureCompetingStart
         ) {
             let (registry, control, restart) =
                 crate::rpc::dispatch::connection_test_support::prepare_queued_goal_control_fixture_with_restart(
@@ -5372,40 +5379,34 @@ mod tests {
         if let Some(gate) = &audit_gate {
             crate::rpc::dispatch::connection_test_support::await_unlaunched_failure_publication(
                 gate,
+                tmp.path(),
             )
             .await;
-            let database = tmp.path().join("control_plane.db");
-            tokio::task::spawn_blocking(move || {
-                rusqlite::Connection::open(database)
-                    .unwrap()
-                    .execute_batch("DROP TRIGGER fixture_refuse_goal_audit;")
-                    .unwrap();
-            })
-            .await
-            .unwrap();
-            writer.write_all(rpc_request(Method::SessionGoal,
+            if competing_start {
+                writer.write_all(rpc_request(Method::SessionGoal,
                 &serde_json::json!({"session_id": SID, "command": "/goal start --tokens 100 competing fixture objective"}), 6,
             ).as_bytes()).await.unwrap();
-            let acknowledgement = tokio::time::timeout(
-                Duration::from_secs(2),
-                read_result::<SessionGoalResult>(&mut reader),
-            )
-            .await
-            .expect("competing Start must be acknowledged before the failure notice");
-            assert_eq!(acknowledgement.0["id"], 6);
-            assert_eq!(
-                acknowledgement.1.response,
-                GoalResponse::Queued(GoalQueuedControlWire::Start)
-            );
-            crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_state(
-                &ctx,
-                registry.as_ref(),
-                &key,
-                &before,
-                SID,
-                original_generation,
-            )
-            .await;
+                let acknowledgement = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    read_result::<SessionGoalResult>(&mut reader),
+                )
+                .await
+                .expect("competing Start must be acknowledged before the failure notice");
+                assert_eq!(acknowledgement.0["id"], 6);
+                assert_eq!(
+                    acknowledgement.1.response,
+                    GoalResponse::Queued(GoalQueuedControlWire::Start)
+                );
+                crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_state(
+                    &ctx,
+                    registry.as_ref(),
+                    &key,
+                    &before,
+                    SID,
+                    original_generation,
+                )
+                .await;
+            }
             crate::rpc::dispatch::connection_test_support::release_unlaunched_failure_publication(
                 gate,
             );
@@ -5447,7 +5448,7 @@ mod tests {
         assert_eq!(frame["method"], "session/goal_update");
         let update: crate::rpc::types::SessionGoalUpdate =
             serde_json::from_value(frame["params"].clone()).unwrap();
-        if audit_gate.is_some() {
+        if competing_start {
             crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_frame(
                 &frame, SID,
             );
@@ -5545,7 +5546,7 @@ mod tests {
             let next: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(next["id"], 5, "no duplicate command failure: {next}");
             assert!(next["error"].is_null(), "{next}");
-            crate::rpc::dispatch::connection_test_support::assert_goal_control_dropped(
+            crate::rpc::dispatch::connection_test_support::assert_goal_control_applied(
                 tmp.path(),
                 &key,
             )
@@ -6424,6 +6425,29 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_stale_start_is_serialized_before_cleanup() {
+        // A concurrently spawned child can inherit the temporary listener
+        // before this test drops it, making the stale endpoint appear live.
+        // Run the real body in a dedicated child so no other test can retain
+        // that descriptor during the stale-cleanup assertion.
+        if std::env::var_os(CONCURRENT_STALE_START_TEST_CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("resolve current test binary");
+            let status = tokio::process::Command::new(exe)
+                .arg("rpc::local::tests::concurrent_stale_start_is_serialized_before_cleanup")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env(CONCURRENT_STALE_START_TEST_CHILD_ENV, "1")
+                .status()
+                .await
+                .expect(
+                    "relaunch concurrent_stale_start_is_serialized_before_cleanup in isolation",
+                );
+            assert!(
+                status.success(),
+                "isolated concurrent_stale_start_is_serialized_before_cleanup failed: {status}"
+            );
+            return;
+        }
+
         use std::os::unix::fs::MetadataExt;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -6560,6 +6584,13 @@ mod tests {
     /// runs its real assertions instead of relaunching itself again.
     #[cfg(unix)]
     const ENDPOINT_LOCK_TEST_CHILD_ENV: &str = "ZEROCLAW_ENDPOINT_LOCK_TEST_CHILD";
+
+    /// Set on the re-executed child so
+    /// `concurrent_stale_start_is_serialized_before_cleanup` runs its real
+    /// assertions instead of relaunching itself again.
+    #[cfg(unix)]
+    const CONCURRENT_STALE_START_TEST_CHILD_ENV: &str =
+        "ZEROCLAW_CONCURRENT_STALE_START_TEST_CHILD";
 
     #[cfg(unix)]
     #[tokio::test]

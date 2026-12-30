@@ -6,6 +6,8 @@ import type {
   Integration,
   DiagResult,
   MemoryEntry,
+  ConversationCostStats,
+  PeriodModelCosts,
   CostBudget,
   CostSummary,
   OpenRouterCredits,
@@ -37,7 +39,8 @@ import {
   type AuthFailureReason,
 } from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
-import { announceConfigWarnings, captureConfigWarningAuthority } from "./configWarningEvents";
+import { announceConfigWarnings, captureConfigWarningAuthority, type ConfigWarningTarget } from "./configWarningEvents";
+import { parsePeriodModelCosts } from "./routeUsage.logic";
 
 // ---------------------------------------------------------------------------
 // Base fetch wrapper
@@ -119,7 +122,7 @@ export class HttpError extends Error {
  * the behaviour that depends on the code.
  */
 export type ConfigApiCode = components["schemas"]["ConfigApiCode"];
-export type PluginCatalogEntry = components["schemas"]["PluginCatalogEntry"];
+export type PluginCatalogEntry = components["schemas"]["OriginPluginCatalogEntry"];
 export type PluginCatalogIssue = components["schemas"]["PluginCatalogIssue"];
 export type PluginsResponse = components["schemas"]["PluginsResponse"];
 export const ConfigApiCodes = {
@@ -206,6 +209,7 @@ async function apiFetchOnce<T>(
   path: string,
   options: RequestInit,
   retried: boolean,
+  onCsrfRetry?: () => void,
 ): Promise<T> {
   const mode = getAuthMode();
   const token = getToken();
@@ -279,6 +283,7 @@ async function apiFetchOnce<T>(
       throw new OperatorRequiredError(reason);
     }
     if (reason === "csrf" && !retried && (await recoverFromCsrfRefusal())) {
+      onCsrfRetry?.();
       return apiFetchOnce<T>(path, options, true);
     }
   }
@@ -650,17 +655,26 @@ export function getProp(path: string): Promise<PropResponse> {
   );
 }
 
-async function withConfigWarningAuthority<T extends { warnings?: ValidationWarning[] }>(
-  operation: () => Promise<T>,
-  announce = true,
+async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?: ValidationWarning[] }>(
+  path: string,
+  options: RequestInit,
+  warningTarget?: ConfigWarningTarget,
 ): Promise<T> {
-  const authority = captureConfigWarningAuthority();
+  let authority = captureConfigWarningAuthority();
   try {
-    const result = await operation();
-    const current = authority.isCurrent();
-    const safeResult = current ? result : { ...result, warnings: [] };
-    if (current) announceConfigWarnings(safeResult.warnings, announce);
-    return safeResult;
+    const result = await apiFetchOnce<T>(path, options, false, () => {
+      // The refused write applied nothing. Use the retry's session and submission order.
+      authority.dispose();
+      authority = captureConfigWarningAuthority();
+    });
+    if (!authority.isCurrent()) return { ...result, warnings: [] };
+    if (result.saved !== false && authority.claimReport()) {
+      const warnings = result.warnings ?? [];
+      const onWarnings = warningTarget?.();
+      announceConfigWarnings(warnings, onWarnings === undefined);
+      onWarnings?.(warnings);
+    }
+    return result;
   } finally {
     authority.dispose();
   }
@@ -671,21 +685,19 @@ export async function putProp(
   value: unknown,
   comment?: string,
 ): Promise<PropResponse> {
-  const result = await withConfigWarningAuthority(() => apiFetch<PropResponse>("/api/config/prop", {
+  return withConfigWarningAuthority<PropResponse>("/api/config/prop", {
     method: "PUT",
     body: JSON.stringify({ path, value, comment }),
-  }));
-  return result;
+  });
 }
 
 export async function deleteProp(path: string): Promise<PropResponse> {
-  const result = await withConfigWarningAuthority(() => apiFetch<PropResponse>(
+  return withConfigWarningAuthority<PropResponse>(
     `/api/config/prop?path=${encodeURIComponent(path)}`,
     {
       method: "DELETE",
     },
-  ));
-  return result;
+  );
 }
 
 export function listProps(prefix?: string): Promise<ListResponse> {
@@ -701,17 +713,17 @@ export async function patchConfig(
      *  path (otherwise that returns 409 `config_changed_externally`). Use only
      *  after the operator has chosen to overwrite a known drift. */
     overrideDrift?: boolean;
-    /** The caller renders the returned warnings itself. */
-    warningsHandledLocally?: boolean;
+    /** Prefer the original editor if it is still mounted when this save reports. */
+    warningTarget?: ConfigWarningTarget;
   },
 ): Promise<PatchResponse> {
-  const result = await withConfigWarningAuthority(() => apiFetch<PatchResponse>("/api/config", {
+  const result = await withConfigWarningAuthority<PatchResponse>("/api/config", {
     method: "PATCH",
     body: JSON.stringify(ops),
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
-  }), !opts?.warningsHandledLocally);
+  }, opts?.warningTarget);
   // A post-save property list must not join a GET that started before commit.
   if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
@@ -725,10 +737,9 @@ export async function initSection(
   section?: string,
 ): Promise<{ initialized: string[]; warnings?: ValidationWarning[] }> {
   const q = section ? `?section=${encodeURIComponent(section)}` : "";
-  const result = await withConfigWarningAuthority(() => apiFetch<{ initialized: string[]; warnings?: ValidationWarning[] }>(`/api/config/init${q}`, {
+  return withConfigWarningAuthority<{ initialized: string[]; warnings?: ValidationWarning[] }>(`/api/config/init${q}`, {
     method: "POST",
-  }));
-  return result;
+  });
 }
 
 export function getDrift(): Promise<{ drifted: DriftEntry[] }> {
@@ -1371,6 +1382,35 @@ export interface MapKeyResponse {
   key: string;
   /** false for idempotent re-add on Map kinds; true on first creation. */
   created: boolean;
+}
+
+export type HttpCredentialKind = "user_password" | "api_key";
+export type HttpCredentialRow = {
+  name: string;
+  origin: string;
+  kind: HttpCredentialKind;
+  header?: "bearer" | "x_api_key" | "token" | null;
+  http_use_allowed: boolean;
+  revision: string;
+};
+type HttpCredentialAuth =
+  | { kind: "user_password"; username: string; password: string }
+  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
+
+const httpCredentialsPath = "/api/config/http-credentials";
+
+export function listHttpCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[]; unavailable_credentials?: string[] }>(
+    httpCredentialsPath,
+  );
+}
+
+export function changeHttpCredential(mutation:
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_use_allowed: boolean } }
+  | { name: string; operation: "delete" }
+) {
+  return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });
 }
 
 export interface PluginTlsCredential {
@@ -2267,6 +2307,29 @@ export function getCostOverview(
   );
 }
 
+/** {@link getCostOverview} plus one chat's ledger totals. */
+export function getCostForConversation(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{
+  cost: CostSummary;
+  budget: CostBudget | null;
+  conversation: ConversationCostStats | null;
+  periodModels: PeriodModelCosts | null;
+}> {
+  return apiFetch<{
+    cost: CostSummary;
+    budget?: CostBudget;
+    conversation?: ConversationCostStats;
+    period_models?: unknown;
+  }>(`/api/cost?conversation=${encodeURIComponent(sessionId)}`, { signal }).then((data) => ({
+    cost: data.cost,
+    budget: data.budget ?? null,
+    conversation: data.conversation ?? null,
+    periodModels: parsePeriodModelCosts(data.period_models),
+  }));
+}
+
 /** Cost summary filtered to a single agent alias. Backed by the same
  * `/api/cost` endpoint as {@link getCost} via `?agent=<alias>`. */
 export function getCostForAgent(alias: string): Promise<CostSummary> {
@@ -2288,13 +2351,14 @@ export function getOpenRouterCredits(): Promise<OpenRouterCredits | null> {
 // Sessions
 // ---------------------------------------------------------------------------
 
-export function getSessions(): Promise<Session[]> {
-  return apiFetch<Session[] | { sessions: Session[] }>("/api/sessions").then(
-    (data) => {
-      const result = unwrapField(data, "sessions");
-      return Array.isArray(result) ? result : [];
-    },
-  );
+export function getSessions(signal?: AbortSignal): Promise<Session[]> {
+  return apiFetch<Session[] | { sessions: Session[] }>(
+    "/api/sessions",
+    signal ? { signal } : {},
+  ).then((data) => {
+    const result = unwrapField(data, "sessions");
+    return Array.isArray(result) ? result : [];
+  });
 }
 
 export function getSession(id: string): Promise<Session> {

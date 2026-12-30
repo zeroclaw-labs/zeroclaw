@@ -337,12 +337,25 @@ fn warn_otel_content_policy(config: OtelContentConfig) {
 
 /// Factory: create the right observer from config
 pub fn create_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+    create_observer_with_tool_scrubber(config, zeroclaw_infra::redact::scrub_for_export)
+}
+
+/// Create an observer using the host's tool-content export scrubber.
+pub fn create_observer_with_tool_scrubber(
+    config: &ObservabilityConfig,
+    scrub_tool_content: fn(&str) -> String,
+) -> Box<dyn Observer> {
     Box::new(TeeObserver {
-        primary: create_primary_observer(config),
+        primary: create_primary_observer(config, scrub_tool_content),
     })
 }
 
-fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+fn create_primary_observer(
+    config: &ObservabilityConfig,
+    scrub_tool_content: fn(&str) -> String,
+) -> Box<dyn Observer> {
+    #[cfg(not(feature = "observability-otel"))]
+    let _ = scrub_tool_content;
     match config.backend {
         ObservabilityBackend::Log => Box::new(LogObserver::new()),
         ObservabilityBackend::Verbose => Box::new(VerboseObserver::new()),
@@ -373,7 +386,8 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
                     config.otel_headers.clone(),
                     content_config,
                 ) {
-                    Ok(obs) => {
+                    Ok(mut obs) => {
+                        obs.scrub_tool_content = scrub_tool_content;
                         warn_otel_content_policy(content_config);
 
                         ::zeroclaw_log::record!(
@@ -445,15 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn factory_noop_returns_noop() {
-        let cfg = ObservabilityConfig {
-            backend: ObservabilityBackend::None,
-            ..ObservabilityConfig::default()
-        };
-        assert_eq!(create_observer(&cfg).name(), "noop");
-    }
-
-    #[test]
     fn factory_log_returns_log() {
         let cfg = ObservabilityConfig {
             backend: ObservabilityBackend::Log,
@@ -487,38 +492,6 @@ mod tests {
 
     #[test]
     fn factory_otel_returns_otel() {
-        let cfg = ObservabilityConfig {
-            backend: ObservabilityBackend::Otel,
-            otel_endpoint: Some("http://127.0.0.1:19999".into()),
-            otel_service_name: Some("test".into()),
-            ..ObservabilityConfig::default()
-        };
-        let expected = if cfg!(feature = "observability-otel") {
-            "otel"
-        } else {
-            "noop"
-        };
-        assert_eq!(create_observer(&cfg).name(), expected);
-    }
-
-    #[test]
-    fn factory_opentelemetry_alias() {
-        let cfg = ObservabilityConfig {
-            backend: ObservabilityBackend::Otel,
-            otel_endpoint: Some("http://127.0.0.1:19999".into()),
-            otel_service_name: Some("test".into()),
-            ..ObservabilityConfig::default()
-        };
-        let expected = if cfg!(feature = "observability-otel") {
-            "otel"
-        } else {
-            "noop"
-        };
-        assert_eq!(create_observer(&cfg).name(), expected);
-    }
-
-    #[test]
-    fn factory_otlp_alias() {
         let cfg = ObservabilityConfig {
             backend: ObservabilityBackend::Otel,
             otel_endpoint: Some("http://127.0.0.1:19999".into()),

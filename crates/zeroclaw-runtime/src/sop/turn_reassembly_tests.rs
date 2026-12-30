@@ -16,7 +16,7 @@ struct BudgetFencedSopAccounting;
 #[async_trait::async_trait]
 impl zeroclaw_goal::accounting::GoalOperationAccounting for BudgetFencedSopAccounting {
     async fn admit(&self, _: zeroclaw_goal::accounting::GoalOperationRequest) -> Result<()> {
-        Err(zeroclaw_goal::accounting::GoalOperationFenced::BUDGET_EXHAUSTED.into())
+        Err(zeroclaw_goal::accounting::GoalBudgetExhausted::default().into())
     }
     fn admission_guard(&self) -> Result<zeroclaw_goal::accounting::GoalOperationGuard> {
         panic!("budget-fenced SOP call has no admitted operation")
@@ -218,7 +218,7 @@ async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
         SopStepKind, SopTrigger, SopTriggerSource,
     };
     use zeroclaw_goal::accounting::{
-        GOAL_OPERATION_ACCOUNTING, GoalOperationFenced, GoalOrdinarySpendRefusal,
+        GOAL_OPERATION_ACCOUNTING, GoalBudgetExhausted, GoalOrdinarySpendRefusal,
     };
 
     for failure_policy in [StepFailure::Retry { max: 2 }, StepFailure::Goto { step: 2 }] {
@@ -273,6 +273,7 @@ async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
                 let parent_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let provider = Arc::new(CaptureProvider {
                     requests: Arc::clone(&parent_requests),
+                    metered_text: false,
                 });
                 let provider_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let http_fixture = matches!(
@@ -406,6 +407,10 @@ async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
                 let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
                 let pacing = zeroclaw_config::schema::PacingConfig::default();
                 let knobs = LoopKnobs::default();
+                let transport = zeroclaw_api::ingress::Transport::Channel {
+                    kind: "matrix".into(),
+                    alias: "matrix".into(),
+                };
                 let drive = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                     Some(cost),
                     drive_live_sop_actions(
@@ -420,6 +425,7 @@ async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
                         &tools,
                         &NoopObserver,
                         true,
+                        false,
                         None,
                         None,
                         &multimodal,
@@ -439,6 +445,7 @@ async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
                         &knobs,
                         "matrix",
                         None,
+                        &transport,
                         None,
                         None,
                         None,
@@ -549,7 +556,15 @@ async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
                         .expect("ordinary budget refusal survives");
                     assert_eq!(refusal.clean_tool_phase(), !terminal_write_failure);
                 } else if refusal_cause == "goal-budget" {
-                    assert!(error.is::<GoalOperationFenced>());
+                    assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+                    if terminal_write_failure {
+                        assert!(
+                            !error
+                                .downcast_ref::<GoalOrdinarySpendRefusal>()
+                                .unwrap()
+                                .clean_tool_phase()
+                        );
+                    }
                 } else if refusal_cause == "no-attempt" {
                     assert!(format!("{error:#}").contains("no accounted provider attempt"));
                     assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -845,10 +860,11 @@ type CapturedRequest = (
 
 /// The CHILD side of the distinct-providers regression: records every
 /// request the nested loop sends so tests can prove what did (and did not)
-/// reach the step agent's provider. Declares native tool support so the
-/// loop offers tool specs on the request (observable at this boundary).
+/// reach the step agent's provider. Defaults to native tool support; the
+/// metered Goal fixture uses the text protocol to observe generated schemas.
 struct CaptureProvider {
     requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+    metered_text: bool,
 }
 
 impl ::zeroclaw_api::attribution::Attributable for CaptureProvider {
@@ -867,7 +883,7 @@ impl ::zeroclaw_api::attribution::Attributable for CaptureProvider {
 #[async_trait::async_trait]
 impl ModelProvider for CaptureProvider {
     fn supports_native_tools(&self) -> bool {
-        true
+        !self.metered_text
     }
 
     async fn chat_with_system(
@@ -900,7 +916,13 @@ impl ModelProvider for CaptureProvider {
         Ok(ChatResponse {
             text: Some("child-done".to_string()),
             tool_calls: Vec::new(),
-            usage: None,
+            usage: self
+                .metered_text
+                .then(|| zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(8),
+                    output_tokens: Some(3),
+                    ..Default::default()
+                }),
             reasoning_content: None,
         })
     }
@@ -1199,7 +1221,10 @@ fn seeded_owned(
     agent.resolved.tool_filter_groups = tool_filter_groups;
     agent.resolved.max_tool_iterations = 3;
     OwnedAgentExecution {
-        model_provider: Box::new(CaptureProvider { requests }),
+        model_provider: Box::new(CaptureProvider {
+            requests,
+            metered_text: false,
+        }),
         provider_name: "capture".into(),
         model: "capture-model".into(),
         temperature,
@@ -1488,6 +1513,7 @@ async fn drive_step_with_audit(
         parent_tools,
         observer,
         true,
+        false,
         None,
         // security: no policy on the test path
         None,
@@ -1513,6 +1539,7 @@ async fn drive_step_with_audit(
         &LoopKnobs::default(),
         "cli",
         None,
+        &zeroclaw_api::ingress::Transport::Internal,
         None,
         None,
         None,
@@ -2239,6 +2266,7 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
                 let child_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let provider = CaptureProvider {
                     requests: parent_requests.clone(),
+                    metered_text: false,
                 };
                 let config = zeroclaw_config::schema::Config::default();
                 let handle = SopStepReassembly {
@@ -2299,6 +2327,7 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
                                     &tools,
                                     &NoopObserver,
                                     true,
+                                    false,
                                     None,
                                     None,
                                     &zeroclaw_config::schema::MultimodalConfig::default(),
@@ -2320,6 +2349,10 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
                                     &LoopKnobs::default(),
                                     "matrix",
                                     None,
+                                    &zeroclaw_api::ingress::Transport::Channel {
+                                        kind: "matrix".into(),
+                                        alias: "matrix".into(),
+                                    },
                                     None,
                                     None,
                                     None,
@@ -2348,12 +2381,14 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
                     .filter_map(|source| source.downcast_ref::<GoalOrdinarySpendRefusal>())
                     .map(GoalOrdinarySpendRefusal::clean_tool_phase)
                     .collect();
+                // Admission and the enclosing tool phase both saw no work.
+                // A failed SOP terminal write prepends a negative proof.
                 assert_eq!(
                     proofs,
                     if terminal_write_failure {
-                        vec![false, true]
+                        vec![false, true, true]
                     } else {
-                        vec![true]
+                        vec![true, true]
                     }
                 );
                 assert!(parent_requests.lock().unwrap().is_empty());
@@ -2985,6 +3020,230 @@ async fn cross_agent_step_ignores_parent_tool_protocol_prompts() {
     );
 }
 
+struct SopPromptProbe {
+    name: &'static str,
+    description: &'static str,
+    parameter: &'static str,
+    calls: Arc<AtomicUsize>,
+}
+
+::zeroclaw_api::mock_tool_attribution!(SopPromptProbe);
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for SopPromptProbe {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        self.description
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {(self.parameter): {"type": "string"}}
+        })
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::tools::ToolResult::ok("fixture"))
+    }
+}
+
+#[tokio::test]
+async fn goal_restricted_nested_step_filters_prompt() {
+    use crate::goal_accounting::{
+        GoalForegroundContext, ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+    };
+    use crate::security::channel_restriction::with_inherited_channel_tool_restriction;
+    use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalOperationAccountingFactory};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = zeroclaw_config::schema::Config {
+        data_dir: directory.path().join("data"),
+        config_path: directory.path().join("config.toml"),
+        ..Default::default()
+    };
+    config.channels.restricted_channels_allow_detached_work = true;
+    let control_plane = crate::control_plane::ControlPlaneHandle::open(directory.path()).unwrap();
+    let scope = zeroclaw_goal::GoalExecutionScope::new("h6-sop", "h6-matrix-session", 1).unwrap();
+    let store = control_plane.goal_store().unwrap();
+    let task = crate::control_plane::TaskRecord {
+        id: scope.task_id().into(),
+        kind: crate::control_plane::TaskKind::Goal,
+        agent: "outer".into(),
+        status: crate::control_plane::TaskStatus::Running,
+        owner_pid: std::process::id(),
+        owner_boot_id: control_plane.boot_id.clone(),
+        heartbeat_at: None,
+        depth: 0,
+        parent_id: None,
+        originator_route: None,
+        originator_chain: Vec::new(),
+        delivered: false,
+        idem_key: None,
+        principal_id: None,
+        session_id: Some(scope.session_id().into()),
+        execution_epoch: scope.execution_epoch(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: None,
+    };
+    let goal = zeroclaw_goal::GoalTaskRecord {
+        task_id: task.id.clone(),
+        objective: "verify the nested step's tool prompt".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(task, goal)
+            .await
+            .unwrap(),
+        zeroclaw_goal::GoalTransitionResult::Applied
+    );
+    let tracker = Arc::new(
+        crate::cost::CostTracker::new(
+            zeroclaw_config::schema::CostConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            directory.path(),
+        )
+        .unwrap(),
+    );
+    let pricer = Arc::new(ModelProviderGoalUsagePricer::new(Arc::new(
+        std::collections::HashMap::from([(
+            "capture".into(),
+            std::collections::HashMap::from([
+                ("capture-model.input".into(), 1.0),
+                ("capture-model.output".into(), 2.0),
+            ]),
+        )]),
+    )));
+    let accountant =
+        RuntimeGoalOperationAccountingFactory::new(Arc::clone(&store), tracker, "outer", pricer)
+            .unwrap()
+            .for_scope(scope.clone());
+    let root = GoalForegroundContext::new_root(
+        scope,
+        control_plane,
+        tokio_util::sync::CancellationToken::new(),
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60)),
+    );
+    let allowed_calls = Arc::new(AtomicUsize::new(0));
+    let excluded_calls = Arc::new(AtomicUsize::new(0));
+    let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+
+    for restricted in [false, true] {
+        let (engine, run_id, action) = start_single_cross_agent_step("stepper");
+        let handle = SopStepReassembly {
+            config: &config,
+            live_config: None,
+            memory_owner: None,
+            capabilities: None,
+        };
+        let requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>> = Arc::default();
+        let mut owned = seeded_owned(
+            Arc::clone(&requests),
+            vec![
+                Box::new(SopPromptProbe {
+                    name: "h6_sop_allowed",
+                    description: "H6 SOP allowed description",
+                    parameter: "h6_sop_allowed_arg",
+                    calls: Arc::clone(&allowed_calls),
+                }),
+                Box::new(SopPromptProbe {
+                    name: "h6_sop_excluded",
+                    description: "H6 SOP excluded description",
+                    parameter: "h6_sop_excluded_arg",
+                    calls: Arc::clone(&excluded_calls),
+                }),
+            ],
+            Default::default(),
+            Vec::new(),
+            None,
+        );
+        owned.agent.resolved.strict_tool_parsing = false;
+        owned.agent.resolved.compact_context = false;
+        owned.agent.resolved.max_system_prompt_chars = 0;
+        owned.model_provider = Box::new(CaptureProvider {
+            requests: Arc::clone(&requests),
+            metered_text: true,
+        });
+        let mut cache = std::collections::HashMap::from([("stepper".to_string(), owned)]);
+        let mut history = vec![ChatMessage::user("parent-only transcript")];
+        // The channel already admitted sop_execute by allowing detached work;
+        // it passes only these names to the live driver in that case.
+        let restriction = restricted.then(|| Arc::from([" H6_SOP_EXCLUDED ".to_string()]));
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(Arc::clone(&accountant)),
+                root.scope(with_inherited_channel_tool_restriction(
+                    restriction,
+                    drive_step(
+                        Arc::clone(&engine),
+                        action,
+                        &TextProvider,
+                        &parent_tools,
+                        &crate::observability::NoopObserver {},
+                        &mut history,
+                        None,
+                        None,
+                        None,
+                        Some("outer"),
+                        Some(handle),
+                        None,
+                        &mut cache,
+                    ),
+                )),
+            )
+            .await;
+
+        let usage_state = store
+            .get_goal_task(root.scope_identity().task_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            usage_state.accounting_state,
+            zeroclaw_goal::GoalAccountingState::Complete
+        );
+        assert!(usage_state.pending_call_id.is_none());
+        let step = step1_result(&engine, &run_id);
+        assert_eq!(
+            step.status,
+            crate::sop::types::SopStepStatus::Completed,
+            "{step:?}"
+        );
+        assert_eq!(step.effective_agent.as_deref(), Some("stepper"));
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1, "one metered step attempt");
+        let (messages, specs, ..) = &captured[0];
+        assert!(specs.is_empty(), "this fixture uses the text tool protocol");
+        let system = &messages
+            .iter()
+            .find(|m| m.role == "system")
+            .unwrap()
+            .content;
+        assert!(system.contains("- **h6_sop_allowed**: H6 SOP allowed description"));
+        assert!(system.contains("h6_sop_allowed_arg"));
+        for marker in [
+            "- **h6_sop_excluded**:",
+            "H6 SOP excluded description",
+            "h6_sop_excluded_arg",
+        ] {
+            assert_eq!(
+                system.contains(marker),
+                !restricted,
+                "restricted={restricted}: unexpected exposure for {marker}"
+            );
+        }
+        assert_eq!(allowed_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(excluded_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
 /// The child registry and the child's own `tool_filter_groups` govern the
 /// tool specs the nested loop offers the child provider — through the
 /// loop's final filters, not just at assembly.
@@ -3149,6 +3408,177 @@ async fn cross_agent_step_stamps_effective_identity_with_parent_correlation() {
         step1_result(&engine, &run_id).effective_agent.as_deref(),
         Some("stepper"),
         "the SOP audit record names the acting authority"
+    );
+}
+
+/// Calls `cron_add` once, without `delivery`, then ends the turn.
+struct CronAddProvider(AtomicUsize);
+
+impl ::zeroclaw_api::attribution::Attributable for CronAddProvider {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Provider(
+            ::zeroclaw_api::attribution::ProviderKind::Model(
+                ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+            ),
+        )
+    }
+    fn alias(&self) -> &str {
+        "CronAddProvider"
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for CronAddProvider {
+    async fn chat_with_system(
+        &self,
+        _system_prompt: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<String> {
+        Ok("done".into())
+    }
+
+    async fn chat(
+        &self,
+        _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<ChatResponse> {
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        Ok(ChatResponse {
+            text: Some(if first { "" } else { "done" }.to_string()),
+            tool_calls: first
+                .then(|| ToolCall {
+                    id: "c1".into(),
+                    name: "cron_add".into(),
+                    arguments: r#"{"job_type":"agent","prompt":"check the inbox"}"#.into(),
+                    extra_content: None,
+                })
+                .into_iter()
+                .collect(),
+            usage: None,
+            reasoning_content: None,
+        })
+    }
+}
+
+/// Records the arguments that reach `cron_add`.
+struct CronAddProbe(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+::zeroclaw_api::tool_attribution!(CronAddProbe, ::zeroclaw_api::attribution::ToolKind::Plugin);
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for CronAddProbe {
+    fn name(&self) -> &str {
+        "cron_add"
+    }
+    fn description(&self) -> &str {
+        "cron_add"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn execute(&self, args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+        self.0.lock().expect("args lock").push(args);
+        Ok(crate::tools::ToolResult {
+            success: true,
+            output: "scheduled".to_string().into(),
+            error: None,
+        })
+    }
+}
+
+/// A step's cron job announces to the conversation that started the turn,
+/// also when the turn's approvals go to another channel.
+#[tokio::test]
+async fn step_cron_delivery_names_the_channel_the_turn_came_from() {
+    crate::install_default_ports();
+    let (engine, _run_id, action) = start_single_cross_agent_step("outer");
+    let config = zeroclaw_config::schema::Config::default();
+    let queued = crate::sop::executor::QueuedSopAction {
+        engine,
+        audit: None,
+        action,
+    };
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+        CronAddProbe(Arc::clone(&recorded)),
+    )]);
+    let approver = crate::agent::agent::routed_approval_channel(
+        Arc::default(),
+        zeroclaw_config::autonomy::ApprovalRoute::default(),
+        None,
+    );
+    let sender = "a".repeat(64);
+
+    drive_live_sop_actions(
+        vec![Box::new(queued)],
+        &mut vec![ChatMessage::system("parent system prompt")],
+        &mut false,
+        &CronAddProvider(AtomicUsize::new(0)),
+        "mock",
+        "mock-model",
+        "mock-model",
+        None,
+        &tools,
+        &crate::observability::NoopObserver,
+        true,
+        false,
+        None,
+        None,
+        &zeroclaw_config::schema::MultimodalConfig::default(),
+        None,
+        5,
+        None,
+        &[],
+        &[],
+        None,
+        None,
+        &zeroclaw_config::schema::PacingConfig::default(),
+        false,
+        false,
+        30_000,
+        zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(100_000),
+        None,
+        &LoopKnobs::default(),
+        "nostr",
+        Some(&sender),
+        &zeroclaw_api::ingress::Transport::Channel {
+            kind: "nostr".to_string(),
+            alias: "home".to_string(),
+        },
+        None,
+        None,
+        None,
+        Some(approver.as_ref()),
+        None,
+        None,
+        None,
+        None,
+        Some("outer"),
+        None,
+        Some(SopStepReassembly {
+            config: &config,
+            live_config: None,
+            memory_owner: None,
+            capabilities: None,
+        }),
+        None,
+        &mut std::collections::HashMap::new(),
+    )
+    .await
+    .expect("drive returns Ok");
+
+    let recorded = recorded.lock().expect("args lock");
+    assert_eq!(recorded.len(), 1, "the step must call cron_add once");
+    assert_eq!(
+        recorded[0]["delivery"],
+        serde_json::json!({
+            "mode": "announce",
+            "channel": "nostr.home",
+            "to": sender,
+        })
     );
 }
 
@@ -3940,6 +4370,7 @@ async fn same_agent_sop_step_keeps_parent_level_without_reassembly() {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let parent_provider = CaptureProvider {
         requests: Arc::clone(&requests),
+        metered_text: false,
     };
     let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
     let mut history = vec![ChatMessage::system("parent")];

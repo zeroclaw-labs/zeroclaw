@@ -62,6 +62,7 @@ struct RecallObservation {
     query: String,
     memory_session: Option<String>,
     tool_session: Option<String>,
+    caller_id: Option<String>,
 }
 
 impl RecallMemory {
@@ -74,7 +75,11 @@ impl RecallMemory {
                 entry.memory_session.as_deref(),
                 Some(persistence_key.as_str())
             );
-            assert_eq!(entry.tool_session.as_deref(), Some(SESSION_ID));
+            assert_eq!(
+                entry.tool_session.as_deref(),
+                Some(persistence_key.as_str())
+            );
+            assert_eq!(entry.caller_id.as_deref(), Some(SESSION_ID));
         }
     }
 }
@@ -125,6 +130,10 @@ impl Memory for RecallMemory {
         self.queries.lock().unwrap().push(RecallObservation {
             query: query.to_owned(),
             memory_session: session.map(str::to_owned),
+            caller_id: zeroclaw_api::TOOL_LOOP_SESSION_ID
+                .try_with(Clone::clone)
+                .ok()
+                .flatten(),
             tool_session: zeroclaw_api::TOOL_LOOP_SESSION_KEY
                 .try_with(Clone::clone)
                 .ok()
@@ -406,9 +415,10 @@ pub(super) async fn assert_recall_scenario(
     // Both the resumed worker and its continuation must inherit the session.
     memory.assert_parent_scopes(3);
     let queries = memory.queries.lock().unwrap();
+    let resume_query = resume.replace('\n', " ");
     assert_eq!(queries[0].query, start);
-    assert_eq!(queries[1].query, resume);
-    assert_eq!(queries[2].query, resume);
+    assert_eq!(queries[1].query, resume_query);
+    assert_eq!(queries[2].query, resume_query);
 }
 
 #[tokio::test]

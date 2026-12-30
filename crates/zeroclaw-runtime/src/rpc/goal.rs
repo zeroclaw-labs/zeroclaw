@@ -40,7 +40,7 @@ use crate::{
         session::{
             GoalFrameClass, GoalFrameDelivery, GoalRecipient, GoalSessionSnapshot, GoalWireFrame,
         },
-        turn::scope_primary_session,
+        turn::{chat_session_key, scope_goal_session},
     },
 };
 
@@ -231,18 +231,20 @@ impl RpcGoalCommandSubmission {
     /// Launch only after the response is in the shared outbound queue. The
     /// same queue preserves response-before-agent-event ordering for both
     /// local IPC and WSS.
-    pub(super) async fn after_response(self) -> Result<()> {
-        self.finish(true).await
+    pub(super) fn after_response(self) -> impl std::future::Future<Output = Result<()>> {
+        self.finish(true)
     }
 
     /// Without the first acknowledgement, an unseen Goal must not launch.
-    pub(super) async fn response_delivery_failed(self) -> Result<()> {
-        self.finish(false).await
+    pub(super) fn response_delivery_failed(self) -> impl std::future::Future<Output = Result<()>> {
+        self.finish(false)
     }
 
     async fn finish(self, acknowledged: bool) -> Result<()> {
         if let Some(post_response) = self.post_response {
-            post_response.finish(acknowledged).await?;
+            // Keep the admission and cleanup future off the RPC worker's
+            // completion frame on both delivery paths.
+            Box::pin(post_response.finish(acknowledged)).await?;
         }
         Ok(())
     }
@@ -710,6 +712,7 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
             session_generation: self.session_generation,
             history_has_trim_breadcrumb: false,
             pending_parent_occurrence: None,
+            refused_parent_checkpoint: None,
             recipient: Arc::clone(&self.recipient),
             context: Arc::clone(&self.context),
             session_key: self.session_key.clone(),
@@ -731,6 +734,7 @@ struct ZeroCodeGoalExecutionLease {
     history_has_trim_breadcrumb: bool,
     // The controller appends the successful parent result once on this lease.
     pending_parent_occurrence: Option<String>,
+    refused_parent_checkpoint: Option<(GoalExecutionScope, Vec<ChatMessage>)>,
     recipient: Arc<GoalRecipient>,
     context: Arc<RpcContext>,
     session_key: GoalSessionKey,
@@ -993,6 +997,60 @@ fn goal_notice_update(
 
 #[async_trait]
 impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
+    async fn checkpoint_refused_parent_turn(&mut self, scope: &GoalExecutionScope) -> Result<()> {
+        use zeroclaw_goal::control::check_refused_parent_tool_pairs;
+        let (owner, mut rows) = self
+            .refused_parent_checkpoint
+            .take()
+            .context("missing ZeroCode Goal refused parent checkpoint")?;
+        ensure!(
+            owner.task_id() == scope.task_id()
+                && owner.execution_epoch() == scope.execution_epoch()
+                && owner.session_id() == scope.session_id()
+                && scope.session_id() == self.session_key.durable_id(),
+            "ZeroCode refused turn belongs to a different execution"
+        );
+        rows.retain(|row| {
+            row.role != "system"
+                && !(row.role == "user"
+                    && crate::agent::history_trim::is_max_iteration_summary_prompt(&row.content))
+        });
+        ensure!(
+            check_refused_parent_tool_pairs(&rows)? > 0,
+            "missing paired ZeroCode tool history"
+        );
+        let rows = crate::agent::prompt::redact_session_prompt_tool_exchanges_for_export(&rows);
+        check_refused_parent_tool_pairs(&rows)?;
+        let mut agent = self.admit_agent_effect().await?;
+        let key = chat_session_key(self.raw_session_id()?);
+        let backend = self
+            .context
+            .session_backend
+            .as_ref()
+            .context("ZeroCode session persistence is disabled")?;
+        run_session_write(|| -> Result<()> {
+            if backend.append_exchange_is_atomic() {
+                backend.append_exchange(&key, &rows)?;
+            } else {
+                let mut expected = backend.try_load(&key)?;
+                expected.extend_from_slice(&rows);
+                let write = backend.append_exchange(&key, &rows);
+                let actual = backend.try_load(&key)?;
+                if actual.len() != expected.len()
+                    || actual
+                        .iter()
+                        .zip(&expected)
+                        .any(|(a, b)| a.role != b.role || a.content != b.content)
+                {
+                    write?;
+                    bail!("ZeroCode refused parent checkpoint readback mismatch");
+                }
+            }
+            Ok(())
+        })?;
+        agent.seed_history(&rows);
+        Ok(())
+    }
     fn session_key(&self) -> &GoalSessionKey {
         &self.session_key
     }
@@ -1006,13 +1064,12 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                     "ZeroCode Goal parent was already prepared"
                 );
                 let agent = self.admit_agent_effect().await?;
-                let (prepared, history) =
-                    scope_primary_session(Some(self.raw_session_id()?), async {
-                        let mut prepared = PreparedIsolatedTurn::new(agent, input.clone())?;
-                        let history = prepared.canonical_prefix().await?;
-                        Ok::<_, anyhow::Error>((prepared, history))
-                    })
-                    .await?;
+                let (prepared, history) = scope_goal_session(self.raw_session_id()?, async {
+                    let mut prepared = PreparedIsolatedTurn::new(agent, input.clone())?;
+                    let history = prepared.canonical_prefix().await?;
+                    Ok::<_, anyhow::Error>((prepared, history))
+                })
+                .await?;
                 self.prepared_parent = Some(prepared);
                 Ok(history)
             })
@@ -1035,7 +1092,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
 
     async fn append_resume_response(&mut self, response: String) -> Result<()> {
         let mut agent = self.admit_agent_effect().await?;
-        let session_key = format!("rpc_{}", self.raw_session_id()?);
+        let session_key = chat_session_key(self.raw_session_id()?);
         let message = ChatMessage::user(&response);
         // Persist before changing the live agent. A successful resume must
         // never be visible only to this process and then vanish when the
@@ -1058,6 +1115,8 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
     ) -> Result<GoalParentTurnResult> {
         self.recipient.clear_unsaved_candidate();
         self.pending_parent_occurrence = None;
+        self.refused_parent_checkpoint = None;
+        let mut checkpoint_rows = Vec::new();
         let occurrence = self.recipient.allocate_reply_occurrence();
         let cost_context = self.cost_context();
         let result = TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -1089,7 +1148,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                                 "ZeroCode Goal continuation has an unused preparation"
                             );
                             let agent = self.admit_agent_effect().await?;
-                            scope_primary_session(Some(&session_id), async {
+                            scope_goal_session(&session_id, async {
                                 PreparedIsolatedTurn::new(agent, input)
                             })
                             .await?
@@ -1112,13 +1171,14 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                     let recall_query = self.recall_query.clone();
                     // Poll only the worker under the session scope. Delivery and
                     // verification must not acquire the worker's tool context.
-                    let run = scope_primary_session(
-                        Some(&session_id),
-                        Box::pin(prepared.run_with_presentation(
+                    let run = scope_goal_session(
+                        &session_id,
+                        Box::pin(prepared.run_with_checkpoint(
                             source,
                             &recall_query,
                             event_tx,
                             Some(occurrence),
+                            Some(&mut checkpoint_rows),
                         )),
                     );
                     tokio::pin!(run);
@@ -1208,6 +1268,16 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 Ok(parent)
             }
             Err(error) => {
+                if zeroclaw_api::turn_stop::turn_stop(&error).is_some_and(|stop| {
+                    stop.code == zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+                }) && !error.is::<crate::agent::turn::GoalToolPhaseIntegrityError>()
+                    && !error
+                        .chain()
+                        .any(|cause| cause.is::<crate::agent::turn::GoalToolPhaseIntegrityError>())
+                {
+                    self.refused_parent_checkpoint =
+                        Some((operation.execution().clone(), checkpoint_rows));
+                }
                 if !GoalOperationFenced::defer_model_admission_error(&error) {
                     let _ = self.publish_parent_turn_failure(&error).await;
                 }
@@ -1288,7 +1358,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
     }
 
     async fn append_parent_candidate(&mut self, candidate: String) -> Result<()> {
-        let session_key = format!("rpc_{}", self.raw_session_id()?);
+        let session_key = chat_session_key(self.raw_session_id()?);
         let row = zeroclaw_infra::session_backend::SessionTranscriptRow {
             message: ChatMessage::assistant(&candidate),
             reply_occurrence: self.pending_parent_occurrence.take(),
@@ -1319,7 +1389,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
 
     async fn append_stopped_parent_checkpoint(&mut self, rows: &[ChatMessage]) -> Result<()> {
         let mut agent = self.admit_agent_effect().await?;
-        let session_key = format!("rpc_{}", self.raw_session_id()?);
+        let session_key = chat_session_key(self.raw_session_id()?);
         let backend = self
             .context
             .session_backend

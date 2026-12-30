@@ -15,7 +15,7 @@ use zeroclaw_runtime::{
             LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess,
             ResolvedRuntimeKnobs, scope_session_key, scope_thread_id,
         },
-        memory_inject::{MemoryInjectConfig, TurnMemory},
+        memory_inject::TurnMemory,
     },
     approval::ApprovalManager,
     observability::Observer,
@@ -67,6 +67,25 @@ impl<'a> PrimaryChannelTurn<'a> {
             restriction: (!restriction.is_empty()).then(|| restriction.into()),
             excluded_tools,
         }
+    }
+
+    pub(super) fn for_goal(
+        context: &'a ChannelRuntimeContext,
+        message: &'a ChannelMessage,
+        history_key: &'a str,
+    ) -> Self {
+        let mut primary = Self::new(context, message, history_key);
+        if primary.restriction.is_some() {
+            zeroclaw_runtime::security::channel_restriction::exclude_registered_matches(
+                context.tools_registry.as_ref(),
+                &mut primary.excluded_tools,
+            );
+        }
+        primary
+    }
+
+    pub(super) fn restriction(&self) -> &[String] {
+        self.restriction.as_deref().unwrap_or_default()
     }
 
     /// Effort classification excludes media markers and enrichment. Legacy
@@ -153,6 +172,7 @@ impl<'a> PrimaryChannelTurn<'a> {
         provider: &dyn ModelProvider,
         route: &ChannelRouteSelection,
         thinking: &ChannelThinkingResolution,
+        host_prompt: &str,
         refresh: bool,
     ) -> String {
         let ctx = self.context;
@@ -169,7 +189,7 @@ impl<'a> PrimaryChannelTurn<'a> {
         let protocol = super::callable_protocol_exposed_for_channel_turn(
             native,
             ctx.agent_cfg.resolved.strict_tool_parsing,
-            ctx.system_prompt.as_str(),
+            host_prompt,
         );
         // Room purpose belongs to the exact alias and reply target. A
         // fallback channel handle must not contribute another room's purpose.
@@ -180,7 +200,7 @@ impl<'a> PrimaryChannelTurn<'a> {
             .and_then(|room| room.purpose);
         let base = super::system_prompt_for_channel_turn(
             ctx,
-            ctx.system_prompt.as_str(),
+            host_prompt,
             refresh,
             protocol,
             excluded,
@@ -192,7 +212,8 @@ impl<'a> PrimaryChannelTurn<'a> {
             super::find_channel_for_message(&ctx.channels_by_name, msg),
             native,
         );
-        if super::send_message_to_peer_tool_available(ctx, msg)
+        if !excluded.iter().any(|name| name == "send_message_to_peer")
+            && super::send_message_to_peer_tool_available(ctx, msg)
             && let Some(channel_ref) = super::peer_prompt_channel_ref(ctx, msg)
         {
             let peer_map =
@@ -212,7 +233,11 @@ impl<'a> PrimaryChannelTurn<'a> {
     }
 
     /// Memory belongs to the admitting message, not the selection query.
-    pub(super) fn memory(&self, defaults: &ChannelRuntimeDefaultsSnapshot) -> TurnMemory<'a> {
+    pub(super) fn memory(
+        &self,
+        defaults: &ChannelRuntimeDefaultsSnapshot,
+        goal: bool,
+    ) -> TurnMemory<'a> {
         let ctx = self.context;
         let mut sessions: Vec<_> = super::sender_memory_session_ids(self.message, self.history_key)
             .into_iter()
@@ -221,6 +246,10 @@ impl<'a> PrimaryChannelTurn<'a> {
         if super::is_group_reply_target(&self.message.reply_target) {
             sessions.push(Some(self.history_key.to_owned()));
         }
+        let mut cfg = super::turn_memory_inject_config(defaults, &ctx.agent_alias);
+        if goal {
+            cfg.external_rerank = None;
+        }
         TurnMemory {
             handle: ctx.memory.as_ref(),
             query: self.message.content.clone(),
@@ -228,16 +257,7 @@ impl<'a> PrimaryChannelTurn<'a> {
             suppress: !defaults
                 .config
                 .effective_memory_auto_recall(&ctx.agent_alias),
-            // Resolve the reloadable limit from this turn's config snapshot.
-            cfg: MemoryInjectConfig {
-                min_relevance_score: ctx.min_relevance_score,
-                ..MemoryInjectConfig::from_memory_config(
-                    &ctx.prompt_config.memory,
-                    defaults
-                        .config
-                        .effective_memory_recall_limit(&ctx.agent_alias),
-                )
-            },
+            cfg,
         }
     }
 
@@ -296,6 +316,7 @@ pub(super) fn resolved_channel_execution<'a>(
             tools_registry: context.tools_registry.as_ref(),
             observer,
             silent: true,
+            live_sop_interactive: false,
             approval: Some(approval_manager),
             // Preserve the same agent policy used by ordinary channel turns;
             // it governs whether image markers resolve before the no-vision

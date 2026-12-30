@@ -22,7 +22,7 @@
 char lineBuf[MAX_LINE];
 int lineLen = 0;
 
-// Parse integer from JSON: "pin":13 or "value":1
+// Parse the pin for gpio_read.
 int parseArg(const char* key, const char* json) {
   char search[32];
   snprintf(search, sizeof(search), "\"%s\":", key);
@@ -30,6 +30,43 @@ int parseArg(const char* key, const char* json) {
   if (!p) return -1;
   p += strlen(search);
   return atoi(p);
+}
+
+bool consumeToken(const char*& p, const char* token) {
+  p += strspn(p, " \t\r\n");
+  size_t len = strlen(token);
+  if (strncmp(p, token, len) != 0) return false;
+  p += len;
+  return true;
+}
+
+// Only convert complete, bounded decimal tokens. Bare atoi maps non-numbers
+// to LOW and can overflow the Uno's 16-bit int.
+bool parseWriteArgs(const char* json, int& pin, int& value) {
+  const char* p = NULL;
+  while ((json = strstr(json, "\"args\"")) != NULL) {
+    json += strlen("\"args\"");
+    if (!consumeToken(json, ":")) continue;
+    if (p) return false;
+    p = json;
+  }
+  if (!p || !consumeToken(p, "{")) return false;
+
+  pin = value = -1;
+  do {
+    int* arg;
+    if (consumeToken(p, "\"pin\"")) arg = &pin;
+    else if (consumeToken(p, "\"value\"")) arg = &value;
+    else return false;
+    if (*arg != -1 || !consumeToken(p, ":")) return false;
+
+    p += strspn(p, " \t\r\n");
+    size_t digits = strspn(p, "0123456789");
+    if (digits == 0 || digits > 2 || (digits > 1 && *p == '0')) return false;
+    *arg = atoi(p);
+    p += digits;
+  } while (consumeToken(p, ","));
+  return consumeToken(p, "}") && (value == 0 || value == 1);
 }
 
 // Extract "id" for response
@@ -96,8 +133,13 @@ void handleLine(const char* line) {
   }
 
   if (hasCmd(line, "gpio_write")) {
-    int pin = parseArg("pin", line);
-    int value = parseArg("value", line);
+    int pin, value;
+    if (!parseWriteArgs(line, pin, value)) {
+      Serial.print("{\"id\":\"");
+      Serial.print(idBuf);
+      Serial.println("\",\"ok\":false,\"result\":\"\",\"error\":\"Expected pin 0-13 and value 0 or 1\"}");
+      return;
+    }
     if (pin < 0 || pin > 13) {
       Serial.print("{\"id\":\"");
       Serial.print(idBuf);
@@ -107,7 +149,7 @@ void handleLine(const char* line) {
       return;
     }
     pinMode(pin, OUTPUT);
-    digitalWrite(pin, value ? HIGH : LOW);
+    digitalWrite(pin, value == 1 ? HIGH : LOW);
     Serial.print("{\"id\":\"");
     Serial.print(idBuf);
     Serial.println("\",\"ok\":true,\"result\":\"done\"}");

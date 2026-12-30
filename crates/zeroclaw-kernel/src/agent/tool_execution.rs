@@ -140,6 +140,7 @@ pub(crate) struct ToolDispatchContext<'a> {
     pub excluded_tools: &'a [String],
     pub approval: Option<&'a ApprovalManager>,
     pub model_switch_callback: Option<&'a ModelSwitchCallback>,
+    pub interactive_authorization: bool,
 }
 
 /// Exclusion predicate shared with elicitation: a tool the executor would
@@ -197,16 +198,8 @@ pub(crate) fn dispatch_tool_name(name: &str, dispatch: ToolDispatchContext<'_>) 
 
 /// Resolve capture admission from the executor's live callable registry and
 /// approval manager. Tool names alone do not grant native trust.
-fn may_capture_local_file_diff(
-    tool: &dyn Tool,
-    dispatch: ToolDispatchContext<'_>,
-    has_event_sink: bool,
-) -> bool {
-    if !has_event_sink
-        || !LOCAL_FILE_DIFFS_ALLOWED
-            .try_with(|allowed| *allowed)
-            .unwrap_or(false)
-        || tool.name() != "file_write"
+fn may_read_before_write(tool: &dyn Tool, dispatch: ToolDispatchContext<'_>) -> bool {
+    if !matches!(tool.name(), "file_write" | "file_edit")
         || tool.tool_provenance() != ToolProvenance::Native
         || dispatch.approval.is_some_and(|approval| {
             approval.approval_requirement("file_read") == ApprovalRequirement::Prompt
@@ -242,14 +235,14 @@ fn step_scoped_exclusions(dispatch: ToolDispatchContext<'_>) -> Option<Vec<Strin
 fn record_tool_call_start(
     call_name: &str,
     tool_call_id_owned: Option<String>,
-    full_args: &str,
+    observable_args: Option<&str>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
 ) {
     observer.record_event(&ObserverEvent::ToolCallStart {
         tool: call_name.to_string(),
         tool_call_id: tool_call_id_owned,
-        arguments: Some(full_args.to_string()),
+        arguments: observable_args.map(str::to_string),
         channel: Some(meta.channel_name.to_string()),
         agent_alias: meta.agent_alias.map(|s| s.to_string()),
         parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
@@ -282,11 +275,13 @@ pub(crate) fn undispatchable_tool_outcome(
         DispatchResolution::Unknown => true,
     };
     let full_args = goal_ask_user::event_args(call_name, call_arguments).to_string();
+    let observable_args =
+        (!is_sensitive_session_prompt_tool(call_name)).then_some(full_args.as_str());
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     record_tool_call_start(
         call_name,
         tool_call_id_owned.clone(),
-        &full_args,
+        observable_args,
         meta,
         observer,
     );
@@ -296,7 +291,7 @@ pub(crate) fn undispatchable_tool_outcome(
         unknown_tool_outcome(
             call_name,
             tool_call_id_owned,
-            &full_args,
+            observable_args,
             meta,
             observer,
             duration,
@@ -305,7 +300,7 @@ pub(crate) fn undispatchable_tool_outcome(
         unavailable_tool_outcome(
             call_name,
             tool_call_id_owned,
-            &full_args,
+            observable_args.unwrap_or("[redacted session prompt]"),
             meta,
             observer,
             duration,
@@ -316,7 +311,7 @@ pub(crate) fn undispatchable_tool_outcome(
 fn unknown_tool_outcome(
     call_name: &str,
     tool_call_id_owned: Option<String>,
-    full_args: &str,
+    observable_args: Option<&str>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
     duration: Duration,
@@ -327,7 +322,7 @@ fn unknown_tool_outcome(
         tool_call_id: tool_call_id_owned,
         duration,
         success: false,
-        arguments: Some(full_args.to_string()),
+        arguments: observable_args.map(str::to_string),
         result: Some(scrub_credentials(&reason)),
         channel: Some(meta.channel_name.to_string()),
         agent_alias: meta.agent_alias.map(|s| s.to_string()),
@@ -445,6 +440,7 @@ pub(crate) async fn execute_one_tool(
         cancellation_token,
         receipt_generator,
         event_tx,
+        0,
     )
     .await
     .map(|completed| completed.outcome)
@@ -466,6 +462,7 @@ pub async fn test_execute_scoped_tool(
         excluded_tools: &[],
         approval: None,
         model_switch_callback: None,
+        interactive_authorization: false,
     };
     execute_one_tool(
         name,
@@ -491,14 +488,17 @@ async fn execute_one_tool_with_provenance(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    max_tool_result_chars: usize,
 ) -> Result<CompletedToolExecution> {
     let event_args = goal_ask_user::event_args(call_name, &call_arguments);
     let full_args = event_args.to_string();
+    let sensitive_session_prompt = is_sensitive_session_prompt_tool(call_name);
+    let observable_args = (!sensitive_session_prompt).then_some(full_args.clone());
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     record_tool_call_start(
         call_name,
         tool_call_id_owned.clone(),
-        &full_args,
+        observable_args.as_deref(),
         meta,
         observer,
     );
@@ -513,7 +513,9 @@ async fn execute_one_tool_with_provenance(
                 outcome: unavailable_tool_outcome(
                     call_name,
                     tool_call_id_owned,
-                    &full_args,
+                    observable_args
+                        .as_deref()
+                        .unwrap_or("[redacted session prompt]"),
                     meta,
                     observer,
                     start.elapsed(),
@@ -527,7 +529,7 @@ async fn execute_one_tool_with_provenance(
                 outcome: unknown_tool_outcome(
                     call_name,
                     tool_call_id_owned,
-                    &full_args,
+                    observable_args.as_deref(),
                     meta,
                     observer,
                     start.elapsed(),
@@ -544,21 +546,34 @@ async fn execute_one_tool_with_provenance(
         tool = %call_name,
     );
 
-    // Auto tool I/O propagation: emit Start with full input, run the
-    // tool, then emit Complete or Fail with full output. Per-tool
-    // execute() impls add zero logging.
+    // Session-prompt payloads stay out even with full tool I/O capture.
+    let tool_meta = || ::serde_json::json!({"tool": call_name, "tool_call_id": tool_call_id});
     let _start_guard = tool_span.clone().entered();
-    ::zeroclaw_log::record!(
-        DEBUG,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
-            .with_category(::zeroclaw_log::EventCategory::Tool)
-            .with_attrs(::serde_json::json!({
-                "tool": call_name,
-                "tool_call_id": tool_call_id,
-                "input": event_args,
-            })),
-        format!("tool call: {call_name}")
-    );
+    if !sensitive_session_prompt {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_attrs(tool_meta()),
+            format!("tool call: {call_name}"),
+            tool_io = zeroclaw_log::writer::ToolLogPayload::capture(tool.name(), call_name, || {
+                super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                    "input": event_args,
+                }))
+            })
+        );
+    } else {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_attrs(::serde_json::json!({
+                    "tool": call_name,
+                    "tool_call_id": tool_call_id,
+                })),
+            format!("tool call: {call_name} (content redacted)")
+        );
+    }
     drop(_start_guard);
 
     // Stable correlation id for this call's pending ToolCall and terminal
@@ -569,7 +584,7 @@ async fn execute_one_tool_with_provenance(
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    if let Some(tx) = event_tx {
+    if !sensitive_session_prompt && let Some(tx) = event_tx {
         let _ = tx
             .send(TurnEvent::ToolCall {
                 id: event_call_id.clone(),
@@ -580,39 +595,26 @@ async fn execute_one_tool_with_provenance(
     }
 
     let participating = crate::goal_accounting::GoalForegroundContext::is_participating();
-    let local_file_diff_capture = may_capture_local_file_diff(tool, dispatch, event_tx.is_some())
-        .then(LocalFileDiffCapture::new);
-    // Use the effective turn identity even when a delegate inherited the tool object.
-    let context =
-        ToolExecutionContext::new(cancellation_token.cloned()).with_agent_alias(meta.agent_alias);
+    let native_file_read = may_read_before_write(tool, dispatch);
+    let local_file_diff_capture = (native_file_read
+        && tool.name() == "file_write"
+        && event_tx.is_some()
+        && LOCAL_FILE_DIFFS_ALLOWED
+            .try_with(|allowed| *allowed)
+            .unwrap_or(false))
+    .then(LocalFileDiffCapture::new);
+    // The effective turn (including a bounded delegate) owns the identity.
+    // The registry may hold a tool object inherited from a different agent.
+    let context = ToolExecutionContext::new(cancellation_token.cloned())
+        .with_agent_alias(meta.agent_alias)
+        .with_native_file_read(native_file_read)
+        .with_interactive_authorization(dispatch.interactive_authorization);
     let context = if participating {
         context.with_goal_foreground()
     } else {
         context
     };
     let possible_child = participating && tool.may_invoke_agent_child(&call_arguments);
-    let execute = async {
-        // Event delivery above can suspend: recheck at the actual invocation,
-        // including for child-capable tools that must not be dropped once started.
-        if crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed() {
-            return (Err(ToolExecutionCancelled.into()), None);
-        }
-        let call = tool.execute_with_context(call_arguments.clone(), &context);
-        if possible_child {
-            goal_delegate::track(context.scope_only(call)).await
-        } else if participating
-            && call_name == "ask_user"
-            && matches!(resolved, ResolvedTool::Static(_))
-            && !crate::ports::sop::step_capture_active()
-        {
-            (
-                goal_ask_user::direct_dispatch(context.run(call)).await,
-                None,
-            )
-        } else {
-            (context.run(call).await, None)
-        }
-    };
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
@@ -623,7 +625,36 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(crate::agent::turn::without_tool_protocol_prompts(execute)),
+        Box::pin(async {
+            let execution = crate::agent::turn::without_tool_protocol_prompts(async {
+                // Event delivery above can suspend: recheck at the actual invocation,
+                // including for child-capable tools that must not be dropped once started.
+                if crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed() {
+                    return (Err(ToolExecutionCancelled.into()), None);
+                }
+                let call = tool.execute_with_context(call_arguments.clone(), &context);
+                if possible_child {
+                    goal_delegate::track(context.scope_only(call)).await
+                } else if participating
+                    && call_name == "ask_user"
+                    && matches!(resolved, ResolvedTool::Static(_))
+                    && !crate::ports::sop::step_capture_active()
+                {
+                    (
+                        goal_ask_user::direct_dispatch(context.run(call)).await,
+                        None,
+                    )
+                } else {
+                    (context.run(call).await, None)
+                }
+            });
+            // Only Goal-owned tools require an admitted accounting collector.
+            if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                zeroclaw_providers::dispatch::scope_goal_tool_usage(execution).await
+            } else {
+                execution.await
+            }
+        }),
     )
     .instrument(tool_span.clone());
     let (tool_result, progress) = LOCAL_FILE_DIFF_CAPTURE
@@ -663,9 +694,23 @@ async fn execute_one_tool_with_provenance(
     let outcome = {
         let _result_guard = tool_span.entered();
         match (tool_result, paused_delegate) {
-            (Ok(r), _) => {
+            (Ok(mut r), _) => {
+                // The list is a single JSON document and cannot be truncated into a success.
+                let list_exceeds_limit = r.success
+                    && tool.name() == "session_prompt_list"
+                    && max_tool_result_chars != 0
+                    && r.output.as_str().len() > max_tool_result_chars;
+                if list_exceeds_limit {
+                    r = crate::tools::ToolResult {
+                        success: false,
+                        output: Default::default(),
+                        error: Some(crate::i18n::get_required_cli_string(
+                            "turn-session-prompt-list-result-too-large",
+                        )),
+                    };
+                }
                 let duration = start.elapsed();
-                if r.success {
+                if r.success && !sensitive_session_prompt {
                     ::zeroclaw_log::record!(
                         DEBUG,
                         ::zeroclaw_log::Event::new(
@@ -675,30 +720,73 @@ async fn execute_one_tool_with_provenance(
                         .with_category(::zeroclaw_log::EventCategory::Tool)
                         .with_outcome(::zeroclaw_log::EventOutcome::Success)
                         .with_duration(duration.as_millis() as u64)
-                        .with_attrs(::serde_json::json!({
-                            "tool": call_name,
-                            "tool_call_id": tool_call_id,
-                            "input": event_args,
-                            "output": r.output,
-                        })),
-                        format!("tool result: {call_name}")
+                        .with_attrs(tool_meta()),
+                        format!("tool result: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                            tool.name(),
+                            call_name,
+                            || super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                "input": event_args,
+                                "output": r.output,
+                            }))
+                        )
                     );
-                } else {
+                } else if !r.success && !sensitive_session_prompt {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                             .with_category(::zeroclaw_log::EventCategory::Tool)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_duration(duration.as_millis() as u64)
+                            .with_attrs(tool_meta()),
+                        format!("tool failed: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                            tool.name(),
+                            call_name,
+                            || {
+                                super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                    "input": event_args,
+                                    "error": r.error.clone().unwrap_or_default(),
+                                    "output": r.output,
+                                }))
+                            }
+                        )
+                    );
+                }
+                if sensitive_session_prompt {
+                    if r.success {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Complete
+                            )
+                            .with_category(::zeroclaw_log::EventCategory::Tool)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                            .with_duration(duration.as_millis() as u64)
                             .with_attrs(::serde_json::json!({
                                 "tool": call_name,
                                 "tool_call_id": tool_call_id,
-                                "input": event_args,
-                                "error": r.error.clone().unwrap_or_default(),
-                                "output": r.output,
                             })),
-                        format!("tool failed: {call_name}")
-                    );
+                            format!("tool result: {call_name} (content redacted)")
+                        );
+                    } else {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Fail
+                            )
+                            .with_category(::zeroclaw_log::EventCategory::Tool)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_duration(duration.as_millis() as u64)
+                            .with_attrs(::serde_json::json!({
+                                "tool": call_name,
+                                "tool_call_id": tool_call_id,
+                            })),
+                            format!("tool failed: {call_name} (content redacted)")
+                        );
+                    }
                 }
                 if r.success {
                     let normalized_output = if r.output.is_empty() {
@@ -706,16 +794,20 @@ async fn execute_one_tool_with_provenance(
                     } else {
                         &r.output
                     };
-                    let receipt = receipt_generator.map(|receipt_gen| {
-                        receipt_gen.generate_now(call_name, &call_arguments, normalized_output)
-                    });
+                    let receipt = (!sensitive_session_prompt)
+                        .then_some(receipt_generator)
+                        .flatten()
+                        .map(|receipt_gen| {
+                            receipt_gen.generate_now(call_name, &call_arguments, normalized_output)
+                        });
                     observer.record_event(&ObserverEvent::ToolCall {
                         tool: call_name.to_string(),
                         tool_call_id: tool_call_id_owned.clone(),
                         duration,
                         success: true,
-                        arguments: Some(full_args.clone()),
-                        result: Some(scrub_credentials(normalized_output)),
+                        arguments: observable_args.clone(),
+                        result: (!sensitive_session_prompt)
+                            .then(|| scrub_credentials(normalized_output)),
                         channel: Some(meta.channel_name.to_string()),
                         agent_alias: meta.agent_alias.map(|s| s.to_string()),
                         parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
@@ -766,15 +858,19 @@ async fn execute_one_tool_with_provenance(
                         tool_call_id: tool_call_id_owned.clone(),
                         duration,
                         success: false,
-                        arguments: Some(full_args.clone()),
-                        result: Some(model_visible.clone()),
+                        arguments: observable_args.clone(),
+                        result: (!sensitive_session_prompt).then(|| model_visible.clone()),
                         channel: Some(meta.channel_name.to_string()),
                         agent_alias: meta.agent_alias.map(|s| s.to_string()),
                         parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
                         turn_id: Some(meta.turn_id.to_string()),
                     });
+                    let mut output = format!("Error: {model_visible}");
+                    if list_exceeds_limit {
+                        output.truncate(output.floor_char_boundary(max_tool_result_chars));
+                    }
                     Ok(ToolExecutionOutcome {
-                        output: format!("Error: {model_visible}"),
+                        output,
                         success: false,
                         error_reason: Some(reason),
                         terminal_error: None,
@@ -821,20 +917,38 @@ async fn execute_one_tool_with_provenance(
                     && (e.is::<GoalChildOperationError>()
                         || e.is::<zeroclaw_tools::pipeline::PipelineDelegatePause>());
                 let duration = start.elapsed();
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_category(::zeroclaw_log::EventCategory::Tool)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_duration(duration.as_millis() as u64)
-                        .with_attrs(::serde_json::json!({
-                            "tool": call_name,
-                            "tool_call_id": tool_call_id,
-                            "input": event_args,
-                            "error": format!("{e:?}"),
-                        })),
-                    format!("tool error: {call_name}")
-                );
+                if !sensitive_session_prompt {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_category(::zeroclaw_log::EventCategory::Tool)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_duration(duration.as_millis() as u64)
+                            .with_attrs(tool_meta()),
+                        format!("tool error: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                            tool.name(),
+                            call_name,
+                            || super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                "input": event_args,
+                                "error": format!("{e:?}"),
+                            }))
+                        )
+                    );
+                } else {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_category(::zeroclaw_log::EventCategory::Tool)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_duration(duration.as_millis() as u64)
+                            .with_attrs(::serde_json::json!({
+                                "tool": call_name,
+                                "tool_call_id": tool_call_id,
+                            })),
+                        format!("tool error: {call_name} (content redacted)")
+                    );
+                }
                 let reason = format!("Error executing {}: {e}", tool.name());
                 // Same model-visible egress boundary as the
                 // `Ok(success = false)` arm above: a tool error can embed a
@@ -847,8 +961,8 @@ async fn execute_one_tool_with_provenance(
                     tool_call_id: tool_call_id_owned.clone(),
                     duration,
                     success: false,
-                    arguments: Some(full_args.clone()),
-                    result: Some(model_visible.clone()),
+                    arguments: observable_args.clone(),
+                    result: (!sensitive_session_prompt).then(|| model_visible.clone()),
                     channel: Some(meta.channel_name.to_string()),
                     agent_alias: meta.agent_alias.map(|s| s.to_string()),
                     parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
@@ -868,7 +982,8 @@ async fn execute_one_tool_with_provenance(
         }
     };
 
-    if let Some(tx) = event_tx
+    if !sensitive_session_prompt
+        && let Some(tx) = event_tx
         && let Ok(out) = &outcome
     {
         let _ = tx
@@ -906,7 +1021,8 @@ async fn execute_one_tool_with_provenance(
     // After the ToolResult card closes, publish the plan if this was a
     // successful TodoWrite. Whole-list replace; parse failures are
     // swallowed (the ToolResult already conveyed success/failure).
-    if let Some(tx) = event_tx
+    if !sensitive_session_prompt
+        && let Some(tx) = event_tx
         && let Ok(out) = &outcome
         && let Some(plan_event) = maybe_plan_event(call_name, out.success, &call_arguments)
     {
@@ -923,6 +1039,13 @@ async fn execute_one_tool_with_provenance(
             loop_refused: false,
         }
     })
+}
+
+/// Persistent prompt text is intentionally visible only to the model and an
+/// explicit `session_prompt_list` response. Do not route it through generic
+/// observer, receipt, stream, or telemetry paths.
+pub(crate) fn is_sensitive_session_prompt_tool(call_name: &str) -> bool {
+    zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.contains(&call_name)
 }
 
 // ── Parallel / sequential decision ───────────────────────────────────────
@@ -983,6 +1106,7 @@ pub(crate) async fn execute_tools_parallel(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    max_tool_result_chars: usize,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     if crate::goal_accounting::GoalForegroundContext::is_participating()
         || ToolExecutionContext::current().is_some_and(|context| context.is_goal_foreground())
@@ -996,6 +1120,7 @@ pub(crate) async fn execute_tools_parallel(
             receipt_generator,
             event_tx,
             None,
+            max_tool_result_chars,
             None,
         )
         .await;
@@ -1013,6 +1138,7 @@ pub(crate) async fn execute_tools_parallel(
                 cancellation_token,
                 receipt_generator,
                 event_tx,
+                max_tool_result_chars,
             )
         })
         .collect();
@@ -1050,6 +1176,7 @@ pub(crate) async fn execute_tools_sequential(
         &Sender<super::turn::events::DraftEvent>,
         &[Option<super::turn::call_prep::StreamToolCall>],
     )>,
+    max_tool_result_chars: usize,
     mut loop_guard: Option<&mut SequentialLoopGuard>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
@@ -1092,6 +1219,7 @@ pub(crate) async fn execute_tools_sequential(
                 .unwrap_or(dispatch.excluded_tools),
             model_switch_callback: dispatch.model_switch_callback,
             approval: dispatch.approval,
+            interactive_authorization: dispatch.interactive_authorization,
         };
         // Discovery in an earlier call can change the callable set after
         // preparation. Recheck at dispatch, against this live resolution.
@@ -1132,6 +1260,7 @@ pub(crate) async fn execute_tools_sequential(
             cancellation_token,
             receipt_generator,
             event_tx,
+            max_tool_result_chars,
         )
         .await
         {
@@ -1174,6 +1303,105 @@ mod tests {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
     use zeroclaw_api::tool::{Tool, ToolExecutionContext};
+
+    struct ScopeProbeTool;
+
+    impl zeroclaw_api::attribution::Attributable for ScopeProbeTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::System
+        }
+        fn alias(&self) -> &str {
+            "scope-probe"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for ScopeProbeTool {
+        fn name(&self) -> &str {
+            "scope_probe"
+        }
+        fn description(&self) -> &str {
+            "Reports the current accounting scope"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: zeroclaw_providers::dispatch::goal_tool_usage_required()
+                    .to_string()
+                    .into(),
+                error: None,
+            })
+        }
+    }
+
+    struct ScopeProbeAccountant;
+
+    #[async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for ScopeProbeAccountant {
+        async fn admit(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            unreachable!()
+        }
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            unreachable!()
+        }
+        async fn settle(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_tool_execution_scopes_model_usage_without_changing_ordinary_turns() {
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ScopeProbeTool)];
+        // Bind metadata for the lifetime of both async tool calls.
+        let meta = test_turn_meta();
+        let run = || {
+            execute_one_tool(
+                "scope_probe",
+                serde_json::json!({}),
+                Some("test-call"),
+                ToolDispatchContext {
+                    interactive_authorization: false,
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(run().await.unwrap().output, "false");
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(ScopeProbeAccountant);
+        let goal = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(Some(accountant), run())
+            .await
+            .unwrap();
+        assert_eq!(goal.output, "true");
+        assert_eq!(run().await.unwrap().output, "false");
+    }
 
     #[tokio::test]
     async fn local_file_diff_executor_requires_live_native_read_admission() {
@@ -1222,15 +1450,23 @@ mod tests {
             ("no event sink", true, 1, &[][..], &approved, false, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let workspace = dir.path().canonicalize().unwrap();
+            let workspace = dir.path().canonicalize().unwrap().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
             let previous = "private-deleted-sentinel\nunchanged\n";
             let written = "replacement\nunchanged\n";
-            std::fs::write(workspace.join("note.txt"), previous).unwrap();
+            std::fs::write(workspace.join("SOUL.md"), previous).unwrap();
             let security = Arc::new(crate::security::SecurityPolicy {
                 autonomy: AutonomyLevel::Supervised,
                 workspace_dir: workspace.clone(),
+                data_dir: Some(dir.path().to_owned()),
+                // `SOUL.md` is a default write guardrail; the
+                // operator must list it as an exception for the agent to
+                // write it at all.
+                guardrail_exceptions: vec!["SOUL.md".into()],
                 ..crate::security::SecurityPolicy::default()
             });
+            use zeroclaw_tools::identity_history;
+            identity_history::enable(&security, &identity_history::generate_key()).unwrap();
             let mut tools: Vec<Box<dyn Tool>> =
                 vec![Box::new(FileWriteTool::new(security.clone()))];
             let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
@@ -1253,7 +1489,7 @@ mod tests {
                     local,
                     execute_one_tool(
                         "file_write",
-                        serde_json::json!({"path": "note.txt", "content": written}),
+                        serde_json::json!({"path": "SOUL.md", "content": written}),
                         Some("reused-provider-id"),
                         ToolDispatchContext {
                             tools_registry: &tools,
@@ -1261,6 +1497,7 @@ mod tests {
                             excluded_tools: exclusions,
                             approval: Some(approval),
                             model_switch_callback: None,
+                            interactive_authorization: false,
                         },
                         &test_turn_meta(),
                         &observer,
@@ -1271,6 +1508,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // Private operator retention does not require a local diff sink,
+            // but still requires a live, approved native reader.
+            assert_eq!(
+                !identity_history::status(&security)
+                    .unwrap()
+                    .versions
+                    .is_empty(),
+                expected || matches!(label, "other connection" | "no event sink"),
+                "{label}"
+            );
             assert!(outcome.success, "{label}: {}", outcome.output);
             assert!(
                 !outcome.output.contains("private-deleted-sentinel"),
@@ -1292,7 +1539,7 @@ mod tests {
             );
             assert!(outcome.error_reason.is_none());
             assert_eq!(
-                std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
+                std::fs::read_to_string(workspace.join("SOUL.md")).unwrap(),
                 written
             );
             let mut events = Vec::new();
@@ -1360,6 +1607,7 @@ mod tests {
                         excluded_tools: &[],
                         approval: Some(&approval),
                         model_switch_callback: None,
+                        interactive_authorization: false,
                     },
                     &test_turn_meta(),
                     &observer,
@@ -1496,6 +1744,7 @@ mod tests {
                                 excluded_tools: &[],
                                 approval: None,
                                 model_switch_callback: None,
+                                interactive_authorization: false,
                             },
                             &test_turn_meta(),
                             &NoopObserver,
@@ -1635,6 +1884,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -1743,6 +1993,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -1750,6 +2001,7 @@ mod tests {
             None,
             None,
             None,
+            0,
             Some(&mut guard),
         )
         .await
@@ -1808,6 +2060,7 @@ mod tests {
                     excluded_tools: &excluded,
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -1815,6 +2068,7 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
                 None,
             )
             .await
@@ -1875,6 +2129,7 @@ mod tests {
                 excluded_tools: &excluded,
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -1960,6 +2215,7 @@ mod tests {
                 excluded_tools: &excluded,
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2087,6 +2343,212 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tools-external")]
+    #[tokio::test]
+    async fn codex_search_failure_trace_respects_tool_io_policy() {
+        use crate::tools::WebSearchTool;
+        use zeroclaw_config::schema::WebSearchConfig;
+        use zeroclaw_log::LogConfig;
+
+        let _writer = zeroclaw_log::__private_test_writer_lock();
+        let _hook = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let temp = tempfile::tempdir().unwrap();
+        let _reset_writer = scopeguard::guard((), |_| {
+            zeroclaw_log::init_from_config(
+                &LogConfig {
+                    log_persistence: "none".into(),
+                    ..Default::default()
+                },
+                temp.path(),
+            );
+        });
+        // No profile or auth store is installed. Exercise the real local failure path,
+        // never a subscription request. Inspect the persisted trace, not a mock.
+        let config = WebSearchConfig {
+            codex_model: Some("test-model".into()),
+            ..Default::default()
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(
+            WebSearchTool::new("codex".into(), None, None, 1, 1).with_codex_config(&config, None),
+        )];
+        const MARKER: &str = "codex-dispatch-query-sentinel";
+        for (mode, deny, captures) in [
+            ("off", false, false),
+            ("full", true, false),
+            ("redacted", false, true),
+        ] {
+            let path = temp.path().join(format!("{mode}.jsonl"));
+            let cfg = LogConfig {
+                log_persistence_path: path.display().to_string(),
+                log_tool_io: mode.into(),
+                log_tool_io_denylist: if deny {
+                    vec!["web_search_tool".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            zeroclaw_log::init_from_config(&cfg, temp.path());
+            let outcome = execute_one_tool(
+                "web_search_tool",
+                serde_json::json!({"query":MARKER}),
+                Some("search-test-call"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &test_turn_meta(),
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.success);
+            zeroclaw_log::flush().unwrap();
+            let trace = std::fs::read_to_string(path).unwrap();
+            let failure = trace
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| {
+                    row["attributes"]["tool_call_id"] == "search-test-call"
+                        && row["message"] == "tool error: web_search_tool"
+                })
+                .expect("Codex search failure in the persisted executor trace");
+            assert_eq!(failure["attributes"]["tool"], "web_search_tool");
+            assert_eq!(failure.to_string().contains(MARKER), captures);
+            assert_eq!(
+                trace.contains(MARKER),
+                captures,
+                "capture policy {mode}, deny={deny}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_tool_trace_applies_io_policy_to_input_and_error() {
+        use zeroclaw_log::LogConfig;
+
+        const TOOL: &str = "failing_tool_returning_err";
+        const INPUT: &str = "synthetic-input-marker";
+        const ERROR: &str = "synthetic-error-marker";
+        let _guard = zeroclaw_log::__private_test_writer_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let temp = tempfile::tempdir().unwrap();
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(FailingToolReturningErr { message: ERROR })];
+        for (mode, denied, captures) in [
+            ("off", false, false),
+            ("full", true, false),
+            ("redacted", false, true),
+        ] {
+            let path = temp.path().join(format!("{mode}.jsonl"));
+            zeroclaw_log::init_from_config(
+                &LogConfig {
+                    log_persistence_path: path.display().to_string(),
+                    log_tool_io: mode.into(),
+                    log_tool_io_denylist: if denied { vec![TOOL.into()] } else { vec![] },
+                    ..Default::default()
+                },
+                temp.path(),
+            );
+            let outcome = execute_one_tool(
+                TOOL,
+                serde_json::json!({"value": INPUT}),
+                Some("policy-test-call"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &test_turn_meta(),
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.success);
+            zeroclaw_log::flush().unwrap();
+            let trace = std::fs::read_to_string(path).unwrap();
+            let failure = trace
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| {
+                    row["attributes"]["tool_call_id"] == "policy-test-call"
+                        && row["message"] == "tool error: failing_tool_returning_err"
+                })
+                .expect("executor failure in persisted trace");
+            assert_eq!(failure["attributes"]["tool"], TOOL);
+            for marker in [INPUT, ERROR] {
+                assert_eq!(
+                    failure.to_string().contains(marker),
+                    captures,
+                    "{mode}/{denied}"
+                );
+                assert_eq!(trace.contains(marker), captures, "{mode}/{denied}");
+            }
+        }
+        // A session-prompt failure remains metadata-only even in full mode.
+        let path = temp.path().join("session-prompt.jsonl");
+        zeroclaw_log::init_from_config(
+            &LogConfig {
+                log_persistence_path: path.display().to_string(),
+                log_tool_io: "full".into(),
+                ..Default::default()
+            },
+            temp.path(),
+        );
+        for return_error in [false, true] {
+            let prompt_tools: Vec<Box<dyn Tool>> =
+                vec![Box::new(FailingSessionPromptTool { return_error })];
+            let result = execute_one_tool(
+                "session_prompt_set",
+                serde_json::json!({"text":"synthetic-private-input"}),
+                Some("sensitive-test-call"),
+                ToolDispatchContext {
+                    tools_registry: &prompt_tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &test_turn_meta(),
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!result.success);
+        }
+        zeroclaw_log::flush().unwrap();
+        let trace = std::fs::read_to_string(path).unwrap();
+        assert!(trace.contains("sensitive-test-call"));
+        assert!(trace.contains("tool failed: session_prompt_set (content redacted)"));
+        assert!(trace.contains("tool error: session_prompt_set (content redacted)"));
+        assert!(!trace.contains("synthetic-private-input"));
+        assert!(!trace.contains("SESSION_PROMPT_PRIVATE_MARKER"));
+        zeroclaw_log::init_from_config(
+            &LogConfig {
+                log_persistence: "none".into(),
+                ..Default::default()
+            },
+            temp.path(),
+        );
+    }
+
     #[tokio::test]
     async fn execute_one_tool_includes_detailed_output_alongside_short_error() {
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(FailingToolWithDetailedOutput)];
@@ -2101,6 +2563,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2152,6 +2615,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2247,6 +2711,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -2343,6 +2808,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2429,6 +2895,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2503,6 +2970,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2532,24 +3000,40 @@ mod tests {
     /// distinct from what `ToolExecutionOutcome.output` sends to the model.
     struct RecordingObserver {
         last_result: Mutex<Option<String>>,
+        tool_calls: Mutex<usize>,
+        arguments: Mutex<Vec<Option<String>>>,
     }
 
     impl RecordingObserver {
         fn new() -> Self {
             Self {
                 last_result: Mutex::new(None),
+                tool_calls: Mutex::new(0),
+                arguments: Mutex::new(Vec::new()),
             }
         }
 
         fn last_result(&self) -> Option<String> {
             self.last_result.lock().unwrap().clone()
         }
+
+        fn tool_calls(&self) -> usize {
+            *self.tool_calls.lock().unwrap()
+        }
     }
 
     impl Observer for RecordingObserver {
         fn record_event(&self, event: &ObserverEvent) {
+            match event {
+                ObserverEvent::ToolCallStart { arguments, .. }
+                | ObserverEvent::ToolCall { arguments, .. } => {
+                    self.arguments.lock().unwrap().push(arguments.clone());
+                }
+                _ => {}
+            }
             if let ObserverEvent::ToolCall { result, .. } = event {
                 *self.last_result.lock().unwrap() = result.clone();
+                *self.tool_calls.lock().unwrap() += 1;
             }
         }
 
@@ -2561,6 +3045,137 @@ mod tests {
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+    }
+
+    #[test]
+    fn undispatchable_prompt_calls_mask_observer_arguments() {
+        let prompt: Box<dyn Tool> = Box::new(FailingSessionPromptTool {
+            return_error: false,
+        });
+        let tools = vec![prompt];
+        let args = serde_json::json!({"text": "PRIVATE_MARKER"});
+        for (name, excluded) in [
+            ("session_prompt_set", vec!["session_prompt_set".to_string()]),
+            ("session_prompt_delete", Vec::new()),
+            ("ordinary_unknown", Vec::new()),
+        ] {
+            let observer = RecordingObserver::new();
+            let outcome = super::undispatchable_tool_outcome(
+                name,
+                &args,
+                None,
+                ToolDispatchContext {
+                    approval: None,
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &excluded,
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &test_turn_meta(),
+                &observer,
+            );
+            assert!(outcome.is_some());
+            let events = observer.arguments.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            if name == "ordinary_unknown" {
+                assert!(
+                    events
+                        .iter()
+                        .all(|arg| arg.as_deref().is_some_and(|s| s.contains("PRIVATE_MARKER")))
+                );
+            } else {
+                assert!(
+                    events
+                        .iter()
+                        .all(|arg| !arg.as_deref().is_some_and(|s| s.contains("PRIVATE_MARKER")))
+                );
+            }
+        }
+    }
+
+    struct FailingSessionPromptTool {
+        return_error: bool,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::attribution::Attributable for FailingSessionPromptTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::System
+        }
+
+        fn alias(&self) -> &str {
+            "test-failing-session-prompt-tool"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for FailingSessionPromptTool {
+        fn name(&self) -> &str {
+            "session_prompt_set"
+        }
+
+        fn description(&self) -> &str {
+            "Fails with prompt text for observer redaction tests"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": []})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+        ) -> anyhow::Result<crate::tools::ToolResult> {
+            const MARKER: &str = "SESSION_PROMPT_PRIVATE_MARKER";
+            if self.return_error {
+                anyhow::bail!("rejected {MARKER}");
+            }
+            Ok(crate::tools::ToolResult {
+                success: false,
+                output: format!("rejected {MARKER}").into(),
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_session_prompt_tool_keeps_text_out_of_observer() {
+        for return_error in [false, true] {
+            let tools: Vec<Box<dyn Tool>> =
+                vec![Box::new(FailingSessionPromptTool { return_error })];
+            let observer = RecordingObserver::new();
+            let meta = test_turn_meta();
+            let outcome = execute_one_tool(
+                "session_prompt_set",
+                serde_json::json!({"text": "SESSION_PROMPT_PRIVATE_MARKER"}),
+                None,
+                ToolDispatchContext {
+                    approval: None,
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &meta,
+                &observer,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("failure should produce a tool outcome");
+
+            assert!(!outcome.success);
+            assert!(outcome.output.contains("SESSION_PROMPT_PRIVATE_MARKER"));
+            assert_eq!(observer.tool_calls(), 1, "terminal event must be recorded");
+            assert_eq!(
+                observer.last_result(),
+                None,
+                "observer must not receive prompt text"
+            );
         }
     }
 
@@ -2629,6 +3244,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -2812,6 +3428,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &observer,
@@ -2931,6 +3548,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &observer,
@@ -3047,6 +3665,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -3113,6 +3732,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3158,6 +3778,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3211,6 +3832,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3235,13 +3857,11 @@ mod tests {
             Some("call-1".to_string()),
             outcome,
         ))];
-        let mut history: Vec<ChatMessage> = Vec::new();
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut history,
             &mut detector,
             &ignore,
             0,
@@ -3291,6 +3911,7 @@ mod tests {
             tool_call_id: None,
             output: collected.individual_results[0].output.clone(),
             attachments: Vec::new(),
+            sensitive_session_prompt: collected.individual_results[0].sensitive_session_prompt,
         }];
         let mut prompt_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(
@@ -3394,6 +4015,7 @@ mod tests {
             excluded_tools: &[],
             model_switch_callback: None,
             approval: None,
+            interactive_authorization: false,
         };
         let context = ToolExecutionContext::default().with_goal_foreground();
         let outcomes = context
@@ -3405,6 +4027,7 @@ mod tests {
                 None,
                 None,
                 None,
+                zeroclaw_config::schema::ResolvedRuntime::default().max_tool_result_chars,
             ))
             .await
             .unwrap();
@@ -3486,6 +4109,7 @@ mod tests {
             excluded_tools: &[],
             model_switch_callback: None,
             approval: None,
+            interactive_authorization: false,
         };
         let context = ToolExecutionContext::default().with_goal_foreground();
         let future = context.scope_only(execute_one_tool(
@@ -3840,6 +4464,7 @@ mod tests {
                 excluded_tools: &[],
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3924,6 +4549,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3981,6 +4607,7 @@ mod tests {
                 excluded_tools: &[],
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,

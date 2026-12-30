@@ -27,6 +27,12 @@ pub trait Sandbox: Send + Sync {
         Ok(())
     }
 
+    /// Whether a separately spawned cleanup helper retains the launch authority.
+    /// Replacing or confining backends must fail closed unless they mediate both.
+    fn allows_unwrapped_runtime_cleanup(&self) -> bool {
+        false
+    }
+
     fn is_available(&self) -> bool;
 
     /// Return the human-readable name of this sandbox backend.
@@ -54,6 +60,10 @@ pub trait Sandbox: Send + Sync {
 pub struct NoopSandbox;
 
 impl Sandbox for NoopSandbox {
+    fn allows_unwrapped_runtime_cleanup(&self) -> bool {
+        true
+    }
+
     fn wrap_command(&self, _cmd: &mut Command) -> std::io::Result<()> {
         // Pass through unchanged
         Ok(())

@@ -19,9 +19,9 @@ Durable metadata is not the same as durable execution. A result file or task row
 
 Cron combines declarative membership with a SQLite execution store. Runtime-created jobs and reconciled config jobs both carry an owning `agent_alias`; execution resolves that agent's security policy instead of running under an ambient daemon identity.
 
-The scheduler polls for due, enabled, unclaimed rows. Claiming a row prevents duplicate selection while it is in flight. Completion records bounded output, then reschedules a recurring job, deletes a successful auto-delete one-shot, or disables another one-shot. If the process exits before releasing a claim, the next scheduler startup clears the stale lock.
+The scheduler polls for due, enabled, unclaimed rows, and keeps polling while jobs run. `scheduler.max_concurrent` caps how many jobs run at once across polls. A poll claims only as many rows as there are free slots, and a slot freed between polls goes at once to a row that was due at the last poll. Claiming a row prevents duplicate selection while it is in flight. Completion records bounded output, then reschedules a recurring job, deletes a successful auto-delete one-shot, or disables another one-shot. If the process exits before releasing a claim, the next scheduler startup clears the stale lock.
 
-Startup behavior is explicit. With catch-up enabled, overdue jobs are considered for execution. Otherwise an overdue one-shot is disabled with a skipped result, while a recurring job advances to its next future occurrence without recording a run result. The scheduler checks its cancellation token between polling iterations, so shutdown waits for the current due-job batch to finish before the loop exits. Cancelling the scheduler is not a promise that an already-dispatched external side effect can be rolled back.
+Startup behavior is explicit. With catch-up enabled, overdue jobs are considered for execution. Otherwise an overdue one-shot is disabled with a skipped result, while a recurring job advances to its next future occurrence without recording a run result. On cancellation the scheduler starts no new job and waits for the jobs it is running to finish before the loop exits; the daemon aborts it if they outlast its shutdown grace, which cancels them. Cancelling the scheduler is not a promise that an already-dispatched external side effect can be rolled back.
 
 ## SOP runs
 
@@ -35,7 +35,7 @@ Approval and checkpoint states are durable control states only when the run stor
 
 ## Delegation and subagents
 
-Subagents inherit their parent's effective security boundary. Policy and memory overrides may narrow the parent envelope but cannot widen it, and child action accounting uses the parent's tracker so spawning children cannot bypass the parent's action budget.
+Subagents inherit their parent's effective security boundary. Policy and memory overrides may narrow the parent envelope but cannot widen it, and child action accounting uses the parent's tracker so spawning children cannot bypass the parent's action budget. Nested delegate, SOP, skill-review, and spawned sub-turns also keep the parent ingress provenance. Background and parallel delegates restore that envelope after spawn, because task-locals do not cross that boundary.
 
 The `spawn_subagent` path is synchronous: the parent waits for the child run to finish, and this path has no local timeout or background cancellation handle.
 
@@ -86,7 +86,8 @@ policies; real policy revocation cancels before publication. A response is not
 replayed if acquisition is refused, fenced or fails before that append.
 
 Each worker turn runs in the same session as ordinary chat. In ZeroCode,
-session-aware tools see the chat session ID, not a Goal task ID. Matrix uses
+session tools use the same storage key as chat (`rpc_<id>`). The caller-visible
+session ID remains separate from that key and the Goal task ID. Matrix uses
 the ordinary conversation and thread, tool exclusions, memory scope and
 provider routing rules. Automatic routing uses the current objective, not
 the slash command or verifier feedback. With effort routing enabled,
@@ -170,6 +171,8 @@ the refusal is an interruption, not a separate Goal error. Any genuine
 failure preserves its original error before the lifecycle notice. An SOP
 stopped this way does not route through `on_failure`. Adapters unable to report Goal usage
 refuse without sending a request; behavior outside Goals is unchanged.
+
+After a tool batch, the host must also verify the call/result pairs and save the partial turn durably before the Goal can pause.
 
 The candidate's parent and verifier calls use the ordinary daily/monthly cost tracker as well as the Goal budget. The Goal accountant remains the only writer for their usage. An ordinary pre-call spend refusal can pause the Goal only after accounting and the actual tool phase are clean. Wait for the ordinary limit to reset or raise it, then explicitly resume; resumption checks the same ordinary gate again. Missing or invalid accounting, unresolved tool work, and genuine operation failures do not become resumable merely because a budget error is also present.
 
