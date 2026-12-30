@@ -854,18 +854,6 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
-    /// Override the wire field name for reasoning content on outgoing
-    /// chat-completions requests. Blank and canonical (`"reasoning_content"`)
-    /// values normalize to `None`.
-    pub fn reasoning_key(mut self, key: Option<String>) -> Self {
-        self.reasoning_key = key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty() && *k != "reasoning_content")
-            .map(ToString::to_string);
-        self
-    }
-
     /// Path to a PEM-encoded custom CA certificate for TLS connections.
     /// The file is read once at [`Self::build`] time; failures are logged
     /// at WARN and TLS falls back to the system trust store.
