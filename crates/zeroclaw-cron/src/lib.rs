@@ -4,6 +4,8 @@
 
 pub(crate) use zeroclaw_i18n as i18n;
 pub(crate) use zeroclaw_infra::health;
+#[cfg(test)]
+pub(crate) use zeroclaw_kernel::LiveConfigAuthority;
 pub(crate) use zeroclaw_kernel::agent;
 pub(crate) use zeroclaw_kernel::{
     announcement, composition, live_config_authority, platform, ports, security,

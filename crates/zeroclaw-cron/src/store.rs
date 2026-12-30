@@ -47,7 +47,6 @@ static CRON_PROCESS_LOCK_OWNER: OnceLock<String> = OnceLock::new();
 // authority for preserving a claim during same-process recovery.
 static LIVE_AGENT_CLAIM_TOKENS: LazyLock<Mutex<HashSet<(std::path::PathBuf, String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-
 #[cfg(any(test, feature = "test-util"))]
 static FORCED_RELEASE_FAILURES: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -261,7 +260,10 @@ pub fn add_agent_job(
 /// [`add_agent_job`], recording in the same insert the conversation the job
 /// was created from. The binding is stored beside the job, never on
 /// [`CronJob`], so it is not serialized to tools, the API, or RPC clients.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal insert helper mirrors add_agent_job fields plus optional conversation binding"
+)]
 pub(crate) fn add_agent_job_bound(
     config: &Config,
     agent_alias: &str,
@@ -7249,6 +7251,7 @@ mod tests {
             session_target: Some("main".to_string()),
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::default(),
+            pre_hook: None,
         };
         config.cron.insert(job.id.clone(), decl.clone());
         last_output_after_run(&config, &job, "persisted", "Sam said six");
@@ -8291,6 +8294,7 @@ mod tests {
             Utc::now(),
             "skipped_precondition",
             None,
+            false,
             RunCompletionAction::Disable,
         )
         .unwrap();
@@ -8353,6 +8357,7 @@ mod tests {
             Utc::now(),
             "skipped_precondition",
             None,
+            false,
             RunCompletionAction::Disable,
         )
         .unwrap();
@@ -8731,6 +8736,7 @@ mod tests {
             now,
             "ok",
             output,
+            false,
             RunCompletionAction::Disable,
         )
         .unwrap();

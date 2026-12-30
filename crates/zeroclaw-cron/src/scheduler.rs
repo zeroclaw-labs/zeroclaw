@@ -333,10 +333,17 @@ pub async fn run_manual_job_with_selection(
     execution_selection: Option<AgentExecutionSelection>,
 ) -> ManualCronRunResult {
     let started_at = Utc::now();
+    // Task-local conversation scope is not inherited by spawned tasks. Capture
+    // it before dispatch so a manual run triggered from its own conversation
+    // keeps the same binding after the worker is detached.
+    let active_conversation = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+        .try_with(Clone::clone)
+        .ok()
+        .flatten();
     // Gateway and RPC callers do not hold a claim. Acquire the same tokened
     // claim as the scheduler before dispatch; the cron_run tool uses its own
     // ownership-qualified guard and enters through the private adapters below.
-    let Some(mut claim) = claim_due_jobs(config, vec![job.clone()]).pop() else {
+    let Some(claim) = claim_due_jobs(config, vec![job.clone()]).pop() else {
         return ManualCronRunResult {
             job_id: job.id.clone(),
             success: false,
@@ -348,23 +355,65 @@ pub async fn run_manual_job_with_selection(
             duration_ms: 0,
             started_at,
             finished_at: Utc::now(),
+            delivery: None,
         };
     };
-    claim.execution_started = true;
-    let result = run_manual_job_inner(
-        config,
-        &claim.job,
-        context,
-        event_tx,
-        None,
-        false,
-        None,
-        execution_selection,
-        claim.token.as_deref(),
-    )
-    .await;
-    claim.execution_started = false;
-    result
+    // Own the execution independently of the requesting connection. Dropping
+    // the result receiver models a disconnected HTTP/RPC caller and must not
+    // cancel the job or abandon its claim. The worker owns every input and the
+    // claim guard, so normal completion performs the usual tokened release.
+    let config = Arc::new(config.clone());
+    let event_tx = event_tx.clone();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    crate::live_config_authority::spawn_agent_lifecycle_job(async move {
+        zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(active_conversation, async move {
+                let mut claim = claim;
+                claim.execution_started = true;
+                let result = run_manual_job_inner(
+                    config.as_ref(),
+                    &claim.job,
+                    context,
+                    &event_tx,
+                    None,
+                    false,
+                    None,
+                    execution_selection,
+                    claim.token.as_deref(),
+                )
+                .await;
+                claim.execution_started = false;
+                drop(claim);
+                let _ = result_tx.send(result);
+            })
+            .await;
+    });
+
+    match result_rx.await {
+        Ok(result) => result,
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "job_id": job.id,
+                        "error": error.to_string(),
+                    })),
+                "Cron job: manual execution worker ended without a result"
+            );
+            ManualCronRunResult {
+                job_id: job.id.clone(),
+                success: false,
+                status: "error".into(),
+                output: crate::i18n::get_required_cli_string("cron-agent-job-failed"),
+                duration_ms: (Utc::now() - started_at).num_milliseconds(),
+                started_at,
+                finished_at: Utc::now(),
+                delivery: None,
+            }
+        }
+    }
 }
 
 pub(crate) async fn run_manual_job_with_runtime_and_selection(
@@ -706,9 +755,9 @@ pub async fn run_with_capability(
         ),
     }
 
-    // ── Stale-lock recovery: any in-flight lock present at boot was left by a
-    //    run that died with the previous process. Clear it so those jobs are
-    //    eligible again instead of being wedged out of `due_jobs` forever.
+    // ── Stale-lock recovery: any in-flight lock without a live claim token
+    //    was left by an interrupted scheduler generation or a previous process.
+    //    Clear it so those jobs are eligible again instead of staying wedged.
     match clear_stale_locks(&config) {
         Ok(0) => {}
         Ok(cleared) => ::zeroclaw_log::record!(
@@ -750,7 +799,7 @@ pub async fn run_with_capability(
 
 /// Stable across polls and restarts. Include the installation so copies of
 /// the same declarative job on one host need not fire in phase.
-pub(crate) fn dispatch_offset(config: &Config, agent: &str, job_id: Option<&str>) -> Duration {
+pub fn dispatch_offset(config: &Config, agent: &str, job_id: Option<&str>) -> Duration {
     use sha2::{Digest, Sha256};
     let window = u64::from(config.scheduler.jitter_secs) * 1000;
     if window == 0 {
@@ -1411,7 +1460,6 @@ fn cron_agent_session_path(target: &SessionTarget, run_session_id: &str) -> std:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_job_with_retry(
     config: &Config,
     security: &SecurityPolicy,
@@ -1515,9 +1563,10 @@ fn agent_job_turn<'a>(
 }
 
 /// Owns a scheduled claim through execution. Queued cancellation releases the
-/// token; interrupted active work retains it until process restart because its
-/// external effects may still be in flight. A failed release of a queued or
-/// completed claim leaves the database lock eligible for later recovery.
+/// token. If active work is aborted, the guard stops registering the token as
+/// live but leaves the database claim for the next scheduler generation's
+/// startup recovery; this preserves live claims without stranding interrupted
+/// work until a process restart.
 struct ScheduledClaim {
     config: Arc<Config>,
     job: CronJob,
@@ -1548,15 +1597,19 @@ impl ScheduledClaim {
 impl Drop for ScheduledClaim {
     fn drop(&mut self) {
         if self.execution_started {
-            // Cancelling the async future does not prove that an external
-            // effect or subprocess tree stopped. Keep the claim registered
-            // until process restart rather than permit overlapping execution.
+            // The future has been dropped, so this guard must not make the
+            // token look live to the next scheduler generation. Leave the
+            // database row untouched: startup recovery clears it only after
+            // the old generation has been aborted and joined by the daemon.
+            if let Some(token) = self.token.as_deref() {
+                finish_agent_claim(&self.config, &self.job.id, token);
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"job_id": self.job.id})),
-                "Cron job: interrupted execution retains claim until process restart"
+                "Cron job: interrupted execution is eligible for startup recovery"
             );
         } else {
             self.release();
@@ -1614,11 +1667,10 @@ async fn process_due_jobs(
     crate::health::mark_component_ok(component);
 
     let max_concurrent = config.scheduler.max_concurrent.max(1);
-    let mut in_flight =
-        stream::iter(jobs.into_iter().filter_map(|claim| {
-            prepare_due_job(config, claim, component, execution_selection.as_ref())
-        }))
-        .buffer_unordered(max_concurrent);
+    let mut in_flight = stream::iter(jobs.into_iter().filter_map(|claim| {
+        prepare_due_job(config, claim, component, execution_selection.as_ref())
+    }))
+    .buffer_unordered(max_concurrent);
 
     while let Some((result, _execution_admission)) = in_flight.next().await {
         report_job_result(event_tx, result);
@@ -2775,7 +2827,7 @@ async fn run_job_command_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cron::{self, DeliveryConfig, claim_job, release_job};
+    use crate::cron::{self, DeliveryConfig, claim_job, due_jobs, release_job};
 
     async fn process_due_jobs(
         config: &Config,
@@ -4532,6 +4584,7 @@ mod tests {
             TEST_AGENT,
             &job,
             None,
+            None,
         ))
         .await;
 
@@ -4586,6 +4639,7 @@ mod tests {
                 &security,
                 TEST_AGENT,
                 &job,
+                None,
                 None,
             )),
         )
@@ -4926,6 +4980,7 @@ mod tests {
             &job,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -6009,6 +6064,73 @@ mod tests {
                     .any(|due| due.id == job.id),
                 "after startup recovery the dropped run is due again"
             );
+        }
+
+        #[tokio::test]
+        async fn reloading_scheduler_mid_run_runs_job_again_without_process_restart() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 4).await;
+            config.scheduler.catch_up_on_startup = true;
+            config.reliability.scheduler_poll_secs = 1;
+            let job = add_every_job(&config, 50, "sleep 2");
+
+            // Generation 1 claims and starts the job, then is aborted mid-run
+            // (matching daemon reload after its shutdown grace expires).
+            let cancel1 = CancellationToken::new();
+            let gen1_config = config.clone();
+            let gen1_cancel = cancel1.clone();
+            let gen1 =
+                zeroclaw_spawn::spawn!(run_with_capability(gen1_config, None, gen1_cancel, None));
+            let claimed = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if is_claimed(&config, &job) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(
+                claimed.is_ok(),
+                "generation 1 should claim and start the job"
+            );
+
+            gen1.abort();
+            assert!(gen1.await.unwrap_err().is_cancelled());
+            assert!(
+                runs_oldest_first(&config, &job).is_empty(),
+                "aborted generation 1 must not have recorded a finished run"
+            );
+
+            // Generation 2 starts in the same process: its startup recovery
+            // must clear the aborted claim and run the job on its schedule.
+            let cancel2 = CancellationToken::new();
+            let gen2_config = config.clone();
+            let gen2_cancel = cancel2.clone();
+            let gen2 =
+                zeroclaw_spawn::spawn!(run_with_capability(gen2_config, None, gen2_cancel, None));
+            let ran = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if !runs_oldest_first(&config, &job).is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+            cancel2.cancel();
+            tokio::time::timeout(Duration::from_secs(10), gen2)
+                .await
+                .expect("generation 2 should exit cleanly after cancellation")
+                .expect("generation 2 task should join")
+                .expect("generation 2 scheduler should return Ok");
+
+            assert!(
+                ran.is_ok(),
+                "generation 2 must recover and execute the job without a process restart"
+            );
+            let runs = runs_oldest_first(&config, &job);
+            assert_eq!(runs[0].status, "ok");
         }
 
         #[tokio::test]
@@ -7281,6 +7403,15 @@ mod tests {
 
         let mut job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
         job.allowed_tools = Some(vec![]);
+        job = cron::update_job(
+            &config,
+            &job.id,
+            cron::CronJobPatch {
+                allowed_tools: job.allowed_tools.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let cron_prompt = format!("[cron:{} reminder] Remind me to call Sam", job.id);
         let owner = RecordingOwner::with_history(vec![
             ChatMessage::user("remind me at five to call Sam"),
@@ -7301,6 +7432,8 @@ mod tests {
                 .collect()
         };
 
+        let claimed = claim_due_jobs(&config, vec![job.clone()]);
+        assert_eq!(claimed.len(), 1, "the scheduled run must hold its claim");
         let (_, success, output) = Box::pin(execute_and_persist_job(
             &config,
             &security,
@@ -7308,10 +7441,11 @@ mod tests {
             &job,
             "binding-test",
             None,
-            None,
+            claimed[0].token.as_deref(),
         ))
         .await;
         assert!(success, "bound cron run failed: {output}");
+        drop(claimed);
 
         // The provider saw the conversation, then the job's own message.
         let sent = sent_messages(0);
@@ -7553,6 +7687,10 @@ mod tests {
     static DELIVERY_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
     static ABORT_DELIVERY_ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
     static MANUAL_ABORT_DELIVERY_ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static MANUAL_DISCONNECT_DELIVERY_ENTERED: tokio::sync::Notify =
+        tokio::sync::Notify::const_new();
+    static MANUAL_DISCONNECT_DELIVERY_RELEASE: tokio::sync::Notify =
+        tokio::sync::Notify::const_new();
     static CONTEXT_FAILURES_DELIVERED: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     const CONTEXT_FAILURE_CHANNEL: &str = "context-failure-delivery";
@@ -7590,6 +7728,10 @@ mod tests {
                     if channel == "paused-admission-delivery" {
                         DELIVERY_ENTERED.notify_one();
                         DELIVERY_RELEASE.notified().await;
+                    }
+                    if channel == "manual-disconnect-delivery" {
+                        MANUAL_DISCONNECT_DELIVERY_ENTERED.notify_one();
+                        MANUAL_DISCONNECT_DELIVERY_RELEASE.notified().await;
                     }
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -8274,6 +8416,8 @@ mod tests {
             to: Some("local-test".into()),
             thread_id: None,
             best_effort: false,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         job = cron::update_job(
             &config,
@@ -8312,7 +8456,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_active_execution_retains_claim_until_process_restart() {
+    async fn dropping_manual_caller_does_not_cancel_execution_or_strand_claim() {
+        register_recording_delivery_fn();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let mut job = cron::add_shell_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::Every { every_ms: 50 },
+            "echo disconnect",
+        )
+        .unwrap();
+        job.delivery = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("manual-disconnect-delivery".into()),
+            to: Some("local-test".into()),
+            thread_id: None,
+            best_effort: false,
+            unfurl_links: None,
+            unfurl_media: None,
+        };
+        job = cron::update_job(
+            &config,
+            &job.id,
+            cron::CronJobPatch {
+                delivery: Some(job.delivery.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let active_job = job.clone();
+        let run_config = config.clone();
+        let mut caller = Box::pin(async move {
+            run_manual_job(
+                &run_config,
+                &active_job,
+                CronDeliveryContext::GatewayManual,
+                &None,
+            )
+            .await
+        });
+        tokio::select! {
+            () = MANUAL_DISCONNECT_DELIVERY_ENTERED.notified() => {}
+            _ = &mut caller => panic!("manual caller finished before delivery was released"),
+        }
+        assert!(claim_due_jobs(&config, vec![job.clone()]).is_empty());
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+
+        // A disconnected HTTP/RPC caller drops only its waiter. The execution
+        // owner remains alive and must finish persistence and claim cleanup.
+        drop(caller);
+        MANUAL_DISCONNECT_DELIVERY_RELEASE.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !cron::list_runs(&config, &job.id, 10).unwrap().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("manual execution should finish after its caller disconnects");
+
+        let runs = cron::list_runs(&config, &job.id, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "ok");
+
+        // After the detached manual run completes, the job must run again on
+        // its next scheduled tick without a process restart.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let due = due_jobs(&config, Utc::now()).unwrap();
+        assert!(
+            due.iter().any(|candidate| candidate.id == job.id),
+            "the job must be due again on its next schedule"
+        );
+        let sched_cfg = config.clone();
+        let scheduled = zeroclaw_spawn::spawn!(async move {
+            process_due_jobs(&sched_cfg, due, "scheduler", &None, None).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            MANUAL_DISCONNECT_DELIVERY_ENTERED.notified(),
+        )
+        .await
+        .expect("next scheduled run should claim and execute after detached manual run");
+        MANUAL_DISCONNECT_DELIVERY_RELEASE.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), scheduled)
+            .await
+            .expect("scheduled run should finish")
+            .expect("scheduled task should join");
+
+        let runs = cron::list_runs(&config, &job.id, 10).unwrap();
+        assert_eq!(
+            runs.len(),
+            2,
+            "the job must execute again on its next schedule without a process restart"
+        );
+        assert!(runs.iter().all(|run| run.status == "ok"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_active_execution_recovers_at_the_next_scheduler_startup() {
         register_recording_delivery_fn();
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
@@ -8325,6 +8571,8 @@ mod tests {
             to: Some("local-test".into()),
             thread_id: None,
             best_effort: false,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         job = cron::update_job(
             &config,
@@ -8347,12 +8595,10 @@ mod tests {
             .unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(
-            clear_stale_locks(&config).unwrap(),
-            0,
-            "same-process recovery must preserve uncertain execution"
+        assert!(
+            claim_due_jobs(&config, vec![job.clone()]).is_empty(),
+            "the interrupted row remains claimed until startup recovery"
         );
-        assert!(claim_due_jobs(&config, vec![job.clone()]).is_empty());
         let queued_claim = claim_due_jobs(&config, vec![queued]);
         assert_eq!(
             queued_claim.len(),
@@ -8360,10 +8606,24 @@ mod tests {
             "aborting the batch must release jobs not yet polled"
         );
         drop(queued_claim);
-        // Simulate a new process, whose live registry does not contain this token.
-        finish_agent_claim(&config, &job.id, &token);
+
+        // The daemon aborts and joins the old scheduler before starting its
+        // replacement. The dropped guard has unregistered the old token, so
+        // the replacement's existing startup recovery can release the row.
         assert_eq!(clear_stale_locks(&config).unwrap(), 1);
-        assert_eq!(claim_due_jobs(&config, vec![job]).len(), 1);
+        let recovered = claim_due_jobs(&config, vec![job.clone()]);
+        assert_eq!(recovered.len(), 1, "the interrupted job is claimable again");
+        assert!(
+            claim_due_jobs(&config, vec![job.clone()]).is_empty(),
+            "startup recovery must preserve the replacement's live claim"
+        );
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+
+        // Keep the token binding explicit: a late release from the abandoned
+        // execution must not clear the replacement claim.
+        assert!(!release_job_for_token(&config, &job.id, &token).unwrap());
+        assert!(claim_due_jobs(&config, vec![job.clone()]).is_empty());
+        drop(recovered);
     }
 
     #[tokio::test]
