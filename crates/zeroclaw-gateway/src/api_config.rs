@@ -4019,13 +4019,14 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            // Keep the large config preparation future off the handler's
+            // stack, as in preflight_reload.
+            let prepare = zeroclaw_config::schema::Config::prepare_from_migrated_toml(
                 &new_content,
                 &config_path,
                 &data_dir,
-            )
-            .await
-            {
+            );
+            let mut prepared = match Box::pin(prepare).await {
                 Ok(config) => config,
                 Err(e) => {
                     return error_response(ConfigApiError::new(
@@ -5851,7 +5852,7 @@ mod tests {
         let revision_before = state.config.revision();
 
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
@@ -9216,14 +9217,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
 
         // Persist failed -> error response, not a clean rename.
@@ -9285,14 +9286,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(resp.status().is_success(), "a clean rename returns success");
 
@@ -9372,14 +9373,14 @@ mod tests {
         // Re-issue the SAME rename. Beforethis returned 404 (from absent in
         // the committed config); now it resumes and re-runs the lagging effects.
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(
             resp.status().is_success(),

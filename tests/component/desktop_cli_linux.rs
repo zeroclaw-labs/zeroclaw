@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 const DOWNLOAD_URL: &str = "https://github.com/zeroclaw-labs/zeroclaw/releases/latest";
 
 fn make_executable(path: &Path, contents: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, contents).unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    let written = Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+        .arg(contents)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(written.success(), "writing executable fixture failed");
 }
 
 fn desktop_command(config: &Path, home: &Path, xdg_data: &Path, path: &Path) -> Command {
