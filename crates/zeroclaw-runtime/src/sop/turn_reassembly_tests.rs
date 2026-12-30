@@ -2127,6 +2127,7 @@ impl ModelProvider for CronAddProvider {
     ) -> Result<ChatResponse> {
         let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(ChatResponse {
+            output_blocks: vec![],
             text: Some(if first { "" } else { "done" }.to_string()),
             tool_calls: first
                 .then(|| ToolCall {

@@ -43403,6 +43403,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             channel_available: |_| false,
+            gateway_sessions: None,
             sessions: Arc::clone(&sessions),
             native_sessions: None,
             memory: None,

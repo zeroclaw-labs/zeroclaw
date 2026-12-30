@@ -923,6 +923,7 @@ pub async fn run_with_authority(
             .hooks
             .enabled
             .then(|| std::sync::Arc::new(crate::hooks::HookRunner::from_config(&config.hooks)));
+        let gateway_sessions_for_supervisor = gateway_sessions.clone();
         handles.push(spawn_component_supervisor(
             "gateway",
             initial_backoff,
@@ -937,7 +938,7 @@ pub async fn run_with_authority(
                 let start = gateway_start.clone();
                 let live_config_authority = gateway_live_config_authority.clone();
                 let authority = gateway_authority.clone();
-                let gateway_sessions = gateway_sessions.clone();
+                let gateway_sessions = gateway_sessions_for_supervisor.clone();
                 let (readiness_attempt, readiness_reporter) =
                     StartupReadinessAttempt::gateway(gateway_readiness_tx.clone());
                 let readiness_reporter = gateway_start_hook_reporter(
