@@ -1227,20 +1227,28 @@ pub(super) fn stream_events(
     // invocation and duplicate terminal events. Feed adapter-native events
     // into that recorder instead; the standalone path below remains for
     // callers that do not have an outer capture scope.
-    if ADAPTER_CAPTURE.try_with(|_| ()).is_ok() {
-        return inner
-            .then(|result| async move {
-                match result {
-                    Ok(event) => {
-                        if !matches!(event, StreamEvent::Final) {
-                            observe_adapter_event(&event).await.map_err(capture_error)?;
+    if let Ok(bound) = ADAPTER_CAPTURE.try_with(Arc::clone) {
+        let has_recorder = match bound.try_lock() {
+            Ok(recorder) => recorder.is_some(),
+            // A held binding belongs to the active outer capture. Do not
+            // admit another recorder while it is observing an adapter event.
+            Err(_) => true,
+        };
+        if has_recorder {
+            return inner
+                .then(|result| async move {
+                    match result {
+                        Ok(event) => {
+                            if !matches!(event, StreamEvent::Final) {
+                                observe_adapter_event(&event).await.map_err(capture_error)?;
+                            }
+                            Ok(event)
                         }
-                        Ok(event)
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                }
-            })
-            .boxed();
+                })
+                .boxed();
+        }
     }
     let Some(admission) = current_provider_admission() else {
         return inner;
