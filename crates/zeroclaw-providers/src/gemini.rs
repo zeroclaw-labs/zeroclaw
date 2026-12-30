@@ -1839,7 +1839,7 @@ impl GeminiModelProvider {
             match msg.role.as_str() {
                 "system" => system_parts.push(&msg.content),
                 "user" => {
-                    let parts = build_parts_from_message(msg);
+                    let parts = build_parts(msg);
                     Self::push_content_turn(&mut contents, "user", parts);
                 }
                 "assistant" => {
