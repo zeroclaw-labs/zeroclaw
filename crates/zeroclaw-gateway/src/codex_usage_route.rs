@@ -1,11 +1,84 @@
 //! Select a primary route for an operator's idle chat socket. Never infer a
 //! serving/fallback route, or substitute the configured default for an Agent.
 
+use serde::Serialize;
 use zeroclaw_config::schema::Config;
+use zeroclaw_providers::openai_codex::usage::is_native_codex_usage_route;
 use zeroclaw_runtime::agent::Agent;
+
+/// Return whether a warm socket's installed route supports Codex usage checks.
+pub(super) fn supports_installed(agent: &Agent) -> bool {
+    installed(agent).is_some_and(|(config, route)| is_native_codex_usage_route(config, route))
+}
+
+/// Return whether a cold socket's configured route supports Codex usage checks.
+pub(super) fn supports_configured(config: &Config, alias: &str) -> bool {
+    configured(config, alias).is_some_and(|route| is_native_codex_usage_route(config, route))
+}
+
+/// The primary route an operator's chat frames describe. It names the route
+/// turns start on; serving and fallback routes are reported per turn instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct ActiveRouteSummary {
+    /// Primary `<family>.<alias>` ref (installed on a warm socket, configured
+    /// on a cold one).
+    pub primary_provider_ref: Option<String>,
+    /// Primary concrete model name when not a `hint:` / unset.
+    pub primary_model: Option<String>,
+    /// True when effort routing, query classification, or a `hint:` makes the
+    /// selection prompt-dependent.
+    pub prompt_routed: bool,
+}
+
+/// Summarize a warm socket's installed route.
+pub(super) fn active_route_installed(agent: &Agent) -> ActiveRouteSummary {
+    installed_facts(agent).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
+}
+
+/// Summarize a cold socket's configured route.
+pub(super) fn active_route_configured(config: &Config, alias: &str) -> ActiveRouteSummary {
+    configured_facts(config, alias)
+        .map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
+}
 
 /// A warm socket uses the installed provider and the generation it belongs to.
 pub(super) fn installed(agent: &Agent) -> Option<(&Config, &str)> {
+    let facts = installed_facts(agent)?;
+    facts
+        .is_fixed_primary()
+        .then_some((facts.config, facts.provider_ref))
+}
+
+/// On a cold socket there is no Agent or session override to consult.
+pub(super) fn configured<'a>(config: &'a Config, alias: &str) -> Option<&'a str> {
+    let facts = configured_facts(config, alias)?;
+    facts.is_fixed_primary().then_some(facts.provider_ref)
+}
+
+struct RouteFacts<'a> {
+    config: &'a Config,
+    provider_ref: &'a str,
+    model: &'a str,
+    prompt_routed: bool,
+}
+
+impl RouteFacts<'_> {
+    fn is_fixed_primary(&self) -> bool {
+        !self.model.trim().is_empty() && !self.prompt_routed
+    }
+
+    fn summary(&self) -> ActiveRouteSummary {
+        let model = self.model.trim();
+        ActiveRouteSummary {
+            primary_provider_ref: Some(self.provider_ref.to_owned()),
+            primary_model: (!model.is_empty() && !model.starts_with("hint:"))
+                .then(|| model.to_owned()),
+            prompt_routed: self.prompt_routed,
+        }
+    }
+}
+
+fn installed_facts(agent: &Agent) -> Option<RouteFacts<'_>> {
     let route = agent.installed_model_route();
     if route.has_supplied_capabilities || route.model_provider.is_empty() {
         return None;
@@ -17,35 +90,40 @@ pub(super) fn installed(agent: &Agent) -> Option<(&Config, &str)> {
         || route.runtime.effort_routing.is_some(),
         |agent| agent.resolved.effort_routing.is_some(),
     );
-    is_fixed_primary(
+    Some(RouteFacts {
         config,
-        route.model,
-        route.automatic_model_routing && effort,
-        route.query_classification_enabled || route.runtime.auto_classify.is_some(),
-    )
-    .then_some((config, route.model_provider))
+        provider_ref: route.model_provider,
+        model: route.model,
+        prompt_routed: is_prompt_routed(
+            config,
+            route.model,
+            route.automatic_model_routing && effort,
+            route.query_classification_enabled || route.runtime.auto_classify.is_some(),
+        ),
+    })
 }
 
-/// On a cold socket there is no Agent or session override to consult.
-pub(super) fn configured<'a>(config: &'a Config, alias: &str) -> Option<&'a str> {
+fn configured_facts<'a>(config: &'a Config, alias: &str) -> Option<RouteFacts<'a>> {
     let agent = config.agent(alias).filter(|agent| agent.enabled)?;
     let (_, _, provider) = config.resolved_model_provider_for_agent(alias)?;
-    let model = provider.model.as_deref()?;
+    let model = provider.model.as_deref().unwrap_or_default();
     let runtime = config.runtime_profile_for_agent(alias);
-    is_fixed_primary(
+    Some(RouteFacts {
         config,
+        provider_ref: agent.model_provider.as_str(),
         model,
-        runtime.is_some_and(|profile| profile.effort_routing.is_some()),
-        runtime.is_some_and(|profile| profile.auto_classify.is_some())
-            || config.query_classification.enabled,
-    )
-    .then_some(agent.model_provider.as_str())
+        prompt_routed: is_prompt_routed(
+            config,
+            model,
+            runtime.is_some_and(|profile| profile.effort_routing.is_some()),
+            runtime.is_some_and(|profile| profile.auto_classify.is_some())
+                || config.query_classification.enabled,
+        ),
+    })
 }
 
-fn is_fixed_primary(config: &Config, model: &str, effort: bool, classify: bool) -> bool {
-    let model = model.trim();
-    !model.is_empty()
-        && !(effort || model.starts_with("hint:") || (classify && !config.model_routes.is_empty()))
+fn is_prompt_routed(config: &Config, model: &str, effort: bool, classify: bool) -> bool {
+    effort || model.trim().starts_with("hint:") || (classify && !config.model_routes.is_empty())
 }
 
 #[cfg(test)]
@@ -228,5 +306,174 @@ mod tests {
             agent.disable_automatic_model_routing();
             assert!(installed(&agent).is_none());
         }
+    }
+
+    fn summary(provider_ref: &str, model: Option<&str>, prompt_routed: bool) -> ActiveRouteSummary {
+        ActiveRouteSummary {
+            primary_provider_ref: Some(provider_ref.into()),
+            primary_model: model.map(str::to_owned),
+            prompt_routed,
+        }
+    }
+
+    #[test]
+    fn active_route_configured_reports_fixed_and_prompt_routed_primaries() {
+        let mut cfg = config();
+        let fixed = summary("openai.configured", Some("fixture-model"), false);
+        // Fixed metered, then fixed native Codex: the summary names the same
+        // primary either way; only the Codex flag differs.
+        assert_eq!(active_route_configured(&cfg, "web"), fixed);
+        cfg.providers
+            .models
+            .openai
+            .get_mut("configured")
+            .unwrap()
+            .base
+            .requires_openai_auth = true;
+        assert_eq!(active_route_configured(&cfg, "web"), fixed);
+        assert!(supports_configured(&cfg, "web"));
+
+        let mut effort = cfg.clone();
+        effort
+            .runtime_profiles
+            .get_mut("fixture")
+            .unwrap()
+            .effort_routing = Some(Default::default());
+        assert_eq!(
+            active_route_configured(&effort, "web"),
+            summary("openai.configured", Some("fixture-model"), true)
+        );
+
+        let mut classified = cfg.clone();
+        classified.model_routes.push(hint());
+        classified
+            .runtime_profiles
+            .get_mut("fixture")
+            .unwrap()
+            .auto_classify = Some(Default::default());
+        assert_eq!(
+            active_route_configured(&classified, "web"),
+            summary("openai.configured", Some("fixture-model"), true)
+        );
+
+        for (model, prompt_routed) in [(Some("hint:reasoning"), true), (None, false)] {
+            cfg.providers
+                .models
+                .openai
+                .get_mut("configured")
+                .unwrap()
+                .base
+                .model = model.map(str::to_owned);
+            assert_eq!(
+                active_route_configured(&cfg, "web"),
+                summary("openai.configured", None, prompt_routed)
+            );
+        }
+
+        assert_eq!(
+            active_route_configured(&cfg, "missing"),
+            ActiveRouteSummary::default()
+        );
+    }
+
+    #[test]
+    fn active_route_installed_reports_the_installed_selection() {
+        let mut cfg = config();
+        cfg.model_routes.push(hint());
+        let mut agent = builder().build().unwrap();
+        assert_eq!(
+            active_route_installed(&agent),
+            ActiveRouteSummary::default(),
+            "no config generation, nothing to classify against"
+        );
+        agent.set_config_generation(Arc::new(cfg.clone()));
+        assert_eq!(
+            active_route_installed(&agent),
+            summary("ollama.installed", Some("fixture-local"), false)
+        );
+        agent.set_model_name("hint:reasoning".into());
+        assert_eq!(
+            active_route_installed(&agent),
+            summary("ollama.installed", None, true)
+        );
+
+        cfg.runtime_profiles
+            .get_mut("fixture")
+            .unwrap()
+            .effort_routing = Some(Default::default());
+        let mut effort = builder().build().unwrap();
+        effort.set_config_generation(Arc::new(cfg.clone()));
+        assert_eq!(
+            active_route_installed(&effort),
+            summary("ollama.installed", Some("fixture-local"), true)
+        );
+
+        let mut auto = AliasedAgentConfig::default();
+        auto.resolved.auto_classify = Some(Default::default());
+        let mut classified = builder().config(auto).build().unwrap();
+        classified.set_config_generation(Arc::new(cfg));
+        classified.disable_automatic_model_routing();
+        assert_eq!(
+            active_route_installed(&classified),
+            summary("ollama.installed", Some("fixture-local"), true)
+        );
+    }
+
+    #[test]
+    fn supports_helpers_require_a_fixed_native_codex_route() {
+        let mut cfg = config();
+        assert!(!supports_configured(&cfg, "web"));
+        cfg.providers
+            .models
+            .openai
+            .get_mut("configured")
+            .unwrap()
+            .base
+            .requires_openai_auth = true;
+        assert!(supports_configured(&cfg, "web"));
+
+        let cfg = Arc::new(cfg);
+        let mut ollama = builder().build().unwrap();
+        ollama.set_config_generation(cfg.clone());
+        assert!(!supports_installed(&ollama));
+
+        ollama.set_model_provider_name("openai.configured".into());
+        assert!(supports_installed(&ollama));
+
+        let mut prompt_routed = cfg.as_ref().clone();
+        prompt_routed
+            .runtime_profiles
+            .get_mut("fixture")
+            .unwrap()
+            .effort_routing = Some(Default::default());
+        assert!(!supports_configured(&prompt_routed, "web"));
+
+        let mut prompt_routed_agent = builder().build().unwrap();
+        prompt_routed_agent.set_config_generation(Arc::new(prompt_routed));
+        prompt_routed_agent.set_model_provider_name("openai.configured".into());
+        assert!(!supports_installed(&prompt_routed_agent));
+
+        let mut auto_cfg = AliasedAgentConfig::default();
+        auto_cfg.resolved.auto_classify = Some(Default::default());
+        let mut routed_cfg = cfg.as_ref().clone();
+        routed_cfg.model_routes.push(hint());
+        let mut auto_agent = builder().config(auto_cfg).build().unwrap();
+        auto_agent.set_config_generation(Arc::new(routed_cfg));
+        auto_agent.set_model_provider_name("openai.configured".into());
+        assert!(!supports_installed(&auto_agent));
+
+        let mut custom_uri = cfg.as_ref().clone();
+        custom_uri
+            .providers
+            .models
+            .openai
+            .get_mut("configured")
+            .unwrap()
+            .base
+            .uri = Some("https://proxy.example/v1".into());
+        let mut custom_uri_agent = builder().build().unwrap();
+        custom_uri_agent.set_config_generation(Arc::new(custom_uri));
+        custom_uri_agent.set_model_provider_name("openai.configured".into());
+        assert!(!supports_installed(&custom_uri_agent));
     }
 }

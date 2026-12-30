@@ -304,6 +304,25 @@ pub fn delete_with_cascade(
     }
 }
 
+/// Snapshot paths are dotted too. A prefix check alone would conflate
+/// adjacent profiles such as "fast" and "fast.local".
+fn model_reference_paths(cfg: &Config, kind: &AliasKind, alias: &str) -> Vec<(String, String)> {
+    let AliasKind::Provider {
+        category: ProviderCategory::Models,
+        family,
+    } = kind
+    else {
+        return Vec::new();
+    };
+    cfg.onepassword_reference_snapshots
+        .keys()
+        .filter_map(|path| {
+            let (owner, name, field) = crate::env_overrides::model_profile_field(cfg, path)?;
+            (owner == family && name == alias).then(|| (path.clone(), field))
+        })
+        .collect()
+}
+
 fn delete_provider(
     cfg: &mut Config,
     category: ProviderCategory,
@@ -340,6 +359,7 @@ fn delete_provider(
     }
 
     let applied = report.scrubs.clone();
+    let references = model_reference_paths(cfg, &kind, alias);
     let target = format!("{family}.{alias}");
     match category {
         ProviderCategory::Models => {
@@ -376,6 +396,10 @@ fn delete_provider(
             remaining.len(),
             paths.join(", ")
         )));
+    }
+
+    for (path, _) in references {
+        cfg.onepassword_reference_snapshots.remove(&path);
     }
 
     Ok(CascadeReport {
@@ -733,6 +757,7 @@ pub fn rename_with_cascade(
     // `rename_map_key` validates `new_alias` via `validate_alias_key` (whose
     // leading-underscore rule also blocks the `_deleted` marker) and refuses a
     // collision, then swaps the entry key. `Ok(false)` = the source key is absent.
+    let references = model_reference_paths(cfg, kind, old_alias);
     match cfg.rename_map_key(&section, old_alias, new_alias) {
         Ok(true) => {}
         Ok(false) => return Err(RenameError::NotFound(entry_path(kind, old_alias))),
@@ -776,6 +801,13 @@ pub fn rename_with_cascade(
             remaining.len(),
             paths.join(", ")
         )));
+    }
+
+    for (path, field) in references {
+        if let Some(value) = cfg.onepassword_reference_snapshots.remove(&path) {
+            cfg.onepassword_reference_snapshots
+                .insert(format!("{section}.{new_alias}.{field}"), value);
+        }
     }
 
     Ok(RenameReport {
@@ -2233,6 +2265,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CascadeError::NotFound(_)));
+    }
+
+    #[test]
+    fn external_references_follow_only_the_selected_model_alias() {
+        let kind = provider_kind("custom");
+        let mut original = cfg_with_provider("custom", "fast");
+        original
+            .providers
+            .models
+            .ensure("custom", "fast.local")
+            .unwrap();
+        let path = |key: &str| format!("providers.models.custom.{key}.extra_headers.X-Name.Tag");
+        for key in ["fast", "fast.local"] {
+            original
+                .onepassword_reference_snapshots
+                .insert(path(key), format!("op://test/{key}/value"));
+        }
+        for (key, peer) in [("fast", "fast.local"), ("fast.local", "fast")] {
+            let mut cfg = original.clone();
+            delete_with_cascade(&mut cfg, &kind, key, CascadePolicy::DryRun).unwrap();
+            assert!(rename_with_cascade(&mut cfg, &kind, key, peer).is_err());
+            assert_eq!(
+                cfg.onepassword_reference_snapshots,
+                original.onepassword_reference_snapshots
+            );
+
+            let mut moved = cfg.clone();
+            rename_with_cascade(&mut moved, &kind, key, "moved").unwrap();
+            let refs = &moved.onepassword_reference_snapshots;
+            assert_eq!(
+                refs[&path("moved")],
+                original.onepassword_reference_snapshots[&path(key)]
+            );
+            assert_eq!(
+                refs[&path(peer)],
+                original.onepassword_reference_snapshots[&path(peer)]
+            );
+            assert!(!refs.contains_key(&path(key)));
+
+            delete_with_cascade(&mut cfg, &kind, key, CascadePolicy::RefuseOnHard).unwrap();
+            assert_eq!(cfg.onepassword_reference_snapshots.len(), 1);
+            assert_eq!(
+                cfg.onepassword_reference_snapshots[&path(peer)],
+                original.onepassword_reference_snapshots[&path(peer)]
+            );
+        }
     }
 
     #[test]

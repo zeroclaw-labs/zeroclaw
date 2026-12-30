@@ -101,11 +101,46 @@ local CLI resolves it with 1Password’s `op read`.
 
 ### In the web dashboard
 
-Operators can open **Codex usage** beside the chat model picker. **Check Codex
-usage** makes one read-only check on the current chat socket; nothing is polled
-or stored. The panel shows the chat route, percentage used and local reset time
-for each window, and when the check ran. Missing windows and failed checks are
-not shown as 0%. Starting another check clears the previous result, even if
+Operators see **Usage** beside the chat model picker, whatever the chat route
+is. It is not shown to non-operators or on dashboards that open one conversation
+per socket. Opening it shows the **Primary route**, the route that turns start
+on, with a **Prompt-routed** mark when that depends on the prompt. After a turn
+served by a fallback or prompt-routed selection, it also names what served the
+last reply.
+
+The **Codex subscription usage** section appears only when the chat route is a
+fixed, native Codex OAuth route. It is hidden on non-Codex routes, custom
+endpoints, agents whose route depends on the prompt, and open gateways.
+
+**This conversation · all routes** shows input, output and cached input tokens,
+the share of input served from cache, and estimated spend for the whole chat.
+The **Refresh** button at the top of the panel updates these totals from the
+gateway's local cost ledger, even during a reply. Without recorded requests,
+the dashboard can show usage observed on this page instead. It warns about
+unpriced tokens and skipped ledger entries when reported.
+
+On metered routes and after a fallback, **Estimated spend** also shows today's
+and this month's totals across all activity, with a breakdown by model (UTC).
+These are local estimates, not a provider balance. A separate fallback estimate
+covers only the serving provider and model on the last completed turn, including
+any billed retries on that pair. It appears only if a positive cost is reported
+for that exact pair. It is not the entire conversation or all fallback usage.
+
+The route and the Codex section update when the chat connects and when a turn
+finishes, fails, or is stopped. Before the first message, the gateway also picks
+up configuration changes to the agent's route within a few seconds. After that,
+it follows the route installed for the chat. A change of primary route clears
+any Codex result on screen.
+
+On a confirmed, idle Codex route, opening **Usage** or choosing **Refresh**
+also requests one read-only subscription check via the current chat socket.
+During a reply, **Refresh** updates only local totals. It is disabled until the
+route is confirmed after a reconnect or model switch. None of these transitions
+queues a later subscription check. There is no polling or persistent storage.
+The panel shows the chat route, percentage used and local reset time for each
+window, and when the check ran. Missing windows and failed checks are not
+shown as 0%.
+Starting another check clears the previous result, even if
 an account has been relinked under the same alias. An out-of-band relink does
 not notify the dashboard; check again for the newly linked account.
 
@@ -114,8 +149,8 @@ check the agent’s configured primary route without starting a turn or
 initializing the agent. Once the socket has an agent, it checks the installed
 primary route, including a successful model switch, not the model picker’s
 saved selection. The browser cannot supply a route, profile, account, or
-endpoint to the check. Usage is unavailable while a turn is active, when the
-route depends on the next prompt, or when a configuration change makes the
+endpoint to the check. A fresh quota check is unavailable during a turn, when
+the route depends on the next prompt, or when a configuration change makes the
 socket’s installed route stale. Reconnect if the configuration changed. The
 check does not predict which provider might serve a turn after fallback.
 
@@ -277,8 +312,14 @@ The key is derived from the session key with the install's secret key
 (`.secret_key`), so the channel and user identifiers a session key contains are
 not sent, and the backend cannot confirm a guessed session key against it. It is
 the same after a daemon restart and different on every install. An install with
-no secret key sends no key, and so do requests made outside a conversation, such
-as a cron job.
+no secret key sends no key.
+
+For cron agent jobs, the Codex backend receives a separate key derived from
+the current turn ID, not a job name, prompt or conversation identifier. Tool
+rounds and provider retries in that turn reuse the key. A new invocation,
+including a scheduler retry, gets a new key even for the same job. This does
+not attach a job to a chat, change its memory scope or alter cost attribution.
+Outside a cron turn or a conversation the provider sends neither field.
 
 To check it, look at `cached_input_tokens` beside `input_tokens` in the cost
 log (see [Cost tracking](../ops/cost-tracking.md)); the field is omitted when a
