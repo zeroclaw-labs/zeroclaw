@@ -141,6 +141,21 @@ IPv4 destination it translates to, so a translated metadata or private address
 is refused like a direct one; if that list does not parse, every call is
 refused.
 
+For a hosted service that needs a key, set `api_key`; it is stored as a secret
+and sent as `Authorization: Bearer <key>`. The key is sent over `https`, or over
+plain `http` only when every address of the endpoint is loopback, so a reranker
+elsewhere on your network needs `https` once it has a key. For an endpoint with
+a certificate from a private authority, set `tls_ca_cert_path` to the absolute
+path of a PEM file. Those certificates are trusted in addition to the public
+roots. The file is read on each call, and a file that cannot be read or used
+fails the call. The server certificate must be a leaf certificate: issue it from
+your own CA rather than using one self-signed certificate for both.
+
+```bash
+zeroclaw config set memory.external_rerank.api_key
+zeroclaw config set memory.external_rerank.tls_ca_cert_path /etc/zeroclaw/rerank-ca.pem
+```
+
 The provider request can therefore contain recalled memory without making the
 current turn a new memory. Review prompt-assembly changes by asking:
 

@@ -18,11 +18,16 @@
 //! `allow_private_endpoint`. An address under one of the deployment's
 //! `security.nat64_prefixes` is judged by the IPv4 destination it translates
 //! to as well.
+//!
+//! An API key, when set, goes in the `Authorization` header: over `https`, or
+//! over plain `http` to loopback only. A custom CA certificate is trusted in
+//! addition to the public roots.
 
 use crate::rerank::{self, RerankConfig};
 use crate::traits::MemoryEntry;
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroclaw_infra::net_guard::{
@@ -39,6 +44,28 @@ pub const MAX_RERANK_TEXT_CHARS: usize = 1_500;
 
 /// Largest reply body accepted from the endpoint.
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
+
+/// Largest CA certificate file read.
+const MAX_CA_BYTES: u64 = 1 << 20;
+
+/// The endpoint's API key. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RerankApiKey(String);
+
+impl RerankApiKey {
+    /// `None` for a blank value.
+    #[must_use]
+    pub fn new(key: &str) -> Option<Self> {
+        let key = key.trim();
+        (!key.is_empty()).then(|| Self(key.to_string()))
+    }
+}
+
+impl std::fmt::Debug for RerankApiKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
 
 /// Resolved settings for one rerank endpoint.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +91,11 @@ pub struct ExternalRerankSettings {
     /// endpoint's own units. `Some` also makes a failed call keep nothing
     /// instead of the local order. See `memory.external_rerank.min_score`.
     pub min_score: Option<f64>,
+    /// Sent as a bearer token. See `memory.external_rerank.api_key`.
+    pub api_key: Option<RerankApiKey>,
+    /// PEM file of certificates to trust besides the public roots. See
+    /// `memory.external_rerank.tls_ca_cert_path`.
+    pub tls_ca_cert_path: Option<PathBuf>,
 }
 
 /// What the external stage did for one turn.
@@ -100,6 +132,11 @@ pub enum RerankFailure {
     InvalidIndex,
     /// The network guard refused the endpoint's address, so nothing was sent.
     Refused,
+    /// The configured CA certificate file could not be read or used.
+    CaCertificate,
+    /// An API key would have crossed the network in plain `http`, so nothing
+    /// was sent.
+    InsecureTransport,
 }
 
 impl RerankFailure {
@@ -113,6 +150,8 @@ impl RerankFailure {
             Self::Malformed => "malformed",
             Self::InvalidIndex => "invalid_index",
             Self::Refused => "refused",
+            Self::CaCertificate => "ca_certificate",
+            Self::InsecureTransport => "insecure_transport",
         }
     }
 }
@@ -320,14 +359,18 @@ impl ExternalRerankSettings {
         let deadline = Instant::now() + self.timeout;
         let mut url =
             reqwest::Url::parse(&self.rerank_url()).map_err(|_| RerankFailure::Refused)?;
-        let client = self.pinned_client(&mut url, deadline).await?;
-        let mut response = client
+        let client = self
+            .pinned_client(&mut url, deadline, &LAST_HTTPS_CLIENT)
+            .await?;
+        let mut request = client
             .post(url)
             .timeout(deadline.saturating_duration_since(Instant::now()))
-            .json(&body)
-            .send()
-            .await
-            .map_err(classify_error)?;
+            .json(&body);
+        if let Some(key) = &self.api_key {
+            // `bearer_auth` marks the header as sensitive.
+            request = request.bearer_auth(&key.0);
+        }
+        let mut response = request.send().await.map_err(classify_error)?;
         let status = response.status();
         if !status.is_success() {
             return Err(RerankFailure::Status(status.as_u16()));
@@ -359,6 +402,7 @@ impl ExternalRerankSettings {
         &self,
         url: &mut reqwest::Url,
         deadline: Instant,
+        last_https: &LastClient,
     ) -> Result<reqwest::Client, RerankFailure> {
         // A list that did not parse refuses before anything is resolved.
         let nat64_prefixes = self
@@ -392,6 +436,16 @@ impl ExternalRerankSettings {
         };
         let destination = ResolvedDestination::new(&host, port, addresses, access, nat64_prefixes)
             .map_err(|_| RerankFailure::Refused)?;
+        // Checked against the addresses that will be dialled, not the name.
+        if url.scheme() == "http"
+            && self.api_key.is_some()
+            && !destination
+                .addresses()
+                .iter()
+                .all(|address| address.ip().to_canonical().is_loopback())
+        {
+            return Err(RerankFailure::InsecureTransport);
+        }
         // With redirects off, an `http` endpoint never uses TLS, so it does not
         // need the system's certificates.
         let tls = url.scheme() != "http";
@@ -412,16 +466,58 @@ impl ExternalRerankSettings {
             }
             builder = builder.resolve_to_addrs(destination.host(), destination.addresses());
         }
-        let build = || builder.build().map_err(|_| RerankFailure::Transport);
         if !tls {
-            return build();
+            return builder.build().map_err(|_| RerankFailure::Transport);
         }
+        // Read on every call, so a changed or removed file takes effect.
+        let ca = match &self.tls_ca_cert_path {
+            Some(path) => Some(
+                tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    read_ca(path),
+                )
+                .await
+                .map_err(|_| RerankFailure::Timeout)??,
+            ),
+            None => None,
+        };
         let pinned_to = PinnedTo {
             host: literal.is_none().then(|| destination.host().to_string()),
             addresses: destination.addresses().iter().copied().collect(),
+            ca: ca.clone(),
         };
-        reuse_or_build(&LAST_HTTPS_CLIENT, pinned_to, build)
+        reuse_or_build(last_https, pinned_to, || {
+            let Some(pem) = &ca else {
+                return builder.build().map_err(|_| RerankFailure::Transport);
+            };
+            // No falling back to the public roots alone.
+            let certificates = reqwest::Certificate::from_pem_bundle(pem)
+                .ok()
+                .filter(|certificates| !certificates.is_empty())
+                .ok_or(RerankFailure::CaCertificate)?;
+            certificates
+                .into_iter()
+                .fold(builder, reqwest::ClientBuilder::add_root_certificate)
+                .build()
+                .map_err(|_| RerankFailure::CaCertificate)
+        })
     }
+}
+
+/// The bytes of a CA file.
+async fn read_ca(path: &Path) -> Result<Vec<u8>, RerankFailure> {
+    use tokio::io::AsyncReadExt;
+    let unreadable = |_| RerankFailure::CaCertificate;
+    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
+    let mut pem = Vec::new();
+    file.take(MAX_CA_BYTES + 1)
+        .read_to_end(&mut pem)
+        .await
+        .map_err(unreadable)?;
+    if pem.len() as u64 > MAX_CA_BYTES {
+        return Err(RerankFailure::CaCertificate);
+    }
+    Ok(pem)
 }
 
 /// What a client is pinned to. The guard still checks the addresses on every
@@ -430,6 +526,8 @@ impl ExternalRerankSettings {
 struct PinnedTo {
     host: Option<String>,
     addresses: BTreeSet<SocketAddr>,
+    /// Contents of the CA file the client trusts.
+    ca: Option<Vec<u8>>,
 }
 
 type LastClient = Mutex<Option<(PinnedTo, reqwest::Client)>>;
@@ -582,6 +680,8 @@ mod tests {
             allow_private_endpoint: true,
             nat64_prefixes: Ok(Vec::new()),
             min_score: None,
+            api_key: None,
+            tls_ca_cert_path: None,
         }
     }
 
@@ -605,7 +705,11 @@ mod tests {
     async fn guard(settings: &ExternalRerankSettings) -> Result<(), RerankFailure> {
         let mut url = reqwest::Url::parse(&settings.rerank_url()).unwrap();
         settings
-            .pinned_client(&mut url, Instant::now() + Duration::from_secs(5))
+            .pinned_client(
+                &mut url,
+                Instant::now() + Duration::from_secs(5),
+                &LastClient::default(),
+            )
             .await
             .map(|_| ())
     }
@@ -758,6 +862,7 @@ mod tests {
             let pinned_to = PinnedTo {
                 host: host.map(str::to_string),
                 addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+                ca: None,
             };
             reuse_or_build(&last, pinned_to, || {
                 // Building must not hold the lock.
@@ -787,14 +892,15 @@ mod tests {
     #[tokio::test]
     async fn only_https_clients_are_kept() {
         for (endpoint, kept) in [("http://127.0.0.1:9", false), ("https://127.0.0.1:9", true)] {
-            let mut settings = settings(endpoint);
-            settings.allow_private_endpoint = true;
-            guard(&settings).await.expect("the address is allowed");
-            assert_eq!(
-                LAST_HTTPS_CLIENT.lock().unwrap().is_some(),
-                kept,
-                "{endpoint}"
-            );
+            // A cache of its own: other tests fill the shared one.
+            let last = LastClient::default();
+            let settings = settings(endpoint);
+            let mut url = reqwest::Url::parse(&settings.rerank_url()).unwrap();
+            settings
+                .pinned_client(&mut url, Instant::now() + Duration::from_secs(5), &last)
+                .await
+                .expect("the address is allowed");
+            assert_eq!(last.lock().unwrap().is_some(), kept, "{endpoint}");
         }
     }
 
@@ -1030,5 +1136,238 @@ mod tests {
         assert_eq!(RerankFailure::Status(503).reason(), "status");
         assert_eq!(RerankFailure::InvalidIndex.reason(), "invalid_index");
         assert_eq!(RerankFailure::Refused.reason(), "refused");
+    }
+
+    const KEY: &str = "sk-test-not-a-real-key";
+    const REPLY: &str =
+        r#"{"results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}"#;
+
+    fn with_key(endpoint: &str) -> ExternalRerankSettings {
+        ExternalRerankSettings {
+            api_key: RerankApiKey::new(KEY),
+            ..settings(endpoint)
+        }
+    }
+
+    fn http_reply() -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{REPLY}",
+            REPLY.len()
+        )
+    }
+
+    /// Accepts one plain request and returns its head.
+    fn plain_server() -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let _ = stream.write_all(http_reply().as_bytes());
+            String::from_utf8_lossy(&request[..read]).to_ascii_lowercase()
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn the_key_is_sent_only_when_set() {
+        let expected = format!("authorization: bearer {KEY}");
+        for set in [true, false] {
+            let (port, server) = plain_server();
+            let endpoint = format!("http://127.0.0.1:{port}");
+            let settings = if set {
+                with_key(&endpoint)
+            } else {
+                settings(&endpoint)
+            };
+            assert_eq!(
+                order(settings.rerank("query", &["one", "two"]).await),
+                Ok(vec![1, 0])
+            );
+            let head = server.join().unwrap();
+            assert_eq!(head.contains(&expected), set, "{head}");
+            assert_eq!(head.contains("authorization"), set, "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_is_not_sent_in_plain_http_beyond_loopback() {
+        // Documentation and private addresses: nothing may be dialled.
+        for endpoint in ["http://192.0.2.1:8098", "http://192.168.1.5:8098"] {
+            assert_eq!(
+                with_key(endpoint).rerank("query", &["one", "two"]).await,
+                Err(RerankFailure::InsecureTransport),
+                "{endpoint}"
+            );
+            assert_eq!(guard(&settings(endpoint)).await, Ok(()), "no key, no rule");
+        }
+        for endpoint in [
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+            "http://localhost:1",
+            "https://192.0.2.1:8098",
+        ] {
+            assert_eq!(guard(&with_key(endpoint)).await, Ok(()), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn debug_output_and_blank_keys() {
+        let shown = format!("{:?}", with_key("https://rank.example"));
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(shown.contains("[redacted]"));
+        assert_eq!(RerankApiKey::new("  "), None);
+    }
+
+    #[tokio::test]
+    async fn a_failing_call_does_not_log_the_key() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        // Nothing listens on port 1, so the call fails and is reported.
+        let outcome = with_key("http://127.0.0.1:1")
+            .rerank_pool(
+                vec![candidate("a"), candidate("b")],
+                &final_limit(2),
+                |_| true,
+                "query",
+                "turn",
+            )
+            .await;
+        assert_eq!(outcome.failure, Some(RerankFailure::Transport));
+        let mut reported = false;
+        while let Ok(event) = events.try_recv() {
+            let text = event.to_string();
+            assert!(!text.contains(KEY), "{text}");
+            reported |= text.contains("memory external rerank failed");
+        }
+        assert!(reported);
+    }
+
+    /// Serves TLS on loopback with the given certificate and key.
+    async fn tls_server(
+        certificate: rustls::pki_types::CertificateDer<'static>,
+        key: Vec<u8>,
+    ) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(stream).await {
+                    let mut request = [0u8; 8192];
+                    let _ = tls.read(&mut request).await;
+                    let _ = tls.write_all(http_reply().as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+        port
+    }
+
+    /// A private CA's PEM and a server signed by it.
+    async fn private_ca_server() -> (String, u16) {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["rerank test CA".into()]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(params, &ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&key, &ca)
+            .unwrap();
+        let port = tls_server(leaf.der().clone(), key.serialize_der()).await;
+        (ca.pem(), port)
+    }
+
+    fn trusting(port: u16, path: &Path) -> ExternalRerankSettings {
+        ExternalRerankSettings {
+            tls_ca_cert_path: Some(path.to_path_buf()),
+            timeout: Duration::from_secs(5),
+            ..with_key(&format!("https://127.0.0.1:{port}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_ca_is_trusted_only_while_configured() {
+        let (pem, port) = private_ca_server().await;
+        let (other_pem, _) = private_ca_server().await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &pem).unwrap();
+        let trusted = trusting(port, file.path());
+        let ask = |settings: ExternalRerankSettings| async move {
+            order(settings.rerank("query", &["one", "two"]).await)
+        };
+        assert_eq!(ask(trusted.clone()).await, Ok(vec![1, 0]));
+        // The cached client must not outlive the setting.
+        let unset = ExternalRerankSettings {
+            tls_ca_cert_path: None,
+            ..trusted.clone()
+        };
+        assert_eq!(ask(unset).await, Err(RerankFailure::Transport));
+        // Nor a changed file at the same path.
+        assert_eq!(ask(trusted.clone()).await, Ok(vec![1, 0]));
+        std::fs::write(file.path(), other_pem).unwrap();
+        assert_eq!(ask(trusted).await, Err(RerankFailure::Transport));
+    }
+
+    #[tokio::test]
+    async fn a_bad_ca_file_fails_the_call() {
+        let (_, port) = private_ca_server().await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for contents in [
+            "",
+            "not a certificate",
+            "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n",
+        ] {
+            std::fs::write(file.path(), contents).unwrap();
+            assert_eq!(
+                trusting(port, file.path())
+                    .rerank("query", &["one", "two"])
+                    .await,
+                Err(RerankFailure::CaCertificate),
+                "{contents:?}"
+            );
+        }
+        let missing = file.path().with_extension("missing");
+        assert_eq!(
+            trusting(port, &missing)
+                .rerank("query", &["one", "two"])
+                .await,
+            Err(RerankFailure::CaCertificate)
+        );
+    }
+
+    #[tokio::test]
+    async fn one_self_signed_ca_certificate_cannot_also_be_the_server() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let both = params.self_signed(&key).unwrap();
+        let port = tls_server(both.der().clone(), key.serialize_der()).await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), both.pem()).unwrap();
+        assert_eq!(
+            trusting(port, file.path())
+                .rerank("query", &["one", "two"])
+                .await,
+            Err(RerankFailure::Transport)
+        );
     }
 }

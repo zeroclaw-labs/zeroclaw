@@ -73,7 +73,8 @@ pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
 pub use rerank::{RerankConfig, RerankStrategy};
 pub use rerank_external::{
-    ExternalRerankOutcome, ExternalRerankSettings, InvalidNat64Prefixes, RerankFailure,
+    ExternalRerankOutcome, ExternalRerankSettings, InvalidNat64Prefixes, RerankApiKey,
+    RerankFailure,
 };
 pub use response_cache::ResponseCache;
 pub use retrieval::{RetrievalConfig, RetrievalPipeline};

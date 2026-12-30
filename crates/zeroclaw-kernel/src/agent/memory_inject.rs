@@ -159,6 +159,16 @@ fn external_rerank_settings(
             nat64_prefixes,
         ),
         min_score: external.min_score,
+        api_key: external
+            .api_key
+            .as_deref()
+            .and_then(zeroclaw_memory::RerankApiKey::new),
+        tls_ca_cert_path: external
+            .tls_ca_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from),
     })
 }
 
@@ -3100,6 +3110,8 @@ mod tests {
                     allow_private_endpoint: true,
                     nat64_prefixes: Ok(Vec::new()),
                     min_score: None,
+                    api_key: None,
+                    tls_ca_cert_path: None,
                 }),
                 ..Default::default()
             }
@@ -3389,6 +3401,32 @@ mod tests {
             assert_eq!(external.max_candidates, 12);
             assert!(external.allow_private_endpoint);
             assert_eq!(external.min_score, Some(-4.0));
+            assert_eq!(external.api_key, None);
+            assert_eq!(external.tls_ca_cert_path, None);
+
+            // The key and CA path reach the client, trimmed; blank means unset.
+            let resolve = |memory: &zeroclaw_config::schema::MemoryConfig| {
+                MemoryInjectConfig::from_memory_config(memory, 5, &[])
+                    .external_rerank
+                    .expect("settings for the external stage")
+            };
+            let mut secured = memory.clone();
+            secured.external_rerank.api_key = Some(" sk-test-not-a-real-key\n".into());
+            secured.external_rerank.tls_ca_cert_path = Some(" /etc/zeroclaw/ca.pem ".into());
+            let resolved = resolve(&secured);
+            assert_eq!(
+                resolved.api_key,
+                zeroclaw_memory::RerankApiKey::new("sk-test-not-a-real-key")
+            );
+            assert_eq!(
+                resolved.tls_ca_cert_path,
+                Some(std::path::PathBuf::from("/etc/zeroclaw/ca.pem"))
+            );
+            secured.external_rerank.api_key = Some("  ".into());
+            secured.external_rerank.tls_ca_cert_path = Some("  ".into());
+            let blank = resolve(&secured);
+            assert_eq!(blank.api_key, None);
+            assert_eq!(blank.tls_ca_cert_path, None);
 
             // The deployment's NAT64 prefixes reach the endpoint guard; a list
             // that does not parse is kept as invalid, which refuses every call.

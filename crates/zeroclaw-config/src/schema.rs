@@ -15205,7 +15205,7 @@ pub struct MemoryTypesConfig {
 /// local llama.cpp server started with `--reranking`. When the endpoint times
 /// out, errors or answers in an unexpected shape, recall keeps the order it
 /// would have used without it.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[derive(Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "memory.external_rerank"]
 pub struct MemoryExternalRerankConfig {
@@ -15243,6 +15243,36 @@ pub struct MemoryExternalRerankConfig {
     /// local order on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_score: Option<f64>,
+    /// API key for the endpoint, sent as `Authorization: Bearer <key>`. Stored
+    /// encrypted unless `secrets.encrypt = false`. It is sent over `https`, or
+    /// over `http` only to loopback; otherwise the call is not made.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Absolute path to a PEM file of certificates to trust for this endpoint,
+    /// in addition to the public roots. Needs an `https` endpoint. If the file
+    /// cannot be read or holds no usable certificate, the call fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert_path: Option<String>,
+}
+
+// By hand, so the key never appears in `Debug` output.
+impl std::fmt::Debug for MemoryExternalRerankConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MemoryExternalRerankConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_candidates", &self.max_candidates)
+            .field("allow_private_endpoint", &self.allow_private_endpoint)
+            .field("min_score", &self.min_score)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("tls_ca_cert_path", &self.tls_ca_cert_path)
+            .finish()
+    }
 }
 
 impl Default for MemoryExternalRerankConfig {
@@ -15254,6 +15284,8 @@ impl Default for MemoryExternalRerankConfig {
             max_candidates: default_external_rerank_max_candidates(),
             allow_private_endpoint: false,
             min_score: None,
+            api_key: None,
+            tls_ca_cert_path: None,
         }
     }
 }
@@ -15431,6 +15463,42 @@ fn validate_external_rerank_config(
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         anyhow::bail!(
             "memory.external_rerank.endpoint must be an http or https URL with a host (got {endpoint})"
+        );
+    }
+    if let Some(path) = external.tls_ca_cert_path.as_deref().map(str::trim)
+        && !path.is_empty()
+    {
+        if !std::path::Path::new(path).is_absolute() {
+            anyhow::bail!("memory.external_rerank.tls_ca_cert_path must be an absolute path");
+        }
+        if parsed.scheme() != "https" {
+            anyhow::bail!(
+                "memory.external_rerank.endpoint must use https when tls_ca_cert_path is set"
+            );
+        }
+    }
+    let key = external
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    // Never put the key itself in a message.
+    if key.chars().any(char::is_control) {
+        anyhow::bail!(
+            "memory.external_rerank.api_key contains a line break or other control character"
+        );
+    }
+    // The addresses are checked again on every call.
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
+        Some(url::Host::Domain(name)) => name.trim_end_matches('.') == "localhost",
+        None => false,
+    };
+    if !key.is_empty() && parsed.scheme() == "http" && !loopback {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint must use https when api_key is set, unless it is \
+             on loopback"
         );
     }
     let host = match parsed.host() {
@@ -37054,6 +37122,64 @@ allow_private_endpoint = true
     }
 
     #[::core::prelude::v1::test]
+    fn config_validate_checks_external_rerank_key_and_ca_transport() {
+        let check = |endpoint: &str, key: Option<&str>, ca: Option<&str>| {
+            let mut config = Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = "external".into();
+            config.memory.external_rerank.endpoint = endpoint.into();
+            config.memory.external_rerank.allow_private_endpoint = true;
+            config.memory.external_rerank.api_key = key.map(Into::into);
+            config.memory.external_rerank.tls_ca_cert_path = ca.map(Into::into);
+            config.validate().map_err(|error| error.to_string())
+        };
+        let key = Some("sk-test-not-a-real-key");
+        for endpoint in [
+            "http://127.0.0.1:8098",
+            "http://[::1]:8098",
+            "http://localhost:8098",
+            "http://localhost.:8098",
+            "https://192.168.1.5:8098",
+            "https://rank.example.com",
+        ] {
+            assert_eq!(check(endpoint, key, None), Ok(()), "{endpoint}");
+        }
+        assert_eq!(check("http://192.168.1.5:8098", None, None), Ok(()));
+        let refused = check("http://192.168.1.5:8098", key, None).unwrap_err();
+        assert!(refused.contains("must use https"), "{refused}");
+        assert!(!refused.contains("sk-test"), "{refused}");
+
+        let by_name = check("http://rank.example.com", key, None).unwrap_err();
+        assert!(by_name.contains("must use https"), "{by_name}");
+        assert_eq!(check("http://rank.example.com", None, None), Ok(()));
+        for broken in ["sk-test\nsecond", "sk-test\u{7f}"] {
+            let error = check("https://rank.example.com", Some(broken), None).unwrap_err();
+            assert!(error.contains("control character"), "{error}");
+            assert!(!error.contains("sk-test"), "{error}");
+        }
+        // Surrounding space is trimmed before use, so it is not an error.
+        assert_eq!(
+            check("https://rank.example.com", Some(" sk-test\n"), None),
+            Ok(())
+        );
+
+        let ca = std::env::temp_dir().join("rerank-ca.pem");
+        let ca = ca.to_str().unwrap();
+        assert_eq!(check("https://192.168.1.5", None, Some(ca)), Ok(()));
+        assert!(check("https://192.168.1.5", None, Some("ca.pem")).is_err());
+        assert!(check("http://127.0.0.1", None, Some(ca)).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn external_rerank_debug_output_hides_the_key() {
+        let mut config = Config::default();
+        config.memory.external_rerank.api_key = Some("sk-test-not-a-real-key".into());
+        let shown = format!("{:?}", config.memory);
+        assert!(!shown.contains("sk-test"), "{shown}");
+        assert!(shown.contains("[redacted]"));
+    }
+
+    #[::core::prelude::v1::test]
     fn config_validate_checks_the_external_rerank_endpoint_and_bounds() {
         let external = |endpoint: &str, timeout_ms: u64, max_candidates: usize| {
             let mut config = super::Config::default();
@@ -46135,6 +46261,8 @@ default_temperature = 0.7
             "rotation-credential-b".into(),
         ];
         config.nodes.auth_token = Some("nodes-auth-credential".into());
+        config.memory.external_rerank.api_key = Some("rerank-credential".into());
+        config.memory.external_rerank.tls_ca_cert_path = Some("/etc/zeroclaw/ca.pem".into());
         config.observability.backend = ObservabilityBackend::Otel;
         config.observability.otel_headers = Some(HashMap::from([(
             "Authorization".to_string(),
@@ -46268,6 +46396,17 @@ default_temperature = 0.7
             .unwrap();
         assert!(crate::secrets::SecretStore::is_encrypted(root_encrypted));
         assert_eq!(store.decrypt(root_encrypted).unwrap(), "root-credential");
+        assert!(!contents.contains("rerank-credential"));
+        let rerank_encrypted = stored.memory.external_rerank.api_key.as_deref().unwrap();
+        assert!(crate::secrets::SecretStore::is_encrypted(rerank_encrypted));
+        assert_eq!(
+            store.decrypt(rerank_encrypted).unwrap(),
+            "rerank-credential"
+        );
+        assert_eq!(
+            stored.memory.external_rerank.tls_ca_cert_path.as_deref(),
+            Some("/etc/zeroclaw/ca.pem")
+        );
 
         let provider_header = stored
             .providers
