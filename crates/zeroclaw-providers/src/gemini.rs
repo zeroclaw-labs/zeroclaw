@@ -270,6 +270,32 @@ fn build_parts(content: &str) -> Vec<Part> {
     parts
 }
 
+fn build_parts_from_message(message: &ChatMessage) -> Vec<Part> {
+    let (text, image_refs) = crate::multimodal::parse_user_message(message);
+    let mut parts = Vec::new();
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        parts.push(Part::text(trimmed));
+    }
+    for uri in image_refs {
+        if let Some(rest) = uri.strip_prefix("data:")
+            && let Some((mime, after_semi)) = rest.split_once(';')
+            && let Some(b64) = after_semi.strip_prefix("base64,")
+        {
+            parts.push(Part::Inline {
+                inline_data: InlineData {
+                    mime_type: mime.to_string(),
+                    data: b64.to_string(),
+                },
+            });
+        }
+    }
+    if parts.is_empty() {
+        parts.push(Part::text(text));
+    }
+    parts
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GeminiThinkingProfile {
     /// Gemini 2.5 models use `thinkingBudget`. Flash / Flash-Lite accept `0`
@@ -1843,7 +1869,7 @@ impl GeminiModelProvider {
             match msg.role.as_str() {
                 "system" => system_parts.push(&msg.content),
                 "user" => {
-                    let parts = build_parts(&msg.content);
+                    let parts = build_parts_from_message(msg);
                     Self::push_content_turn(&mut contents, "user", parts);
                 }
                 "assistant" => {

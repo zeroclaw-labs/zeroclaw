@@ -406,9 +406,6 @@ impl OllamaModelProvider {
     }
 
     fn convert_user_message(&self, message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
-        if message.attachments.is_empty() && message.tool_result.is_none() {
-            return self.convert_user_message_content(&message.content);
-        }
         let (text, refs) = multimodal::parse_user_message(message);
         let images = refs
             .iter()

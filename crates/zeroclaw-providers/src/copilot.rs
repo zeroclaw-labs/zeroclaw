@@ -360,8 +360,8 @@ impl CopilotModelProvider {
     }
 
     fn to_api_content_message(message: &ChatMessage) -> Option<ApiContent> {
-        if message.role != "user" || message.attachments.is_empty() {
-            return Self::to_api_content(&message.role, &message.content);
+        if message.role != "user" {
+            return Some(ApiContent::Text(message.content.clone()));
         }
         let (text, image_refs) = crate::multimodal::parse_user_message(message);
         if image_refs.is_empty() {

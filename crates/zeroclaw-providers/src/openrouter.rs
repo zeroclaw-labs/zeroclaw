@@ -613,8 +613,8 @@ impl OpenRouterModelProvider {
     }
 
     fn message_content(message: &ChatMessage) -> MessageContent {
-        if message.role != "user" || message.attachments.is_empty() {
-            return Self::to_message_content(&message.role, &message.content);
+        if message.role != "user" {
+            return MessageContent::Text(message.content.clone());
         }
         let (text, references) = multimodal::parse_user_message(message);
         Self::content_with_image_references(&text, references)
