@@ -218,6 +218,21 @@ const WINDOWS_COMMAND_INTERPRETER: &str = "cmd.exe";
 #[cfg(target_os = "windows")]
 const WINDOWS_COMMAND_EXECUTE_ARG: &str = "/C";
 
+/// `cmd.exe` searches the working directory before `PATH` for a bare command
+/// name unless this variable exists in its environment (it gates
+/// `NeedCurrentDirectoryForExePathW`). Without it a file written into the
+/// working directory, such as `git.bat`, runs in place of the allowlisted
+/// `git`. Every Windows shell builder sets it, PowerShell included so a nested
+/// `cmd /c <name>` inherits it. A spawner that clears the child environment
+/// after building must restore the variables the builder set.
+#[cfg(target_os = "windows")]
+pub const NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH: &str = "NoDefaultCurrentDirectoryInExePath";
+
+#[cfg(target_os = "windows")]
+fn disable_cwd_exe_search(process: &mut std::process::Command) {
+    process.env(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH, "1");
+}
+
 #[cfg(target_os = "windows")]
 pub fn windows_tokio_cmd_shell_command(command: &str) -> tokio::process::Command {
     let mut process = tokio::process::Command::new(WINDOWS_COMMAND_INTERPRETER);
@@ -225,6 +240,7 @@ pub fn windows_tokio_cmd_shell_command(command: &str) -> tokio::process::Command
         .raw_arg(WINDOWS_COMMAND_EXECUTE_ARG)
         .raw_arg(windows_cmd_shell_raw_arg(command))
         .creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(process.as_std_mut());
     process
 }
 
@@ -274,6 +290,7 @@ pub fn windows_tokio_powershell_command(
 ) -> tokio::process::Command {
     let mut process = tokio_powershell_command(interpreter, command);
     process.creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(process.as_std_mut());
     process
 }
 
@@ -286,6 +303,7 @@ pub fn windows_std_cmd_shell_command(command: &str) -> std::process::Command {
         .raw_arg(WINDOWS_COMMAND_EXECUTE_ARG)
         .raw_arg(windows_cmd_shell_raw_arg(command))
         .creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(&mut process);
     process
 }
 
@@ -830,8 +848,7 @@ mod tests {
         let path = outer.path().join("locked");
         std::fs::create_dir(&path).unwrap();
         let shell = path.join("sh");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let locked = LockedDir {
             _outer: outer,
@@ -908,8 +925,6 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn shell_absence_ignores_unusable_path_entries() {
-        use std::os::unix::fs::PermissionsExt;
-
         let empty = tempfile::tempdir().unwrap();
         // An entry that is not a directory (the resolver would report
         // NotADirectory for it, masking the real NotFound) and a relative one.
@@ -926,8 +941,7 @@ mod tests {
         // A shell present in a later entry is found even if earlier entries are unusable.
         let bin = tempfile::tempdir().unwrap();
         let shell = bin.path().join("sh");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
         let entries = [not_a_dir, bin.path().to_path_buf()];
         assert!(!shell_is_absent(OsStr::new("sh"), &entries));
     }
@@ -1041,14 +1055,12 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     fn unix_powershell_shell_uses_safe_invocation_args() {
         use std::ffi::OsStr;
-        use std::os::unix::fs::PermissionsExt;
 
         let script = r#"Write-Output "quoted safe value" | Select-Object -First 1"#;
         let cwd = std::env::temp_dir();
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("pwsh");
-        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
         let command = NativeRuntime::with_shell(launcher.to_string_lossy().into_owned())
             .build_shell_command(script, &cwd)
             .unwrap();
@@ -1440,13 +1452,14 @@ mod tests {
 
     #[cfg(all(unix, not(target_os = "android")))]
     fn bash_test_path() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt;
-
         // Command construction only needs a file with executable permissions.
         let dir = tempfile::tempdir().unwrap();
         let bash = dir.path().join("bash");
-        std::fs::write(&bash, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = ["/bin/bash", "/usr/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|candidate| std::path::Path::new(candidate).exists())
+            .unwrap();
+        std::os::unix::fs::symlink(target, &bash).unwrap();
         dir
     }
 
@@ -1492,15 +1505,11 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn absolute_shell_is_resolved_again_for_each_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
         let second = dir.path().join("second");
-        for target in [&first, &second] {
-            std::fs::write(target, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::os::unix::fs::symlink("/bin/sh", &first).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &second).unwrap();
         let link = dir.path().join("sh");
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let configured = link.to_str().unwrap().to_owned();
@@ -1600,14 +1609,11 @@ mod tests {
     #[test]
     #[cfg(all(unix, not(target_os = "android")))]
     fn posix_shell_invocation_disables_user_startup_files_only_where_supported() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::env::temp_dir();
         for shell_name in ["zsh", "bash", "sh", "dash", "ksh", "fish"] {
             let launcher = dir.path().join(shell_name);
-            std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
 
             let command = NativeRuntime::with_shell(launcher.to_string_lossy().into_owned())
                 .build_shell_command("echo startup-args", &cwd)
@@ -1858,6 +1864,61 @@ mod tests {
                 "batch shell name must not be spawned as PowerShell, got: {debug}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_shell_builders_disable_cwd_exe_search() {
+        use std::ffi::OsStr;
+
+        fn hardened(command: &std::process::Command) -> bool {
+            command.get_envs().any(|(key, value)| {
+                key == OsStr::new(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH)
+                    && value == Some(OsStr::new("1"))
+            })
+        }
+
+        assert!(hardened(windows_tokio_cmd_shell_command("echo x").as_std()));
+        assert!(hardened(&windows_std_cmd_shell_command("echo x")));
+        assert!(hardened(
+            windows_tokio_powershell_command("powershell", "Write-Output x").as_std()
+        ));
+
+        let cwd = std::env::temp_dir();
+        for shell in ["cmd.exe", "powershell"] {
+            let command = NativeRuntime::with_shell(shell.into())
+                .build_shell_command("echo x", &cwd)
+                .unwrap();
+            assert!(
+                hardened(command.as_std()),
+                "a {shell} child must not search its working directory for commands"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "windows")]
+    async fn windows_cmd_does_not_run_working_directory_shadow() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("whoami.cmd"), "@echo HIJACKED\r\n").unwrap();
+
+        let output = NativeRuntime::with_shell("cmd.exe".into())
+            .build_shell_command("whoami", workspace.path())
+            .unwrap()
+            .output()
+            .await
+            .expect("cmd /C whoami should execute");
+
+        assert!(output.status.success(), "whoami must resolve through PATH");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.trim().is_empty(),
+            "whoami must print the account name"
+        );
+        assert!(
+            !stdout.contains("HIJACKED"),
+            "cmd.exe ran the working-directory file instead of whoami: {stdout}"
+        );
     }
 
     #[tokio::test]

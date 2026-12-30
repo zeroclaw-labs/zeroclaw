@@ -69,6 +69,7 @@ impl GoalFailureNoticeDelivery {
                 &self.ingress,
                 &self.withdrawal,
                 publication,
+                false,
             );
             tokio::select! {
                 biased;
@@ -501,6 +502,13 @@ mod tests {
         ) -> Result<Vec<zeroclaw_api::model_provider::ChatMessage>> {
             bail!("publication fixture must not read history")
         }
+        async fn checkpoint_refused_parent_turn(
+            &mut self,
+            _: &GoalExecutionScope,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("fixture must not checkpoint a refused parent turn")
+        }
+
         async fn run_parent_turn(
             &mut self,
             _: &GoalOperationScope,

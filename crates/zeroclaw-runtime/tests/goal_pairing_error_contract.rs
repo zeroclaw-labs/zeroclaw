@@ -43,6 +43,7 @@ enum BatchExit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExecutionPath {
     Supervised,
+    PauseNow,
     PublicRun,
 }
 
@@ -57,6 +58,12 @@ impl std::fmt::Display for OriginalParentFailure {
 
 impl std::error::Error for OriginalParentFailure {}
 
+#[derive(Default)]
+struct BatchGate {
+    admitted: Notify,
+    release: Notify,
+}
+
 struct PairingDriver {
     key: GoalSessionKey,
     parent_fails: bool,
@@ -65,6 +72,7 @@ struct PairingDriver {
     expected_error_lease: usize,
     events: Arc<Mutex<Vec<&'static str>>>,
     notice: Arc<Notify>,
+    gate: Option<Arc<BatchGate>>,
 }
 
 struct PairingLease {
@@ -76,6 +84,7 @@ struct PairingLease {
     open_batch: Option<zeroclaw_goal::tool_pairing::GoalToolBatch>,
     events: Arc<Mutex<Vec<&'static str>>>,
     notice: Arc<Notify>,
+    gate: Option<Arc<BatchGate>>,
 }
 
 #[async_trait]
@@ -106,12 +115,20 @@ impl GoalSessionDriver for PairingDriver {
             open_batch: None,
             events: self.events.clone(),
             notice: self.notice.clone(),
+            gate: self.gate.clone(),
         }))
     }
 }
 
 #[async_trait]
 impl GoalSessionExecutionLease for PairingLease {
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &zeroclaw_goal::GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture does not own a refused parent checkpoint")
+    }
+
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }
@@ -131,6 +148,10 @@ impl GoalSessionExecutionLease for PairingLease {
         let batch = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
             .await?
             .expect("parent runs under the real tool-pairing scope");
+        if let Some(gate) = &self.gate {
+            gate.admitted.notify_one();
+            gate.release.notified().await;
+        }
         match self.batch_exit {
             BatchExit::HeldOpen => self.open_batch = Some(batch),
             BatchExit::Abandoned => drop(batch),
@@ -171,7 +192,14 @@ impl GoalSessionExecutionLease for PairingLease {
     }
 
     async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> anyhow::Result<()> {
-        assert!(matches!(notice, GoalExecutionNotice::Failed(_)));
+        if self.gate.is_some() {
+            assert_eq!(
+                notice,
+                GoalExecutionNotice::Failed(zeroclaw_goal::GoalFailureReason::ToolResultsUnpaired)
+            );
+        } else {
+            assert!(matches!(notice, GoalExecutionNotice::Failed(_)));
+        }
         self.events.lock().unwrap().push("failure_notice");
         self.notice.notify_one();
         Ok(())
@@ -273,7 +301,9 @@ async fn assert_pairing_failure_path(
     } else {
         1
     };
+    let gate = (path == ExecutionPath::PauseNow).then(|| Arc::new(BatchGate::default()));
     let driver = Arc::new(PairingDriver {
+        gate: gate.clone(),
         key: key.clone(),
         parent_fails,
         batch_exit,
@@ -343,10 +373,10 @@ async fn assert_pairing_failure_path(
             assert!(error.downcast_ref::<OriginalTransitionFailure>().is_none());
             error
         }
-        ExecutionPath::Supervised => {
+        ExecutionPath::Supervised | ExecutionPath::PauseNow => {
             let supervisor = GoalExecutionSupervisor::new(engine);
             let mut started = supervisor
-                .submit(&settings, ingress, driver, command)
+                .submit(&settings, ingress.clone(), driver.clone(), command)
                 .await
                 .unwrap();
             let task = store
@@ -360,6 +390,77 @@ async fn assert_pairing_failure_path(
                 .launch_after_response(&settings_source, &mut started)
                 .await
                 .unwrap();
+            if let Some(gate) = gate {
+                timeout(Duration::from_secs(5), gate.admitted.notified())
+                    .await
+                    .unwrap();
+                let mut pause = supervisor
+                    .submit(
+                        &settings,
+                        ingress,
+                        driver,
+                        GoalCommand::Pause { immediate: true },
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    pause.response(),
+                    zeroclaw_goal::GoalResponse::TransitionPending(_)
+                ));
+                let release = async {
+                    loop {
+                        let current = store
+                            .current_goal_for_session(scope.session_id())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if current.status != TaskStatus::Running {
+                            assert_eq!(current.status, TaskStatus::Paused);
+                            assert_eq!(current.execution_epoch, task.execution_epoch + 1);
+                            gate.release.notify_one();
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let (late, ()) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        supervisor.launch_after_response(&settings_source, &mut pause),
+                        release
+                    )
+                })
+                .await
+                .expect("pause drainer must finish after releasing the admitted batch");
+                let current = store
+                    .current_goal_for_session(scope.session_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(current.id, task.id);
+                assert_eq!(current.status, TaskStatus::Failed);
+                assert_eq!(current.execution_epoch, task.execution_epoch + 2);
+                assert_eq!(
+                    store
+                        .terminal_reason_for_session_goal(&task.id, scope.session_id())
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("goal_tool_pairing_incomplete")
+                );
+                let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
+                assert!(goal.pending_tool_batch_id.is_none());
+                assert!(goal.pending_tool_epoch.is_none());
+                assert!(goal.pending_call_id.is_none());
+                assert!(goal.pending_call_epoch.is_none());
+                let Some(zeroclaw_goal::GoalResponse::Terminal(projection)) = late.unwrap() else {
+                    panic!("pause drainer must return the failed Goal");
+                };
+                assert_eq!(projection.task_id, current.id);
+                assert_eq!(projection.execution_epoch, current.execution_epoch);
+                assert_eq!(projection.status, TaskStatus::Failed);
+                assert_eq!(*events.lock().unwrap(), ["failure_notice"]);
+                return;
+            }
             timeout(Duration::from_secs(5), notice.notified())
                 .await
                 .unwrap();
@@ -569,5 +670,22 @@ async fn zerocode_pairing_invariant_is_a_verdict_not_an_original_error() {
             )
             .await;
         }
+    }
+}
+
+#[tokio::test]
+async fn pause_now_reports_unpaired_batch_failure_once() {
+    for key in [
+        GoalSessionKey::matrix("matrix_pairing_pause").unwrap(),
+        GoalSessionKey::zero_code("pairing-pause").unwrap(),
+    ] {
+        assert_pairing_failure_path(
+            key,
+            false,
+            BatchExit::Abandoned,
+            None,
+            ExecutionPath::PauseNow,
+        )
+        .await;
     }
 }

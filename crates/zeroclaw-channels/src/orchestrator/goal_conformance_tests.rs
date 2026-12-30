@@ -54,13 +54,13 @@ enum SessionScenario {
     PlainThenAnswered,
     AnswerMatchesObjective,
     PrefixMatchesObjective,
-    LocalStop,
+    RepeatedOutput,
     ApprovalStop,
 }
 
 impl SessionScenario {
-    fn is_local_stop(self) -> bool {
-        matches!(self, Self::LocalStop | Self::ApprovalStop)
+    fn uses_repeated_tools(self) -> bool {
+        matches!(self, Self::RepeatedOutput | Self::ApprovalStop)
     }
 
     fn objective(self) -> &'static str {
@@ -212,17 +212,29 @@ struct RepeatResponses {
 impl Respond for RepeatResponses {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body["model"], "goal-worker");
         let index = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (limit, name, args) = if self.approval {
-            (2, "shell", json!({"command":"pwd"}))
+        if !self.approval && index >= 4 {
+            assert!(
+                index < 6,
+                "only a final answer and its verification may follow"
+            );
+            assert_eq!(
+                body["model"],
+                if index == 4 {
+                    "goal-worker"
+                } else {
+                    "goal-verifier"
+                }
+            );
+            return BudgetModelResponses.respond(request);
+        }
+        assert_eq!(body["model"], "goal-worker");
+        let (name, args) = if self.approval {
+            assert!(index < 2, "no successor call after approval refusal");
+            ("shell", json!({"command":"pwd"}))
         } else {
-            (4, "fixture_echo", json!({"sequence":index}))
+            ("fixture_echo", json!({"sequence":index}))
         };
-        assert!(
-            index < limit,
-            "no verifier or successor call after the local stop"
-        );
         let call = json!({"id":format!("repeat-{index}"),"type":"function",
             "function":{"name":name,"arguments":args.to_string()}});
         let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
@@ -471,7 +483,7 @@ async fn boot_daemon(
     config: Config,
 ) -> tokio::task::JoinHandle<anyhow::Result<zeroclaw_runtime::daemon::DaemonExit>> {
     let mut registry = zeroclaw_runtime::daemon::DaemonRegistry::new();
-    registry.register_gateway(Box::new(|_, _, _, _, _, controls, _, _, _| {
+    registry.register_gateway(Box::new(|_, _, _, _, _, controls, _, _, _, _| {
         Box::pin(async move {
             let mut shutdown = controls.unwrap().shutdown_tx.subscribe();
             while !*shutdown.borrow_and_update() {
@@ -509,7 +521,7 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     }
     let tmp = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
-    if scenario.is_local_stop() {
+    if scenario.uses_repeated_tools() {
         Mock::given(method("POST"))
             .respond_with(RepeatResponses {
                 calls: Default::default(),
@@ -550,7 +562,7 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
-    if scenario.is_local_stop() {
+    if scenario.uses_repeated_tools() {
         agent_config.risk_profile = "local-stop".into();
         config.pacing.loop_detection_min_elapsed_secs = Some(0);
         config.risk_profiles.insert(
@@ -596,7 +608,7 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     ctx.model = Arc::new(model);
     ctx.agent_cfg = Arc::new(agent_config);
     ctx.workspace_dir = Arc::new(tmp.path().to_path_buf());
-    if scenario.is_local_stop() {
+    if scenario.uses_repeated_tools() {
         ctx.pacing = config.pacing.clone();
         ctx.max_tool_iterations = 6;
         ctx.approval_manager = Arc::new(
@@ -630,47 +642,49 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
         }
     }
     super::process_channel_message(context.clone(), start, CancellationToken::new()).await;
-    if scenario.is_local_stop() {
-        let (key, diagnostic, count, request_count) = if scenario == SessionScenario::ApprovalStop {
-            (
-                "goal-mode-paused-tool-approval",
-                "repeated prompt-required tool call",
-                1,
-                2,
-            )
-        } else {
-            (
-                "goal-mode-paused-tool-repetition",
-                "identical tool output",
-                4,
-                4,
-            )
-        };
-        wait_for_notice(&channel, key).await;
-        let notice = zeroclaw_runtime::i18n::get_required_cli_string(key);
-        {
-            let events = channel.events.lock().await;
-            let index = events.iter().position(|(_, text)| text == &notice).unwrap();
-            assert!(
-                events[..index].iter().any(|(kind, text)| {
-                    *kind == DeliveryKind::Message && text.contains(diagnostic)
-                }),
-                "{events:?}"
-            );
-        }
-        let rows = backend.load(&history_key);
-        let results: Vec<_> = rows.iter().filter(|row| row.role == "tool").collect();
-        assert_eq!(results.len(), count, "{rows:?}");
-        for (index, row) in results.into_iter().enumerate() {
-            assert!(row.content.contains(&format!("repeat-{index}")));
-            if scenario == SessionScenario::LocalStop {
-                assert!(row.content.contains("fixed echo evidence"));
+    if scenario.uses_repeated_tools() {
+        if scenario == SessionScenario::RepeatedOutput {
+            wait_for_notice(&channel, "goal-mode-completed").await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 6);
+            let last_worker: Value = serde_json::from_slice(&requests[4].body).unwrap();
+            let results: Vec<_> = last_worker["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["role"] == "tool")
+                .collect();
+            assert_eq!(results.len(), 4);
+            for (index, row) in results.iter().enumerate() {
+                assert_eq!(row["tool_call_id"], format!("repeat-{index}"));
+                assert!(
+                    row["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("fixed echo evidence")
+                );
             }
+        } else {
+            let key = "goal-mode-paused-tool-approval";
+            wait_for_notice(&channel, key).await;
+            let notice = zeroclaw_runtime::i18n::get_required_cli_string(key);
+            {
+                let events = channel.events.lock().await;
+                let index = events.iter().position(|(_, text)| text == &notice).unwrap();
+                assert!(
+                    events[..index].iter().any(|(kind, text)| {
+                        *kind == DeliveryKind::Message
+                            && text.contains("repeated prompt-required tool call")
+                    }),
+                    "{events:?}"
+                );
+            }
+            let rows = backend.load(&history_key);
+            let results: Vec<_> = rows.iter().filter(|row| row.role == "tool").collect();
+            assert_eq!(results.len(), 1, "{rows:?}");
+            assert!(results[0].content.contains("repeat-0"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
         }
-        assert_eq!(
-            server.received_requests().await.unwrap().len(),
-            request_count
-        );
         shutdown_conformance_daemon(daemon).await;
         return;
     }
@@ -1017,13 +1031,12 @@ async fn assert_turn_delivery(
 }
 
 #[tokio::test]
-/// Drive a real Matrix Goal/tool turn and verify durable pairing and native
-/// notice ordering after the identical-output safeguard.
-async fn identical_output_local_stop_over_matrix() {
+/// Distinct successful calls can return identical evidence without a loop stop.
+async fn distinct_calls_with_identical_output_reach_verification_over_matrix() {
     scenario(
-        "orchestrator::goal_conformance_tests::identical_output_local_stop_over_matrix",
+        "orchestrator::goal_conformance_tests::distinct_calls_with_identical_output_reach_verification_over_matrix",
         MatrixStreamMode::Off,
-        SessionScenario::LocalStop,
+        SessionScenario::RepeatedOutput,
     )
     .await;
 }

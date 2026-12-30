@@ -19,8 +19,19 @@ pub(crate) struct TurnCtx<'a> {
     pub(crate) context_limits: ResolvedContextLimits,
     pub(crate) temperature: Option<f64>,
     pub(crate) approval: Option<&'a ApprovalManager>,
+    /// The resolved operator policy for persistent-session-prompt mutations.
+    /// This is computed once at turn entry from global config and the effective
+    /// agent's risk profile; model output cannot alter it.
+    pub(crate) session_prompt_approval_required: bool,
     pub(crate) channel_name: &'a str,
     pub(crate) channel_reply_target: Option<&'a str>,
+    /// Alias of the channel instance the turn came from, from its ingress
+    /// envelope. `channel` cannot name it: that handle may be an approval
+    /// route to another channel.
+    pub(crate) channel_alias: Option<&'a str>,
+    /// Thread of the inbound message, from the turn's ingress envelope, for
+    /// prompts sent back to `channel_reply_target`.
+    pub(crate) channel_thread_ts: Option<&'a str>,
     pub(crate) cancellation_token: Option<&'a CancellationToken>,
     /// The substituted root Goal lifetime closes admission and interrupts
     /// tools, but dispatched provider work must drain for accounting.
@@ -88,8 +99,11 @@ impl<'a> TurnCtx<'a> {
             context_limits,
             temperature: self.temperature,
             approval: self.approval,
+            session_prompt_approval_required: self.session_prompt_approval_required,
             channel_name: self.channel_name,
             channel_reply_target: self.channel_reply_target,
+            channel_alias: self.channel_alias,
+            channel_thread_ts: self.channel_thread_ts,
             cancellation_token: self.cancellation_token,
             dispatch_drains_goal_root_stop: self.dispatch_drains_goal_root_stop,
             on_delta: self.on_delta,

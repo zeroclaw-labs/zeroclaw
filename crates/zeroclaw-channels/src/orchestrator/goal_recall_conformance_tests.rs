@@ -1,5 +1,6 @@
 //! Recall lifetime across real Matrix admission, pause, resume and continuation.
 
+use super::super::goal_execution::before_fixture_recall;
 use super::*;
 use std::sync::{
     Mutex,
@@ -294,15 +295,11 @@ async fn scenario(test_name: &str, recalled: bool) {
         );
         if index % 2 == 0 {
             let last_user = rows.iter().rev().find(|row| row["role"] == "user").unwrap();
-            assert_eq!(
-                last_user["content"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN),
-                recalled
-            );
+            let content = last_user["content"].as_str().unwrap();
+            let original = before_fixture_recall(content);
+            assert_eq!(original.is_some(), recalled);
             if index == 2 {
-                assert!(last_user["content"].as_str().unwrap().ends_with(ANSWER));
+                assert_eq!(original.unwrap_or(content), ANSWER);
             }
             if index == 4 {
                 assert!(
@@ -320,16 +317,18 @@ async fn scenario(test_name: &str, recalled: bool) {
         }
     }
     if recalled {
+        // Recall flattens the query. The answer in history and provider requests stays multiline.
+        let resume_query = resume_command.replace('\n', " ");
         let queries = memory.queries.lock().unwrap();
         assert!(!queries.is_empty());
         assert!(queries.iter().all(|(query, scope)| {
-            (query == &start_command || query == &resume_command)
+            (query == &start_command || query == &resume_query)
                 && scope
                     .as_ref()
                     .is_some_and(|scope| allowed_scopes.contains(scope))
         }));
         assert!(queries.iter().any(|(query, _)| query == &start_command));
-        assert!(queries.iter().any(|(query, _)| query == &resume_command));
+        assert!(queries.iter().any(|(query, _)| query == &resume_query));
     } else {
         assert!(memory.queries.lock().unwrap().is_empty());
     }
@@ -434,8 +433,10 @@ async fn matrix_ordinary_recall_fixture_control() {
     let rows = body["messages"].as_array().unwrap();
     let user = rows.iter().rev().find(|row| row["role"] == "user").unwrap();
     let content = user["content"].as_str().unwrap();
-    assert!(content.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
-    assert!(content.ends_with(query));
+    let original = before_fixture_recall(content).expect("ordinary Matrix recall suffix");
+    let (input, context) = original.split_once("\n\n").unwrap();
+    assert!(input.ends_with(query));
+    assert!(context.starts_with("[turn-context]"));
     let history = backend.load(&history_key);
     assert!(
         history

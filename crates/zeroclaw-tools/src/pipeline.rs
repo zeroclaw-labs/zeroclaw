@@ -384,85 +384,6 @@ impl PipelineTool {
         Ok(results)
     }
 
-    /// Poll child-free Goal steps in the owning task so task-local accounting survives.
-    async fn execute_goal_parallel(
-        &self,
-        steps: &[PipelineStep],
-    ) -> std::result::Result<Vec<StepResult>, PipelineAbort> {
-        use futures_util::stream::{FuturesUnordered, StreamExt};
-        use std::future::Future;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        let context = ToolExecutionContext::current().unwrap_or_default();
-        let mut pending = FuturesUnordered::new();
-        for (index, step) in steps.iter().enumerate() {
-            let tool = self
-                .step_tool(&step.tool)
-                .ok_or_else(|| PipelineError::UnknownTool(step.tool.clone()))?;
-            let mut args = step.args.clone();
-            zeroclaw_api::tool::clear_runtime_approval(tool.name(), &mut args);
-            let context = context.clone();
-            pending.push(async move {
-                let future = context.run(tool.execute_with_context(args, &context));
-                let mut future = std::pin::pin!(future);
-                let result = std::future::poll_fn(|cx| {
-                    match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-                        Ok(poll) => poll.map(Some),
-                        Err(_) => std::task::Poll::Ready(None),
-                    }
-                })
-                .await;
-                (index, step, result)
-            });
-        }
-        let mut results = Vec::with_capacity(steps.len());
-        while let Some((index, step, result)) = pending.next().await {
-            let result = match result {
-                None => {
-                    return Err(PipelineError::StepFailed {
-                        index,
-                        tool: step.tool.clone(),
-                        message: "Pipeline step panicked".into(),
-                    }
-                    .into());
-                }
-                Some(Err(error))
-                    if error.is::<GoalChildOperationError>()
-                        || error.is::<ToolExecutionCancelled>() =>
-                {
-                    return Err(PipelineAbort::Owned(error));
-                }
-                Some(Err(error)) => {
-                    return Err(PipelineError::StepFailed {
-                        index,
-                        tool: step.tool.clone(),
-                        message: error.to_string(),
-                    }
-                    .into());
-                }
-                Some(Ok(result)) => result,
-            };
-            if !result.success {
-                return Err(PipelineError::StepFailed {
-                    index,
-                    tool: step.tool.clone(),
-                    message: result
-                        .error
-                        .unwrap_or_else(|| result.output.clone().into_string()),
-                }
-                .into());
-            }
-            results.push(StepResult {
-                index,
-                tool: step.tool.clone(),
-                success: true,
-                output: result.output.into_string(),
-            });
-        }
-        results.sort_by_key(|result| result.index);
-        Ok(results)
-    }
-
     /// Execute independent steps in parallel (no interpolation between them).
     async fn execute_parallel(
         &self,
@@ -625,27 +546,18 @@ impl Tool for PipelineTool {
             });
         }
 
-        if context.is_goal_foreground() && request.parallel {
-            for (index, step) in request.steps.iter().enumerate() {
-                if self
-                    .find_tool(&step.tool)
-                    .is_none_or(|tool| tool.may_invoke_agent_child(&step.args))
-                {
-                    let error = PipelineError::StepFailed {
-                        index,
-                        tool: step.tool.clone(),
-                        message: crate::i18n::get_required_tool_string(
-                            "tool-pipeline-error-goal-parallel-child",
-                        ),
-                    };
-                    return Ok(ToolResult::err(error.to_string()));
-                }
-            }
+        // RFC V1 allows only serialized, foreground Goal work. Both the
+        // child execution context and the tool usage fence enforce this.
+        if request.parallel
+            && (context.is_goal_foreground()
+                || zeroclaw_providers::dispatch::goal_tool_usage_required())
+        {
+            return Ok(ToolResult::err(crate::i18n::get_required_tool_string(
+                "tool-pipeline-goal-parallel-unavailable",
+            )));
         }
 
-        let results = if request.parallel && context.is_goal_foreground() {
-            self.execute_goal_parallel(&request.steps).await
-        } else if request.parallel {
+        let results = if request.parallel {
             self.execute_parallel(&request.steps)
                 .await
                 .map_err(PipelineAbort::Step)
@@ -780,7 +692,6 @@ fn resolve_template(template: &str, prior_results: &[StepResult]) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    tokio::task_local! { static PIPELINE_TEST_SCOPE: usize; }
 
     #[derive(Debug, thiserror::Error)]
     #[error("probe refusal")]
@@ -789,7 +700,6 @@ mod tests {
     struct GoalProbe {
         name: &'static str,
         effects: Arc<std::sync::atomic::AtomicUsize>,
-        barrier: Option<Arc<tokio::sync::Barrier>>,
     }
     zeroclaw_api::mock_tool_attribution!(GoalProbe);
 
@@ -813,20 +723,8 @@ mod tests {
                     .unwrap()
                     .is_goal_foreground()
             );
-            if self.barrier.is_some() {
-                assert_eq!(PIPELINE_TEST_SCOPE.get(), 7);
-            }
             self.effects
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(barrier) = &self.barrier {
-                barrier.wait().await;
-                assert_eq!(PIPELINE_TEST_SCOPE.get(), 7);
-                assert!(
-                    ToolExecutionContext::current()
-                        .unwrap()
-                        .is_goal_foreground()
-                );
-            }
             if args.get("panic").and_then(|v| v.as_bool()) == Some(true) {
                 panic!("private payload");
             }
@@ -851,10 +749,7 @@ mod tests {
         }
     }
 
-    fn goal_probe_pipeline(
-        effects: Arc<std::sync::atomic::AtomicUsize>,
-        barrier: Option<Arc<tokio::sync::Barrier>>,
-    ) -> PipelineTool {
+    fn goal_probe_pipeline(effects: Arc<std::sync::atomic::AtomicUsize>) -> PipelineTool {
         PipelineTool::new(
             PipelineConfig {
                 enabled: true,
@@ -864,7 +759,6 @@ mod tests {
             vec![Arc::new(GoalProbe {
                 name: "probe",
                 effects,
-                barrier,
             })],
         )
     }
@@ -872,7 +766,7 @@ mod tests {
     #[tokio::test]
     async fn goal_parallel_child_rejected_before_any_step_and_after_validation() {
         let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let pipeline = goal_probe_pipeline(effects.clone(), None);
+        let pipeline = goal_probe_pipeline(effects.clone());
         let context = ToolExecutionContext::default().with_goal_foreground();
         let result = pipeline
             .execute_with_context(
@@ -884,7 +778,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.success);
-        assert!(result.error.unwrap().contains("Step 1"));
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                crate::i18n::get_required_tool_string("tool-pipeline-goal-parallel-unavailable")
+                    .as_str()
+            )
+        );
         assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0);
         let invalid = pipeline
             .execute_with_context(
@@ -900,32 +800,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn goal_parallel_child_free_steps_overlap_in_original_task() {
+    async fn goal_parallel_child_free_steps_are_also_refused() {
         let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let pipeline = goal_probe_pipeline(effects.clone(), Some(barrier));
+        let pipeline = goal_probe_pipeline(effects.clone());
         let context = ToolExecutionContext::default().with_goal_foreground();
-        let result = PIPELINE_TEST_SCOPE
-            .scope(7, async {
-                pipeline
-                    .execute_with_context(
-                        serde_json::json!({"parallel":true,"steps":[
-                            {"tool":"probe","args":{}},{"tool":"probe","args":{}}
-                        ]}),
-                        &context,
-                    )
-                    .await
-                    .unwrap()
-            })
-            .await;
-        assert!(result.success);
-        assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let result = pipeline
+            .execute_with_context(
+                serde_json::json!({"parallel":true,"steps":[
+                    {"tool":"probe","args":{}},{"tool":"probe","args":{}}
+                ]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn goal_sequential_child_error_retains_marker_and_stops_tail() {
         let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let pipeline = goal_probe_pipeline(effects.clone(), None);
+        let pipeline = goal_probe_pipeline(effects.clone());
         let context = ToolExecutionContext::default().with_goal_foreground();
         let error = pipeline
             .execute_with_context(
@@ -947,7 +842,7 @@ mod tests {
         for (answer, completed) in [(true, 2), (false, 1)] {
             for mode in ["all", "last"] {
                 let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let pipeline = goal_probe_pipeline(effects.clone(), None);
+                let pipeline = goal_probe_pipeline(effects.clone());
                 let first = serde_json::json!({"private":"intermediate"});
                 let child = serde_json::json!({"child":true,"pause":answer});
                 let error = pipeline
@@ -984,7 +879,7 @@ mod tests {
 
     #[tokio::test]
     async fn goal_final_delegate_answer_completes_normally() {
-        let pipeline = goal_probe_pipeline(Arc::default(), None);
+        let pipeline = goal_probe_pipeline(Arc::default());
         let child = serde_json::json!({"child":true,"pause":true});
         let result = pipeline
             .execute_with_context(
@@ -1027,7 +922,7 @@ mod tests {
                 "original child cause",
             ),
         ] {
-            let pipeline = goal_probe_pipeline(Arc::default(), None);
+            let pipeline = goal_probe_pipeline(Arc::default());
             let error = pipeline
                 .execute_with_context(
                     serde_json::json!({"steps":[{"tool":"probe","args":args}]}),
@@ -1042,9 +937,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn goal_parallel_panic_is_safe_step_failure() {
+    async fn goal_parallel_refusal_does_not_poll_a_panicking_step() {
         let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let pipeline = goal_probe_pipeline(effects, None);
+        let pipeline = goal_probe_pipeline(effects.clone());
         let result = pipeline
             .execute_with_context(
                 serde_json::json!({"parallel":true,"steps":[
@@ -1055,8 +950,12 @@ mod tests {
             .await
             .unwrap();
         let error = result.error.unwrap();
-        assert!(error.contains("Step 0"));
+        assert_eq!(
+            error,
+            crate::i18n::get_required_tool_string("tool-pipeline-goal-parallel-unavailable")
+        );
         assert!(!error.contains("private payload"));
+        assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     struct DrainingChild {
@@ -1134,7 +1033,7 @@ mod tests {
     #[tokio::test]
     async fn goal_pipeline_pre_cancelled_starts_no_step() {
         let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let pipeline = goal_probe_pipeline(effects.clone(), None);
+        let pipeline = goal_probe_pipeline(effects.clone());
         let token = tokio_util::sync::CancellationToken::new();
         token.cancel();
         let error = pipeline
@@ -1677,9 +1576,8 @@ mod tests {
         serde_json::json!({"tool": "memory_store", "args": {"key": key, "content": content}})
     }
 
-    /// Once the session is pinned, a memory step run by
-    /// the pipeline lands on the owner's private plane, sequentially and in
-    /// parallel, never on the shared plane its captured tool was built over.
+    /// Allowed pipeline steps in a pinned session write only to the owner's
+    /// private plane. A parallel Goal pipeline writes to neither plane.
     #[tokio::test]
     async fn memory_steps_of_a_pinned_session_land_on_the_owners_plane() {
         use zeroclaw_api::memory_traits::PrincipalScope;
@@ -1702,7 +1600,7 @@ mod tests {
         for (parallel, goal, key) in [
             (false, false, "seq"),
             (true, false, "par"),
-            (true, true, "goal-par"),
+            (false, true, "goal-seq"),
         ] {
             let mut context = ToolExecutionContext::default();
             if goal {
@@ -1729,6 +1627,31 @@ mod tests {
                 .unwrap_or_else(|| panic!("the owner's plane holds the {key} step's row"));
             assert_eq!(owned.content, "P-MARKER");
         }
+
+        let rejected = pipeline
+            .execute_with_context(
+                serde_json::json!({
+                    "steps": [store_step("goal-par", "P-MARKER")], "parallel": true
+                }),
+                &ToolExecutionContext::default().with_goal_foreground(),
+            )
+            .await
+            .unwrap();
+        assert!(!rejected.success);
+        assert_eq!(
+            rejected.error,
+            Some(crate::i18n::get_required_tool_string(
+                "tool-pipeline-goal-parallel-unavailable"
+            ))
+        );
+        assert!(shared.get("goal-par").await.unwrap().is_none());
+        assert!(
+            shared
+                .get_for_principal(&alice, "goal-par")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// An unowned session never pins the route, and its pipeline keeps the
@@ -1752,7 +1675,7 @@ mod tests {
         let result = pipeline
             .execute_with_context(
                 serde_json::json!({
-                    "steps": [store_step("goal-par", "shared-row")], "parallel": true
+                    "steps": [store_step("goal-seq", "shared-row")], "parallel": false
                 }),
                 &ToolExecutionContext::default().with_goal_foreground(),
             )
@@ -1760,9 +1683,27 @@ mod tests {
             .unwrap();
         assert!(result.success, "{result:?}");
         assert_eq!(
-            shared.get("goal-par").await.unwrap().unwrap().content,
+            shared.get("goal-seq").await.unwrap().unwrap().content,
             "shared-row"
         );
+
+        let rejected = pipeline
+            .execute_with_context(
+                serde_json::json!({
+                    "steps": [store_step("goal-par", "shared-row")], "parallel": true
+                }),
+                &ToolExecutionContext::default().with_goal_foreground(),
+            )
+            .await
+            .unwrap();
+        assert!(!rejected.success);
+        assert_eq!(
+            rejected.error,
+            Some(crate::i18n::get_required_tool_string(
+                "tool-pipeline-goal-parallel-unavailable"
+            ))
+        );
+        assert!(shared.get("goal-par").await.unwrap().is_none());
     }
 
     fn echo_pipeline() -> PipelineTool {
@@ -1843,12 +1784,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn goal_parallel_pipeline_refuses_before_any_step_starts() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(RecordingTool {
+            name: "llm_task".to_string(),
+            seen: Arc::clone(&seen),
+        })];
+        let config = PipelineConfig {
+            enabled: true,
+            max_steps: 20,
+            allowed_tools: vec!["llm_task".to_string()],
+        };
+        let pipeline = PipelineTool::new(config, tools);
+        let args = serde_json::json!({
+            "parallel": true,
+            "steps": [{"tool": "llm_task", "args": {}}],
+        });
+
+        let goal_result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(pipeline.execute(args.clone()))
+                .await
+                .unwrap();
+        assert!(!goal_result.success);
+        assert!(seen.lock().unwrap().is_empty());
+
+        let ordinary_result = pipeline.execute(args).await.unwrap();
+        assert!(ordinary_result.success);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let sequential = serde_json::json!({
+            "parallel": false,
+            "steps": [{"tool": "llm_task", "args": {}}],
+        });
+        let sequential_result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(pipeline.execute(sequential))
+                .await
+                .unwrap();
+        assert!(sequential_result.success);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
     /// A step is a call the pipeline makes itself, which the runtime never
     /// approved, so a step's `approved: true` must not reach a tool that
     /// takes runtime approval. Other tools' arguments pass through unchanged.
     #[tokio::test]
     async fn steps_never_carry_approval_to_tools_that_take_runtime_approval() {
-        for (parallel, goal) in [(false, false), (true, false), (true, true)] {
+        for (parallel, goal) in [(false, false), (true, false), (false, true)] {
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let names = ["cron_update", "cron_run", "a"];
             let tools: Vec<Arc<dyn Tool>> = names

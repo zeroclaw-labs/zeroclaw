@@ -24,21 +24,22 @@ impl PushoverTool {
     fn parse_env_value(raw: &str) -> String {
         let raw = raw.trim();
 
-        let unquoted = raw
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| {
-                raw.strip_prefix('\'')
-                    .and_then(|rest| rest.strip_suffix('\''))
-            })
-            .unwrap_or(raw);
+        // Quoted value: keep what sits between the quotes and drop anything
+        // after the closing quote, such as KEY="value" # comment
+        for quote in ['"', '\''] {
+            if let Some(rest) = raw.strip_prefix(quote)
+                && let Some((inner, _)) = rest.split_once(quote)
+            {
+                return inner.trim().to_string();
+            }
+        }
 
         // Keep support for inline comments in unquoted values:
         // KEY=value # comment
-        unquoted.split_once(" #").map_or_else(
-            || unquoted.trim().to_string(),
-            |(value, _)| value.trim().to_string(),
-        )
+        raw.split_once(" #")
+            .map_or(raw, |(value, _)| value)
+            .trim()
+            .to_string()
     }
 
     async fn get_credentials(&self) -> anyhow::Result<(String, String)> {
@@ -174,18 +175,23 @@ impl Tool for PushoverTool {
 
         let title = args.get("title").and_then(|v| v.as_str()).map(String::from);
 
-        let priority = match args.get("priority").and_then(|v| v.as_i64()) {
-            Some(value) if (-2..=2).contains(&value) => Some(value),
-            Some(value) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "Invalid 'priority': {value}. Expected integer in range -2..=2"
-                    )),
-                });
-            }
-            None => None,
+        // Only omit the priority when the argument is absent. A value like "1"
+        // or 1.5 must not be dropped, or the notification goes out at normal
+        // priority while the tool still reports success.
+        let priority = match args.get("priority") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => match raw.as_i64() {
+                Some(value) if (-2..=2).contains(&value) => Some(value),
+                _ => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!(
+                            "Invalid 'priority': {raw}. Expected integer in range -2..=2"
+                        )),
+                    });
+                }
+            },
         };
 
         let sound = args.get("sound").and_then(|v| v.as_str()).map(String::from);
@@ -456,6 +462,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credentials_strip_quotes_before_an_inline_comment() {
+        let tmp = TempDir::new().unwrap();
+        let env_path = tmp.path().join(".env");
+        fs::write(
+            &env_path,
+            "PUSHOVER_TOKEN=\"quotedtoken\" # app token\nPUSHOVER_USER_KEY='quoteduser' # my device\n",
+        )
+        .unwrap();
+
+        let tool = PushoverTool::new(
+            test_security(AutonomyLevel::Full, 100),
+            tmp.path().to_path_buf(),
+        );
+        let (token, user_key) = tool.get_credentials().await.unwrap();
+
+        assert_eq!(token, "quotedtoken");
+        assert_eq!(user_key, "quoteduser");
+    }
+
+    #[test]
+    fn parse_env_value_keeps_a_hash_inside_quotes() {
+        assert_eq!(PushoverTool::parse_env_value("\"abc #1\""), "abc #1");
+    }
+
+    #[tokio::test]
     async fn execute_blocks_readonly_mode() {
         let tool = PushoverTool::new(
             test_security(AutonomyLevel::ReadOnly, 100),
@@ -490,5 +521,26 @@ mod tests {
 
         assert!(!result.success);
         assert!(result.error.unwrap().contains("-2..=2"));
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_non_integer_priority() {
+        let tool = PushoverTool::new(
+            test_security(AutonomyLevel::Full, 100),
+            PathBuf::from("/tmp"),
+        );
+
+        for priority in [json!("1"), json!(1.5), json!(true)] {
+            let result = tool
+                .execute(json!({"message": "hello", "priority": priority}))
+                .await;
+
+            let result = match result {
+                Ok(result) => result,
+                Err(e) => panic!("priority {priority} should be rejected before sending, got: {e}"),
+            };
+            assert!(!result.success);
+            assert!(result.error.unwrap().contains("-2..=2"));
+        }
     }
 }

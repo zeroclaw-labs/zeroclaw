@@ -385,9 +385,11 @@ pub async fn goal_scope_for_priced_delegate_with_limit(
 ) {
     use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
     let cp = ControlPlaneHandle::open(&fixture.data_dir).unwrap();
-    let scope =
-        zeroclaw_goal::GoalExecutionScope::new("child-proof-goal", "child-proof-session", 1)
-            .unwrap();
+    let session = zeroclaw_goal::GoalSessionKey::zero_code("child-proof-session").unwrap();
+    let scope = zeroclaw_goal::GoalExecutionScope::new("child-proof-goal", session.durable_id(), 1)
+        .unwrap()
+        .for_session(&session)
+        .unwrap();
     let goal_store = cp.goal_store().unwrap();
     let task = TaskRecord {
         id: scope.task_id().into(),

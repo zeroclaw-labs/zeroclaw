@@ -478,6 +478,8 @@ impl Microsoft365Tool {
                 anyhow::Error::msg(e.to_string())
             })?;
 
+        let attendees = parse_attendees(args)?;
+
         let token = self.get_token().await?;
         let subject = args["subject"].as_str().ok_or_else(|| {
             ::zeroclaw_log::record!(
@@ -506,14 +508,6 @@ impl Microsoft365Tool {
             );
             anyhow::Error::msg("end datetime is required")
         })?;
-        let attendees: Vec<String> = args["attendees"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
         let body_text = args["body"].as_str();
 
         let event_id = graph_client::calendar_event_create(
@@ -572,6 +566,30 @@ impl Microsoft365Tool {
             error: None,
         })
     }
+}
+
+/// Read the optional `attendees` list for `calendar_event_create`.
+///
+/// Absent or null means no attendees. Anything else must be an array of
+/// strings; a bare string or a non-string entry is rejected instead of being
+/// dropped, so the event is never created without the people it was meant
+/// to invite.
+fn parse_attendees(args: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    let items = match args.get("attendees") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => return Err(invalid_attendees()),
+    };
+    items
+        .iter()
+        .map(|v| v.as_str().map(String::from).ok_or_else(invalid_attendees))
+        .collect()
+}
+
+fn invalid_attendees() -> anyhow::Error {
+    anyhow::Error::msg(crate::i18n::get_required_tool_string(
+        "tool-microsoft365-attendees-argument",
+    ))
 }
 
 #[async_trait]
@@ -752,5 +770,61 @@ mod tests {
         ];
         assert_eq!(valid_actions.len(), 10);
         assert!(!valid_actions.contains(&"invalid_action"));
+    }
+
+    fn calendar_test_tool(dir: &std::path::Path) -> Microsoft365Tool {
+        let config = types::Microsoft365ResolvedConfig {
+            tenant_id: "test-tenant".into(),
+            client_id: "test-client".into(),
+            client_secret: Some("secret".into()),
+            auth_flow: "client_credentials".into(),
+            scopes: vec!["https://graph.microsoft.com/.default".into()],
+            token_cache_encrypted: false,
+            user_id: "me".into(),
+        };
+        Microsoft365Tool::new(config, Arc::new(SecurityPolicy::default()), dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn calendar_event_create_rejects_non_array_attendees() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = calendar_test_tool(dir.path());
+        let expected =
+            crate::i18n::get_required_tool_string("tool-microsoft365-attendees-argument");
+        for attendees in [
+            json!("alice@example.com"),
+            json!(["alice@example.com", {"address": "bob@example.com"}]),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "calendar_event_create",
+                    "subject": "Sync",
+                    "start": "2026-01-05T10:00:00",
+                    "end": "2026-01-05T10:30:00",
+                    "attendees": attendees,
+                }))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            let error = result.error.unwrap_or_default();
+            assert!(
+                error.contains(&expected),
+                "unexpected error for {attendees}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_attendees_accepts_missing_null_and_string_arrays() {
+        assert!(parse_attendees(&json!({})).unwrap().is_empty());
+        assert!(
+            parse_attendees(&json!({"attendees": null}))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            parse_attendees(&json!({"attendees": ["a@example.com", "b@example.com"]})).unwrap(),
+            vec!["a@example.com".to_string(), "b@example.com".to_string()]
+        );
     }
 }

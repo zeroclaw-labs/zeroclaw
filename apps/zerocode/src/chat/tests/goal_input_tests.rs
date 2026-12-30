@@ -1,6 +1,6 @@
 use super::*;
 use crate::client::Transport;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crate::keymap::{ModalAction, RebindableActions};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 
@@ -43,9 +43,14 @@ fn render(chat: &mut Chat, height: u16) -> String {
     overlay_text(&term, Rect::new(0, 0, 94, height))
 }
 
-async fn key(chat: &mut Chat, code: KeyCode) {
+async fn key(chat: &mut Chat, action: ModalAction) {
+    let chord = action
+        .resolved()
+        .into_iter()
+        .next()
+        .expect("bound modal action");
     chat.handle_key(
-        KeyEvent::new(code, KeyModifiers::NONE),
+        KeyEvent::new(chord.code, chord.modifiers),
         &mut headless_term(),
     )
     .await;
@@ -69,12 +74,12 @@ async fn goal_input_indented_choice_shows_the_entire_answer_before_confirmation(
     );
     // Shrinking the viewport invalidates even a previously visible answer.
     render(&mut chat, 7);
-    key(&mut chat, KeyCode::Enter).await;
+    key(&mut chat, ModalAction::Confirm).await;
     tokio::task::yield_now().await;
     assert!(rx.try_recv().is_err());
     assert!(active_state(&mut chat).goal_selector().is_some());
     render(&mut chat, 32);
-    key(&mut chat, KeyCode::Enter).await;
+    key(&mut chat, ModalAction::Confirm).await;
     let resume = next_rpc_request(&mut rx, "full visible answer").await;
     assert_eq!(resume["method"], method::SESSION_GOAL);
     assert_eq!(
@@ -105,7 +110,7 @@ async fn goal_input_free_form_question_is_literal_once_live_and_restored() {
         assert_eq!(active_state(&mut chat).entries()[0], tool);
         let live = render_reconnect_transcript(&mut chat);
         assert!(live.contains("tool: ask_user"), "{live}");
-        assert_eq!(live.matches(question).count(), 1, "{live}");
+        assert_eq!(live.match_indices(question).count(), 1, "{live}");
         assert!(live.contains("/goal resume"), "{live}");
         assert!(!active_state(&mut chat).has_choice_overlay());
 
@@ -113,7 +118,7 @@ async fn goal_input_free_form_question_is_literal_once_live_and_restored() {
         restored.load_history(refresh_messages(&[("assistant", &reply)]), false);
         chat.phase = ChatPhase::Active(Box::new(restored));
         let history = render_reconnect_transcript(&mut chat);
-        assert_eq!(history.matches(question).count(), 1, "{history}");
+        assert_eq!(history.match_indices(question).count(), 1, "{history}");
         assert!(!active_state(&mut chat).has_choice_overlay());
     }
 }
@@ -152,16 +157,16 @@ async fn goal_input_selection_uses_guarded_resume_once_on_both_native_transports
         assert!(rendered.contains("Document the decision."));
         assert!(active_state(&mut chat).pending_elicitation().is_none());
 
-        key(&mut chat, KeyCode::Down).await;
+        key(&mut chat, ModalAction::Down).await;
         notify(&chat);
         status(&mut chat, &mut rx, paused("first")).await;
         assert_eq!(active_state(&mut chat).goal_selector().unwrap().cursor, 1);
         render(&mut chat, 7);
-        key(&mut chat, KeyCode::Enter).await;
+        key(&mut chat, ModalAction::Confirm).await;
         assert!(active_state(&mut chat).goal_selector().is_some());
         render(&mut chat, 32);
-        key(&mut chat, KeyCode::Enter).await;
-        key(&mut chat, KeyCode::Enter).await;
+        key(&mut chat, ModalAction::Confirm).await;
+        key(&mut chat, ModalAction::Confirm).await;
         assert!(!active_state(&mut chat).turn_in_flight);
         let resume = next_rpc_request(&mut rx, "answer must use session/goal").await;
         assert_eq!(resume["method"], method::SESSION_GOAL);
@@ -219,7 +224,7 @@ async fn goal_input_reattach_restores_without_elicitation_and_dismissal_is_local
         status(&mut chat, &mut rx, paused("first")).await;
         assert_eq!(active_state(&mut chat).entries(), before.as_slice());
         assert!(active_state(&mut chat).goal_selector().is_some());
-        key(&mut chat, KeyCode::Esc).await;
+        key(&mut chat, ModalAction::Cancel).await;
         chat.tick_transport_events();
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
@@ -229,11 +234,11 @@ async fn goal_input_reattach_restores_without_elicitation_and_dismissal_is_local
         notify(&chat);
         status(&mut chat, &mut rx, paused("second")).await;
         assert!(active_state(&mut chat).goal_selector().is_some());
-        key(&mut chat, KeyCode::Esc).await;
+        key(&mut chat, ModalAction::Cancel).await;
         active_state(&mut chat)
             .input_bar
             .insert_text("/goal resume a different answer");
-        key(&mut chat, KeyCode::Enter).await;
+        key(&mut chat, ModalAction::Confirm).await;
         let resume = next_rpc_request(&mut rx, "manual answer").await;
         assert_eq!(
             resume["params"],

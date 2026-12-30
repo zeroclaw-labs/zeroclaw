@@ -1,5 +1,4 @@
 import {
-  Bot,
   Brain,
   ChevronRight,
   DollarSign,
@@ -9,6 +8,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import type { AgentSummary } from '@/lib/agents';
+import AgentAvatar from './AgentAvatar';
 import { Badge } from '@/components/ui';
 import { formatUsd } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -80,7 +80,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         .join(' ')}
     >
       <div className="h-8 w-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
-        <Bot className="h-4 w-4 text-pc-accent" />
+        <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 min-w-0">

@@ -7,6 +7,8 @@ pub const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
     "discord",
     "slack",
     "mattermost",
+    "msteams",
+    "zulip",
     "matrix",
     "xmpp",
     "qq",
@@ -18,6 +20,7 @@ pub const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
     "wechat",
     "signal",
     "email",
+    "nostr",
 ];
 
 /// JSON Schema `pattern` for a cron delivery channel.

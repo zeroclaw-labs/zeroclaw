@@ -16,7 +16,11 @@ use zeroclaw_goal::{GoalBlockerKind, GoalTaskRecord};
 
 const EARLIER_QUESTION: &str = "Which setting should the earlier request use?";
 const EARLIER_ANSWER: &str = "Use the earlier setting.";
-const ORPHAN_CLOSURE: &str = "[Session interrupted — not continuing this request]";
+fn orphan_closure() -> ChatMessage {
+    ChatMessage::assistant(zeroclaw_runtime::i18n::get_required_cli_string(
+        "channel-runtime-interrupted-request",
+    ))
+}
 
 const P2_PHASE_ONE: &str = "blocked-question-phase-one";
 const P2_PHASE_TWO: &str = "blocked-question-phase-two";
@@ -699,7 +703,7 @@ async fn cold_scenario_inner(
             assert!((input_time_min..=input_time_max).contains(&input_time));
             let inbound = ChatMessage::user(inbound_content);
             expected = capped;
-            expected.push(ChatMessage::assistant(ORPHAN_CLOSURE));
+            expected.push(orphan_closure());
             expected.push(inbound);
             for observation in observations.iter() {
                 assert_eq!(
@@ -713,7 +717,6 @@ async fn cold_scenario_inner(
                     [
                         BackendCall::TryLoad,
                         BackendCall::GetProvenance,
-                        BackendCall::Append,
                         BackendCall::Replace,
                         BackendCall::Append
                     ]
@@ -898,7 +901,7 @@ async fn cold_scenario_inner(
     } else {
         assert_read_only_restore(&responses.observations.lock().unwrap()[0], &expected, None);
     }
-    expected.push(ChatMessage::assistant(ORPHAN_CLOSURE));
+    expected.push(orphan_closure());
     expected.push(ChatMessage::assistant(if plain_resume || fail_answer {
         QUESTION
     } else {
@@ -939,17 +942,19 @@ async fn cold_scenario_inner(
             backend.inner.get_session_trim_breadcrumb(&key).unwrap(),
             Some(!oversized)
         );
-        let mut calls = vec![
+        let calls = vec![
             BackendCall::TryLoad,
             BackendCall::GetProvenance,
             BackendCall::TryLoad,
             BackendCall::GetProvenance,
+            // Truncation persists the orphan closure in the replacement.
+            if oversized {
+                BackendCall::Replace
+            } else {
+                BackendCall::Append
+            },
             BackendCall::Append,
         ];
-        if oversized {
-            calls.push(BackendCall::Replace);
-        }
-        calls.push(BackendCall::Append);
         assert_eq!(*backend.calls.lock().unwrap(), calls);
     }
     assert!(
