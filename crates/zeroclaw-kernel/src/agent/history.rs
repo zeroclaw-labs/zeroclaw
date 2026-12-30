@@ -228,21 +228,19 @@ pub fn is_history_trim_breadcrumb_text(text: &str) -> bool {
 /// migrates to the native session event store. New durable writes should use
 /// the session host; these helpers preserve the old call shape for callers
 /// that have not been cut over yet.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InteractiveSessionFile<History> {
+    version: u32,
+    history: History,
+    #[serde(default)]
+    history_has_trim_breadcrumb: bool,
+}
+
 pub fn load_interactive_session_history(
     path: &std::path::Path,
     fallback_system_prompt: &str,
 ) -> anyhow::Result<Vec<ChatMessage>> {
-    let text = std::fs::read_to_string(path)?;
-    let mut history = if let Ok(history) = serde_json::from_str::<Vec<ChatMessage>>(&text) {
-        history
-    } else {
-        text.lines()
-            .filter_map(|line| serde_json::from_str::<ChatMessage>(line).ok())
-            .collect()
-    };
-    if history.is_empty() || history.first().is_none_or(|m| m.role != "system") {
-        history.insert(0, ChatMessage::system(fallback_system_prompt));
-    }
+    let (history, _) = load_interactive_session_history_with_crumb(path, fallback_system_prompt)?;
     Ok(history)
 }
 
@@ -250,12 +248,26 @@ pub fn load_interactive_session_history_with_crumb(
     path: &std::path::Path,
     fallback_system_prompt: &str,
 ) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
-    let history = load_interactive_session_history(path, fallback_system_prompt)?;
-    let crumb = history.iter().skip_while(|m| m.role == "system").any(|m| {
-        m.role == "user"
-            && m.content == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
-    });
-    Ok((history, crumb))
+    let mut state: InteractiveSessionFile<Vec<ChatMessage>> = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((vec![ChatMessage::system(fallback_system_prompt)], false));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if state.history.first().is_none_or(|m| m.role != "system") {
+        state
+            .history
+            .insert(0, ChatMessage::system(fallback_system_prompt));
+    }
+    let crumb = state.history_has_trim_breadcrumb
+        || (state.version < 2
+            && state
+                .history
+                .iter()
+                .find(|m| m.role != "system")
+                .is_some_and(|m| m.role == "user" && is_history_trim_breadcrumb_text(&m.content)));
+    Ok((state.history, crumb))
 }
 
 pub fn save_interactive_session_history(
@@ -268,12 +280,17 @@ pub fn save_interactive_session_history(
 pub fn save_interactive_session_history_with_crumb(
     path: &std::path::Path,
     history: &[ChatMessage],
-    _crumb: bool,
+    crumb: bool,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec(history)?)?;
+    let state = InteractiveSessionFile {
+        version: 2,
+        history,
+        history_has_trim_breadcrumb: crumb,
+    };
+    std::fs::write(path, serde_json::to_vec(&state)?)?;
     Ok(())
 }
 

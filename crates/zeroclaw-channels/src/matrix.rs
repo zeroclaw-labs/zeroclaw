@@ -285,7 +285,7 @@ mod approval {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
 
-    use crate::approval::PendingApprovalResolution;
+    use crate::util::PendingApprovalResolution;
 
     // A bounded race buffer, not an audit log. Recently settled or cancelled
     // prompts still own their protocol replies, but ordinary unknown text does not.
@@ -685,7 +685,7 @@ mod approval {
         key: &str,
         room_id: &str,
     ) -> anyhow::Result<bool> {
-        use crate::approval::PendingApprovalResolution;
+        use crate::util::PendingApprovalResolution;
         let Some(response) = approval_response_for_emoji(key) else {
             return Ok(false);
         };
@@ -10715,7 +10715,7 @@ mod tests {
         #[tokio::test]
         async fn typed_and_reaction_replies_persist_before_delivery_and_recheck_live_peers() {
             use super::super::approval::{self, Pending, Reply, ReplyTarget, State};
-            use crate::approval::PendingApprovalResolution;
+            use crate::util::PendingApprovalResolution;
             use std::sync::{
                 Arc,
                 atomic::{AtomicBool, Ordering},

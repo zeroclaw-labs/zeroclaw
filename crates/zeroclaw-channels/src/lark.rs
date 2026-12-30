@@ -9490,7 +9490,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("receive {name} decision timed out"))
                 .unwrap_or_else(|e| panic!("receive {name} decision: {e}"));
-            assert_eq!(result.unwrap().response, expected, "fixture {name}");
+            assert_eq!(result, expected, "fixture {name}");
         }
     }
 
@@ -9622,9 +9622,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), approved_rx)
                 .await
                 .expect("authorized callback should resolve")
-                .expect("approval sender should stay open")
-                .expect("approval observation should succeed")
-                .response,
+                .expect("approval sender should stay open"),
             ChannelApprovalResponse::Approve
         );
         let approvals = ch.pending_approvals.lock().await;
