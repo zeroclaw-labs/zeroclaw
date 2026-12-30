@@ -29820,12 +29820,22 @@ BTC is currently around $65,000 based on latest tool output."#
                 }
             }
 
-            let inner = Arc::new(PrimaryDownProvider);
+            let provider_inner = Arc::new(PrimaryDownProvider::default());
             let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new_pinned_for_test(
                 "custom.primary",
                 vec![
-                    ("custom.primary", "primary", "model-a", inner.clone()),
-                    ("anthropic.api", "api", "claude-sonnet-5-5", inner.clone()),
+                    (
+                        "custom.primary",
+                        "primary",
+                        "model-a",
+                        provider_inner.clone(),
+                    ),
+                    (
+                        "anthropic.api",
+                        "api",
+                        "claude-sonnet-5-5",
+                        provider_inner.clone(),
+                    ),
                 ],
                 0,
                 1,
@@ -29898,7 +29908,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     channel.final_send_calls.load(Ordering::SeqCst) - finals_before,
                     1,
                     "provider models observed: {:?}",
-                    inner
+                    provider_inner
                         .seen_models
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
