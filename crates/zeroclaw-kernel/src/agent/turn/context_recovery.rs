@@ -272,6 +272,7 @@ mod tests {
         let mut injected = Some(super::super::MemoryPreamble {
             preamble: preamble.into(),
             index: 3,
+            placement: super::super::MemoryPlacement::Prefix,
         });
         let mut crumb = false;
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
