@@ -81,6 +81,12 @@ OpenAI-compatible streams finish on `[DONE]`, OpenAI Responses streams finish
 on their terminal response event, and Anthropic streams finish on
 `message_stop`. Servers may keep the HTTP connection open after those events.
 
+An Anthropic `max_tokens` stop is incomplete even when the stream reaches
+`message_stop`. The turn reports the output limit instead of completing the
+answer or running an unfinished tool call. Already-streamed text is not
+printed again. A buffered CLI response can include a labelled partial; it
+does not become a completed assistant message.
+
 Streaming clients use byte-idle timeouts: 300 seconds for OpenAI Responses and
 OpenAI-compatible providers, and 90 seconds for Anthropic. On OpenAI Responses
 and OpenAI-compatible providers, setting `timeout_secs` above 300 on the

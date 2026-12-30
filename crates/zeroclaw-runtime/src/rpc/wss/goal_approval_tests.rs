@@ -249,6 +249,8 @@ async fn assert_operator_denial(ctx: &RpcContext, peer: &mut impl GoalReattachPe
                 "",
                 &ChannelApprovalRequest {
                     tool_name: "synthetic-approval-fixture".into(),
+                    strict_session_prompt_approval: false,
+                    thread_ts: None,
                     arguments_summary: "No operation will execute.".into(),
                     raw_arguments: None,
                     position: None,

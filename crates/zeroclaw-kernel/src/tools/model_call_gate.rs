@@ -234,6 +234,14 @@ pub struct RuntimeToolModelCallGate;
 
 #[async_trait]
 impl ToolModelCallGate for RuntimeToolModelCallGate {
+    fn check_provider_construction(&self) -> anyhow::Result<()> {
+        if GoalForegroundContext::current_for_child()?.is_some() {
+            // run_goal_model_call installs the collector after admission.
+            return Ok(());
+        }
+        zeroclaw_tools::model_call::DirectToolModelCall.check_provider_construction()
+    }
+
     async fn run(
         &self,
         provider_ref: &str,

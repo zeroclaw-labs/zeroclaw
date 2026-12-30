@@ -10,9 +10,7 @@ use crate::task::GoalDispatchStart;
 
 /// A Goal operation was refused because its exact execution scope is no longer
 /// running. The committed lifecycle transition, not this refusal, decides the
-/// execution outcome. This includes a budget-exhaustion pause committed by the
-/// accountant itself. Failed pause transitions and other admission failures
-/// must not use this marker.
+/// execution outcome. Budget refusals do not themselves commit a transition.
 #[derive(Clone, Copy, Debug)]
 pub struct GoalOperationFenced {
     message: &'static str,
@@ -49,11 +47,6 @@ impl GoalOperationFenced {
     pub const TOOL_BATCH_FENCE_LOST: Self = Self {
         message: "Goal tool batch lost its execution fence",
     };
-
-    /// The accountant committed a budget-exhaustion pause before refusing work.
-    pub const BUDGET_EXHAUSTED: Self = Self {
-        message: "Goal budget is exhausted",
-    };
 }
 
 impl std::fmt::Display for GoalOperationFenced {
@@ -85,15 +78,37 @@ pub trait GoalUsageTotalsReader: Send + Sync {
     async fn read_for_task(&self, task_id: &str) -> anyhow::Result<GoalUsageTotals>;
 }
 
-/// An ordinary spend-admission refusal carrying the producing runtime
-/// boundary's checked, operation-local tool-phase evidence.
-///
-/// The original native error and its contexts remain available through
-/// [`std::error::Error::source`]. This wrapper does not classify that source,
-/// assert accounting admission or settlement, or authorize a resumable pause.
-/// Consumers must check the decisive native stop, accounting and execution
-/// ownership independently. A non-clean wrapper anywhere in a nested source
-/// chain remains disqualifying even if an outer boundary reports a clean phase.
+/// The Goal's own budget refused an operation without changing its lifecycle.
+#[derive(Debug)]
+pub struct GoalBudgetExhausted {
+    source: zeroclaw_api::turn_stop::TurnStop,
+}
+
+impl Default for GoalBudgetExhausted {
+    fn default() -> Self {
+        Self {
+            source: zeroclaw_api::turn_stop::TurnStop::fatal(
+                zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted,
+                "Goal usage has reached its effective budget",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for GoalBudgetExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Goal budget is exhausted")
+    }
+}
+
+impl std::error::Error for GoalBudgetExhausted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Evidence that a spend gate refused a Goal operation before
+/// dispatch. A clean tool phase means no tool batch has started in this turn.
 #[derive(Debug)]
 pub struct GoalOrdinarySpendRefusal {
     source: anyhow::Error,
@@ -101,10 +116,7 @@ pub struct GoalOrdinarySpendRefusal {
 }
 
 impl GoalOrdinarySpendRefusal {
-    /// Retain the exact refusal source and the producing runtime boundary's
-    /// explicitly checked phase result. `true` requires positive evidence that
-    /// no local tool batch began or every begun batch closed correctly; missing,
-    /// open, invalid or failed cleanup evidence must be supplied as `false`.
+    /// Retain the original refusal and whether no tool batch has started.
     #[must_use]
     pub fn new(source: anyhow::Error, clean_tool_phase: bool) -> Self {
         Self {
@@ -113,8 +125,7 @@ impl GoalOrdinarySpendRefusal {
         }
     }
 
-    /// Whether this producing boundary positively established a clean phase.
-    /// This does not override negative evidence from an inner boundary.
+    /// Whether no tool batch had started before this refusal.
     #[must_use]
     pub fn clean_tool_phase(&self) -> bool {
         self.clean_tool_phase
@@ -123,6 +134,8 @@ impl GoalOrdinarySpendRefusal {
 
 impl std::fmt::Display for GoalOrdinarySpendRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The stop detail supplies the pause blocker. A distinct wrapper
+        // message keeps the original detail from appearing twice in the chain.
         formatter.write_str(if self.clean_tool_phase {
             "Goal ordinary spend admission refused with a checked clean tool phase"
         } else {
@@ -140,8 +153,7 @@ impl std::error::Error for GoalOrdinarySpendRefusal {
 /// Goal accounting made incomplete by an observed condition, closing admission
 /// to every further Goal-owned model call. Delivered errors retain their original
 /// detail; failures retained by an accounting owner are scrubbed before reuse.
-/// Bare failures have no source; the operation-source bridge retains the
-/// original error for callers that still need its type.
+/// Display shows only this diagnostic. An attached cause is available as the source.
 #[derive(Clone, Debug)]
 pub struct GoalAccountingFailure {
     message: String,
@@ -238,9 +250,7 @@ impl GoalAccountingFailure {
         pending: bool,
         source: anyhow::Error,
     ) -> Self {
-        let mut failure = Self::incomplete(state, pending);
-        failure.source = Some(Arc::new(source));
-        failure
+        Self::incomplete(state, pending).with_source(source)
     }
 
     /// Add settlement diagnostics without replacing the original operation error.
@@ -307,18 +317,22 @@ impl GoalAccountingFailure {
     }
 
     /// Return a copy whose diagnostic has passed through the caller's scrubber.
+    /// Drop the original source so retained errors cannot expose it.
     #[must_use]
     pub fn redacted(&self, scrub: impl FnOnce(&str) -> String) -> Self {
-        let diagnostic = match &self.source {
-            Some(source) => format!("{}: {source:#}", self.message),
-            None => self.message.clone(),
-        };
         Self {
-            message: scrub(&diagnostic),
             state: self.state,
             pending: self.pending,
             source: None,
+            message: scrub(&self.message),
         }
+    }
+
+    /// Attach the underlying cause. It is not scrubbed. [`Self::redacted`] drops it.
+    #[must_use]
+    pub fn with_source(mut self, source: anyhow::Error) -> Self {
+        self.source = Some(Arc::new(source));
+        self
     }
 }
 
@@ -330,7 +344,8 @@ impl std::fmt::Display for GoalAccountingFailure {
 
 impl std::error::Error for GoalAccountingFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|source| source.as_ref())
+        let source: &anyhow::Error = self.source.as_deref()?;
+        Some(source.as_ref())
     }
 }
 
@@ -350,15 +365,28 @@ impl GoalOperationRequest {
     }
 }
 
+/// How an observed attempt's known token counts may be priced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalUsagePricing {
+    /// Apply the ordinary rate sheet to known counts; this does not imply
+    /// that the attempt's usage is complete.
+    RateSheet,
+    /// The provider establishes that the attempt was not billed.
+    NotBilled,
+    /// Usage is known but the provider charge cannot be determined.
+    ChargeUnknown,
+    /// Attribution or token partitioning cannot be trusted for pricing.
+    Untrusted,
+}
+
 /// One observed usage event attributed to the actual provider route.
 #[derive(Clone, Debug)]
 pub struct GoalUsageEvent {
     pub provider_ref: String,
     pub model: String,
     pub usage: TokenUsage,
-    /// False when retained token dimensions cannot be priced reliably because
-    /// cache metadata is malformed or the model identity is unattributed.
-    pub priceable: bool,
+    /// Pricing disposition, independent of usage-accounting completeness.
+    pub pricing: GoalUsagePricing,
 }
 
 /// Diagnostic for an incomplete physical attempt, independent of any usage row.
@@ -388,7 +416,7 @@ impl GoalOperationSettlement {
         use crate::task::GoalAccountingState;
 
         let invalid_event = self.events.iter().any(|event| {
-            if !event.priceable
+            if event.pricing == GoalUsagePricing::Untrusted
                 || event.provider_ref.trim().is_empty()
                 || event.model.trim().is_empty()
             {
@@ -496,6 +524,7 @@ pub trait GoalOperationAccounting: Send + Sync {
     /// Once the durable admission starts, dropping the future does not cancel it.
     /// An undelivered applied admission is released, a definite refusal is left
     /// unchanged, and an uncertain failure is retained with scrubbed detail.
+    /// May refuse an exhausted Goal budget without committing a pause.
     async fn admit(&self, request: GoalOperationRequest) -> anyhow::Result<()>;
     /// Obtain the witness immediately after admission, before yielding. Hold it
     /// through settlement or release, including if the caller is cancelled.
@@ -516,7 +545,8 @@ pub trait GoalOperationAccounting: Send + Sync {
     /// additional operation permit. On error the caller must not dispatch and
     /// must release the unstarted admission. The guard orders dispatch entry,
     /// not physical transmission, against fences using the same registry
-    /// instance. Retries and fallback within an entered operation are not gated.
+    /// instance. Budget exhaustion refuses without changing lifecycle state.
+    /// Retries and fallback within an entered operation are not gated.
     async fn begin_dispatch(&self) -> anyhow::Result<GoalDispatchStart>;
     /// Persist known usage and its accounting classification before reopening
     /// admission. `Ok` means settlement is durable and no accounting error was
@@ -674,6 +704,41 @@ mod tests {
             turn_stop(&error).unwrap().code,
             TurnStopCode::BudgetExhausted
         );
+    }
+
+    #[test]
+    fn accounting_failure_source_survives_wrapping_but_not_redaction() {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
+
+        let failure =
+            GoalAccountingFailure::incomplete(crate::task::GoalAccountingState::Complete, false)
+                .with_source(std::io::Error::other("ledger secret").into());
+        assert_eq!(
+            failure.to_string(),
+            "Goal accounting is incomplete; no further Goal model call will be admitted"
+        );
+
+        let redacted = failure.redacted(str::to_owned);
+        assert!(std::error::Error::source(&redacted).is_none());
+        assert!(!redacted.to_string().contains("ledger secret"));
+        assert!(!format!("{redacted:?}").contains("ledger secret"));
+
+        let tagged = tag(
+            anyhow::Error::new(failure.clone()),
+            TurnStop::close_out(TurnStopCode::MaxIterations, "fixture limit"),
+        );
+        let refused = anyhow::Error::new(GoalOrdinarySpendRefusal::new(
+            anyhow::Error::new(failure),
+            false,
+        ));
+        for error in [tagged, refused] {
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.is::<GoalAccountingFailure>())
+            );
+            assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+        }
     }
 
     #[test]
@@ -837,11 +902,7 @@ mod tests {
         assert_eq!(retained.accounting_state(), OutcomeUnknown);
         assert!(retained.has_pending_operation());
         assert!(std::error::Error::source(&retained).is_none());
-        assert!(
-            retained
-                .to_string()
-                .contains("operation failed: [redacted]")
-        );
+        assert!(!retained.to_string().contains("operation failed"));
         assert!(!format!("{retained:?}").contains("fixture-sensitive-inner"));
     }
 
@@ -911,8 +972,9 @@ mod tests {
                     output_tokens: Some(3),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 },
-                priceable: true,
+                pricing: GoalUsagePricing::RateSheet,
             }],
             issues: vec![
                 issue(Missing, "a", "model-a", "missing"),
@@ -1001,8 +1063,9 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
+                    ..Default::default()
                 },
-                priceable: false,
+                pricing: GoalUsagePricing::Untrusted,
             }],
             issues: vec![],
         };

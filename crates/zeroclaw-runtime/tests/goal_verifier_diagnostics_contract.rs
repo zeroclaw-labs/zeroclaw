@@ -111,8 +111,9 @@ impl Lease {
                         output_tokens: Some(2),
                         cached_input_tokens: Some(0),
                         cache_creation_input_tokens: Some(0),
+                        ..Default::default()
                     },
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
                 issues: vec![],
             })
@@ -124,6 +125,13 @@ impl Lease {
 
 #[async_trait]
 impl GoalSessionExecutionLease for Lease {
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &zeroclaw_goal::GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture does not own a refused parent checkpoint")
+    }
+
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }

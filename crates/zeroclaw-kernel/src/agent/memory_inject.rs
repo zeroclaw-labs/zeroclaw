@@ -21,6 +21,7 @@
 //! Exactly one `MemoryRecall` observer event is emitted per render,
 //! covering all recalls.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -28,7 +29,7 @@ use std::time::Instant;
 use zeroclaw_api::ingress::TurnOrigin;
 use zeroclaw_memory::{
     self, MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN, Memory, MemoryCategory, MemoryEntry, decay,
-    rerank,
+    inject_record::InjectionRecord, rerank,
 };
 
 use super::loop_::make_query_summary;
@@ -36,8 +37,8 @@ use crate::agent::TurnMeta;
 use crate::observability::{Observer, ObserverEvent};
 use crate::util::truncate_with_ellipsis;
 
-/// Default recall limit per session (all legacy paths used 5).
-pub const DEFAULT_RECALL_LIMIT: usize = 5;
+/// Default recall limit per session: the runtime default `memory_recall_limit`.
+pub const DEFAULT_RECALL_LIMIT: usize = zeroclaw_config::runtime_defaults::MEMORY_RECALL_LIMIT;
 /// Default cap on rendered entries (from the channel renderer's budget).
 pub const DEFAULT_MAX_ENTRIES: usize = 4;
 /// Default per-entry character cap before ellipsis truncation.
@@ -49,7 +50,7 @@ pub const DEFAULT_MAX_TOTAL_CHARS: usize = 4_000;
 /// it from the agent's resolved memory config; the per-turn half (origin,
 /// session scope, spawn-site suppression) arrives via
 /// [`resolve_inject_policy`]'s arguments.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemoryInjectConfig {
     /// Entries requested from each `recall` call.
     pub limit: usize,
@@ -74,6 +75,13 @@ pub struct MemoryInjectConfig {
     pub rerank: rerank::RerankConfig,
     /// Prefix each entry with its storage date (`[from YYYY-MM-DD]`).
     pub date_stamp: bool,
+    /// Rerank endpoint for the external strategy. Set only when the stage is
+    /// on, the strategy is `external` and an endpoint is configured; without
+    /// it the external strategy behaves as `none`.
+    pub external_rerank: Option<zeroclaw_memory::ExternalRerankSettings>,
+    /// Inject only entries first stored fewer than this many days before the
+    /// turn. `None` injects entries of any age.
+    pub max_age_days: Option<u32>,
 }
 
 impl Default for MemoryInjectConfig {
@@ -88,6 +96,8 @@ impl Default for MemoryInjectConfig {
             candidate_multiplier: 1,
             rerank: rerank::RerankConfig::disabled(DEFAULT_RECALL_LIMIT, 0.0),
             date_stamp: true,
+            external_rerank: None,
+            max_age_days: None,
         }
     }
 }
@@ -101,22 +111,55 @@ impl MemoryInjectConfig {
     /// reranking, so an unlimited setting (`usize::MAX`) or a configured value
     /// above the ceiling never reaches a memory backend as an unbounded or
     /// overflowing query limit.
+    ///
+    /// `nat64_prefixes` is the deployment's `security.nat64_prefixes`: the
+    /// external rerank endpoint is checked through the same translations as
+    /// every other egress path.
     #[must_use]
     pub fn from_memory_config(
         memory: &zeroclaw_config::schema::MemoryConfig,
         limit: usize,
+        nat64_prefixes: &[String],
     ) -> Self {
         let limit = rerank::bounded_final_limit(limit);
+        let rerank = build_rerank_config(memory, limit);
+        let external_rerank = (memory.rerank_enabled
+            && rerank.strategy == rerank::RerankStrategy::External)
+            .then(|| external_rerank_settings(&memory.external_rerank, nat64_prefixes))
+            .flatten();
         Self {
             limit,
             min_relevance_score: memory.min_relevance_score,
             rerank_enabled: memory.rerank_enabled,
             candidate_multiplier: memory.candidate_multiplier.max(1),
-            rerank: build_rerank_config(memory, limit),
+            rerank,
             date_stamp: memory.recall_date_stamp,
+            external_rerank,
+            max_age_days: memory.inject_max_age_days,
             ..Default::default()
         }
     }
+}
+
+fn external_rerank_settings(
+    external: &zeroclaw_config::schema::MemoryExternalRerankConfig,
+    nat64_prefixes: &[String],
+) -> Option<zeroclaw_memory::ExternalRerankSettings> {
+    let endpoint = external.endpoint.trim();
+    if endpoint.is_empty() {
+        return None;
+    }
+    Some(zeroclaw_memory::ExternalRerankSettings {
+        endpoint: endpoint.to_string(),
+        model: external.model.trim().to_string(),
+        timeout: std::time::Duration::from_millis(external.timeout_ms.max(1)),
+        max_candidates: external.max_candidates.max(1),
+        allow_private_endpoint: external.allow_private_endpoint,
+        nat64_prefixes: zeroclaw_memory::ExternalRerankSettings::parse_nat64_prefixes(
+            nat64_prefixes,
+        ),
+        min_score: external.min_score,
+    })
 }
 
 /// Materialize the rerank stage config from the canonical memory config.
@@ -130,6 +173,7 @@ fn build_rerank_config(
         "mmr" => rerank::RerankStrategy::Mmr {
             lambda: memory.mmr_lambda,
         },
+        "external" => rerank::RerankStrategy::External,
         "none" | "" => rerank::RerankStrategy::None,
         other => {
             static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -288,6 +332,243 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
+/// Maximum characters of the normalized user message kept as the automatic
+/// memory recall query. A giant attachment preview must never become the raw
+/// FTS5 retrieval query; the memory crate also caps/dedupes terms defensively.
+const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 512;
+
+/// Inline attachment markers stripped before a message becomes an automatic
+/// memory recall query.
+///
+/// Mirrors `zeroclaw-channels::util::ATTACHMENT_KINDS` (not importable from
+/// `zeroclaw-kernel` per microkernel dependency direction), plus `ATTACHMENT`
+/// for Lark/Slack fallback markers.
+static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION|ATTACHMENT)\s*:[^\]]*\]",
+    )
+    .expect("attachment marker regex must compile")
+});
+
+/// `[Document: name]` marker header; paired with `strip_document_markers` to
+/// also remove an immediately following saved path (including filenames with
+/// spaces) without stripping same-line user prose.
+static DOCUMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\[\s*DOCUMENT\s*:([^\]]*)\]")
+        .expect("document marker regex must compile")
+});
+
+static DOCUMENT_PATH_PREFIX_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:/|~/|\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)")
+            .expect("document path prefix regex must compile")
+    });
+
+/// Build the automatic memory recall query from a raw turn message: drop
+/// inline attachment markers and file preview blocks, collapse whitespace, and
+/// cap the normalized output at `MAX_MEMORY_RECALL_QUERY_CHARS`.
+fn memory_recall_query(raw: &str) -> String {
+    let without_preview = strip_file_previews(raw);
+    let without_documents = strip_document_markers(&without_preview);
+    let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_documents, " ");
+    let mut query = String::with_capacity(MAX_MEMORY_RECALL_QUERY_CHARS);
+    let mut chars = 0usize;
+    for token in without_markers.split_whitespace() {
+        if !query.is_empty() {
+            if chars + 1 >= MAX_MEMORY_RECALL_QUERY_CHARS {
+                break;
+            }
+            query.push(' ');
+            chars += 1;
+        } else if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+            break;
+        }
+        for ch in token.chars() {
+            if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+                break;
+            }
+            query.push(ch);
+            chars += 1;
+        }
+    }
+    query
+}
+
+/// Strip `[Document: name]` markers and any immediately following saved path on
+/// the same line (including paths whose filename contains spaces), while
+/// preserving trailing user prose.
+fn strip_document_markers(raw: &str) -> Cow<'_, str> {
+    let Some(first) = DOCUMENT_MARKER_RE.captures(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0usize;
+    let mut next_caps = Some(first);
+    while let Some(caps) = next_caps {
+        let Some(whole) = caps.get(0) else {
+            break;
+        };
+        out.push_str(raw.get(cursor..whole.start()).unwrap_or_default());
+        out.push(' ');
+        let name = caps.get(1).map_or("", |m| m.as_str()).trim();
+        let after_marker = whole.end();
+        cursor = after_marker
+            + document_path_tail_len(raw.get(after_marker..).unwrap_or_default(), name);
+        next_caps = DOCUMENT_MARKER_RE.captures_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Maximum bytes scanned past a `[Document: name]` marker when looking for a
+/// same-line saved path (including filenames with spaces). Keeps per-marker
+/// work strictly O(1) on long single-line inputs.
+const MAX_DOCUMENT_PATH_SCAN_BYTES: usize = 1024;
+
+/// Return the byte length of an optional same-line saved path immediately
+/// following a `[Document: name]` marker (including leading horizontal spaces).
+fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
+    let ws_len = rest
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return 0;
+    }
+    let after_ws = rest.get(ws_len..).unwrap_or_default();
+    let mut scan_limit = after_ws.len().min(MAX_DOCUMENT_PATH_SCAN_BYTES);
+    while scan_limit > 0 && !after_ws.is_char_boundary(scan_limit) {
+        scan_limit -= 1;
+    }
+    let window = after_ws.get(..scan_limit).unwrap_or_default();
+    if !DOCUMENT_PATH_PREFIX_RE.is_match(window) {
+        return 0;
+    }
+    let line_len = window.find('\n').unwrap_or(window.len());
+    let line = window
+        .get(..line_len)
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+
+    // Prefer matching up to the declared filename so paths containing spaces
+    // (e.g. `/tmp/telegram_files/annual report.pdf`) are stripped completely
+    // without eating a trailing same-line user question.
+    if !doc_name.is_empty() {
+        let mut search_from = 0usize;
+        while let Some(rel) = line.get(search_from..).and_then(|s| s.find(doc_name)) {
+            let start = search_from + rel;
+            let end = start + doc_name.len();
+            let prefix = line.get(..start).unwrap_or_default();
+            let valid_before = prefix
+                .bytes()
+                .last()
+                .is_some_and(|b| matches!(b, b'/' | b'\\' | b'_' | b'-'));
+            let valid_after = line
+                .get(end..)
+                .and_then(|s| s.bytes().next())
+                .is_none_or(|b| b.is_ascii_whitespace());
+            if valid_before && valid_after && !prefix.contains(" /") && !prefix.contains(" \\") {
+                return ws_len + end;
+            }
+            search_from = start + 1;
+            while search_from < line.len() && !line.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+
+    // Fallback for content-addressed or renamed paths (e.g. sha256 hashes):
+    // strip the single whitespace-delimited path token (advancing the outer
+    // cursor past the entire token keeps total work linear).
+    let token_len = after_ws
+        .bytes()
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    ws_len + token_len
+}
+
+/// Remove each `[FILE:...]` fenced preview block while preserving text outside
+/// the preview (for example a debounced follow-up question and its code block).
+fn strip_file_previews(raw: &str) -> Cow<'_, str> {
+    static FILE_PREVIEW_HEADER_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n")
+                .expect("file preview header regex must compile")
+        });
+
+    let Some(first_header) = FILE_PREVIEW_HEADER_RE.find(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0;
+    let mut next_header = Some(first_header);
+    while let Some(header) = next_header {
+        // Offsets come from regex matches plus ASCII newline/fence scans, so
+        // every range is a UTF-8 char boundary.
+        out.push_str(raw.get(cursor..header.start()).unwrap_or_default());
+        let body_start = header.end();
+        let Some(body_end) = find_file_preview_body_end(raw, body_start) else {
+            // A malformed preview has no unambiguous end. Drop the remaining
+            // suffix so preview bytes never become recall text and no later
+            // header rescans it.
+            out.push(' ');
+            return Cow::Owned(out);
+        };
+        out.push(' ');
+        cursor = body_end;
+        next_header = FILE_PREVIEW_HEADER_RE.find_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Return the byte offset of the newline terminating a preview's closing fence
+/// line (or `raw.len()`), or `None` if the header has no closing fence. Embedded
+/// Markdown fences (backtick or tilde, tracking their opening run length) are
+/// paired before treating a column-0 bare three-backtick line as the preview
+/// close.
+fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
+    let mut offset = body_start;
+    let mut embedded_fence: Option<(u8, usize)> = None;
+    while offset < raw.len() {
+        let rest = raw.get(offset..)?;
+        let line_end = rest.find('\n').map_or(raw.len(), |index| offset + index);
+        let line = raw.get(offset..line_end)?;
+        let line = line.trim_end_matches('\r');
+        let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+        // CommonMark fenced code blocks allow at most 3 leading spaces; outer
+        // preview closing fences are emitted at column 0.
+        if leading_spaces <= 3 {
+            let trimmed = line.get(leading_spaces..).unwrap_or_default();
+            let fence_char = trimmed.bytes().next().filter(|b| *b == b'`' || *b == b'~');
+            if let Some(ch) = fence_char {
+                let fence_len = trimmed.bytes().take_while(|b| *b == ch).count();
+                if fence_len >= 3 {
+                    let info = trimmed.get(fence_len..).unwrap_or_default().trim();
+                    if let Some((open_ch, open_len)) = embedded_fence {
+                        if ch == open_ch && fence_len >= open_len && info.is_empty() {
+                            embedded_fence = None;
+                        }
+                    } else if leading_spaces == 0 && ch == b'`' && fence_len == 3 && info.is_empty()
+                    {
+                        return Some(line_end);
+                    } else if ch == b'~' || !info.contains('`') {
+                        // CommonMark forbids backticks in a backtick fence info
+                        // string, so inline code spans like ```code``` are not
+                        // fence openers.
+                        embedded_fence = Some((ch, fence_len));
+                    }
+                }
+            }
+        }
+        if line_end == raw.len() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    None
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -298,7 +579,6 @@ pub async fn render_memory_context(
     turn: TurnMeta<'_>,
 ) -> String {
     let backend = mem.name().to_string();
-    let query_summary = make_query_summary(user_msg);
 
     // Over-fetch a larger candidate pool only when reranking is enabled;
     // otherwise recall exactly `limit` so the default path is unchanged.
@@ -313,17 +593,25 @@ pub async fn render_memory_context(
         cfg.limit
     };
 
+    let recall_query = if backend == "none" || recall_limit == 0 {
+        String::new()
+    } else {
+        memory_recall_query(user_msg)
+    };
+    let skip_recall = recall_query.is_empty();
+    let query_summary = make_query_summary(&recall_query);
+
     let start = Instant::now();
     let mut entries: Vec<MemoryEntry> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut any_ok = false;
+    let mut any_ok = skip_recall;
     // A turn with no session scopes still recalls once, unscoped.
     let scopes: &[Option<&str>] = if sessions.is_empty() {
         &[None]
     } else {
         sessions
     };
-    for session_id in scopes {
+    for session_id in scopes.iter().filter(|_| !skip_recall) {
         // Without reranking, recall asks for exactly `recall_limit` rows. Rows
         // the renderer drops (the turn's own autosaved input, assistant
         // autosaves, history blobs) would then take slots that a stored
@@ -338,7 +626,10 @@ pub async fn render_memory_context(
         let mut want = recall_limit;
         let mut page = None;
         for round in 0..=MAX_REFILL_ROUNDS {
-            match mem.recall(user_msg, want, *session_id, None, None).await {
+            match mem
+                .recall(&recall_query, want, *session_id, None, None)
+                .await
+            {
                 Ok(recalled) => {
                     any_ok = true;
                     let dropped = recalled
@@ -397,7 +688,21 @@ pub async fn render_memory_context(
         turn_id: Some(turn.turn_id.to_string()),
     });
 
-    if cfg.rerank_enabled {
+    let mut record = InjectionRecord::new(entries.len(), chrono::Utc::now());
+    // Age gate, before the rerank so the endpoint scores only entries that
+    // could be injected.
+    if let Some(max_age_days) = cfg.max_age_days {
+        record.dropped_too_old(zeroclaw_memory::inject_age::retain_stored_within(
+            &mut entries,
+            max_age_days,
+            record.now(),
+        ));
+    }
+
+    if skip_recall {
+        // Attachment-only / empty normalized query: keep the observer and
+        // injection-record contracts without calling the recent-entries path.
+    } else if cfg.rerank_enabled {
         // Relevance plane: blend (retrieval + importance + recency), collapse
         // near-duplicates, optionally diversify via MMR, apply the floor, and
         // trim back to the recall limit. The blend's recency factor subsumes
@@ -405,9 +710,21 @@ pub async fn render_memory_context(
         // caps the rendered block. The eligibility predicate mirrors the
         // renderer's skip set so ineligible rows are dropped before the trim,
         // not after, letting over-fetched candidates fill the freed slots.
-        entries = rerank::run(entries, &cfg.rerank, |entry| {
-            is_injectable(entry, exclude_conversation)
-        });
+        let is_eligible = |entry: &MemoryEntry| is_injectable(entry, exclude_conversation);
+        entries = match (&cfg.external_rerank, cfg.rerank.strategy) {
+            (Some(external), rerank::RerankStrategy::External) => record.external_rerank(
+                external
+                    .rerank_pool(
+                        entries,
+                        &cfg.rerank,
+                        is_eligible,
+                        &recall_query,
+                        turn.turn_id,
+                    )
+                    .await,
+            ),
+            _ => rerank::run(entries, &cfg.rerank, is_eligible),
+        };
     } else {
         // Older non-Core memories score lower; Core is evergreen.
         decay::apply_time_decay(&mut entries, decay::DEFAULT_HALF_LIFE_DAYS);
@@ -458,7 +775,11 @@ pub async fn render_memory_context(
         context.push_str(&line);
         used_chars += line_chars;
         included += 1;
+        record.injected(entry);
     }
+
+    let session_keys: Vec<&str> = sessions.iter().flatten().copied().collect();
+    record.emit(turn.turn_id, &session_keys);
 
     if included > 0 {
         context.push_str(MEMORY_CONTEXT_CLOSE);
@@ -538,6 +859,7 @@ mod tests {
         honor_limit: bool,
         recalls: std::sync::atomic::AtomicUsize,
         recorded_limits: Mutex<Vec<usize>>,
+        recorded_queries: Mutex<Vec<String>>,
     }
 
     impl FixtureMemory {
@@ -563,6 +885,7 @@ mod tests {
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
+                recorded_queries: Mutex::new(Vec::new()),
             }
         }
 
@@ -574,6 +897,7 @@ mod tests {
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
+                recorded_queries: Mutex::new(Vec::new()),
             }
         }
     }
@@ -592,7 +916,7 @@ mod tests {
 
         async fn recall(
             &self,
-            _query: &str,
+            query: &str,
             limit: usize,
             session_id: Option<&str>,
             _since: Option<&str>,
@@ -602,6 +926,7 @@ mod tests {
                 .recalls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.recorded_limits.lock().push(limit);
+            self.recorded_queries.lock().push(query.to_string());
             if self.fail || call >= self.fail_from_call {
                 anyhow::bail!("backend down");
             }
@@ -991,6 +1316,210 @@ mod tests {
 
         assert!(context.is_empty());
         assert_eq!(observer.recalls.lock().as_slice(), &[(0, true)]);
+    }
+
+    #[tokio::test]
+    async fn render_memory_context_cleans_and_bounds_attachment_preview_query() {
+        let preview = "attachment preview repeated token ".repeat(1_500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{preview}\n```"
+        );
+        let mem = FixtureMemory::with(vec![]);
+        let observer = RecordingObserver::default();
+
+        let context = render_memory_context(
+            &mem,
+            &observer,
+            &raw,
+            &[],
+            &MemoryInjectConfig::default(),
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+
+        assert!(context.is_empty());
+        let queries = mem.recorded_queries.lock();
+        assert_eq!(queries.as_slice(), &["summarize this file".to_string()]);
+        assert!(queries[0].chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+    }
+
+    #[tokio::test]
+    async fn attachment_only_message_skips_backend_recall_and_emits_event() {
+        let mem = FixtureMemory::with(vec![entry(
+            "old_fact",
+            "unrelated recent memory",
+            MemoryCategory::Core,
+            Some(0.9),
+        )]);
+        let observer = RecordingObserver::default();
+
+        let context = render_memory_context(
+            &mem,
+            &observer,
+            "[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\nhello\n```",
+            &[],
+            &MemoryInjectConfig::default(),
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+
+        assert!(
+            context.is_empty(),
+            "attachment-only turn must not inject unrelated memories: {context}"
+        );
+        assert_eq!(
+            mem.recalls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "backend recall/recent-entry path must be skipped"
+        );
+        assert_eq!(observer.recalls.lock().as_slice(), &[(0, true)]);
+    }
+
+    #[test]
+    fn memory_recall_query_strips_giant_attachment_preview() {
+        let repeated = "attachment preview repeated token ".repeat(1_500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{repeated}\n```"
+        );
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "summarize this file");
+        assert!(!query.contains("/tmp/lark_files/notes.txt"));
+        assert!(!query.contains("attachment preview repeated token"));
+    }
+
+    #[test]
+    fn memory_recall_query_strips_embedded_fences_in_markdown_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret trailing attachment text\n```";
+        let query = memory_recall_query(raw);
+        assert_eq!(query, "summarize this");
+        assert!(!query.contains("secret trailing attachment text"));
+    }
+
+    #[test]
+    fn memory_recall_query_handles_long_and_tilde_embedded_fences() {
+        let long_fence = "summarize\n[FILE:doc.md]\n```md\n````md\n```rust\nlet x = 1;\n```\n````\n```\nfollow up";
+        assert_eq!(memory_recall_query(long_fence), "summarize follow up");
+        let tilde_fence =
+            "summarize\n[FILE:doc.md]\n```md\n~~~rust\nlet x = 1;\n~~~\n```\nfollow up";
+        assert_eq!(memory_recall_query(tilde_fence), "summarize follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_follow_up_question_after_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret preview body\n```\nwhat does the snippet mean?\n```sql\nSELECT 1;\n```";
+        let query = memory_recall_query(raw);
+        assert!(query.contains("what does the snippet mean?"));
+        assert!(query.contains("SELECT 1;"));
+        assert!(!query.contains("secret preview body"));
+    }
+
+    #[test]
+    fn memory_recall_query_caps_plain_oversized_message() {
+        let raw = "word ".repeat(10_000);
+        let query = memory_recall_query(&raw);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+        assert!(query.split_whitespace().count() > 0);
+    }
+
+    #[test]
+    fn memory_recall_query_drops_malformed_preview_tail() {
+        // Each header opens a fence with no bare closing fence. Dropping the
+        // malformed tail stops on the first unmatched header so preview bytes
+        // never leak and later headers are not rescanned.
+        let raw = format!("prefix text\n{}", "[FILE:x]\n```txt\n".repeat(20_000));
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "prefix text");
+        assert!(memory_recall_query(&"[FILE:x]\n```txt\n".repeat(20_000)).is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_skips_attachment_only_markers() {
+        assert!(memory_recall_query("[IMAGE:data:image/png;base64,AAAA]").is_empty());
+        assert!(memory_recall_query("[Document: report.pdf] /tmp/files/report.pdf").is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_same_line_question_after_document_marker() {
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/media/report.pdf summarize this"),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query("[DOCUMENT:https://example.com/report.pdf] Ecco il file."),
+            "Ecco il file."
+        );
+        assert_eq!(
+            memory_recall_query("Before [DOCUMENT:/doc.pdf] middle [PHOTO:/p.jpg] after"),
+            "Before middle after"
+        );
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/uploads/sha256_abc.pdf my report.pdf"),
+            "my report.pdf"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_strips_document_path_with_spaces_in_filename() {
+        assert!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf summarize this"
+            ),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/12345_annual report.pdf what changed?"
+            ),
+            "what changed?"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_bounds_repeated_single_line_document_markers() {
+        let prose_repeated = "[Document:x] prose ".repeat(20_000);
+        let query = memory_recall_query(&prose_repeated);
+        assert!(query.starts_with("prose prose"));
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+
+        let path_repeated = "[Document:x] /tmp/other ".repeat(20_000);
+        assert!(memory_recall_query(&path_repeated).is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_ignores_indented_fences_and_inline_backtick_spans_in_preview() {
+        let indented = "ask\n[FILE:doc.md]\n```md\n    ```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(indented), "ask follow up");
+
+        let inline_span =
+            "ask\n[FILE:doc.md]\n```md\n```inline_code```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(inline_span), "ask follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_has_no_trailing_space_at_char_cap() {
+        let prefix = "a".repeat(MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        let raw = format!("{prefix} next");
+        let query = memory_recall_query(&raw);
+        assert_eq!(query.chars().count(), MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        assert!(!query.ends_with(' '));
     }
 
     #[tokio::test]
@@ -1538,6 +2067,97 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_age_gate_drops_entries_stored_too_long_before_the_turn() {
+        let now = chrono::Utc::now();
+        let pool = vec![
+            scored_entry(
+                "fresh",
+                "fresh fact",
+                MemoryCategory::Core,
+                Some(0.9),
+                None,
+                now,
+            ),
+            scored_entry(
+                "old",
+                "old fact",
+                MemoryCategory::Core,
+                Some(0.9),
+                None,
+                now - chrono::Duration::days(20),
+            ),
+        ];
+        let render = |max_age_days: Option<u32>| {
+            let mem = FixtureMemory::with(pool.clone());
+            async move {
+                render_memory_context(
+                    &mem,
+                    &RecordingObserver::default(),
+                    "fact",
+                    &[],
+                    &MemoryInjectConfig {
+                        max_age_days,
+                        ..Default::default()
+                    },
+                    false,
+                    TurnMeta {
+                        parent_agent_alias: None,
+                        agent_alias: None,
+                        turn_id: "t",
+                        channel_name: "test",
+                    },
+                )
+                .await
+            }
+        };
+
+        let gated = render(Some(14)).await;
+        assert!(gated.contains("fresh: fresh fact"), "{gated}");
+        assert!(!gated.contains("old: old fact"), "{gated}");
+
+        let ungated = render(None).await;
+        assert!(ungated.contains("old: old fact"), "{ungated}");
+    }
+
+    #[tokio::test]
+    async fn the_age_gate_keeps_a_fresh_markdown_daily_note_and_drops_an_expired_one() {
+        let today = chrono::Local::now().date_naive();
+        let daily = |key: &str, content: &str, days: i64| MemoryEntry {
+            timestamp: (today - chrono::Duration::days(days))
+                .format("%Y-%m-%d")
+                .to_string(),
+            ..entry(key, content, MemoryCategory::Daily, Some(0.9))
+        };
+        let mem = FixtureMemory::with(vec![
+            daily("fresh_note", "fresh daily fact", 0),
+            daily("old_note", "old daily fact", 20),
+        ]);
+        let rendered = render_memory_context(
+            &mem,
+            &RecordingObserver::default(),
+            "fact",
+            &[],
+            &MemoryInjectConfig {
+                max_age_days: Some(14),
+                ..Default::default()
+            },
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+        assert!(
+            rendered.contains("fresh_note: fresh daily fact"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("old_note: old daily fact"), "{rendered}");
+    }
+
     /// The golden fixture corpus: a near-duplicate pair (single-entry pools
     /// cannot distinguish the rerank arm), a Conversation entry, a stale
     /// scored entry old enough for time decay to drop it, and an autosave
@@ -1679,6 +2299,7 @@ mod tests {
         let flags_off = MemoryInjectConfig::from_memory_config(
             &zeroclaw_config::schema::MemoryConfig::default(),
             DEFAULT_RECALL_LIMIT,
+            &[],
         );
         let rerank_on = MemoryInjectConfig::from_memory_config(
             &zeroclaw_config::schema::MemoryConfig {
@@ -1687,6 +2308,7 @@ mod tests {
                 ..Default::default()
             },
             DEFAULT_RECALL_LIMIT,
+            &[],
         );
 
         let cases: Vec<(&str, TurnOrigin, bool, bool, MemoryInjectConfig, &str)> = vec![
@@ -1695,7 +2317,7 @@ mod tests {
                 TurnOrigin::Interactive,
                 true,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_FULL,
             ),
             (
@@ -1703,7 +2325,7 @@ mod tests {
                 TurnOrigin::Channel,
                 false,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_NO_CONVERSATION,
             ),
             (
@@ -1711,7 +2333,7 @@ mod tests {
                 TurnOrigin::Cron,
                 true,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_NO_CONVERSATION,
             ),
             (
@@ -1719,7 +2341,7 @@ mod tests {
                 TurnOrigin::Daemon,
                 false,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_NO_CONVERSATION,
             ),
             (
@@ -1727,7 +2349,7 @@ mod tests {
                 TurnOrigin::SubTurn,
                 true,
                 false,
-                flags_off,
+                flags_off.clone(),
                 "",
             ),
             // The cron `uses_memory = false` spawn-site opt-out arrives here
@@ -1737,7 +2359,7 @@ mod tests {
                 TurnOrigin::Cron,
                 true,
                 true,
-                flags_off,
+                flags_off.clone(),
                 "",
             ),
             (
@@ -1747,7 +2369,7 @@ mod tests {
                 false,
                 MemoryInjectConfig {
                     max_entries: 2,
-                    ..flags_off
+                    ..flags_off.clone()
                 },
                 GOLDEN_TIGHT_ENTRY_BUDGET,
             ),
@@ -1758,7 +2380,7 @@ mod tests {
                 false,
                 MemoryInjectConfig {
                     max_total_chars: 100,
-                    ..flags_off
+                    ..flags_off.clone()
                 },
                 GOLDEN_TIGHT_CHAR_BUDGET,
             ),
@@ -1767,7 +2389,7 @@ mod tests {
                 TurnOrigin::Interactive,
                 true,
                 false,
-                rerank_on,
+                rerank_on.clone(),
                 GOLDEN_RERANK,
             ),
             (
@@ -1775,7 +2397,7 @@ mod tests {
                 TurnOrigin::Cron,
                 true,
                 false,
-                rerank_on,
+                rerank_on.clone(),
                 GOLDEN_RERANK_NO_CONVERSATION,
             ),
         ];
@@ -1979,7 +2601,7 @@ mod tests {
             ..Default::default()
         };
         memory.rerank_strategy = "none".into();
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, usize::MAX);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, usize::MAX, &[]);
 
         assert_eq!(cfg.limit, rerank::MAX_CANDIDATE_POOL);
         assert_eq!(cfg.rerank.final_limit, rerank::MAX_CANDIDATE_POOL);
@@ -2063,7 +2685,7 @@ mod tests {
     #[test]
     fn from_memory_config_threads_rerank_settings() {
         let mut memory = zeroclaw_config::schema::MemoryConfig::default();
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 7);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 7, &[]);
         assert_eq!(cfg.limit, 7);
         assert!((cfg.min_relevance_score - memory.min_relevance_score).abs() < f64::EPSILON);
         assert!(!cfg.rerank_enabled);
@@ -2076,7 +2698,7 @@ mod tests {
         memory.rerank_enabled = true;
         memory.rerank_strategy = " MMR ".into();
         memory.mmr_lambda = 0.6;
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert!(cfg.rerank_enabled);
         assert_eq!(
             cfg.rerank.strategy,
@@ -2085,12 +2707,12 @@ mod tests {
 
         // Unknown strategies fall back to no advanced rerank.
         memory.rerank_strategy = "llm_judge".into();
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert_eq!(cfg.rerank.strategy, rerank::RerankStrategy::None);
 
         // A zero multiplier is clamped so over-fetch never zeroes recall.
         memory.candidate_multiplier = 0;
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert_eq!(cfg.candidate_multiplier, 1);
     }
 
@@ -2099,14 +2721,14 @@ mod tests {
         let memory = zeroclaw_config::schema::MemoryConfig::default();
         assert!(!memory.rerank_enabled);
 
-        let unlimited = MemoryInjectConfig::from_memory_config(&memory, usize::MAX);
+        let unlimited = MemoryInjectConfig::from_memory_config(&memory, usize::MAX, &[]);
         assert_eq!(unlimited.limit, rerank::MAX_CANDIDATE_POOL);
         assert_eq!(unlimited.rerank.final_limit, rerank::MAX_CANDIDATE_POOL);
 
-        let above_ceiling = MemoryInjectConfig::from_memory_config(&memory, 2_000);
+        let above_ceiling = MemoryInjectConfig::from_memory_config(&memory, 2_000, &[]);
         assert_eq!(above_ceiling.limit, rerank::MAX_CANDIDATE_POOL);
 
-        let configured = MemoryInjectConfig::from_memory_config(&memory, 9);
+        let configured = MemoryInjectConfig::from_memory_config(&memory, 9, &[]);
         assert_eq!(configured.limit, 9);
     }
 
@@ -2321,7 +2943,7 @@ mod tests {
             min_relevance_score: 0.4,
             ..Default::default()
         };
-        let inject = MemoryInjectConfig::from_memory_config(&config, 5);
+        let inject = MemoryInjectConfig::from_memory_config(&config, 5, &[]);
         let context = render_memory_context(
             &memory,
             &RecordingObserver::default(),
@@ -2345,5 +2967,423 @@ mod tests {
             .find("supporting_match: ")
             .expect("the weaker relevant entry survives the configured floor");
         assert!(best < supporting, "BM25 relevance order survives blending");
+    }
+
+    // ── external rerank ───────────────────────────────────────────────────
+
+    mod external_rerank {
+        use super::*;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn meta() -> TurnMeta<'static> {
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            }
+        }
+
+        /// Four eligible facts in falling score order, plus entries that must
+        /// never reach the endpoint: one under the floor, one Conversation
+        /// entry for a turn that excludes them, and one autosave key.
+        fn pool(now: chrono::DateTime<chrono::Utc>) -> Vec<MemoryEntry> {
+            vec![
+                scored_entry(
+                    "a",
+                    "alpha project budget",
+                    MemoryCategory::Daily,
+                    Some(0.9),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "b",
+                    "bravo supplier invoice",
+                    MemoryCategory::Daily,
+                    Some(0.8),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "c",
+                    "charlie travel booking",
+                    MemoryCategory::Daily,
+                    Some(0.7),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "d",
+                    "delta webinar speakers",
+                    MemoryCategory::Daily,
+                    Some(0.6),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "low",
+                    "echo below the floor",
+                    MemoryCategory::Daily,
+                    Some(0.05),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "chat",
+                    "foxtrot conversation line",
+                    MemoryCategory::Conversation,
+                    Some(0.95),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "user_msg_1",
+                    "golf raw autosave",
+                    MemoryCategory::Conversation,
+                    Some(0.99),
+                    None,
+                    now,
+                ),
+            ]
+        }
+
+        fn cfg(strategy: rerank::RerankStrategy, endpoint: Option<String>) -> MemoryInjectConfig {
+            MemoryInjectConfig {
+                limit: 2,
+                min_relevance_score: 0.3,
+                rerank_enabled: true,
+                candidate_multiplier: 4,
+                rerank: rerank::RerankConfig {
+                    strategy,
+                    threshold: 2,
+                    importance_weight: 0.2,
+                    recency_weight: 0.1,
+                    min_relevance_score: 0.3,
+                    final_limit: 2,
+                    candidate_pool_cap: 8,
+                },
+                external_rerank: endpoint.map(|endpoint| zeroclaw_memory::ExternalRerankSettings {
+                    endpoint,
+                    model: String::new(),
+                    timeout: std::time::Duration::from_millis(300),
+                    max_candidates: 16,
+                    allow_private_endpoint: true,
+                    nat64_prefixes: Ok(Vec::new()),
+                    min_score: None,
+                }),
+                ..Default::default()
+            }
+        }
+
+        async fn render(cfg: &MemoryInjectConfig) -> String {
+            let mem = FixtureMemory::with(pool(chrono::Utc::now()));
+            render_memory_context(
+                &mem,
+                &RecordingObserver::default(),
+                "which supplier sent the invoice",
+                &[],
+                cfg,
+                true,
+                meta(),
+            )
+            .await
+        }
+
+        /// The block the `none` strategy renders for the same pool: what every
+        /// failure must reproduce exactly.
+        async fn local_block() -> String {
+            render(&cfg(rerank::RerankStrategy::None, None)).await
+        }
+
+        fn reply(order: &[(usize, f64)]) -> serde_json::Value {
+            serde_json::json!({
+                "results": order
+                    .iter()
+                    .map(|(index, score)| serde_json::json!({"index": index, "relevance_score": score}))
+                    .collect::<Vec<_>>()
+            })
+        }
+
+        async fn server_answering(template: ResponseTemplate) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/rerank"))
+                .respond_with(template)
+                .mount(&server)
+                .await;
+            server
+        }
+
+        fn sent_documents(server_requests: &[wiremock::Request]) -> Vec<String> {
+            assert_eq!(server_requests.len(), 1, "one rerank call per render");
+            let body: serde_json::Value =
+                serde_json::from_slice(&server_requests[0].body).expect("json request");
+            body["documents"]
+                .as_array()
+                .expect("documents array")
+                .iter()
+                .map(|doc| doc.as_str().unwrap().to_string())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn the_endpoint_order_decides_the_selection() {
+            let server = server_answering(ResponseTemplate::new(200).set_body_json(reply(&[
+                (3, 0.9),
+                (2, 0.7),
+                (0, 0.2),
+                (1, 0.1),
+            ])))
+            .await;
+            let context = render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+
+            let d = context
+                .find("] d: ")
+                .expect("endpoint's first pick renders");
+            let c = context
+                .find("] c: ")
+                .expect("endpoint's second pick renders");
+            assert!(d < c, "{context}");
+            assert!(
+                !context.contains("] a: ") && !context.contains("] b: "),
+                "{context}"
+            );
+            assert_ne!(context, local_block().await);
+        }
+
+        #[tokio::test]
+        async fn only_eligible_candidates_above_the_floor_are_sent() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(0, 0.9), (1, 0.8)])),
+            )
+            .await;
+            render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            let documents = sent_documents(&requests);
+            assert_eq!(
+                documents,
+                vec![
+                    "alpha project budget",
+                    "bravo supplier invoice",
+                    "charlie travel booking",
+                    "delta webinar speakers",
+                ]
+            );
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body["query"], "which supplier sent the invoice");
+            assert_eq!(body["top_n"], 4);
+            assert!(body.get("model").is_none(), "an empty model is omitted");
+        }
+
+        #[tokio::test]
+        async fn max_candidates_bounds_what_is_sent() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(1, 0.9), (0, 0.8)])),
+            )
+            .await;
+            let mut config = cfg(rerank::RerankStrategy::External, Some(server.uri()));
+            if let Some(external) = config.external_rerank.as_mut() {
+                external.max_candidates = 2;
+            }
+            let context = render(&config).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            assert_eq!(
+                sent_documents(&requests),
+                vec!["alpha project budget", "bravo supplier invoice"]
+            );
+            let b = context.find("] b: ").expect("reordered head renders");
+            let a = context.find("] a: ").expect("reordered head renders");
+            assert!(b < a, "{context}");
+        }
+
+        #[tokio::test]
+        async fn every_failure_renders_the_local_block() {
+            let local = local_block().await;
+            let failures = [
+                (
+                    "timeout",
+                    ResponseTemplate::new(200)
+                        .set_body_json(reply(&[(3, 0.9)]))
+                        .set_delay(std::time::Duration::from_millis(1_500)),
+                ),
+                ("server error", ResponseTemplate::new(500)),
+                (
+                    "malformed body",
+                    ResponseTemplate::new(200).set_body_string("not json"),
+                ),
+                (
+                    "wrong shape",
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})),
+                ),
+                (
+                    "out-of-range index",
+                    ResponseTemplate::new(200).set_body_json(reply(&[(3, 0.9), (9, 0.8)])),
+                ),
+                (
+                    "duplicate index",
+                    ResponseTemplate::new(200).set_body_json(reply(&[(3, 0.9), (3, 0.8)])),
+                ),
+            ];
+            for (name, template) in failures {
+                let server = server_answering(template).await;
+                let context =
+                    render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+                assert_eq!(context, local, "{name}");
+            }
+
+            // Transport: nothing listens on the address.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            let context = render(&cfg(rerank::RerankStrategy::External, Some(closed))).await;
+            assert_eq!(context, local, "transport error");
+        }
+
+        fn with_floor(endpoint: String, min_score: f64) -> MemoryInjectConfig {
+            let mut config = cfg(rerank::RerankStrategy::External, Some(endpoint));
+            if let Some(external) = config.external_rerank.as_mut() {
+                external.min_score = Some(min_score);
+            }
+            config
+        }
+
+        #[tokio::test]
+        async fn the_score_floor_keeps_only_candidates_scored_at_or_above_it() {
+            let server = server_answering(ResponseTemplate::new(200).set_body_json(reply(&[
+                (3, -1.0),
+                (2, -4.0),
+                (0, -4.5),
+                (1, -9.0),
+            ])))
+            .await;
+            let context = render(&with_floor(server.uri(), -4.0)).await;
+
+            assert!(context.contains("] d: "), "{context}");
+            assert!(
+                context.contains("] c: "),
+                "a score equal to the floor passes: {context}"
+            );
+            assert!(
+                !context.contains("] a: ") && !context.contains("] b: "),
+                "{context}"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_nothing_passing_renders_nothing() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(0, -5.0), (1, -6.0)])),
+            )
+            .await;
+            assert_eq!(render(&with_floor(server.uri(), -4.0)).await, "");
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_every_failure_renders_nothing() {
+            for (name, template) in [
+                ("server error", ResponseTemplate::new(500)),
+                (
+                    "malformed body",
+                    ResponseTemplate::new(200).set_body_string("not json"),
+                ),
+            ] {
+                let server = server_answering(template).await;
+                assert_eq!(render(&with_floor(server.uri(), -4.0)).await, "", "{name}");
+            }
+
+            // Transport: nothing listens on the address.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            assert_eq!(
+                render(&with_floor(closed, -4.0)).await,
+                "",
+                "transport error"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_the_endpoint_is_asked_below_the_threshold() {
+            let server =
+                server_answering(ResponseTemplate::new(200).set_body_json(reply(&[(1, 2.0)])))
+                    .await;
+            let mut config = with_floor(server.uri(), -4.0);
+            // Without a floor a pool this small skips the endpoint.
+            config.rerank.threshold = 50;
+            let context = render(&config).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            assert_eq!(
+                requests.len(),
+                1,
+                "the floor needs a score for every candidate"
+            );
+            assert!(context.contains("] b: "), "{context}");
+            assert!(
+                !context.contains("] a: "),
+                "an unscored candidate cannot pass: {context}"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_external_strategy_without_an_endpoint_renders_the_local_block() {
+            let context = render(&cfg(rerank::RerankStrategy::External, None)).await;
+            assert_eq!(context, local_block().await);
+        }
+
+        #[test]
+        fn from_memory_config_builds_endpoint_settings_only_for_the_external_stage() {
+            let mut memory = zeroclaw_config::schema::MemoryConfig::default();
+            memory.external_rerank.endpoint = " http://127.0.0.1:8098 ".into();
+            memory.external_rerank.timeout_ms = 900;
+            memory.external_rerank.max_candidates = 12;
+            memory.external_rerank.allow_private_endpoint = true;
+            memory.external_rerank.min_score = Some(-4.0);
+
+            memory.rerank_strategy = "external".into();
+            let off = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
+            assert!(off.external_rerank.is_none(), "stage off sends nothing");
+
+            memory.rerank_enabled = true;
+            let on = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
+            assert_eq!(on.rerank.strategy, rerank::RerankStrategy::External);
+            let external = on.external_rerank.expect("settings for the external stage");
+            assert_eq!(external.endpoint, "http://127.0.0.1:8098");
+            assert_eq!(external.timeout, std::time::Duration::from_millis(900));
+            assert_eq!(external.max_candidates, 12);
+            assert!(external.allow_private_endpoint);
+            assert_eq!(external.min_score, Some(-4.0));
+
+            // The deployment's NAT64 prefixes reach the endpoint guard; a list
+            // that does not parse is kept as invalid, which refuses every call.
+            let prefixes = vec!["2001:67c:2b0:db32:0:1::/96".to_string()];
+            let with_prefixes = MemoryInjectConfig::from_memory_config(&memory, 5, &prefixes)
+                .external_rerank
+                .expect("settings for the external stage");
+            assert_eq!(
+                with_prefixes.nat64_prefixes,
+                zeroclaw_memory::ExternalRerankSettings::parse_nat64_prefixes(&prefixes)
+            );
+            assert_eq!(
+                with_prefixes.nat64_prefixes.map(|parsed| parsed.len()),
+                Ok(1)
+            );
+            let malformed =
+                MemoryInjectConfig::from_memory_config(&memory, 5, &["not-a-prefix".to_string()])
+                    .external_rerank
+                    .expect("settings for the external stage");
+            assert!(malformed.nat64_prefixes.is_err());
+
+            memory.rerank_strategy = "mmr".into();
+            let mmr = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
+            assert!(
+                mmr.external_rerank.is_none(),
+                "another strategy sends nothing"
+            );
+        }
     }
 }
