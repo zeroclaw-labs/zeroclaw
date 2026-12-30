@@ -101,6 +101,9 @@ pub fn prepare(
     let launcher = policy
         .validate_literal_argv(tool_name, program, &args)
         .map_err(PrepareError::Policy)?;
+    if !runtime.supports_literal_argv() {
+        return Err(PrepareError::Runtime);
+    }
     let cmd = runtime
         .build_literal_command(&launcher, &args, &policy.workspace_dir)
         .map_err(|_| PrepareError::Runtime)?;

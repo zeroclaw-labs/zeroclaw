@@ -334,7 +334,11 @@ mod unix {
             let [tool] = tools.as_slice() else {
                 panic!("expected registered skill");
             };
-            assert!(tool.execute(input()).await.is_err());
+            let error = tool.execute(input()).await.expect_err("missing sandbox");
+            assert_eq!(
+                error.to_string(),
+                get_required_cli_string("tool-skill-argv-no-sandbox-context")
+            );
             assert!(!root.path().join("called").try_exists().unwrap());
         }
     }
@@ -377,6 +381,14 @@ mod unix {
         fn storage_path(&self) -> PathBuf {
             PathBuf::new()
         }
+        fn build_literal_command(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &Path,
+        ) -> anyhow::Result<tokio::process::Command> {
+            panic!("must check runtime capability before building a command")
+        }
         fn build_shell_command(
             &self,
             _: &str,
@@ -387,19 +399,24 @@ mod unix {
         }
     }
 
-    #[tokio::test]
-    async fn unsupported_runtime_neither_builds_a_shell_nor_launches_on_host() {
+    #[test]
+    fn unsupported_runtime_neither_builds_a_shell_nor_launches_on_host() {
         let root = tempfile::tempdir().unwrap();
         let argv = template(&recorder(root.path(), "recorder"));
-        // Either decline registration or refuse at call time. First verify this
-        // exact manifest registers under the same policy on a supported runtime.
+        // The exact same manifest and grant register on a supported runtime.
         let _control = registered(root.path(), "shell", &argv);
         let runtime = Arc::new(ShellOnly::default());
         let policy = native_policy(root.path(), &argv[0]);
-        for tool in assemble("shell", &argv, policy, runtime.clone()) {
-            let result = tool.execute(input()).await;
-            assert!(!result.is_ok_and(|out| out.success));
-        }
+        assert!(!runtime.supports_literal_argv());
+        let declared = HashMap::from([
+            ("text".into(), "Text".into()),
+            ("label".into(), "Label".into()),
+        ]);
+        assert!(matches!(
+            binding::prepare(TOOL, &argv, &declared, &input(), &policy, runtime.as_ref()),
+            Err(binding::PrepareError::Runtime)
+        ));
+        assert!(assemble("shell", &argv, policy, runtime.clone()).is_empty());
         assert!(!runtime.0.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!root.path().join("called").exists());
     }
