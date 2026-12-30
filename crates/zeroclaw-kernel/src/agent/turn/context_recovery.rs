@@ -264,7 +264,7 @@ pub(crate) async fn try_recover_context_overflow(
                 *crumb_present,
                 injected_memory_preamble
                     .as_ref()
-                    .map(|memory| (memory.preamble.as_str(), memory.index)),
+                    .map(|memory| (memory.preamble.as_str(), memory.index, memory.placement)),
             );
             capture
                 .complete_snapshot(snapshot)

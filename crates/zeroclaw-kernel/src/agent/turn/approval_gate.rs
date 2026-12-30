@@ -804,7 +804,6 @@ mod tests {
         assert!(approval.needs_approval("shell"));
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             channel_name: "cli",
             ..test_ctx(&observer, &pacing, Some(&approval), None)
         };

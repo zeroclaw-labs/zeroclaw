@@ -105,6 +105,11 @@ mod tests {
         ConversationMessage::Chat(ChatMessage {
             role: role.to_string(),
             content,
+            timestamp: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         })
     }
 
@@ -156,7 +161,8 @@ mod tests {
                 &[zeroclaw_api::media::RenderedMarker {
                     target: "/tmp/real.png".to_string(),
                     kind: zeroclaw_api::media::MarkerKind::Image,
-                }],
+                }
+                .into()],
             ),
         );
         let mut message = carrier;

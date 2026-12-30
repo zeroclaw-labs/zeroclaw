@@ -678,7 +678,6 @@ mod argument_preservation_tests {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name: "test.provider",
@@ -1298,7 +1297,6 @@ mod cost_usd_regression_tests {
         let dedup_exempt_tools: Vec<String> = Vec::new();
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name: provider,
@@ -1751,7 +1749,6 @@ mod cost_usd_regression_tests {
         let dedup_exempt_tools = Vec::new();
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name: "requested.provider",
@@ -1839,7 +1836,6 @@ mod cost_usd_regression_tests {
     ) -> TurnCtx<'a> {
         TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name,

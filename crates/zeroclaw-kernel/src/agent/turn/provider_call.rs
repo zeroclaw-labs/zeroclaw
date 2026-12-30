@@ -948,7 +948,6 @@ mod payload_capture_tests {
     ) -> TurnCtx<'a> {
         TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             parent_agent_alias: None,
             observer,
             provider_name: "stub",
@@ -1411,7 +1410,6 @@ mod streaming_fallback_tests {
     fn recovery_test_ctx<'a>(observer: &'a NoopObserver, pacing: &'a PacingConfig) -> TurnCtx<'a> {
         TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2139,7 +2137,6 @@ mod streaming_fallback_tests {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2261,7 +2258,6 @@ mod streaming_fallback_tests {
         let pacing = PacingConfig::default();
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2372,7 +2368,6 @@ mod streaming_fallback_tests {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2522,7 +2517,6 @@ mod streaming_fallback_tests {
             );
             let ctx = TurnCtx {
                 session_prompt_approval_required: false,
-                channel_thread_ts: None,
                 observer: &observer,
                 provider_name: "test-provider",
                 model: "test-model",
@@ -2748,7 +2742,6 @@ mod streaming_fallback_tests {
         let pacing = PacingConfig::default();
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
@@ -2867,7 +2860,6 @@ mod streaming_fallback_tests {
         let pacing = PacingConfig::default();
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2952,7 +2944,6 @@ mod streaming_fallback_tests {
         });
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
@@ -3038,7 +3029,6 @@ mod streaming_fallback_tests {
         };
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
@@ -3900,7 +3890,6 @@ mod streaming_fallback_tests {
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",
@@ -4020,7 +4009,6 @@ mod streaming_fallback_tests {
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",
@@ -4301,7 +4289,6 @@ mod streaming_fallback_tests {
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",
@@ -4392,7 +4379,6 @@ mod streaming_fallback_tests {
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
             session_prompt_approval_required: false,
-            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",

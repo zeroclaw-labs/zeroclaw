@@ -224,14 +224,16 @@ pub(crate) fn retained_context_snapshot_with_memory(
 pub(crate) fn durable_context_snapshot(
     history: &[ChatMessage],
     breadcrumb: bool,
-    injected: Option<(&str, usize)>,
+    injected: Option<(&str, usize, MemoryPlacement)>,
 ) -> zeroclaw_api::session_events::capture::ContextSnapshot {
     zeroclaw_api::session_events::capture::ContextSnapshot {
         messages: injected
             .map_or_else(
                 || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                |(preamble, index, placement)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(
+                        history, preamble, index, placement,
+                    )
                 },
             )
             .into_iter()

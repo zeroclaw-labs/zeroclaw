@@ -25538,6 +25538,7 @@ model_provider = "custom.only"
 
     fn compaction_chat_response(text: &str) -> zeroclaw_providers::ChatResponse {
         zeroclaw_providers::ChatResponse {
+            output_blocks: vec![],
             text: Some(text.into()),
             tool_calls: vec![],
             usage: None,
@@ -25564,6 +25565,8 @@ model_provider = "custom.only"
                 tool_call_id: call_id,
                 content: format!("result {n}"),
                 tool_name: "echo".into(),
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant(format!("answer {n}"))),
         ]
