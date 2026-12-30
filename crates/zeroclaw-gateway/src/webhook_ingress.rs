@@ -693,10 +693,10 @@ pub(crate) async fn dispatch_verified_webhook(
 }
 
 /// Whether `message` reads as the synthetic trim breadcrumb. Only the text can
-/// be compared here, and a user can send that text as a real message, so this
-/// never decides whether a stored row IS the marker: the recorded trim state
-/// does. It is used once, to find where the marker belongs when that state says
-/// there is one.
+/// be compared here, and a user can send that text as a real message, so the
+/// text alone never makes a stored row the marker: the recorded trim state
+/// does. It is used once, when that state says there is a marker, to tell
+/// whether the first row is already it (then no second marker is inserted).
 fn is_trim_breadcrumb(message: &zeroclaw_providers::ChatMessage) -> bool {
     message.role == "user"
         && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&message.content)
@@ -872,8 +872,8 @@ fn normalize_webhook_history(
     let trimmed = trim_webhook_transcript(messages, has_marker);
     has_marker = trimmed.has_marker;
     if trimmed.dropped {
-        // Dropping an odd number of rows (another writer's row shifted the
-        // pairing the trim counts on) can leave a reply first again.
+        // The trim drops two rows at a time, and another writer's row shifts
+        // the pairing it counts on, so a reply can be first again.
         let body_start = usize::from(has_marker);
         while messages
             .get(body_start)
@@ -1037,7 +1037,7 @@ async fn process_verified_message(
     // Load the prior conversation transcript for this room/sender so the turn
     // continues the conversation instead of starting a one-shot prompt. Fail
     // closed: an unreadable transcript aborts before the agent runs or
-    // anything is persisted, rather than overwriting durable state we could
+    // anything is persisted, rather than appending to durable state we could
     // not see.
     let prior_history = match load_webhook_history(state.session_backend.as_deref(), &history_key) {
         Ok(WebhookHistory {

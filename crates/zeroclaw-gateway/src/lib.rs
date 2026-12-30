@@ -4024,7 +4024,7 @@ fn clear_gateway_chat_dispatch_captures_for_test() {
 static GATEWAY_PRIOR_HISTORY_CAPTURES: std::sync::Mutex<Vec<(String, usize, bool)>> =
     std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(test, feature = "channel-linq"))]
 fn gateway_prior_history_for_test(message: &str) -> Option<(usize, bool)> {
     GATEWAY_PRIOR_HISTORY_CAPTURES
         .lock()
@@ -18728,8 +18728,8 @@ backend = "markdown"
         );
         state.session_backend = Some(backend.clone());
         // Both turns rendezvous in the provider before either persists, so each
-        // loads the same (empty) transcript; the per-key write lock plus its
-        // re-read must keep both turns.
+        // loads the same (empty) transcript; each then appends its own exchange
+        // under the per-key write lock, so both turns are kept.
         state.model_provider = Arc::new(BarrierProvider {
             barrier: Arc::new(tokio::sync::Barrier::new(2)),
         });
