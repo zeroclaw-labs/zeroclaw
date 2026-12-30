@@ -106,18 +106,37 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
-use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_api::ingress::{IngressContext, IngressDecision, Transport};
 use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
+
+/// Position of an engine-injected recalled-memory block within the target
+/// user message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryPlacement {
+    #[default]
+    Prefix,
+    Suffix,
+}
 
 /// The injector's exact raw-history position, carried through prefix trims.
 #[derive(Clone)]
 pub struct MemoryPreamble {
     pub preamble: String,
     pub index: usize,
+    pub placement: MemoryPlacement,
 }
 
-fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
+impl MemoryPreamble {
+    pub fn strip_from<'a>(&self, content: &'a str) -> &'a str {
+        match self.placement {
+            MemoryPlacement::Prefix => content.strip_prefix(&self.preamble).unwrap_or(content),
+            MemoryPlacement::Suffix => content.strip_suffix(&self.preamble).unwrap_or(content),
+        }
+    }
+}
+
+pub(super) fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
     (
         history.len(),
         history
@@ -128,7 +147,7 @@ fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool
     )
 }
 
-fn remap_memory_after_trim(
+pub(super) fn remap_memory_after_trim(
     injected: &mut Option<MemoryPreamble>,
     before: (usize, usize, bool),
     history: &[ChatMessage],
@@ -162,14 +181,14 @@ pub(crate) fn retained_context_snapshot(
         breadcrumb,
         injected
             .as_ref()
-            .map(|target| (target.preamble.as_str(), target.index)),
+            .map(|target| (target.preamble.as_str(), target.index, target.placement)),
     )
 }
 
 pub(crate) fn retained_context_snapshot_with_memory(
     history: &[ChatMessage],
     breadcrumb: bool,
-    injected: Option<(&str, usize)>,
+    injected: Option<(&str, usize, MemoryPlacement)>,
 ) -> zeroclaw_api::agent::RetainedContextSnapshot {
     zeroclaw_api::agent::RetainedContextSnapshot {
         // Reuse the Agent's canonical replay path so native tool calls/results
@@ -178,8 +197,10 @@ pub(crate) fn retained_context_snapshot_with_memory(
         retained_messages: injected
             .map_or_else(
                 || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                |(preamble, index, placement)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(
+                        history, preamble, index, placement,
+                    )
                 },
             )
             .into_iter()
@@ -2140,18 +2161,22 @@ async fn run_tool_call_loop_impl<'a>(
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
-    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+    let ingress = p.ingress.clone();
+    zeroclaw_api::TOOL_LOOP_INGRESS
         .scope(
-            store,
-            zeroclaw_providers::with_video_read_policy(
-                policy,
-                Box::pin(run_tool_call_loop_scoped(
-                    p,
-                    initial_ingress,
-                    seed_reported_usage,
-                    repetition_guard,
-                    bridge_profile_effort,
-                )),
+            Some(ingress),
+            zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                store,
+                zeroclaw_providers::with_video_read_policy(
+                    policy,
+                    Box::pin(run_tool_call_loop_scoped(
+                        p,
+                        initial_ingress,
+                        seed_reported_usage,
+                        repetition_guard,
+                        bridge_profile_effort,
+                    )),
+                ),
             ),
         )
         .await
@@ -2379,6 +2404,14 @@ async fn run_tool_call_loop_scoped<'a>(
 
     if let Some(turn_memory) = &memory {
         let has_session = turn_memory.sessions.iter().any(Option::is_some);
+        // Channel turns keep stable timestamped user content ahead of volatile
+        // turn-only context so exact-prefix caches match the persisted user
+        // turn on subsequent requests without persisting recalled memory.
+        let placement = if matches!(ingress.origin, zeroclaw_api::ingress::TurnOrigin::Channel) {
+            MemoryPlacement::Suffix
+        } else {
+            MemoryPlacement::Prefix
+        };
         if let crate::agent::memory_inject::InjectPolicy::Inject {
             exclude_conversation,
         } = crate::agent::memory_inject::resolve_inject_policy(
@@ -2387,10 +2420,12 @@ async fn run_tool_call_loop_scoped<'a>(
             turn_memory.suppress,
         ) && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
             // Idempotence: a model-switch retry re-enters the engine with the
-            // same history; the preamble must not stack.
-            && !turn_state.history[last_user_idx]
-                .content
-                .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+            // same history; the memory block must not stack.
+            && injected_memory_preamble.is_none()
+            && (placement == MemoryPlacement::Suffix
+                || !turn_state.history[last_user_idx]
+                    .content
+                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN))
         {
             let scopes: Vec<Option<&str>> =
                 turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
@@ -2411,11 +2446,25 @@ async fn run_tool_call_loop_scoped<'a>(
             .await;
             if !context.is_empty() {
                 let existing = &turn_state.history[last_user_idx].content;
-                turn_state.history[last_user_idx].content = format!("{context}{existing}");
-                *injected_memory_preamble = Some(MemoryPreamble {
-                    preamble: context,
-                    index: last_user_idx,
-                });
+                match placement {
+                    MemoryPlacement::Prefix => {
+                        turn_state.history[last_user_idx].content = format!("{context}{existing}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: context,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                    MemoryPlacement::Suffix => {
+                        let suffix = format!("\n\n{}", context.trim_end());
+                        turn_state.history[last_user_idx].content = format!("{existing}{suffix}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: suffix,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                }
             }
         }
     }
@@ -2491,6 +2540,10 @@ async fn run_tool_call_loop_scoped<'a>(
         session_prompt_approval_required,
         channel_name,
         channel_reply_target,
+        channel_alias: match &ingress.transport {
+            Transport::Channel { alias, .. } => Some(alias.as_str()),
+            _ => None,
+        },
         channel_thread_ts: ingress.thread_ts.as_deref(),
         cancellation_token: cancellation_token.as_ref(),
         on_delta: on_delta.as_ref(),
@@ -4643,6 +4696,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 knobs,
                 channel_name,
                 channel_reply_target,
+                &ingress.transport,
                 cancellation_token.clone(),
                 on_delta.clone(),
                 shared_budget.as_ref().map(ExecutionTreeBudget::child),
@@ -5341,6 +5395,9 @@ pub async fn drive_live_sop_actions(
     knobs: &LoopKnobs,
     channel_name: &str,
     channel_reply_target: Option<&str>,
+    // The enclosing turn's transport: a step's cron job announces to the
+    // conversation that started the turn.
+    transport: &Transport,
     cancellation_token: Option<CancellationToken>,
     on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     shared_budget: Option<ExecutionTreeBudget>,
@@ -5870,7 +5927,10 @@ pub async fn drive_live_sop_actions(
                                     },
                                     image_cache: nested_image_state,
                                     memory: None,
-                                    ingress: IngressContext::sub_turn(),
+                                    ingress: IngressContext {
+                                        transport: transport.clone(),
+                                        ..IngressContext::derived_or_sub_turn()
+                                    },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
                                     // observer/receipt/OTel records for the
@@ -7973,6 +8033,7 @@ mod active_route_context_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);

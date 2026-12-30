@@ -724,6 +724,7 @@ cli-quickstart-error-no-profile = no hay perfil `{$alias}` configurado
 cli-quickstart-error-unknown-risk-preset = preset de riesgo desconocido `{$preset}`
 cli-quickstart-error-unknown-runtime-preset = preset de runtime desconocido `{$preset}`
 cli-quickstart-error-channel-bound = el canal `{$reference}` ya está vinculado al agente `{$owner}`
+cli-quickstart-error-channel-not-compiled = el tipo de canal `{$kind}` no está incluido en este binario
 cli-quickstart-error-channel-required = se requieren tipo de canal y alias
 cli-quickstart-error-channel-field-not-advertised = el campo de canal `{$field}` no está disponible en Quickstart
 cli-quickstart-error-channel-token-required = se requiere el token del bot de Telegram

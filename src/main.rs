@@ -2081,7 +2081,8 @@ async fn run_quickstart_cli(
     // ── Load config + canonical registries ──────────────────────
     let _dirs = crate::config::schema::resolve_runtime_dirs().await?;
     let mut cfg = Box::pin(crate::config::schema::Config::load_or_init()).await?;
-    let state = snapshot_state(&cfg);
+    let available = zeroclaw_channels::listing::is_channel_type_compiled;
+    let state = snapshot_state(&cfg, available);
     let providers: &[QuickstartTypeOption] = &state.model_provider_types;
     let channel_types: &[QuickstartTypeOption] = &state.channel_types;
     if providers.is_empty() {
@@ -3185,7 +3186,14 @@ async fn run_quickstart_cli(
         },
     };
 
-    match Box::pin(apply_with_surface(submission, &mut cfg, Surface::Cli)).await {
+    match Box::pin(apply_with_surface(
+        submission,
+        &mut cfg,
+        Surface::Cli,
+        available,
+    ))
+    .await
+    {
         Ok(zeroclaw_runtime::quickstart::QuickstartApplyOutcome::Applied(applied)) => {
             println!();
             println!(
@@ -11586,6 +11594,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
                 #[cfg(feature = "agent-runtime")]
+                registry.register_channel_availability(
+                    zeroclaw_channels::listing::is_channel_type_compiled,
+                );
+                #[cfg(feature = "agent-runtime")]
                 registry.register_channel_registry_clearer(std::sync::Arc::new(|| {
                     zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
                 }));
@@ -19829,13 +19841,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_honours_precedence_masking_and_executability() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, id: &str, exec: &Path) {
             let apps = dir.join("applications");
@@ -19880,17 +19887,12 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_skips_lookalike_ordered_before_real_app() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
         std::fs::create_dir_all(&apps).unwrap();
 
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
 
         // A lexically earlier entry (`000...`) with a ZeroClaw Name but a
@@ -19925,13 +19927,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_higher_precedence_hidden_masks_lower_valid() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, body: &str) {
             let apps = dir.join("applications");
@@ -20001,7 +19998,6 @@ mod tests {
     fn discover_desktop_app_skips_special_symlink_and_oversized_entries() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
@@ -20024,10 +20020,7 @@ mod tests {
         assert_eq!(read_desktop_entry(&oversized), None);
 
         let real = dir.path().join("zeroclaw-desktop");
-        std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = std::fs::metadata(&real).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&real, permissions).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &real).unwrap();
         std::fs::write(
             apps.join("zzz-real.desktop"),
             format!(
@@ -20107,13 +20100,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_masks_nested_desktop_file_ids() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_nested_entry(dir: &Path, rel_id: &str, exec: &Path) {
             let full = dir.join("applications").join(rel_id);
