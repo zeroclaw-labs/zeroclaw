@@ -833,7 +833,7 @@ impl StdioTransport {
         Ok(())
     }
 
-    async fn reap_conn(mut conn: StdioConn, server_name: &str) -> Result<()> {
+    async fn reap_conn(conn: StdioConn, server_name: &str) -> Result<()> {
         // Clone the shared handles needed after the connection is gone.
         let child = Arc::clone(&conn.child);
         let child_exited = Arc::clone(&conn.child_exited);
@@ -841,7 +841,11 @@ impl StdioTransport {
         // `conn` delivers EOF without immediately SIGKILLing the group ahead
         // of the graceful shutdown window.
         #[cfg(unix)]
-        let group_guard = conn.group_guard.take();
+        let (conn, group_guard) = {
+            let mut conn = conn;
+            let guard = conn.group_guard.take();
+            (conn, guard)
+        };
         // Dropping the connection runs `StdioConn::Drop`, which aborts the
         // background tasks (releasing their `Arc<Mutex<Child>>` clones so they
         // cannot race the reaping `wait`) AND drops the sole `ChildStdin`. That
