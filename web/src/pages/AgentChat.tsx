@@ -1,6 +1,6 @@
 import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
-import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
+import { memo, useState, useEffect, useRef, useCallback, useMemo, useId, type ComponentProps } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -30,10 +30,78 @@ import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
+import { codeTextFromChildren } from './codeBlock.logic';
 import RouteUsage from '@/components/RouteUsage';
 import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
+
+/**
+
+ * Copy text to the clipboard, falling back to a temporary textarea for
+ * HTTP contexts where navigator.clipboard is unavailable. Resolves to
+ * whether the copy succeeded.
+ */
+function copyTextToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    return navigator.clipboard
+      .writeText(text)
+      .then(() => true)
+      .catch(() => fallbackCopyText(text));
+  }
+  return Promise.resolve(fallbackCopyText(text));
+}
+
+function fallbackCopyText(text: string): boolean {
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    document.execCommand('copy');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
+/**
+ * A fenced code block in a chat message, with a keyboard-accessible
+ * button that copies only the code (not the whole message or fences).
+ */
+function CodeBlock({ children, ...props }: ComponentProps<'pre'>) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyCode = () => {
+    void copyTextToClipboard(codeTextFromChildren(children)).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  };
+
+  return (
+    <div className="relative group/code">
+      <pre {...props}>{children}</pre>
+      <button
+        type="button"
+        onClick={handleCopyCode}
+        aria-label={t('agent.copy_code')}
+        className="absolute top-1 right-1 p-1 rounded-[var(--radius-sm)] text-pc-text-muted hover:text-pc-text bg-pc-elevated/80 opacity-0 group-hover/code:opacity-100 focus-visible:opacity-100 transition-opacity"
+      >
+        {copied ? (
+          <Check className="h-3.5 w-3.5 text-status-success" />
+        ) : (
+          <Copy className="h-3.5 w-3.5" />
+        )}
+      </button>
+    </div>
+  );
+}
 
 // Open chat links in a new tab so navigation never replaces the live chat
 // page. In-page anchors (e.g. GFM footnote refs) keep default navigation.
@@ -44,6 +112,7 @@ const markdownComponents: Components = {
     ) : (
       <a {...props} href={href} target="_blank" rel="noopener noreferrer" />
     ),
+  pre: ({ node: _node, ...props }) => <CodeBlock {...props} />,
 };
 
 /** Grow the message box to fit its text, up to the height at which it scrolls. */
@@ -771,18 +840,11 @@ export function AgentChatInner({
     : commands.slice();
 
   const handleCopy = useCallback((msgId: string, content: string) => {
-    const onSuccess = () => {
+    void copyTextToClipboard(content).then((ok) => {
+      if (!ok) return;
       setCopiedId(msgId);
       setTimeout(() => setCopiedId((prev) => (prev === msgId ? null : prev)), 2000);
-    };
-
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(content).then(onSuccess).catch(() => {
-        fallbackCopy(content) && onSuccess();
-      });
-    } else {
-      fallbackCopy(content) && onSuccess();
-    }
+    });
   }, []);
 
   const handleDeleteMessage = useCallback((msgId: string) => {
@@ -829,27 +891,6 @@ export function AgentChatInner({
       return next;
     });
   }, []);
-
-  /**
-   * Fallback copy using a temporary textarea for HTTP contexts
-   * where navigator.clipboard is unavailable.
-   */
-  function fallbackCopy(text: string): boolean {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-      document.execCommand('copy');
-      return true;
-    } catch {
-      return false;
-    } finally {
-      document.body.removeChild(textarea);
-    }
-  }
 
   const handleModelSwitch = async (model: string) => {
     setShowModelDropdown(false);
