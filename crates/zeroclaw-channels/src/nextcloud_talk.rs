@@ -829,25 +829,23 @@ fn render_rich_message(message: &str, parameters: Option<&serde_json::Value>) ->
     };
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let resolved = after.find('}').and_then(|close| {
-            let key = &after[..close];
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        let resolved = after.split_once('}').and_then(|(key, tail)| {
             let name = parameters
                 .get(key)?
                 .get("name")?
                 .as_str()
                 .filter(|name| !name.trim().is_empty())?;
-            Some((key, name, close))
+            Some((key, name, tail))
         });
         match resolved {
-            Some((key, name, close)) => {
+            Some((key, name, tail)) => {
                 if key.starts_with("mention-") {
                     out.push('@');
                 }
                 out.push_str(name);
-                rest = &after[close + 1..];
+                rest = tail;
             }
             None => {
                 out.push('{');
