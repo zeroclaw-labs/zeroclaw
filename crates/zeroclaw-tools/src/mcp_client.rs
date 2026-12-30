@@ -1693,20 +1693,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn make_fifo(path: &std::path::Path) {
-        let status = std::process::Command::new("mkfifo")
-            .arg(path)
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success(), "mkfifo failed for {}", path.display());
-    }
-
-    #[cfg(unix)]
-    async fn read_fifo(path: &std::path::Path) -> String {
-        tokio::time::timeout(Duration::from_secs(5), tokio::fs::read_to_string(path))
-            .await
-            .expect("fifo writer timed out")
-            .expect("read fifo")
+    async fn wait_for_stdio_marker(path: &std::path::Path, expected: &str) {
+        // A timed-out FIFO open still blocks Tokio's filesystem worker at shutdown.
+        // Poll a regular file and wait for the child's complete line.
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match tokio::fs::read_to_string(path).await {
+                    Ok(line) if line.ends_with('\n') => {
+                        assert_eq!(line.trim_end(), expected, "{}", path.display());
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("read {}: {e}", path.display()),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
     }
 
     #[cfg(unix)]
@@ -3018,8 +3023,7 @@ done
     async fn stdio_concurrent_calls_route_mismatched_and_out_of_order_replies() {
         let temp = tempfile::tempdir().expect("tempdir");
         let script_path = temp.path().join("multiplex-mcp.sh");
-        let first_received = temp.path().join("first-received.fifo");
-        make_fifo(&first_received);
+        let first_received = temp.path().join("first-received");
         write_script(
             &script_path,
             br#"#!/bin/sh
@@ -3059,7 +3063,7 @@ done
         let first_server = server.clone();
         let first =
             zeroclaw_spawn::spawn!(async move { first_server.call_tool("A", json!({})).await });
-        assert_eq!(read_fifo(&first_received).await.trim(), "ready");
+        wait_for_stdio_marker(&first_received, "ready").await;
         let second_server = server.clone();
         let second =
             zeroclaw_spawn::spawn!(async move { second_server.call_tool("B", json!({})).await });
@@ -3086,12 +3090,9 @@ done
     async fn stdio_post_write_cancellation_reaps_rehandshakes_and_never_replays() {
         let temp = tempfile::tempdir().expect("tempdir");
         let script_path = temp.path().join("cancel-mcp.sh");
-        let effect_ready = temp.path().join("effect-ready.fifo");
-        let recovered = temp.path().join("recovered.fifo");
+        let recovered = temp.path().join("recovered");
         let generations = temp.path().join("generations.log");
         let effects = temp.path().join("effects.log");
-        make_fifo(&effect_ready);
-        make_fifo(&recovered);
         write_script(
             &script_path,
             br#"#!/bin/sh
@@ -3110,9 +3111,8 @@ while IFS= read -r line; do
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"side_effect\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"probe\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       ;;
     *'"method":"tools/call"'*'"name":"side_effect"'*)
-      printf '%s\n' effect >> "$4"
+      printf '%s\n' effect >> "$1"
       if [ "$generation" -eq 1 ]; then
-        printf '%s\n' ready > "$1"
         exec tail -f /dev/null
       fi
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"replayed\":true}}"
@@ -3129,10 +3129,9 @@ done
             "cancel",
             &script_path,
             vec![
-                effect_ready.display().to_string(),
+                effects.display().to_string(),
                 recovered.display().to_string(),
                 generations.display().to_string(),
-                effects.display().to_string(),
             ],
             5,
         ))
@@ -3143,19 +3142,15 @@ done
             zeroclaw_spawn::spawn!(
                 async move { call_server.call_tool("side_effect", json!({})).await }
             );
-        assert_eq!(read_fifo(&effect_ready).await.trim(), "ready");
+        wait_for_stdio_marker(&effects, "effect").await;
         call.abort();
         assert!(
             call.await
                 .expect_err("call must be cancelled")
                 .is_cancelled()
         );
-        assert_eq!(read_fifo(&recovered).await.trim(), "recovered");
+        wait_for_stdio_marker(&recovered, "recovered").await;
 
-        let effects_text = tokio::fs::read_to_string(&effects)
-            .await
-            .expect("read effects");
-        assert_eq!(effects_text.lines().count(), 1, "tool call was replayed");
         let pids = tokio::fs::read_to_string(&generations)
             .await
             .expect("read generation pids");
@@ -3175,6 +3170,10 @@ done
             .await
             .expect("fresh child should accept subsequent call");
         assert_eq!(result, json!({"ok":true}));
+        let effects_text = tokio::fs::read_to_string(&effects)
+            .await
+            .expect("read effects");
+        assert_eq!(effects_text.lines().count(), 1, "tool call was replayed");
     }
 
     /// A stdio writer already queued on the transport state must re-check a
