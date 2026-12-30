@@ -737,12 +737,40 @@ impl SessionCoordinator {
                     break;
                 }
             }
-            let unresolved: Vec<_> = projection
+            let provider_unresolved: Vec<_> = projection
                 .invocations
                 .iter()
                 .filter(|(_, state)| {
                     state.turn_id.as_ref() == Some(&command.turn_id)
                         && !state.background
+                        && state.status == InvocationStatus::Running
+                })
+                .map(|(id, state)| {
+                    let event = owner.store.read_event(&state.started_event_id)?;
+                    Ok(event
+                        .filter(|event| event.body.kind() == EventKind::ProviderAttemptStarted)
+                        .map(|_| (id.clone(), state.started_event_id.clone())))
+                })
+                .collect::<Result<Vec<_>, SessionError>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            let provider_unresolved_ids: std::collections::BTreeSet<_> = provider_unresolved
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect();
+            let provider_failed_ids = if !cancelled && result.is_err() {
+                provider_unresolved_ids.clone()
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            let unresolved: Vec<_> = projection
+                .invocations
+                .iter()
+                .filter(|(id, state)| {
+                    state.turn_id.as_ref() == Some(&command.turn_id)
+                        && !state.background
+                        && !provider_failed_ids.contains(*id)
                         && matches!(
                             state.status,
                             InvocationStatus::Unknown | InvocationStatus::Running
@@ -761,6 +789,32 @@ impl SessionCoordinator {
                 payloads.push(error);
                 Some(reference)
             } else {None};
+            // If the executor returns before the adapter has emitted a
+            // provider terminal event, settle that provider invocation here.
+            // This is the single turn-level recovery boundary for adapter
+            // panics, early drops, and transport errors that bypass the normal
+            // provider recorder. Already failed/completed/unknown attempts are
+            // excluded above, so this cannot duplicate an adapter observation.
+            if !cancelled && let Some(error_ref) = error_ref.clone() {
+                for (invocation_id, started_event_id) in provider_unresolved {
+                    let mut failed = SessionEvent::typed(
+                        command.stream_id,
+                        EventData::ProviderAttemptFailed {
+                            error_ref: error_ref.clone(),
+                            partial_response_ref: None,
+                            served_attribution_ref: None,
+                            last_progress_event_id: None,
+                        },
+                        actor.clone(),
+                    )
+                    .map_err(AppendError::from)?;
+                    failed.branch_id = Some(command.branch_id.clone());
+                    failed.turn_id = Some(command.turn_id.clone());
+                    failed.invocation_id = Some(invocation_id);
+                    failed.causation_id = Some(started_event_id);
+                    events.push(failed);
+                }
+            }
             if cancelled {
                 let accepted = cancellation_history.iter().find(|event| {
                     event.turn_id.as_ref() == Some(&command.turn_id)
