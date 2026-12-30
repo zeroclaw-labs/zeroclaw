@@ -2502,7 +2502,7 @@ impl AcpServer {
         let agent_alias = session_arc.agent_alias.to_string();
         let model_provider = session.model_provider.clone();
         let model = session.model.clone();
-        session.agent.channel_handles().unregister_channel("acp");
+        self.unregister_session_channel_if_owned(session_id, &session.agent);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
@@ -3851,6 +3851,15 @@ impl AcpServer {
         agent.channel_handles().register_channel("acp", acp_channel);
     }
 
+    fn unregister_session_channel_if_owned(&self, session_id: &str, agent: &Agent) {
+        // Close and stop have removed the entry under the same map lock that
+        // adoption uses to transfer the claim. No new handoff can start from
+        // this connection, but an earlier one may have rebound the shared agent.
+        if self.session_owner(session_id) == Some(self.owner_id) {
+            agent.channel_handles().unregister_channel("acp");
+        }
+    }
+
     /// Drop this connection's live sessions after in-flight work has finished
     /// and release their exclusive leases so another connection can restore.
     async fn release_connection(&self) {
@@ -4620,9 +4629,7 @@ impl AcpServer {
         let agent_alias = session_arc.agent_alias.to_string();
         let model_provider = session.model_provider.clone();
         let model = session.model.clone();
-        // Drop the ACP back-channel from each tool's channel map so the
-        // session's RpcOutbound clone isn't kept alive by stale entries.
-        session.agent.channel_handles().unregister_channel("acp");
+        self.unregister_session_channel_if_owned(session_id, &session.agent);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
@@ -11985,21 +11992,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reconnect_keeps_replacement_channel_during_disconnect() {
-        let cwd = tempfile::tempdir().unwrap();
-        let store =
-            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+    async fn disconnected_session_pair(
+        cwd: &std::path::Path,
+    ) -> (Arc<AcpServer>, Arc<AcpServer>, String) {
+        let store = Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd).unwrap());
         let domain = Arc::new(AcpLifecycleDomain::default());
         let owner = shared_lifecycle_server(
-            make_test_config(cwd.path()),
+            make_test_config(cwd),
             Arc::clone(&store),
             Arc::clone(&domain),
         );
-        let replacement = shared_lifecycle_server(make_test_config(cwd.path()), store, domain);
+        let replacement = shared_lifecycle_server(make_test_config(cwd), store, domain);
         let session_id = owner
             .handle_session_new(&serde_json::json!({
-                "cwd": cwd.path().to_string_lossy(),
+                "cwd": cwd.to_string_lossy(),
                 "agentAlias": "test-agent"
             }))
             .await
@@ -12008,6 +12014,70 @@ mod tests {
             .unwrap()
             .to_owned();
         owner.mark_disconnected();
+
+        (owner, replacement, session_id)
+    }
+
+    async fn assert_queued_cleanup_keeps_replacement_channel(stop: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let (owner, replacement, session_id) = disconnected_session_pair(cwd.path()).await;
+
+        // A request on the old socket waits behind a prompt while the new
+        // connection adopts the session without waiting for that prompt.
+        let gate = owner.session_gate(&session_id);
+        let prompt = gate.lock().await;
+        let params = serde_json::json!({ "sessionId": session_id });
+        let mut cleanup = std::pin::pin!(async {
+            if stop {
+                owner.handle_session_stop(&params).await
+            } else {
+                owner.handle_session_close(&params).await
+            }
+        });
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            replacement.try_adopt_disconnected_session(&owner, &session_id),
+        )
+        .await
+        .expect("adoption must not wait for the prompt gate")
+        .expect("reconnect must adopt the live session");
+        let live = Arc::clone(&replacement.sessions.lock().await[&session_id]);
+        let handles = live.session.lock().await.agent.channel_handles().clone();
+        let adopted = handles.get_channel("acp").expect("replacement channel");
+
+        drop(prompt);
+        cleanup.await.expect("old connection finishes cleanup");
+        assert!(!owner.sessions.lock().await.contains_key(&session_id));
+        assert_eq!(owner.session_owner(&session_id), Some(replacement.owner_id));
+        let remaining = handles
+            .get_channel("acp")
+            .expect("replacement channel lost");
+        assert!(Arc::ptr_eq(&adopted, &remaining));
+
+        if stop {
+            replacement.handle_session_stop(&params).await.unwrap();
+        } else {
+            replacement.handle_session_close(&params).await.unwrap();
+        }
+        assert!(handles.get_channel("acp").is_none());
+        assert_eq!(owner.session_owner(&session_id), None);
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_replacement_channel_during_queued_close() {
+        assert_queued_cleanup_keeps_replacement_channel(false).await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_replacement_channel_during_queued_stop() {
+        assert_queued_cleanup_keeps_replacement_channel(true).await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_replacement_channel_during_disconnect() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (owner, replacement, session_id) = disconnected_session_pair(cwd.path()).await;
 
         // Let cleanup snapshot its sessions, then park it behind the prompt gate.
         let gate = owner.session_gate(&session_id);

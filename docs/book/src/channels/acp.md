@@ -276,6 +276,12 @@ A completed turn finalizes the visible transcript and retained provider context 
 
 Daemon RPC also provides `session/kill`, which records a durable tombstone so the session cannot be resumed, and `session/delete`, which removes the selected ACP history and checkpoint. Both methods first cancel an active turn and wait for its finalization before changing durable state. If the durable operation fails, the RPC returns an error, but cancellation is not undone. An idle live session remains available; hard cancellation can remove an active live owner, leaving its saved history and checkpoint available for recovery once storage is working. These two methods are not served by standalone or gateway WebSocket ACP.
 
+### Reconnecting to a gateway session
+
+Only one gateway WebSocket can own a live ACP session at a time. If another connection still owns it, an authorized `session/load` or `session/resume` returns `-32602` (`Session already active`).
+
+If the socket disconnects during a prompt, an authorized connection for the same principal can use either method to take over the live session while the prompt is still running. The gateway checks access to the session and its agent before transferring ownership. The new connection keeps the same agent. To answer a pending approval, call `_zeroclaw/session/reattach` after taking over the session. `session/load` also replays saved history. Use `session/resume` if the client already has that history.
+
 ### `session/load` _(ZeroClaw extension)_
 
 Restore a previously persisted session with **full history replay**. The server seeds the agent with the stored conversation history, then streams that history back to the client as a sequence of `session/update` notifications before returning. The client receives the same update stream it would have seen had the session never ended.
@@ -303,7 +309,7 @@ Errors:
 | `-32000` `SESSION_NOT_FOUND` | No record exists for the given `sessionId` in the store |
 | `-32001` `SESSION_LIMIT_REACHED` | `max_sessions` active sessions already in flight |
 | `-32012` `FORBIDDEN` | The session is killed or the connection lacks access |
-| `-32602` `INVALID_PARAMS` | Session is already active, call `session/close` first |
+| `-32602` `INVALID_PARAMS` | Session is already active on this or another connection. Close it on the owning connection first. |
 | `-32603` `INTERNAL_ERROR` | SQLite read failure |
 
 ### `session/resume` _(ZeroClaw extension)_
@@ -339,7 +345,7 @@ Set the display name of a saved session. Provide its `sessionId` and a `name` of
 
 ### `session/close` _(ZeroClaw extension)_
 
-Deactivate an active session: cancels any in-flight turn, removes the session from the in-memory active set, and unregisters the ACP back-channel. The session record in the SQLite store is **not deleted**, the session can still be restored with `session/load` or `session/resume` later.
+Closing a session cancels any active turn and removes the session from the connection's active set. Only the current owner unregisters the ACP back-channel. If a new connection has taken over, a queued `session/close` or `session/stop` on the old connection leaves the new owner's channel and lease intact. SQLite retains the session history for later `session/load` or `session/resume` calls.
 
 ```json
 → {"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":"s-ab12cd"}}
