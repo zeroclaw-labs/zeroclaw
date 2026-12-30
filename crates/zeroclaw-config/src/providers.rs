@@ -4,7 +4,7 @@ use zeroclaw_macros::Configurable;
 
 use super::schema::{
     Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
-    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
+    AimlapiModelProviderConfig, AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
     AnubisRouterModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
     AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
     AtomicChatModelProviderConfig, AvianModelProviderConfig, AzureModelProviderConfig,
@@ -215,6 +215,7 @@ macro_rules! for_each_model_provider_slot {
             (lowrefusal, "lowrefusal", LowRefusalModelProviderConfig),
             (hopscotch, "hopscotch", HopscotchModelProviderConfig),
             (obscurify, "obscurify", ObscurifyModelProviderConfig),
+            (aimlapi, "aimlapi", AimlapiModelProviderConfig),
             (trustedrouter, "trustedrouter", TrustedRouterModelProviderConfig),
             (inference_net, "inference_net", InferenceNetModelProviderConfig),
             (sidehop, "sidehop", SidehopModelProviderConfig),

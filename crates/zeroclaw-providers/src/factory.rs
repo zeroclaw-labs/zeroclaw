@@ -603,7 +603,7 @@ pub(crate) fn fallback_auth_ready_for_alias(
 
 use zeroclaw_config::schema::{
     Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
-    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
+    AimlapiModelProviderConfig, AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
     AnubisRouterModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
     AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
     AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
@@ -827,6 +827,23 @@ impl CompatFamilySpec for GmiCloudModelProviderConfig {
     const DISPLAY: &'static str = "GMI Cloud";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::GmiCloudEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for AimlapiModelProviderConfig {
+    const DISPLAY: &'static str = "AI/ML API";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AimlapiEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+
+    // `/v1/models` also lists image, audio and embedding models; a configured
+    // alias must offer chat-completions models only.
+    fn build_compat(
+        &self,
+        alias: &str,
+        key: Option<&str>,
+        api_url: Option<&str>,
+    ) -> crate::compatible::OpenAiCompatibleBuilder {
+        self.build_compat_base(alias, key, api_url)
+            .model_type_filter(crate::catalog::AIMLAPI_CHAT_MODEL_TYPE)
+    }
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -2894,15 +2911,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn kilocli_factory_forwards_timeout_secs() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
         let temp = tempfile::tempdir().expect("temporary directory");
         let script = temp.path().join("kilo");
-        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
-            .expect("write fake kilo");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake kilo executable");
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/kilo-slow.sh"),
+            &script,
+        )
+        .expect("symlink fake kilo");
 
         let config = KiloCliModelProviderConfig {
             base: ModelProviderConfig {
@@ -3111,6 +3128,20 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn aimlapi_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AimlapiEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AimlapiModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AimlapiEndpoint::default().uri(),
+            "schema AimlapiEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AimlapiEndpoint::default().uri(),
+            "https://api.aimlapi.com/v1"
         );
     }
 
