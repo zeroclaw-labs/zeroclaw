@@ -2692,7 +2692,7 @@ async fn process_chat_message(
         && let Ok(_) = &result
         && let Some(port) = &native_context
     {
-        match crate::session_history::context_snapshot_from_agent(port.as_ref(), &agent).await {
+        match crate::session_history::context_snapshot_from_agent(port.as_ref(), agent).await {
             Ok(context) => {
                 if let Err(error) = port
                     .replace_context(context, "gateway_ws_turn_complete")
