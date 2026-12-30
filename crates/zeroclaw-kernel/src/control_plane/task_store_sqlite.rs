@@ -1,6 +1,8 @@
 //! The single SQLite-backed [`TaskRegistry`] — the control plane's durable index.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -13,11 +15,36 @@ use super::task_registry::{
 };
 
 mod goal;
+#[doc(hidden)]
+pub mod session_disposition;
 
-const CONTROL_PLANE_SCHEMA_VERSION: i64 = 13;
+const CONTROL_PLANE_SCHEMA_VERSION: i64 = 16;
 
 pub struct SqliteTaskStore {
     conn: Mutex<Connection>,
+    goal_dispatch_gates: SessionDispatchGates,
+}
+
+/// Process-local coordination only; durable lifecycle state remains in SQLite.
+/// Fencers and dispatchers must share this store instance (the daemon owner).
+/// A separately opened store or another process does not share these gates.
+#[derive(Default)]
+struct SessionDispatchGates(std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+
+impl SessionDispatchGates {
+    fn gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(gate) = gates.get(session_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(session_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
 }
 
 impl SqliteTaskStore {
@@ -119,6 +146,7 @@ impl SqliteTaskStore {
         migrate_schema(&conn).context("migrate control-plane schema")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            goal_dispatch_gates: SessionDispatchGates::default(),
         })
     }
 
@@ -179,52 +207,12 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .context("read control-plane schema version")?;
     if version < CONTROL_PLANE_SCHEMA_VERSION {
-        version = migrate_schema_transaction(conn, |tx| {
-            add_column_if_missing(
-                tx,
-                "tasks",
-                "session_id",
-                "ALTER TABLE tasks ADD COLUMN session_id TEXT",
-            )?;
-            add_column_if_missing(
-                tx,
-                "tasks",
-                "execution_epoch",
-                "ALTER TABLE tasks ADD COLUMN execution_epoch INTEGER NOT NULL DEFAULT 0",
-            )?;
-            add_column_if_missing(
-                tx,
-                "tasks",
-                "originator_chain",
-                "ALTER TABLE tasks ADD COLUMN originator_chain TEXT",
-            )?;
-            add_column_if_missing(
-                tx,
-                "tasks",
-                "progress",
-                "ALTER TABLE tasks ADD COLUMN progress TEXT",
-            )?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
-                     task_id          TEXT PRIMARY KEY
-                                      REFERENCES tasks(id) ON DELETE CASCADE,
-                     owner_pid        INTEGER NOT NULL,
-                     owner_boot_id    TEXT NOT NULL,
-                     desired_status   TEXT NOT NULL,
-                     artifact_path    TEXT NOT NULL,
-                     artifact_ref     TEXT,
-                     artifact_sha256  TEXT NOT NULL,
-                     terminal_error   TEXT
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_terminal_settlement_intents_owner
-                    ON terminal_settlement_intents(owner_pid, owner_boot_id);",
-            )
-            .context("ensure terminal settlement schema")?;
-            // Version 8 existed both as upstream terminal-settlement schema and as
-            // a provisional Goal schema. Converge older databases through Goal's
-            // additive final schema; its session index replaces the superseded
-            // context uniqueness index without recreating it on legacy rows.
-            goal::converge_schema(tx)?;
+        version = migrate_schema_transaction(conn, |tx, previous_version| {
+            if previous_version < 14 {
+                converge_to_v14(tx)?;
+            }
+            session_disposition::create_schema(tx)?;
+            goal::migrate_objective_schema(tx)?;
             Ok(())
         })?;
     }
@@ -243,9 +231,57 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn converge_to_v14(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    add_column_if_missing(
+        tx,
+        "tasks",
+        "session_id",
+        "ALTER TABLE tasks ADD COLUMN session_id TEXT",
+    )?;
+    add_column_if_missing(
+        tx,
+        "tasks",
+        "execution_epoch",
+        "ALTER TABLE tasks ADD COLUMN execution_epoch INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        tx,
+        "tasks",
+        "originator_chain",
+        "ALTER TABLE tasks ADD COLUMN originator_chain TEXT",
+    )?;
+    add_column_if_missing(
+        tx,
+        "tasks",
+        "progress",
+        "ALTER TABLE tasks ADD COLUMN progress TEXT",
+    )?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
+                     task_id          TEXT PRIMARY KEY
+                                      REFERENCES tasks(id) ON DELETE CASCADE,
+                     owner_pid        INTEGER NOT NULL,
+                     owner_boot_id    TEXT NOT NULL,
+                     desired_status   TEXT NOT NULL,
+                     artifact_path    TEXT NOT NULL,
+                     artifact_ref     TEXT,
+                     artifact_sha256  TEXT NOT NULL,
+                     terminal_error   TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_terminal_settlement_intents_owner
+                    ON terminal_settlement_intents(owner_pid, owner_boot_id);",
+    )
+    .context("ensure terminal settlement schema")?;
+    // Version 8 existed both as upstream terminal-settlement schema and as
+    // a provisional Goal schema. Converge older databases through Goal's
+    // additive final schema; its session index replaces the superseded
+    // context uniqueness index without recreating it on legacy rows.
+    goal::converge_schema(tx)
+}
+
 fn migrate_schema_transaction(
     conn: &Connection,
-    apply_migrations: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    apply_migrations: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<()>,
 ) -> Result<i64> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .context("begin control-plane schema migration")?;
@@ -253,7 +289,7 @@ fn migrate_schema_transaction(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .context("recheck control-plane schema version after acquiring migration lock")?;
     let final_version = if version < CONTROL_PLANE_SCHEMA_VERSION {
-        apply_migrations(&tx)?;
+        apply_migrations(&tx, version)?;
         tx.execute_batch(&format!(
             "PRAGMA user_version = {CONTROL_PLANE_SCHEMA_VERSION};"
         ))
@@ -1605,17 +1641,20 @@ CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
         SqliteTaskStore::new(directory.path()).unwrap();
         let database = directory.path().join("control_plane.db");
         let writer = Connection::open(&database).unwrap();
+        let previous_version = CONTROL_PLANE_SCHEMA_VERSION - 1;
         writer
-            .execute_batch("PRAGMA user_version = 12; BEGIN IMMEDIATE;")
+            .execute_batch(&format!(
+                "PRAGMA user_version = {previous_version}; BEGIN IMMEDIATE;"
+            ))
             .unwrap();
 
         let worker_database = database.clone();
         let worker = std::thread::spawn(move || {
-            let connection = &mut Connection::open(worker_database).unwrap();
+            let mut connection = Connection::open(worker_database).unwrap();
             connection
                 .busy_handler(Some(signal_migration_lock))
                 .unwrap();
-            migrate_schema_transaction(connection, |_| {
+            migrate_schema_transaction(&connection, |_, _| {
                 MIGRATION_CALLBACK_CALLED.store(true, Ordering::SeqCst);
                 Ok(())
             })
@@ -1631,7 +1670,9 @@ CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
         );
 
         writer
-            .execute_batch("PRAGMA user_version = 13; COMMIT;")
+            .execute_batch(&format!(
+                "PRAGMA user_version = {CONTROL_PLANE_SCHEMA_VERSION}; COMMIT;"
+            ))
             .unwrap();
         let version = worker.join().unwrap().unwrap();
 

@@ -33,6 +33,9 @@ pub(crate) struct TurnCtx<'a> {
     /// prompts sent back to `channel_reply_target`.
     pub(crate) channel_thread_ts: Option<&'a str>,
     pub(crate) cancellation_token: Option<&'a CancellationToken>,
+    /// The substituted root Goal lifetime closes admission and interrupts
+    /// tools, but dispatched provider work must drain for accounting.
+    pub(crate) dispatch_drains_goal_root_stop: bool,
     pub(crate) on_delta: Option<&'a Sender<DraftEvent>>,
     pub(crate) event_tx: Option<&'a Sender<TurnEvent>>,
     pub(crate) hooks: Option<&'a HookRunner>,
@@ -102,6 +105,7 @@ impl<'a> TurnCtx<'a> {
             channel_alias: self.channel_alias,
             channel_thread_ts: self.channel_thread_ts,
             cancellation_token: self.cancellation_token,
+            dispatch_drains_goal_root_stop: self.dispatch_drains_goal_root_stop,
             on_delta: self.on_delta,
             event_tx: self.event_tx,
             hooks: self.hooks,
@@ -115,6 +119,14 @@ impl<'a> TurnCtx<'a> {
             parent_agent_alias: self.parent_agent_alias,
             serving_provider_name: Some(provider_name.to_string()),
             serving_model: Some(model.to_string()),
+        }
+    }
+
+    pub(crate) fn dispatch_cancellation_token(&self) -> Option<&'a CancellationToken> {
+        if self.dispatch_drains_goal_root_stop {
+            None
+        } else {
+            self.cancellation_token
         }
     }
 

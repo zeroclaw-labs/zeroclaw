@@ -80,6 +80,15 @@ pub fn scrub_with_config(text: &str, config: &LeakDetectionConfig) -> String {
     }
 }
 
+/// Prepare persisted objective text for explicit reads, not for model input.
+pub fn scrub_goal_objective(text: &str, config: &LeakDetectionConfig) -> String {
+    let visible: String = text
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    scrub_with_config(&visible, config)
+}
+
 /// Redact sensitive values for safe logging. Shows first 4 characters + "***" suffix.
 /// Uses char-boundary-safe indexing to avoid panics on multi-byte UTF-8 strings.
 /// This function intentionally breaks the data-flow taint chain for static analysis.

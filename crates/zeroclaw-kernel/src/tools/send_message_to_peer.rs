@@ -138,10 +138,27 @@ impl SendMessageToPeerTool {
         self.task_control_plane = Some(handle);
         self
     }
+
+    fn target_agent_alias<'a>(config: &'a Config, target: &str) -> Option<&'a str> {
+        let target = target.trim().trim_start_matches('@');
+        config
+            .agents
+            .keys()
+            .find(|alias| alias.eq_ignore_ascii_case(target))
+            .map(String::as_str)
+    }
 }
 
 #[async_trait]
 impl Tool for SendMessageToPeerTool {
+    fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+        args.get("target")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|target| {
+                Self::target_agent_alias(&self.current_config(), target).is_some()
+            })
+    }
+
     fn requires_unrestricted_principal(&self) -> bool {
         // This path uses agent authority without carrying the session owner.
         true
@@ -287,23 +304,19 @@ impl Tool for SendMessageToPeerTool {
             });
         }
 
-        let target_norm = target.trim_start_matches('@').to_ascii_lowercase();
-        let target_is_agent = config
-            .agents
-            .keys()
-            .any(|alias| alias.to_ascii_lowercase() == target_norm);
-
-        if target_is_agent {
-            // The target's resolved alias may differ in case from the
-            // raw input ("@Beta" -> "beta"). Look up the canonical
-            // alias once so the agent loop's `agent_alias` field
-            // matches the [agents.<alias>] config key.
-            let canonical = config
-                .agents
-                .keys()
-                .find(|alias| alias.to_ascii_lowercase() == target_norm)
-                .cloned()
-                .unwrap_or_else(|| target.clone());
+        if let Some(canonical) = Self::target_agent_alias(&config, &target) {
+            // Agent peers run as detached tasks, which do not inherit Goal
+            // accounting. Keep them unavailable until Goal policy permits
+            // them and exact child admission and settlement are supported.
+            if crate::goal_accounting::GoalForegroundContext::is_participating()
+                || zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped()
+            {
+                return Ok(ToolResult::err(crate::i18n::get_required_cli_string(
+                    "peer-agent-goal-unavailable",
+                )));
+            }
+            let canonical = canonical.to_owned();
 
             let admission = self
                 .execution_capability
@@ -1498,6 +1511,13 @@ mod tests {
         );
         assert!(error.contains("with no route"), "{error}");
         assert!(!error.contains("delivery failed"), "{error}");
+        // Goal mode must not reclassify an external peer as an agent: the same
+        // route refusal applies, still before anything is sent.
+        let goal_result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(send_to_peer_on(&tool, ROUTES))
+                .await;
+        assert!(!goal_result.success);
+        assert_eq!(goal_result.error.as_deref(), Some(error.as_str()));
         assert!(delivered().is_empty(), "nothing may be sent");
     }
 
@@ -1550,6 +1570,32 @@ mod tests {
                 ],
             )
         );
+        assert_eq!(
+            delivered(),
+            vec![(
+                ROUTES.to_string(),
+                "444444444444444444".to_string(),
+                "hello".to_string(),
+                PeerAddressing::Routed(zeroclaw_api::channel::RoutedPeer {
+                    peer: ROUTED_PEER.to_string(),
+                    mention: true,
+                }),
+            )]
+        );
+    }
+
+    /// A Goal can still deliver to a routed external peer.
+    #[tokio::test]
+    async fn goal_scope_still_delivers_a_routed_external_peer() {
+        if reran_in_child("goal_scope_still_delivers_a_routed_external_peer").await {
+            return;
+        }
+        let (_install, tool) =
+            route_tool(&[("bots", ROUTES, &["aa"], &[], Some("444444444444444444"))]);
+        let result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(send_to_peer_on(&tool, ROUTES))
+                .await;
+        assert!(result.success, "{:?}", result.error);
         assert_eq!(
             delivered(),
             vec![(
@@ -1853,6 +1899,61 @@ mod tests {
         assert!(!description.contains("\"@Operator\""));
         assert!(!description.contains("\"gamma\""));
         assert!(description.contains("Do not pass peer group names as the `channel` parameter"));
+    }
+
+    #[tokio::test]
+    async fn goal_refuses_agent_peer_before_task_admission() {
+        use zeroclaw_api::tool::ToolExecutionContext;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config
+            .risk_profiles
+            .insert("default".into(), RiskProfileConfig::default());
+        for alias in ["sender", "recipient"] {
+            config.agents.insert(
+                alias.into(),
+                AliasedAgentConfig {
+                    channels: vec!["telegram.prod".into()],
+                    risk_profile: "default".into(),
+                    ..AliasedAgentConfig::default()
+                },
+            );
+        }
+        config.peer_groups.insert(
+            "ops".into(),
+            PeerGroupConfig {
+                channel: "telegram".into(),
+                agents: vec![AgentAlias::new("sender"), AgentAlias::new("recipient")],
+                external_peers: vec![PeerUsername::new("@Operator")],
+                ..PeerGroupConfig::default()
+            },
+        );
+        let control_plane = ControlPlaneHandle::open(tmp.path()).unwrap();
+        let store = Arc::clone(&control_plane.store);
+        let tool = SendMessageToPeerTool::new(Arc::new(config), "sender")
+            .expect("sender policy")
+            .with_control_plane(control_plane);
+        let args =
+            json!({"channel": "telegram.prod", "target": " @Recipient ", "message": "status"});
+        assert!(tool.may_invoke_agent_child(&args));
+        assert!(!tool.may_invoke_agent_child(&json!({"target": "@Operator"})));
+        let result = tool
+            .execute_with_context(
+                args,
+                &ToolExecutionContext::default().with_goal_foreground(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.error.as_deref(),
+            Some(crate::i18n::get_required_cli_string("peer-agent-goal-unavailable").as_str())
+        );
+        assert!(store.list_by_agent("recipient").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2740,6 +2841,144 @@ mod tests {
             },
         );
         config
+    }
+
+    fn external_recipient_config(install: &std::path::Path) -> Config {
+        let mut config = peer_policy_config(install);
+        config.agents.remove("recipient");
+        let group = config.peer_groups.get_mut("ops").unwrap();
+        group.agents = vec![AgentAlias::new("sender")];
+        group.external_peers = vec![PeerUsername::new("recipient")];
+        config
+    }
+
+    fn reloaded_peer_tool(
+        startup: Config,
+        reloaded: Config,
+    ) -> (SendMessageToPeerTool, Arc<dyn TaskRegistry>) {
+        let control_plane = ControlPlaneHandle::open(&startup.data_dir).unwrap();
+        let store = Arc::clone(&control_plane.store);
+        let security = Arc::new(SecurityPolicy::for_agent(&startup, "sender").unwrap());
+        let live = zeroclaw_config::live::LiveConfig::new(startup.clone());
+        let tool = SendMessageToPeerTool::new_with_live_config_security_and_capability(
+            Arc::new(startup),
+            "sender",
+            Some(live.handle()),
+            security,
+            None,
+        )
+        .with_control_plane(control_plane);
+        live.publish(live.next_revision().unwrap(), reloaded)
+            .unwrap();
+        (tool, store)
+    }
+
+    #[tokio::test]
+    async fn live_peer_added_as_agent_uses_inbox_only_outside_goal() {
+        if reran_in_child("live_peer_added_as_agent_uses_inbox_only_outside_goal").await {
+            return;
+        }
+        let install = tempfile::TempDir::new().unwrap();
+        let mut reloaded = peer_policy_config(install.path());
+        // Exercise real inbox registration but stop the detached turn before provider I/O.
+        reloaded.agents.get_mut("recipient").unwrap().model_provider = "ollama.absent".into();
+        let (tool, store) = reloaded_peer_tool(external_recipient_config(install.path()), reloaded);
+        let args =
+            json!({"channel": "telegram.prod", "target": " @Recipient ", "message": "hello"});
+        let refused =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args.clone()))
+                .await
+                .unwrap();
+        assert!(!refused.success);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(crate::i18n::get_required_cli_string("peer-agent-goal-unavailable").as_str())
+        );
+        assert!(tool.may_invoke_agent_child(&args));
+        assert!(store.list_by_agent("recipient").await.unwrap().is_empty());
+        assert!(delivered().is_empty());
+
+        let accepted = tool.execute(args).await.unwrap();
+        assert!(accepted.success, "{:?}", accepted.error);
+        let tasks = store.list_by_agent("recipient").await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.kind, TaskKind::PeerInbox);
+        assert!(accepted.output.contains(task.id.as_str()));
+        assert!(delivered().is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = store.get(&task.id).await.unwrap().unwrap();
+                if row.status.is_terminal() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recipient turn settled before the temporary store is dropped");
+    }
+
+    #[tokio::test]
+    async fn live_peer_removed_as_agent_delivers_externally_with_or_without_goal() {
+        if reran_in_child("live_peer_removed_as_agent_delivers_externally_with_or_without_goal")
+            .await
+        {
+            return;
+        }
+        let install = tempfile::TempDir::new().unwrap();
+        let (tool, store) = reloaded_peer_tool(
+            peer_policy_config(install.path()),
+            external_recipient_config(install.path()),
+        );
+        let args = json!({"channel": "telegram.prod", "target": "recipient", "message": "hello"});
+        let goal = zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args.clone()))
+            .await
+            .unwrap();
+        assert!(goal.success, "{:?}", goal.error);
+        assert!(!tool.may_invoke_agent_child(&args));
+        let ordinary = tool.execute(args).await.unwrap();
+        assert!(ordinary.success, "{:?}", ordinary.error);
+        let unknown = tool
+            .execute(json!({"channel": "telegram.prod", "target": "unknown", "message": "hello"}))
+            .await
+            .unwrap();
+        assert!(!unknown.success);
+        assert!(store.list_by_agent("recipient").await.unwrap().is_empty());
+        assert_eq!(
+            delivered(),
+            vec![
+                (
+                    "telegram.prod".into(),
+                    "recipient".into(),
+                    "hello".into(),
+                    PeerAddressing::Peer,
+                );
+                2
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_agent_peer_refuses_before_task_registration() {
+        let install = tempfile::TempDir::new().expect("isolated install");
+        let config = peer_policy_config(install.path());
+        let data_dir = config.data_dir.clone();
+        let tool = SendMessageToPeerTool::new(Arc::new(config), "sender").unwrap();
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(json!({
+            "channel": "telegram.prod", "target": "recipient", "message": "hello"
+        })))
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(crate::i18n::get_required_cli_string("peer-agent-goal-unavailable").as_str())
+        );
+        assert!(
+            !data_dir.exists(),
+            "refusal must precede durable task creation"
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Default [`SopRuntimePort`] implementation backed by `crate::sop`.
 
 use std::any::Any;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -11,12 +12,12 @@ use zeroclaw_memory::Memory;
 
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::ports::sop::{
-    BoxedLiveSopAction, LiveSopDirective, LiveSopExecuteStep, LiveStepOutcome, SopAuditHandle,
-    SopEngineHandle, SopRuntimePort, SopToolBuildRequest, StepScopeFilter,
+    BoxedLiveSopAction, LiveSopDirective, LiveSopExecuteStep, LiveSopStopTicket, LiveStepOutcome,
+    SopAuditHandle, SopEngineHandle, SopRuntimePort, SopToolBuildRequest, StepScopeFilter,
 };
 
 use super::audit::SopAuditLogger;
-use super::engine::SopEngine;
+use super::engine::{OrphanedRunSettlement, SopEngine};
 use super::executor::QueuedSopAction;
 use super::types::{SopRunAction, SopStep, SopStepResult, SopStepStatus};
 
@@ -96,6 +97,13 @@ struct LiveStepContinuation {
 }
 
 struct DefaultSopRuntimePort;
+
+struct GoalStopTicket {
+    engine: Arc<Mutex<SopEngine>>,
+    run_id: String,
+    unstarted: OrphanedRunSettlement,
+    begun: OrphanedRunSettlement,
+}
 
 #[async_trait]
 impl SopRuntimePort for DefaultSopRuntimePort {
@@ -411,6 +419,110 @@ impl SopRuntimePort for DefaultSopRuntimePort {
         }
     }
 
+    fn prepare_goal_live_action(
+        &self,
+        action: &BoxedLiveSopAction,
+        pending: &VecDeque<BoxedLiveSopAction>,
+    ) -> Result<Option<LiveSopStopTicket>> {
+        let mut current = None;
+        let result: Result<Option<LiveSopStopTicket>> = (|| {
+            let queued = action
+                .downcast_ref::<QueuedSopAction>()
+                .ok_or_else(|| anyhow::Error::msg("unexpected Goal live SOP action payload"))?;
+            let SopRunAction::ExecuteStep { run_id, step, .. } = &queued.action else {
+                return Ok(None);
+            };
+            let mut engine = queued.engine.lock().unwrap_or_else(|e| e.into_inner());
+            let unstarted = engine.goal_operation_stop_settlement(run_id, step.number, false)?;
+            let begun = match engine
+                .validate_goal_live_step(run_id)
+                .and_then(|()| engine.goal_operation_stop_settlement(run_id, step.number, true))
+            {
+                Ok(begun) => begun,
+                Err(error) => {
+                    current = Some((Arc::clone(&queued.engine), run_id.clone(), unstarted));
+                    return Err(error);
+                }
+            };
+            Ok(Some(Box::new(GoalStopTicket {
+                engine: Arc::clone(&queued.engine),
+                run_id: run_id.clone(),
+                unstarted,
+                begun,
+            }) as LiveSopStopTicket))
+        })();
+        result.map_err(|mut error| {
+            let mut seen = HashSet::new();
+            if let Some((engine, run_id, settlement)) = current {
+                seen.insert((Arc::as_ptr(&engine) as usize, run_id.clone()));
+                if let Err(cleanup) = engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settle_orphaned_run(&run_id, settlement)
+                {
+                    error = error.context(format!("Goal SOP cleanup for {run_id}: {cleanup:#}"));
+                }
+            }
+            for diagnostic in settle_goal_pending(pending, &mut seen) {
+                error = error.context(diagnostic);
+            }
+            error
+        })
+    }
+
+    fn settle_goal_live_actions(
+        &self,
+        current: Option<(LiveSopStopTicket, bool)>,
+        pending: &VecDeque<BoxedLiveSopAction>,
+    ) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut diagnostics = Vec::new();
+        if let Some((ticket, begun)) = current {
+            if let Ok(ticket) = ticket.downcast::<GoalStopTicket>() {
+                let GoalStopTicket {
+                    engine,
+                    run_id,
+                    unstarted,
+                    begun: started,
+                } = *ticket;
+                seen.insert((Arc::as_ptr(&engine) as usize, run_id.clone()));
+                let settlement = if begun { started } else { unstarted };
+                if let Err(error) = engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settle_orphaned_run(&run_id, settlement)
+                {
+                    diagnostics.push(format!("Goal SOP cleanup for {run_id}: {error:#}"));
+                }
+            } else {
+                diagnostics.push("unexpected Goal SOP stop ticket".into());
+            }
+        }
+        diagnostics.extend(settle_goal_pending(pending, &mut seen));
+        diagnostics
+    }
+
+    async fn audit_goal_live_stop(
+        &self,
+        continuation: BoxedLiveSopAction,
+        outcome: LiveStepOutcome,
+    ) -> Result<()> {
+        let cont = continuation
+            .downcast::<LiveStepContinuation>()
+            .map_err(|_| anyhow::Error::msg("unexpected live SOP step continuation"))?;
+        let result = SopStepResult {
+            step_number: cont.step_number,
+            status: SopStepStatus::Failed,
+            output: outcome.output,
+            started_at: cont.started_at,
+            completed_at: Some(super::engine::now_iso8601()),
+            effective_agent: outcome.effective_agent,
+            tool_calls: outcome.tool_calls,
+        };
+        super::executor::audit_sop_step(cont.audit.as_deref(), &cont.run_id, &result, None).await;
+        Ok(())
+    }
+
     async fn complete_live_step(
         &self,
         continuation: BoxedLiveSopAction,
@@ -459,6 +571,35 @@ impl SopRuntimePort for DefaultSopRuntimePort {
             action: next_action,
         }))
     }
+}
+
+fn settle_goal_pending(
+    pending: &VecDeque<BoxedLiveSopAction>,
+    seen: &mut HashSet<(usize, String)>,
+) -> Vec<String> {
+    let mut diagnostics = Vec::new();
+    for action in pending {
+        let Some(queued) = action.downcast_ref::<QueuedSopAction>() else {
+            diagnostics.push("unexpected queued Goal SOP action".into());
+            continue;
+        };
+        let (run_id, step) = match &queued.action {
+            SopRunAction::ExecuteStep { run_id, step, .. }
+            | SopRunAction::DeterministicStep { run_id, step, .. } => (run_id, step.number),
+            _ => continue,
+        };
+        if !seen.insert((Arc::as_ptr(&queued.engine) as usize, run_id.clone())) {
+            continue;
+        }
+        let mut engine = queued.engine.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = engine
+            .goal_operation_stop_settlement(run_id, step, false)
+            .and_then(|settlement| engine.settle_orphaned_run(run_id, settlement))
+        {
+            diagnostics.push(format!("Goal SOP queued cleanup for {run_id}: {error:#}"));
+        }
+    }
+    diagnostics
 }
 
 pub(crate) fn default_sop_runtime_port() -> Arc<dyn SopRuntimePort> {

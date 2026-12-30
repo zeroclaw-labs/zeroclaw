@@ -1989,6 +1989,7 @@ pub(crate) async fn session_message_post(
                 crate::session_queue::SessionQueueError::QueueFull { .. } => {
                     StatusCode::TOO_MANY_REQUESTS
                 }
+                crate::session_queue::SessionQueueError::Evicting { .. } => StatusCode::CONFLICT,
                 crate::session_queue::SessionQueueError::Timeout { .. } => {
                     StatusCode::REQUEST_TIMEOUT
                 }
@@ -3229,7 +3230,10 @@ mod tests {
             let ended = call_acp(&mut replacement, 5, method, params.clone()).await;
             assert!(ended["result"].is_object(), "{ended}");
             assert!(
-                fixture.state.session_queue.try_acquire(sid).await.is_ok(),
+                matches!(
+                    fixture.state.session_queue.try_acquire(sid).await,
+                    Ok(Some(_))
+                ),
                 "{method} returned while the original turn still held its permit"
             );
             let resumed = call_acp(&mut replacement, 6, "session/resume", params.clone()).await;

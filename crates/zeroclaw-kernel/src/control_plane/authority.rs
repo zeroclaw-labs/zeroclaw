@@ -9,7 +9,8 @@ pub fn is_authoritative(rec: &TaskRecord) -> bool {
 /// Check the recorded owner independently of the current task row. Recovery uses
 /// this when an intent outlives a stale owner claim or the task row has already
 /// been removed.
-pub(crate) fn is_authoritative_owner(owner_pid: u32, owner_boot_id: &str) -> bool {
+#[doc(hidden)]
+pub fn is_authoritative_owner(owner_pid: u32, owner_boot_id: &str) -> bool {
     is_authoritative_owner_with_process_probe(owner_pid, owner_boot_id, process_state)
 }
 

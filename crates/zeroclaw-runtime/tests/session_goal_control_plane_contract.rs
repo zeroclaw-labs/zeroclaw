@@ -33,6 +33,65 @@ fn runtime_task_paths_reexport_the_canonical_api_types() {
     accepts_runtime_record(&record);
 }
 
+#[tokio::test]
+async fn terminal_goal_with_unknown_principal_is_not_replaced_by_a_named_principal() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteTaskStore::new(directory.path()).unwrap();
+    let mut predecessor = session_goal_task("legacy-goal", "shared-session");
+    predecessor.principal_id = None;
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(predecessor, session_goal_extension("legacy-goal"))
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .finish_session_goal(
+                "legacy-goal",
+                "shared-session",
+                1,
+                TaskStatus::Completed,
+                None
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task("new-goal", "shared-session"),
+                session_goal_extension("new-goal")
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Stale
+    );
+    assert_eq!(
+        store
+            .current_goal_for_session("shared-session")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "legacy-goal"
+    );
+    let mut same_principal = session_goal_task("same-principal", "shared-session");
+    same_principal.principal_id = None;
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                same_principal,
+                session_goal_extension("same-principal")
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+}
+
 fn insert_current_goal(
     connection: &Connection,
     task_id: &str,
@@ -284,7 +343,7 @@ fn migration_converges_upstream_v8_without_losing_terminal_settlement_schema() {
         verify
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .expect("read schema version"),
-        13
+        16
     );
     let columns: Vec<String> = verify
         .prepare("PRAGMA table_info(tasks)")
@@ -295,6 +354,15 @@ fn migration_converges_upstream_v8_without_losing_terminal_settlement_schema() {
         .expect("read migrated task columns");
     assert!(columns.contains(&"session_id".to_string()));
     assert!(columns.contains(&"execution_epoch".to_string()));
+    let goal_columns: Vec<String> = verify
+        .prepare("PRAGMA table_info(goal_tasks)")
+        .expect("inspect migrated Goal columns")
+        .query_map([], |row| row.get(1))
+        .expect("query migrated Goal columns")
+        .collect::<Result<_, _>>()
+        .expect("read migrated Goal columns");
+    assert!(goal_columns.contains(&"pending_tool_batch_id".to_string()));
+    assert!(goal_columns.contains(&"pending_tool_epoch".to_string()));
     let terminal_table: String = verify
         .query_row(
             "SELECT name FROM sqlite_master
@@ -344,7 +412,7 @@ fn migration_replaces_v11_epoch_guards_with_integer_domain_checks() {
     drop(connection);
 
     SqliteTaskStore::new(directory.path()).expect("migrate v11 epoch guards");
-    let verify = Connection::open(&database).expect("open migrated v12 database");
+    let verify = Connection::open(&database).expect("open migrated v13 database");
     let migrated: (String, String, i64) = verify
         .query_row(
             "SELECT status, error, execution_epoch FROM tasks WHERE id = 'malformed-v11-goal'",
@@ -364,10 +432,75 @@ fn migration_replaces_v11_epoch_guards_with_integer_domain_checks() {
                        'session-text-epoch', 'not-an-epoch', 'now')",
             [],
         )
-        .expect_err("v12 must replace v11 epoch guards");
+        .expect_err("v13 must replace v11 epoch guards");
     assert_eq!(
         error.sqlite_error_code(),
         Some(ErrorCode::ConstraintViolation)
+    );
+}
+
+#[tokio::test]
+async fn migration_adds_goal_tool_pairing_columns_from_v12() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let initial = SqliteTaskStore::new(directory.path()).expect("initialize v12 fixture");
+    let database = directory.path().join("control_plane.db");
+    drop(initial);
+
+    let connection = Connection::open(&database).expect("open v12 fixture database");
+    connection
+        .execute_batch(
+            "DROP TRIGGER trg_goal_tasks_pending_tool_pair_insert;
+             DROP TRIGGER trg_goal_tasks_pending_tool_pair_update;
+             DROP INDEX IF EXISTS idx_goal_tasks_pending_tool_batch;
+             ALTER TABLE goal_tasks DROP COLUMN pending_tool_batch_id;
+             ALTER TABLE goal_tasks DROP COLUMN pending_tool_epoch;
+             PRAGMA user_version = 12;",
+        )
+        .expect("model the pre-tool-pairing v12 schema");
+    drop(connection);
+
+    let migrated = SqliteTaskStore::new(directory.path()).expect("migrate v12 fixture");
+    let verify = Connection::open(&database).expect("open migrated v12 fixture");
+    let columns: Vec<String> = verify
+        .prepare("PRAGMA table_info(goal_tasks)")
+        .expect("inspect migrated Goal columns")
+        .query_map([], |row| row.get(1))
+        .expect("query migrated Goal columns")
+        .collect::<Result<_, _>>()
+        .expect("read migrated Goal columns");
+    assert!(columns.contains(&"pending_tool_batch_id".to_string()));
+    assert!(columns.contains(&"pending_tool_epoch".to_string()));
+
+    let trigger_count: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'trigger'
+                AND name IN (
+                    'trg_goal_tasks_pending_tool_pair_insert',
+                    'trg_goal_tasks_pending_tool_pair_update'
+                )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("inspect migrated tool-pairing triggers");
+    assert_eq!(trigger_count, 2);
+
+    let index_count: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name = 'idx_goal_tasks_pending_tool_batch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("inspect removed tool-batch index");
+    assert_eq!(index_count, 0);
+
+    assert!(
+        migrated
+            .current_goal_for_session("missing-session")
+            .await
+            .expect("read through migrated Goal schema")
+            .is_none()
     );
 }
 
@@ -455,6 +588,474 @@ fn independent_connections_admit_exactly_one_current_goal_for_a_session() {
     assert_eq!(
         duplicate_error.sqlite_error_code(),
         Some(ErrorCode::ConstraintViolation)
+    );
+}
+
+#[tokio::test]
+async fn a_fenced_goal_tool_batch_can_settle_after_the_pause_epoch() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let store = SqliteTaskStore::new(directory.path()).expect("initialize control-plane schema");
+    let task = session_goal_task("tool-batch", "tool-batch-session");
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(task, session_goal_extension("tool-batch"))
+            .await
+            .expect("create current Goal"),
+        GoalTransitionResult::Applied
+    );
+
+    assert_eq!(
+        store
+            .admit_pending_tool_batch("tool-batch", "tool-batch-session", 1, "batch-one")
+            .await
+            .expect("admit exact tool batch"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .pause_session_goal(
+                "tool-batch",
+                "tool-batch-session",
+                1,
+                GoalPauseState {
+                    reason: GoalPauseReason::OperatorPaused,
+                    description: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .await
+            .expect("fence Goal before draining the tool batch"),
+        GoalTransitionResult::Applied
+    );
+
+    assert_eq!(
+        store
+            .settle_pending_tool_batch("tool-batch", "tool-batch-session", 1, "batch-one")
+            .await
+            .expect("settle the admitted batch despite the later pause epoch"),
+        GoalTransitionResult::Applied
+    );
+    let goal = store
+        .get_goal_task("tool-batch")
+        .await
+        .expect("read goal extension")
+        .expect("Goal extension exists");
+    assert!(goal.pending_tool_batch_id.is_none());
+    assert!(goal.pending_tool_epoch.is_none());
+
+    let paused = store
+        .current_goal_for_session("tool-batch-session")
+        .await
+        .expect("read current Goal")
+        .expect("current Goal remains visible");
+    assert_eq!(paused.status, TaskStatus::Paused);
+    assert_eq!(paused.execution_epoch, 2);
+    assert_eq!(
+        store
+            .resume_session_goal(
+                "tool-batch",
+                "tool-batch-session",
+                paused.execution_epoch,
+                1,
+                "boot-b",
+            )
+            .await
+            .expect("resume only after a clean paired tool batch"),
+        GoalTransitionResult::Applied
+    );
+}
+
+#[tokio::test]
+async fn goal_tool_batch_marker_clears_only_after_parent_turn_finalization() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let store =
+        Arc::new(SqliteTaskStore::new(directory.path()).expect("initialize control-plane schema"));
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task("paired-tool-batch", "paired-tool-batch-session"),
+                session_goal_extension("paired-tool-batch"),
+            )
+            .await
+            .expect("create current Goal"),
+        GoalTransitionResult::Applied
+    );
+    let registry: Arc<dyn GoalTaskRegistry> = store.clone();
+    let scope =
+        zeroclaw_goal::GoalExecutionScope::new("paired-tool-batch", "paired-tool-batch-session", 1)
+            .expect("build exact execution scope");
+
+    zeroclaw_goal::tool_pairing::scope_goal_tool_pairing(registry, scope, async {
+        zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .expect("admit durable tool batch")
+            .expect("Goal scope installs tool-pairing marker")
+            .settle()
+            .expect("settle assistant/tool history pair");
+
+        let before_finalize = store
+            .get_goal_task("paired-tool-batch")
+            .await
+            .expect("read Goal before parent-turn finalization")
+            .expect("Goal extension exists");
+        assert!(before_finalize.pending_tool_batch_id.is_some());
+        assert_eq!(before_finalize.pending_tool_epoch, Some(1));
+
+        zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .expect("admit another batch in the same running epoch")
+            .expect("the running Goal retains its marker")
+            .settle()
+            .expect("pair the second round");
+
+        zeroclaw_goal::tool_pairing::finalize_goal_tool_pairing()
+            .await
+            .expect("finalize paired marker at parent-turn boundary");
+
+        let after_finalize = store
+            .get_goal_task("paired-tool-batch")
+            .await
+            .expect("read Goal after parent-turn finalization")
+            .expect("Goal extension exists");
+        assert!(after_finalize.pending_tool_batch_id.is_none());
+        assert!(after_finalize.pending_tool_epoch.is_none());
+    })
+    .await;
+}
+
+async fn assert_later_tool_batch_is_refused(session_id: &str, stop: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteTaskStore::new(directory.path()).unwrap());
+    let task_id = "later-tool-batch";
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task(task_id, session_id),
+                session_goal_extension(task_id)
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let registry: Arc<dyn GoalTaskRegistry> = store.clone();
+    let scope = zeroclaw_goal::GoalExecutionScope::new(task_id, session_id, 1).unwrap();
+    zeroclaw_goal::tool_pairing::scope_goal_tool_pairing(registry, scope, async {
+        zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .settle()
+            .unwrap();
+        let transition = if stop == "cancel" {
+            store
+                .finish_session_goal(task_id, session_id, 1, TaskStatus::Cancelled, None)
+                .await
+                .unwrap()
+        } else {
+            store
+                .pause_session_goal(
+                    task_id,
+                    session_id,
+                    1,
+                    GoalPauseState {
+                        reason: if stop == "restart" {
+                            GoalPauseReason::DaemonRestart
+                        } else {
+                            GoalPauseReason::OperatorPaused
+                        },
+                        description: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(transition, GoalTransitionResult::Applied);
+        let error = match zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1).await {
+            Err(error) => error,
+            Ok(_) => panic!("a later tool batch must not be admitted after the epoch is fenced"),
+        };
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
+                .is_some()
+        );
+        zeroclaw_goal::tool_pairing::finalize_goal_tool_pairing()
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_goal_task(task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_tool_batch_id
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn later_tool_batch_is_refused_after_immediate_fence_on_both_surfaces() {
+    let matrix = zeroclaw_goal::GoalSessionKey::matrix("matrix_later_batch").unwrap();
+    let zerocode = zeroclaw_goal::GoalSessionKey::zero_code("zerocode-later-batch").unwrap();
+    for session in [matrix.durable_id(), zerocode.durable_id()] {
+        for stop in ["pause", "cancel", "restart"] {
+            assert_later_tool_batch_is_refused(&session, stop).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropped_nested_batch_fails_outer_settlement_closed() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let store =
+        Arc::new(SqliteTaskStore::new(directory.path()).expect("initialize control-plane schema"));
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task("nested-tool-batch", "nested-tool-batch-session"),
+                session_goal_extension("nested-tool-batch"),
+            )
+            .await
+            .expect("create current Goal"),
+        GoalTransitionResult::Applied
+    );
+    let registry: Arc<dyn GoalTaskRegistry> = store.clone();
+    let scope =
+        zeroclaw_goal::GoalExecutionScope::new("nested-tool-batch", "nested-tool-batch-session", 1)
+            .expect("build exact execution scope");
+
+    zeroclaw_goal::tool_pairing::scope_goal_tool_pairing(registry, scope, async {
+        let outer = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .expect("admit outer tool batch")
+            .expect("Goal scope installs outer marker");
+        let nested = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .expect("admit nested foreground tool batch")
+            .expect("nested Goal scope shares marker");
+        drop(nested);
+
+        let settlement = outer
+            .settle()
+            .expect_err("outer settlement must reject dropped nested batch");
+        assert!(settlement.to_string().contains("nested tool loop"));
+        let finalization = zeroclaw_goal::tool_pairing::finalize_goal_tool_pairing()
+            .await
+            .expect_err("parent finalization must remain fail-closed");
+        assert!(finalization.to_string().contains("unpaired tool batch"));
+
+        let goal = store
+            .get_goal_task("nested-tool-batch")
+            .await
+            .expect("read Goal after rejected pairing")
+            .expect("Goal extension exists");
+        assert!(goal.pending_tool_batch_id.is_some());
+        assert_eq!(goal.pending_tool_epoch, Some(1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restart_fails_an_unpaired_goal_tool_batch_without_replaying_it() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let store = SqliteTaskStore::new(directory.path()).expect("initialize control-plane schema");
+    let task = session_goal_task("interrupted-tools", "interrupted-tools-session");
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(task, session_goal_extension("interrupted-tools"))
+            .await
+            .expect("create current Goal"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .admit_pending_tool_batch(
+                "interrupted-tools",
+                "interrupted-tools-session",
+                1,
+                "interrupted-batch",
+            )
+            .await
+            .expect("mark dispatched tool batch"),
+        GoalTransitionResult::Applied
+    );
+
+    assert_eq!(
+        store
+            .reconcile_goal_boot_state("boot-new")
+            .expect("reconcile interrupted Goal"),
+        1
+    );
+    let task = store
+        .current_goal_for_session("interrupted-tools-session")
+        .await
+        .expect("read current Goal")
+        .expect("failed Goal remains status-visible");
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(
+        store
+            .terminal_reason_for_session_goal("interrupted-tools", "interrupted-tools-session")
+            .await
+            .expect("read terminal Goal reason")
+            .as_deref(),
+        Some("goal_tool_pairing_incomplete")
+    );
+    let goal = store
+        .get_goal_task("interrupted-tools")
+        .await
+        .expect("read goal extension")
+        .expect("Goal extension remains available");
+    assert!(goal.pending_tool_batch_id.is_none());
+    assert!(goal.pending_tool_epoch.is_none());
+}
+
+#[tokio::test]
+async fn pausing_with_an_unpaired_tool_batch_is_not_resumable() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let store = SqliteTaskStore::new(directory.path()).expect("initialize control-plane schema");
+    let task = session_goal_task("unsafe-tool-pair", "unsafe-tool-pair-session");
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(task, session_goal_extension("unsafe-tool-pair"))
+            .await
+            .expect("create current Goal"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .admit_pending_tool_batch(
+                "unsafe-tool-pair",
+                "unsafe-tool-pair-session",
+                1,
+                "unpaired-batch",
+            )
+            .await
+            .expect("mark dispatched tool batch"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .pause_session_goal(
+                "unsafe-tool-pair",
+                "unsafe-tool-pair-session",
+                1,
+                GoalPauseState {
+                    reason: GoalPauseReason::OperatorPaused,
+                    description: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .await
+            .expect("fence Goal before classifying the batch"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .fail_unpaired_tool_batch(
+                "unsafe-tool-pair",
+                "unsafe-tool-pair-session",
+                2,
+                1,
+                "unpaired-batch",
+            )
+            .await
+            .expect("fail atomically instead of reopening the Goal"),
+        GoalTransitionResult::Applied
+    );
+    let terminal = store
+        .current_goal_for_session("unsafe-tool-pair-session")
+        .await
+        .expect("read current Goal")
+        .expect("terminal Goal remains visible");
+    assert_eq!(terminal.status, TaskStatus::Failed);
+    assert_eq!(terminal.execution_epoch, 3);
+    assert_eq!(
+        store
+            .resume_session_goal(
+                "unsafe-tool-pair",
+                "unsafe-tool-pair-session",
+                terminal.execution_epoch,
+                1,
+                "boot-b",
+            )
+            .await
+            .expect("terminal Goal produces typed stale response"),
+        GoalTransitionResult::Stale
+    );
+}
+
+#[tokio::test]
+async fn terminal_tool_batch_cleanup_releases_the_session_for_replacement() {
+    let directory = tempfile::tempdir().expect("create temporary control-plane directory");
+    let store = SqliteTaskStore::new(directory.path()).expect("initialize control-plane schema");
+    let task = session_goal_task("terminal-tool-pair", "terminal-tool-pair-session");
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(task, session_goal_extension("terminal-tool-pair"))
+            .await
+            .expect("create current Goal"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .admit_pending_tool_batch(
+                "terminal-tool-pair",
+                "terminal-tool-pair-session",
+                1,
+                "interrupted-batch",
+            )
+            .await
+            .expect("mark dispatched tool batch"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .finish_session_goal(
+                "terminal-tool-pair",
+                "terminal-tool-pair-session",
+                1,
+                TaskStatus::Cancelled,
+                Some("session_disposed".to_owned()),
+            )
+            .await
+            .expect("terminalize Goal before disposal"),
+        GoalTransitionResult::Applied
+    );
+
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task("replacement-tool-pair", "terminal-tool-pair-session"),
+                session_goal_extension("replacement-tool-pair"),
+            )
+            .await
+            .expect("dirty terminal Goal blocks replacement"),
+        GoalTransitionResult::Stale
+    );
+    assert_eq!(
+        store
+            .clear_terminal_tool_batch(
+                "terminal-tool-pair",
+                "terminal-tool-pair-session",
+                1,
+                "interrupted-batch",
+            )
+            .await
+            .expect("clear exact terminal batch"),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task("replacement-tool-pair", "terminal-tool-pair-session"),
+                session_goal_extension("replacement-tool-pair"),
+            )
+            .await
+            .expect("terminal cleanup releases replacement"),
+        GoalTransitionResult::Applied
     );
 }
 
@@ -1371,7 +1972,7 @@ async fn migration_fails_nonterminal_legacy_goals_but_keeps_terminal_audit_rows(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read migrated schema version");
     assert_eq!(
-        schema_version, 13,
+        schema_version, 16,
         "migration records the final control-plane schema"
     );
     let running: (String, Option<String>, Option<String>) = verify
@@ -1522,63 +2123,45 @@ async fn delayed_settlement_cannot_clear_a_later_operation_with_a_fresh_id() {
 async fn boot_recovery_pauses_clean_goals_and_fails_unsettled_operations() {
     let directory = tempfile::tempdir().expect("create temporary control-plane directory");
     let store = SqliteTaskStore::new(directory.path()).expect("initialize store");
-    assert_eq!(
-        store
-            .create_or_replace_session_goal(
-                session_goal_task("clean", "clean-session"),
-                session_goal_extension("clean"),
-            )
-            .await
-            .expect("create clean Goal"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .create_or_replace_session_goal(
-                session_goal_task("pending", "pending-session"),
-                session_goal_extension("pending"),
-            )
-            .await
-            .expect("create pending Goal"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .create_or_replace_session_goal(
-                session_goal_task("missing", "missing-session"),
-                session_goal_extension("missing"),
-            )
-            .await
-            .expect("create missing-usage Goal"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .admit_pending_operation("pending", "pending-session", 1, "operation-pending")
-            .await
-            .expect("admit pending operation"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .admit_pending_operation("missing", "missing-session", 1, "operation-missing")
-            .await
-            .expect("admit missing-usage operation"),
-        GoalTransitionResult::Applied
-    );
-    assert_eq!(
-        store
-            .settle_pending_operation(
-                "missing",
-                "missing-session",
-                1,
-                "operation-missing",
-                GoalAccountingState::Missing,
-            )
-            .await
-            .expect("record missing usage"),
-        GoalTransitionResult::Applied
-    );
+    let cases = [
+        ("clean", None),
+        ("pending", None),
+        ("missing", Some(GoalAccountingState::Missing)),
+        ("invalid", Some(GoalAccountingState::Invalid)),
+    ];
+    for (id, settlement) in cases {
+        let session = format!("{id}-session");
+        assert_eq!(
+            store
+                .create_or_replace_session_goal(
+                    session_goal_task(id, &session),
+                    session_goal_extension(id),
+                )
+                .await
+                .expect("create recovery Goal"),
+            GoalTransitionResult::Applied
+        );
+        if id == "clean" {
+            continue;
+        }
+        let operation = format!("operation-{id}");
+        assert_eq!(
+            store
+                .admit_pending_operation(id, &session, 1, &operation)
+                .await
+                .expect("admit operation"),
+            GoalTransitionResult::Applied
+        );
+        if let Some(state) = settlement {
+            assert_eq!(
+                store
+                    .settle_pending_operation(id, &session, 1, &operation, state)
+                    .await
+                    .expect("record incomplete accounting"),
+                GoalTransitionResult::Applied
+            );
+        }
+    }
     drop(store);
 
     let reopened = SqliteTaskStore::new(directory.path()).expect("reopen store");
@@ -1586,7 +2169,7 @@ async fn boot_recovery_pauses_clean_goals_and_fails_unsettled_operations() {
         reopened
             .reconcile_goal_boot_state("boot-new")
             .expect("reconcile previous boot"),
-        3
+        u64::try_from(cases.len()).unwrap()
     );
     let clean = reopened
         .current_goal_for_session("clean-session")
@@ -1618,14 +2201,36 @@ async fn boot_recovery_pauses_clean_goals_and_fails_unsettled_operations() {
         GoalAccountingState::OutcomeUnknown
     );
     assert!(pending_extension.pending_call_id.is_none());
-    assert_eq!(
-        reopened
-            .terminal_reason_for_session_goal("missing", "missing-session")
-            .await
-            .expect("read missing-usage terminal reason")
-            .as_deref(),
-        Some("accounting_missing_or_invalid")
-    );
+    for (id, state) in cases {
+        let Some(state) = state else { continue };
+        let session = format!("{id}-session");
+        assert_eq!(
+            reopened
+                .current_goal_for_session(&session)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            reopened
+                .get_goal_task(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .accounting_state,
+            state
+        );
+        assert_eq!(
+            reopened
+                .terminal_reason_for_session_goal(id, &session)
+                .await
+                .expect("read accounting failure reason")
+                .as_deref(),
+            Some("accounting_missing_or_invalid")
+        );
+    }
 }
 
 #[tokio::test]
