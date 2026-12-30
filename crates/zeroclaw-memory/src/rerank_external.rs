@@ -504,11 +504,20 @@ impl ExternalRerankSettings {
     }
 }
 
-/// The bytes of a CA file.
+/// The bytes of a CA file, which must be a regular file.
 async fn read_ca(path: &Path) -> Result<Vec<u8>, RerankFailure> {
     use tokio::io::AsyncReadExt;
     let unreadable = |_| RerankFailure::CaCertificate;
-    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a pipe would otherwise wait for a writer, past any deadline.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await.map_err(unreadable)?;
+    // Checked on the opened handle, so the path cannot change in between.
+    if !file.metadata().await.map_err(unreadable)?.is_file() {
+        return Err(RerankFailure::CaCertificate);
+    }
     let mut pem = Vec::new();
     file.take(MAX_CA_BYTES + 1)
         .read_to_end(&mut pem)
@@ -1351,6 +1360,27 @@ mod tests {
                 .await,
             Err(RerankFailure::CaCertificate)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_ca_path_naming_a_pipe_fails_without_waiting_for_a_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("ca.pem");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let settings = ExternalRerankSettings {
+            timeout: Duration::from_secs(1),
+            ..trusting(1, &pipe)
+        };
+        let result = settings.rerank("query", &["one", "two"]).await;
+        // Release a read left blocked on the pipe, so a failure cannot hang the run.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe);
+        assert_eq!(result, Err(RerankFailure::CaCertificate));
     }
 
     #[tokio::test]
