@@ -99,9 +99,23 @@ on_signal() {
     fi
 }
 
+first_failure=0
+record_failure() {
+    local status="$1"
+    if [[ "${ZEROCLAW_PARALLEL_TEST_COLLECT_FAILURES:-0}" != 1 ]]; then
+        exit "$status"
+    fi
+    if ((first_failure == 0)); then
+        first_failure="$status"
+    fi
+}
+
 for crate in "${crates[@]}"; do
     # Compile outside the deadline so a cold build is never mistaken for a hang.
-    cargo test --locked --quiet -p "$crate" --lib --no-run
+    cargo test --locked --quiet -p "$crate" --lib --no-run || {
+        record_failure "$?"
+        continue
+    }
     for ((run = 1; run <= runs; run++)); do
         echo "==> parallel runtime regression: $crate run $run/$runs ($threads threads, $deadline_note)"
         status=0
@@ -127,9 +141,10 @@ for crate in "${crates[@]}"; do
             0) ;;
             124|137)
                 echo "::error::$crate run $run/$runs did not finish within ${pass_timeout}s. The last 'has been running for over 60 seconds' line above names the test that stopped."
-                exit "$status"
+                record_failure "$status"
                 ;;
-            *) exit "$status" ;;
+            *) record_failure "$status" ;;
         esac
     done
 done
+exit "$first_failure"

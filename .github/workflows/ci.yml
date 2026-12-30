@@ -1675,6 +1675,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run tests
+        id: workspace-tests
         # Temporary diagnostic mode: collect every nextest failure in one CI
         # run while the stacked session-history changes are being integrated.
         run: cargo nextest run --locked --no-fail-fast --workspace --exclude zeroclaw-desktop
@@ -1685,7 +1686,8 @@ jobs:
       # The root package enables runtime/test-util and its forwarded kernel/test-util.
       # Select only the external consumer to exercise its public API contract.
       - name: Test runtime composition as an external consumer
-        run: cargo test --locked -p runtime-composition-consumer
+        if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
+        run: cargo test --locked --no-fail-fast -p runtime-composition-consumer
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -1693,6 +1695,7 @@ jobs:
       # modules. Compile-only `ci-all` coverage cannot exercise their process,
       # timeout, cleanup, and validation regressions.
       - name: Run hardware feature lib unit tests
+        if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
         run: cargo nextest run --locked --no-fail-fast -p zeroclaw-hardware --features hardware --lib
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
@@ -1708,7 +1711,7 @@ jobs:
         run: |
           set +e
           cargo nextest run --locked --no-fail-fast --workspace --exclude zeroclaw-desktop \
-            --run-ignored only --no-fail-fast \
+            --run-ignored only \
             -E 'package(zeroclaw-gateway) & binary(golden_frames)' 2>&1 | tee golden-frames.log
           status=${PIPESTATUS[0]}
           {
@@ -1838,6 +1841,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run opt-in tool tests
+        id: opt-in-tool-tests
         run: >-
           cargo nextest run --locked --no-fail-fast
           -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
@@ -1850,6 +1854,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
       - name: Run opt-in native SSH broker regressions
+        if: ${{ !cancelled() && (steps.opt-in-tool-tests.outcome == 'success' || steps.opt-in-tool-tests.outcome == 'failure') }}
         run: |
           cargo test --locked -p zeroclaw-tools --features task-ssh-broker --lib task_ssh_broker::tests
           cargo check --locked -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task
@@ -1859,6 +1864,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
       - name: Verify config-only feature cannot compile a concrete tool
+        if: ${{ !cancelled() && (steps.opt-in-tool-tests.outcome == 'success' || steps.opt-in-tool-tests.outcome == 'failure') }}
         run: >-
           cargo nextest run --locked --no-fail-fast -p zeroclaw-tools --no-default-features
           --features zeroclaw-config/tool-notion --lib --run-ignored only
@@ -2102,6 +2108,8 @@ jobs:
         env:
           RUST_MIN_STACK: 16777216
           ZEROCLAW_PARALLEL_TEST_SCOPE: ${{ needs.parallel-runtime-test-changes.outputs.scope }}
+          # Temporary: finish the other crates and report the first failure at exit.
+          ZEROCLAW_PARALLEL_TEST_COLLECT_FAILURES: '1'
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
