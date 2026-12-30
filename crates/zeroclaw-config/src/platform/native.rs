@@ -821,47 +821,10 @@ mod tests {
         assert!(!shell_is_absent_on_host(&dir.path().to_string_lossy()));
     }
 
-    /// A directory holding an executable `sh` that the current user cannot
-    /// search. Permissions are restored on drop so the tempdir can be removed.
-    #[cfg(all(unix, not(target_os = "android")))]
-    struct LockedDir {
-        _outer: tempfile::TempDir,
-        path: PathBuf,
-    }
-
-    #[cfg(all(unix, not(target_os = "android")))]
-    impl Drop for LockedDir {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
-        }
-    }
-
-    /// `None` when the process ignores directory permissions (root): the case
-    /// cannot be built there.
-    #[cfg(all(unix, not(target_os = "android")))]
-    fn unsearchable_dir_with_sh() -> Option<LockedDir> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let outer = tempfile::tempdir().unwrap();
-        let path = outer.path().join("locked");
-        std::fs::create_dir(&path).unwrap();
-        let shell = path.join("sh");
-        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let locked = LockedDir {
-            _outer: outer,
-            path,
-        };
-        // Directory permissions are not enforced for this process.
-        std::fs::symlink_metadata(&shell).is_err().then_some(locked)
-    }
-
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn shell_absence_is_not_concluded_from_an_unprobeable_entry() {
-        let Some(guard) = unsearchable_dir_with_sh() else {
+        let Some(guard) = crate::platform::unsearchable_dir_with_sh() else {
             eprintln!(
                 "skipped: directory permissions are not enforced for this process (running as root?)"
             );
