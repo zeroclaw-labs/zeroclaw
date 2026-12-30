@@ -253,6 +253,28 @@ outside_code=0
 capture_preview "$fixture/outside-invalid.log" "$fixture/outside-prefix" "$fixture/preview-cwd" \
   --source --features bogus || outside_code=$?
 
+cp -R "$fixture/source" "$fixture/source-apps"
+mkdir -p "$fixture/source-apps/apps/zerocode"
+printf '%s\n' '[package]' 'name = "zerocode"' >"$fixture/source-apps/apps/zerocode/Cargo.toml"
+assert_app_preview() {
+  local want="$1" text="$2" cwd="$3" log="$fixture/app-preview.log" code=0
+  shift 3
+  capture_preview "$log" "$fixture/fresh-prefix" "$cwd" "$@" || code=$?
+  if [[ $code -ne $want ]]; then
+    cat "$log" >&2
+    echo "FAIL: app preview ($*) exited $code, want $want" >&2
+    exit 1
+  fi
+  assert_output "$log" "$text"
+}
+assert_app_preview 1 "Unknown app 'bogus'" "$fixture/source-apps" --full --apps bogus
+assert_app_preview 1 "Unknown app 'bogus'" "$fixture/source-apps" --cli-only --apps bogus
+assert_app_preview 0 'Would resolve the full feature preset' "$fixture/source-apps" --full --apps zerocode
+assert_app_preview 0 'Would resolve the full feature preset' "$fixture/source-apps" --full --apps none
+assert_app_preview 0 'App validation was skipped because the source checkout is unavailable' \
+  "$fixture/preview-cwd" --source --apps bogus
+echo 'PASS: dry-run checks named apps before it stops, or says it could not'
+
 preview_status=0
 if [[ $control_code -ne 1 ]]; then
   cat "$fixture/control-invalid.log" >&2

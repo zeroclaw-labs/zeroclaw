@@ -353,6 +353,20 @@ const ANTHROPIC_OAUTH_BETA_FEATURES: &str =
 /// (`thinking.display` controls omitted/updates/summarized thinking blocks).
 const ANTHROPIC_THINKING_DISPLAY_BETA: &str = "thinking-display-updates-2026-08-18";
 
+/// Beta feature for `thinking.display = "titles"`. The API rejects that value
+/// with HTTP 400 when this beta is missing.
+const ANTHROPIC_THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
+
+/// The beta a `thinking.display` value needs.
+fn thinking_display_beta_for(display: ThinkingDisplay) -> &'static str {
+    match display {
+        ThinkingDisplay::Titles => ANTHROPIC_THINKING_TITLES_BETA,
+        ThinkingDisplay::Omitted | ThinkingDisplay::Updates | ThinkingDisplay::Summarized => {
+            ANTHROPIC_THINKING_DISPLAY_BETA
+        }
+    }
+}
+
 /// Flush an in-flight streaming thinking block as a durable reasoning chunk.
 ///
 /// Emits the accumulated `{"thinking":..,"signature":..}` JSON object in the
@@ -401,16 +415,14 @@ async fn flush_streaming_thinking_block(
 /// separate headers.
 fn anthropic_beta_features(
     is_oauth: bool,
-    thinking_display_beta: bool,
+    thinking_display_beta: Option<&str>,
     extra_betas: &[&str],
 ) -> Option<String> {
     let mut features: Vec<&str> = Vec::new();
     if is_oauth {
         features.push(ANTHROPIC_OAUTH_BETA_FEATURES);
     }
-    if thinking_display_beta {
-        features.push(ANTHROPIC_THINKING_DISPLAY_BETA);
-    }
+    features.extend(thinking_display_beta);
     features.extend_from_slice(extra_betas);
     if features.is_empty() {
         None
@@ -1159,7 +1171,7 @@ impl AnthropicModelProvider {
         &self,
         request: reqwest::RequestBuilder,
         credential: &str,
-        thinking_display_beta: bool,
+        thinking_display_beta: Option<&str>,
         extra_betas: &[&str],
     ) -> reqwest::RequestBuilder {
         let is_setup = Self::is_setup_token(credential);
@@ -3676,7 +3688,8 @@ impl AnthropicModelProvider {
             self.resolve_thinking(request.thinking, temperature, model);
         let thinking_display_beta = thinking_config
             .as_ref()
-            .is_some_and(|config| config.display.is_some());
+            .and_then(|config| config.display)
+            .map(thinking_display_beta_for);
 
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(
@@ -3875,7 +3888,7 @@ impl ModelProvider for AnthropicModelProvider {
             .header("content-type", "application/json")
             .json(&request);
 
-        request = self.apply_auth(request, credential, false, extra_betas);
+        request = self.apply_auth(request, credential, None, extra_betas);
 
         let response = request.send().await?;
 
@@ -4020,7 +4033,7 @@ impl ModelProvider for AnthropicModelProvider {
                 .post(format!("{}/v1/messages", self.base_url))
                 .timeout(std::time::Duration::from_secs(self.setup_timeout_secs))
                 .header("anthropic-version", "2023-06-01");
-            request = self.apply_auth(request, credential, false, &[]);
+            request = self.apply_auth(request, credential, None, &[]);
             // Send a minimal request; the goal is TLS + HTTP/2 setup, not a valid response.
             // Anthropic has no lightweight GET endpoint, so we accept any non-network error.
             let _ = request.send().await?;
@@ -4121,13 +4134,14 @@ impl ModelProvider for AnthropicModelProvider {
         let output_config = self.request_output_config(request.thinking_level, model, None);
         let thinking_display_beta = thinking_config
             .as_ref()
-            .is_some_and(|config| config.display.is_some());
+            .and_then(|config| config.display)
+            .map(thinking_display_beta_for);
         let thinking_betas = thinking_binding_betas(thinking_config.as_ref());
 
         let native_thinking = thinking_config
             .as_ref()
             .is_some_and(|config| !config.implicit);
-        if native_thinking && !thinking_display_beta {
+        if native_thinking && thinking_display_beta.is_none() {
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -4273,7 +4287,7 @@ impl ModelProvider for AnthropicModelProvider {
                         "tools_count": tools_count,
                         "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
                         "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
-                        "thinking_display_beta": thinking_display_beta,
+                        "thinking_display_beta": thinking_display_beta.is_some(),
                     })),
                 "anthropic streaming provider request prepared"
             );
@@ -5218,7 +5232,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-oat01-test-token",
-                false,
+                None,
                 &[],
             )
             .build()
@@ -5257,7 +5271,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-api-key",
-                false,
+                None,
                 &[],
             )
             .build()
@@ -5293,7 +5307,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                         .http_client()
                         .get("https://api.anthropic.com/v1/models"),
                     credential,
-                    false,
+                    None,
                     &[],
                 )
                 .build()
@@ -12437,22 +12451,27 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
 
     #[test]
     fn beta_features_matrix_matches_oauth_and_display_flags() {
-        assert_eq!(anthropic_beta_features(false, false, &[]), None);
+        assert_eq!(anthropic_beta_features(false, None, &[]), None);
         assert_eq!(
-            anthropic_beta_features(true, false, &[]).as_deref(),
+            anthropic_beta_features(true, None, &[]).as_deref(),
             Some(ANTHROPIC_OAUTH_BETA_FEATURES)
         );
         assert_eq!(
-            anthropic_beta_features(false, true, &[]).as_deref(),
+            anthropic_beta_features(false, Some(ANTHROPIC_THINKING_DISPLAY_BETA), &[]).as_deref(),
             Some(ANTHROPIC_THINKING_DISPLAY_BETA)
         );
         assert_eq!(
-            anthropic_beta_features(false, false, &["extra-beta-1"]).as_deref(),
+            anthropic_beta_features(false, None, &["extra-beta-1"]).as_deref(),
             Some("extra-beta-1"),
             "an extra beta alone becomes the whole header value"
         );
         assert_eq!(
-            anthropic_beta_features(true, true, &["extra-beta-1", "extra-beta-2"]).as_deref(),
+            anthropic_beta_features(
+                true,
+                Some(ANTHROPIC_THINKING_DISPLAY_BETA),
+                &["extra-beta-1", "extra-beta-2"]
+            )
+            .as_deref(),
             Some(concat!(
                 "claude-code-20250219,oauth-2025-04-20,",
                 "interleaved-thinking-2025-05-14,",
@@ -12462,7 +12481,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
             "oauth, display and extras merge into one comma-joined header"
         );
         assert_eq!(
-            anthropic_beta_features(true, true, &[]).as_deref(),
+            anthropic_beta_features(true, Some(ANTHROPIC_THINKING_DISPLAY_BETA), &[]).as_deref(),
             Some(concat!(
                 "claude-code-20250219,oauth-2025-04-20,",
                 "interleaved-thinking-2025-05-14,",
@@ -12480,7 +12499,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-api-key",
-                true,
+                Some(ANTHROPIC_THINKING_DISPLAY_BETA),
                 &[],
             )
             .build()
@@ -12505,7 +12524,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-oat01-test-token",
-                true,
+                Some(ANTHROPIC_THINKING_DISPLAY_BETA),
                 &[],
             )
             .build()
@@ -12877,6 +12896,140 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(body["stream"], serde_json::json!(true));
         assert_eq!(body["thinking"]["display"], serde_json::json!("updates"));
         assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(2_048));
+    }
+
+    #[test]
+    fn titles_display_selects_its_own_beta() {
+        assert_eq!(
+            thinking_display_beta_for(ThinkingDisplay::Titles),
+            "thinking-display-titles-2026-12-01"
+        );
+        for display in [
+            ThinkingDisplay::Omitted,
+            ThinkingDisplay::Updates,
+            ThinkingDisplay::Summarized,
+        ] {
+            assert_eq!(
+                thinking_display_beta_for(display),
+                "thinking-display-updates-2026-08-18"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn titles_display_streams_each_title_and_sends_titles_beta() {
+        use axum::{Router, response::IntoResponse, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        type Captured = Arc<Mutex<Option<(Option<String>, serde_json::Value)>>>;
+        let captured: Captured = Arc::new(Mutex::new(None));
+        let captured_for_route = captured.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let captured = captured_for_route.clone();
+                    async move {
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let parsed = serde_json::from_slice(&body).expect("request body is JSON");
+                        *captured.lock().unwrap() = Some((beta, parsed));
+                        let sse = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\"}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Outlining the replication step.\\n\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Outlining the bulk copy step.\\n\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sigT\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind Anthropic SSE test server");
+        let addr = listener.local_addr().expect("Anthropic SSE test address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve Anthropic SSE test");
+        });
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        let messages = vec![ChatMessage::user("hi")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking_level: None,
+                thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                    budget_tokens: 2_048,
+                    display: Some(ThinkingDisplay::Titles),
+                }),
+            },
+            "claude-opus-5-6",
+            None,
+            StreamOptions {
+                enabled: true,
+                count_tokens: false,
+            },
+        );
+
+        let mut titles = Vec::new();
+        let mut replay = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event.expect("titles stream must not fail") {
+                StreamEvent::ThinkingDelta(delta) => titles.push(delta),
+                StreamEvent::ReasoningFinalized(payload) => replay.push(payload),
+                StreamEvent::Final => break,
+                _ => {}
+            }
+        }
+        server.abort();
+
+        assert_eq!(
+            titles,
+            [
+                "Outlining the replication step.\n",
+                "Outlining the bulk copy step.\n"
+            ]
+        );
+        assert_eq!(replay.len(), 1);
+        let block: serde_json::Value =
+            serde_json::from_str(&replay[0]).expect("replay payload is JSON");
+        assert_eq!(
+            block,
+            serde_json::json!({
+                "thinking": "Outlining the replication step.\nOutlining the bulk copy step.\n",
+                "signature": "sigT"
+            }),
+            "the block must go back exactly as it arrived"
+        );
+        let (beta, body) = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("streaming request must be captured");
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(body["thinking"]["type"], serde_json::json!("adaptive"));
+        assert_eq!(body["thinking"]["display"], serde_json::json!("titles"));
+        let betas: Vec<_> = beta.as_deref().unwrap_or_default().split(',').collect();
+        assert!(betas.contains(&"thinking-display-titles-2026-12-01"));
+        assert!(!betas.contains(&"thinking-display-updates-2026-08-18"));
     }
 
     #[test]
