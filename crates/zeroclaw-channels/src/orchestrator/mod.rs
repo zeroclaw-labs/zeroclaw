@@ -18217,7 +18217,6 @@ fn reconcile_hydrated_transcript(
     )
 }
 
-
 /// Start all configured channels and route messages to the agent
 pub async fn start_channels(
     config: Config,
