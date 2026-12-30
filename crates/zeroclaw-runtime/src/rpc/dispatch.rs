@@ -298,6 +298,16 @@ enum PromptInvocation {
 }
 type BoxRpcFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = RpcResult> + Send + 'a>>;
 
+/// Build large handler futures outside the dispatcher's poll frame. Otherwise
+/// debug builds reserve space for the temporary before boxing, even on unrelated calls.
+#[inline(never)]
+fn boxed_rpc_handler<'a, F>(build: impl FnOnce() -> F) -> BoxRpcFuture<'a>
+where
+    F: std::future::Future<Output = RpcResult> + Send + 'a,
+{
+    Box::pin(build())
+}
+
 const DEVICE_AUTH_REQUIRED: &str = "device authentication required";
 const DEVICE_REFRESH_RETRY: &str = "device refresh is temporarily unavailable; retry";
 const DEVICE_REFRESH_REFUSED: &str = "device refresh was refused";
@@ -5610,13 +5620,14 @@ impl RpcDispatcher {
             Method::Initialize => self.handle_initialize(params).await,
             Method::Status => self.handle_status().await,
             Method::Health => self.handle_health(),
-            // Heap-pinned for the same reason as `ConfigSet` below.
             Method::DoctorRun => Box::pin(self.handle_doctor_run()).await,
 
             // Sessions
             Method::SessionNew => {
-                self.boxed_session_new_for_connection(params, &mut attach_intent)
-                    .await
+                boxed_rpc_handler(|| {
+                    self.session_new_for_connection(params, None, &mut attach_intent)
+                })
+                .await
             }
             Method::SessionClose => self.handle_session_close(params).await,
             Method::SessionPrompt => {
@@ -5750,14 +5761,10 @@ impl RpcDispatcher {
 
             // Config
             Method::ConfigGet => self.handle_config_get(params),
-            // Heap-pinned like `SessionNew` below: this handler's future is
-            // one of the largest in this match (see the stack-regression
-            // test in `tests`), and an exhaustive `match` sizes its state
-            // machine to the largest inline branch regardless of which arm
-            // actually runs. Boxing keeps that branch off this function's
-            // own stack frame.
-            Method::ConfigSet => Box::pin(self.handle_config_set(params)).await,
-            Method::ConfigSetMany => Box::pin(self.handle_config_set_many(params)).await,
+            Method::ConfigSet => boxed_rpc_handler(|| self.handle_config_set(params)).await,
+            Method::ConfigSetMany => {
+                boxed_rpc_handler(|| self.handle_config_set_many(params)).await
+            }
             Method::ConfigValidate => self.handle_config_validate(params),
             Method::ConfigReload => self.handle_config_reload(),
             Method::ConfigList => self.handle_config_list(params),
@@ -7281,18 +7288,6 @@ impl RpcDispatcher {
         create_only: Option<&parking_lot::Mutex<Option<u64>>>,
     ) -> RpcResult {
         Box::pin(self.session_new_for_connection(params, create_only, &mut None)).await
-    }
-
-    /// Construct the large `session/new` future outside the dispatcher's poll
-    /// frame. In debug builds even unrelated methods otherwise reserve stack
-    /// for the temporary created before `Box::pin` moves it to the heap.
-    #[inline(never)]
-    fn boxed_session_new_for_connection<'a>(
-        &'a self,
-        params: &'a Value,
-        attach_intent: &'a mut Option<GoalAttachIntent>,
-    ) -> BoxRpcFuture<'a> {
-        Box::pin(self.session_new_for_connection(params, None, attach_intent))
     }
 
     async fn session_new_for_connection(
