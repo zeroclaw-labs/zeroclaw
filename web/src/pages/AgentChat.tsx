@@ -1144,7 +1144,7 @@ export function AgentChatInner({
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      <div data-chat-composer="" className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
+      <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
         {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
@@ -1253,7 +1253,7 @@ export function AgentChatInner({
           )}
           </span>
         </div>
-        <div className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
+        <div data-chat-status="" className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
           <div className="flex items-center gap-2">
             <span
               className="status-dot"

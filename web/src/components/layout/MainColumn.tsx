@@ -55,13 +55,12 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
       if (!pane || pane.scrollHeight <= pane.clientHeight) return;
       const bottom = pane.getBoundingClientRect().bottom;
       const fieldRect = field.getBoundingClientRect();
-      if (fieldRect.bottom <= bottom) return;
       // Keep the status row too if the space permits; prioritize the actual
       // field and Send/Stop over that row in a short stacked split pane.
-      const composer = field.closest('[data-chat-composer]');
+      const composer = pane.querySelector('[data-chat-status]')?.parentElement;
       const end = composer?.getBoundingClientRect().bottom ?? fieldRect.bottom;
       const target = end - fieldRect.top <= pane.clientHeight ? end : fieldRect.bottom;
-      pane.scrollTop += Math.ceil(target - bottom);
+      if (target > bottom) pane.scrollTop += Math.ceil(target - bottom);
     };
     const measure = () => {
       const height = fit();

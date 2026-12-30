@@ -81,14 +81,21 @@ test("chat survives fold and rotation readings without losing keyboard sizing", 
   pane.setAttribute("data-chat-pane", "");
   const field = dom.document.createElement("textarea");
   el.appendChild(pane);
-  pane.appendChild(field);
+  const footer = dom.document.createElement("div");
+  const status = dom.document.createElement("div");
+  status.setAttribute("data-chat-status", "");
+  pane.appendChild(footer);
+  footer.append(field, status);
   Object.defineProperties(pane, {
     scrollHeight: { value: 300 }, clientHeight: { value: 180 },
     scrollTop: { value: 0, writable: true },
   });
   Object.defineProperty(pane, "getBoundingClientRect", { value: () => ({ bottom: 280 }) });
   let fieldBottom = 300;
-  Object.defineProperty(field, "getBoundingClientRect", { value: () => ({ bottom: fieldBottom }) });
+  let fieldHeight = 160;
+  const footerHeight = 39;
+  Object.defineProperty(footer, "getBoundingClientRect", { value: () => ({ bottom: fieldBottom + footerHeight }) });
+  Object.defineProperty(field, "getBoundingClientRect", { value: () => ({ top: fieldBottom - fieldHeight, bottom: fieldBottom }) });
   const page = Object.assign(new EventTarget(), { activeElement: null as typeof field | null });
   const win = Object.assign(new EventTarget(), {
     location: fakeWindow.location, innerHeight: 669, scrollY: 0, visualViewport: viewport,
@@ -133,6 +140,11 @@ test("chat survives fold and rotation readings without losing keyboard sizing", 
     fieldBottom = 250;
     page.dispatchEvent(new Event("focusin"));
     assert.equal(pane.scrollTop, 0, "leave a visible composer alone");
+    fieldHeight = 78;
+    page.dispatchEvent(new Event("focusin"));
+    assert.equal(pane.scrollTop, 9, "reveal a clipped status row when the editor still fits");
+    pane.scrollTop = 0;
+    fieldHeight = 160;
     fieldBottom = 300;
     Object.assign(viewport, { height: 315, offsetTop: 30 });
     viewport.dispatchEvent(new Event("resize"));
