@@ -2063,6 +2063,94 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tools-external")]
+    #[tokio::test]
+    async fn codex_search_failure_trace_respects_tool_io_policy() {
+        use crate::tools::WebSearchTool;
+        use zeroclaw_config::schema::WebSearchConfig;
+        use zeroclaw_log::LogConfig;
+
+        let _writer = zeroclaw_log::__private_test_writer_lock();
+        let _hook = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let temp = tempfile::tempdir().unwrap();
+        let _reset_writer = scopeguard::guard((), |_| {
+            zeroclaw_log::init_from_config(
+                &LogConfig {
+                    log_persistence: "none".into(),
+                    ..Default::default()
+                },
+                temp.path(),
+            );
+        });
+        // No profile or auth store is installed. Exercise the real local failure path,
+        // never a subscription request. Inspect the persisted trace, not a mock.
+        let config = WebSearchConfig {
+            codex_model: Some("test-model".into()),
+            ..Default::default()
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(
+            WebSearchTool::new("codex".into(), None, None, 1, 1).with_codex_config(&config, None),
+        )];
+        const MARKER: &str = "codex-dispatch-query-sentinel";
+        for (mode, deny, captures) in [
+            ("off", false, false),
+            ("full", true, false),
+            ("redacted", false, true),
+        ] {
+            let path = temp.path().join(format!("{mode}.jsonl"));
+            let cfg = LogConfig {
+                log_persistence_path: path.display().to_string(),
+                log_tool_io: mode.into(),
+                log_tool_io_denylist: if deny {
+                    vec!["web_search_tool".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            zeroclaw_log::init_from_config(&cfg, temp.path());
+            let outcome = execute_one_tool(
+                "web_search_tool",
+                serde_json::json!({"query":MARKER}),
+                Some("search-test-call"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &test_turn_meta(),
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.success);
+            zeroclaw_log::flush().unwrap();
+            let trace = std::fs::read_to_string(path).unwrap();
+            let failure = trace
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| {
+                    row["attributes"]["tool_call_id"] == "search-test-call"
+                        && row["message"] == "tool error: web_search_tool"
+                })
+                .expect("Codex search failure in the persisted executor trace");
+            assert_eq!(failure["attributes"]["tool"], "web_search_tool");
+            assert_eq!(failure.to_string().contains(MARKER), captures);
+            assert_eq!(
+                trace.contains(MARKER),
+                captures,
+                "capture policy {mode}, deny={deny}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_tool_trace_applies_io_policy_to_input_and_error() {
         use zeroclaw_log::LogConfig;

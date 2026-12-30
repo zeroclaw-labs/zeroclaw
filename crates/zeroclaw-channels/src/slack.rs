@@ -1963,7 +1963,9 @@ impl SlackChannel {
         let mut blocks = Vec::new();
         blocks.extend(attachment_blocks);
         blocks.extend(permalink_blocks);
-        let body = Self::compose_incoming_content(normalized_text, blocks)?;
+        // Mention and permalink detection above rely on Slack's raw `<...>`
+        // control sequences, so only decode entities for the text we forward.
+        let body = Self::compose_incoming_content(decode_slack_entities(&normalized_text), blocks)?;
         Some(match backfill_block {
             Some(block) => format!("{block}\n\n{body}"),
             None => body,
@@ -2678,10 +2680,11 @@ impl SlackChannel {
             .and_then(|value| value.as_str())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or("[no text]");
+            .map(decode_slack_entities)
+            .unwrap_or_else(|| "[no text]".to_string());
         let attachment_blocks = self.render_file_attachments(message).await;
-        let content = Self::compose_incoming_content(text.to_string(), attachment_blocks)
-            .unwrap_or_else(|| text.to_string())
+        let content = Self::compose_incoming_content(text.clone(), attachment_blocks)
+            .unwrap_or(text)
             .replace('\n', " ");
         let prefix = if highlight { ">" } else { "-" };
         Some(format!("{prefix} {sender}: {content}"))
@@ -5365,6 +5368,24 @@ fn apply_unfurl(body: &mut serde_json::Value, unfurl: zeroclaw_api::channel::Lin
     }
 }
 
+/// Undo the entity escaping Slack applies to `&`, `<` and `>` in message
+/// text. Done in a single pass so `&amp;lt;` decodes to the literal `&lt;`.
+fn decode_slack_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((head, tail)) = rest.split_once('&') {
+        out.push_str(head);
+        let (decoded, remaining) = [("amp;", '&'), ("lt;", '<'), ("gt;", '>')]
+            .into_iter()
+            .find_map(|(entity, ch)| tail.strip_prefix(entity).map(|r| (ch, r)))
+            .unwrap_or(('&', tail));
+        out.push(decoded);
+        rest = remaining;
+    }
+    out.push_str(rest);
+    out
+}
+
 // Slack decodes these entities for display without interpreting their contents
 // as mention/link control syntax. Encode ampersands first to preserve literals.
 fn escape_strict_approval_text(text: &str) -> String {
@@ -7693,6 +7714,49 @@ mod tests {
             ch.cached_sender_display_name("U123").as_deref(),
             Some("Cached Name")
         );
+    }
+
+    #[tokio::test]
+    async fn build_incoming_content_decodes_slack_html_entities() {
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_ONE".into()],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_USER".to_string()]),
+        );
+        let message = serde_json::json!({
+            "ts": "1700000000.000100",
+            "user": "U_USER",
+            "text": "<@U_BOT> is a &lt; b &amp;&amp; c &gt; d? keep &amp;lt; literal",
+        });
+        let content = ch
+            .build_incoming_content(&message, "C_ONE", true, "U_BOT")
+            .await
+            .expect("mentioned message must be forwarded");
+        assert_eq!(content, "<@U_BOT> is a < b && c > d? keep &lt; literal");
+    }
+
+    #[tokio::test]
+    async fn render_permalink_message_line_decodes_slack_html_entities() {
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_ONE".into()],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_USER".to_string()]),
+        );
+        ch.cache_sender_display_name("U_USER", "alice");
+        let message = serde_json::json!({
+            "ts": "1700000000.000100",
+            "user": "U_USER",
+            "text": "Vec&lt;String&gt; &amp; friends",
+        });
+        let line = ch
+            .render_permalink_message_line(&message, true)
+            .await
+            .expect("line");
+        assert_eq!(line, "> alice: Vec<String> & friends");
     }
 
     #[test]

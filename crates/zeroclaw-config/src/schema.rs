@@ -7686,7 +7686,7 @@ pub enum PiperTtsEndpoint {
 impl TtsEndpoint for PiperTtsEndpoint {
     fn uri(&self) -> &'static str {
         match self {
-            Self::LocalDefault => "http://127.0.0.1:5000/v1/audio/speech",
+            Self::LocalDefault => "http://127.0.0.1:5000/synthesize",
         }
     }
 }
@@ -14938,7 +14938,11 @@ pub struct MemoryConfig {
     /// How heavily BM25 (keyword) overlap counts when `search_mode = hybrid`. Raise toward 1.0 for exact-term matching; lower it when paraphrases should still score well.
     #[serde(default = "default_keyword_weight")]
     pub keyword_weight: f64,
-    /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
+    /// Default search mode. `bm25` uses keywords only, `embedding` uses vector similarity,
+    /// and `hybrid` combines both using the weights above.
+    /// On shared SQLite memory, `memory_recall` can override this default for one query.
+    /// Even with `bm25` as the default, an explicit `embedding` or `hybrid` request
+    /// may send the query text to the configured embedding provider.
     #[serde(default)]
     pub search_mode: SearchMode,
     /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. SQLite backend only; other backends ignore it. Default: off.
@@ -38985,10 +38989,13 @@ service_scopes = ["api://zeroclaw/.default"]
     #[cfg(unix)]
     fn write_fake_op(bin_dir: &Path, script: &str) -> PathBuf {
         let op_path = bin_dir.join("op");
-        std::fs::write(&op_path, script).expect("write fake op");
-        let mut perms = std::fs::metadata(&op_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&op_path, perms).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&op_path)
+            .status()
+            .expect("write fake op");
+        assert!(written.success(), "writing fake op failed");
         op_path
     }
 

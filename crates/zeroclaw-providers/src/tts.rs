@@ -257,10 +257,7 @@ impl TtsProvider for ElevenLabsTtsProvider {
                 .json()
                 .await
                 .unwrap_or_else(|_| serde_json::json!({"error": "unknown"}));
-            let msg = error_body["detail"]["message"]
-                .as_str()
-                .or_else(|| error_body["detail"].as_str())
-                .unwrap_or("unknown error");
+            let msg = elevenlabs_error_message(&error_body);
             bail!("ElevenLabs TTS API error ({}): {}", status, msg);
         }
 
@@ -281,6 +278,53 @@ impl TtsProvider for ElevenLabsTtsProvider {
             .iter()
             .map(|s| (*s).to_string())
             .collect()
+    }
+}
+
+/// Pull the operator-facing message out of an ElevenLabs error body.
+///
+/// Most errors put an object with a `message` field (or, on older
+/// endpoints, a plain string) under `detail`. Request validation failures
+/// (HTTP 422) use the FastAPI shape instead: `detail` is an array of
+/// `{loc, msg, type}` entries, one per rejected field.
+fn elevenlabs_error_message(body: &serde_json::Value) -> String {
+    let detail = &body["detail"];
+    if let Some(msg) = detail["message"].as_str().or_else(|| detail.as_str()) {
+        return msg.to_string();
+    }
+    let msgs: Vec<String> = detail
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let msg = item["msg"].as_str()?;
+                    let loc = item["loc"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .map(|part| match part {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .unwrap_or_default();
+                    Some(if loc.is_empty() {
+                        msg.to_string()
+                    } else {
+                        format!("{loc}: {msg}")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        "unknown error".to_string()
+    } else {
+        msgs.join("; ")
     }
 }
 
@@ -904,9 +948,10 @@ impl TtsProvider for EdgeTtsProvider {
     }
 }
 
-// ── Piper TTS (local, OpenAI-compatible) ─────────────────────────
+// ── Piper TTS (local native HTTP server) ─────────────────────────
 
-/// Piper TTS model_provider — local GPU-accelerated server with an OpenAI-compatible endpoint.
+/// Piper TTS model_provider — posts to Piper's own HTTP server
+/// (`POST /synthesize`), not an OpenAI-compatible `/v1/audio/speech` wrapper.
 pub struct PiperTtsProvider {
     alias: String,
     client: reqwest::Client,
@@ -915,23 +960,24 @@ pub struct PiperTtsProvider {
 
 impl PiperTtsProvider {
     /// Create a new Piper TTS model_provider from config. Falls back to
-    /// `http://127.0.0.1:5000/v1/audio/speech` when no `api_url` is supplied.
-    pub fn new(alias: &str, config: &TtsProviderConfig) -> Self {
+    /// `http://127.0.0.1:5000/synthesize` when no `uri` is supplied.
+    pub fn new(alias: &str, config: &TtsProviderConfig) -> Result<Self> {
         let api_url = config
             .uri
             .clone()
             .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:5000/v1/audio/speech".to_string());
-        Self {
+            .unwrap_or_else(|| "http://127.0.0.1:5000/synthesize".to_string());
+        let client = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            reqwest::Client::builder().timeout(TTS_HTTP_TIMEOUT),
+            "channel.tts.piper",
+        )
+        .build()
+        .context("Failed to build HTTP client for Piper TTS")?;
+        Ok(Self {
             alias: alias.to_string(),
-            client: zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-                reqwest::Client::builder().timeout(TTS_HTTP_TIMEOUT),
-                "channel.tts.piper",
-            )
-            .build()
-            .expect("Failed to build HTTP client for Piper TTS"),
+            client,
             api_url,
-        }
+        })
     }
 }
 
@@ -942,15 +988,13 @@ impl TtsProvider for PiperTtsProvider {
     }
 
     fn output_format(&self) -> &str {
-        // Piper's OpenAI-compatible server returns WAV when no response_format
-        // is requested (the body below omits it).
+        // Piper's HTTP server always returns WAV audio.
         "wav"
     }
 
     async fn synthesize(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
         let body = serde_json::json!({
-            "model": "tts-1",
-            "input": text,
+            "text": text,
             "voice": voice,
         });
 
@@ -987,10 +1031,7 @@ impl TtsProvider for PiperTtsProvider {
     }
 
     fn supported_formats(&self) -> Vec<String> {
-        ["mp3", "wav", "opus"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
+        vec!["wav".to_string()]
     }
 }
 
@@ -1102,7 +1143,7 @@ impl TtsManager {
                 }
                 "google" => GoogleTtsProvider::new(alias, instance).map(|p| Box::new(p) as _),
                 "edge" => EdgeTtsProvider::new(alias, instance).map(|p| Box::new(p) as _),
-                "piper" => Ok(Box::new(PiperTtsProvider::new(alias, instance)) as _),
+                "piper" => PiperTtsProvider::new(alias, instance).map(|p| Box::new(p) as _),
                 _ => Err(anyhow::Error::msg(format!(
                     "unsupported typed TTS family: {family}"
                 ))),
@@ -1654,6 +1695,43 @@ mod tests {
     }
 
     #[test]
+    fn elevenlabs_error_message_reads_validation_error_array() {
+        // HTTP 422 body shape from the ElevenLabs API reference
+        // (`detail` is a list of ValidationError objects).
+        let body = serde_json::json!({
+            "detail": [
+                {
+                    "loc": ["body", "voice_settings", "stability"],
+                    "msg": "Input should be less than or equal to 1",
+                    "type": "less_than_equal"
+                },
+                {
+                    "loc": ["body", "model_id"],
+                    "msg": "Field required",
+                    "type": "missing"
+                }
+            ]
+        });
+        assert_eq!(
+            elevenlabs_error_message(&body),
+            "body.voice_settings.stability: Input should be less than or equal to 1; \
+             body.model_id: Field required"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_error_message_keeps_object_and_string_detail() {
+        let object = serde_json::json!({
+            "detail": { "status": "voice_not_found", "message": "Voice not found" }
+        });
+        assert_eq!(elevenlabs_error_message(&object), "Voice not found");
+        let string = serde_json::json!({ "detail": "Not authenticated" });
+        assert_eq!(elevenlabs_error_message(&string), "Not authenticated");
+        let empty = serde_json::json!({ "error": "unknown" });
+        assert_eq!(elevenlabs_error_message(&empty), "unknown error");
+    }
+
+    #[test]
     fn elevenlabs_synthesize_request_preserves_endpoint_body_and_sensitive_header() {
         let credential = "synthetic-elevenlabs-key";
         let provider = elevenlabs_tts_provider(credential);
@@ -1792,7 +1870,7 @@ mod tests {
             "default".to_string(),
             zeroclaw_config::schema::PiperTtsProviderConfig {
                 base: TtsProviderConfig {
-                    uri: Some("http://127.0.0.1:5000/v1/audio/speech".to_string()),
+                    uri: Some("http://127.0.0.1:5000/synthesize".to_string()),
                     ..TtsProviderConfig::default()
                 },
             },
@@ -1897,16 +1975,10 @@ mod tests {
 
     #[test]
     fn piper_provider_creation_uses_default_url_when_unset() {
-        let model_provider = PiperTtsProvider::new("test", &TtsProviderConfig::default());
+        let model_provider = PiperTtsProvider::new("test", &TtsProviderConfig::default()).unwrap();
         assert_eq!(model_provider.name(), "piper");
-        assert_eq!(
-            model_provider.api_url,
-            "http://127.0.0.1:5000/v1/audio/speech"
-        );
-        assert_eq!(
-            model_provider.supported_formats(),
-            vec!["mp3", "wav", "opus"]
-        );
+        assert_eq!(model_provider.api_url, "http://127.0.0.1:5000/synthesize");
+        assert_eq!(model_provider.supported_formats(), vec!["wav"]);
         assert!(model_provider.supported_voices().is_empty());
     }
 
@@ -2009,8 +2081,47 @@ mod tests {
 
     #[test]
     fn piper_provider_reports_wav_output_format() {
-        let provider = PiperTtsProvider::new("default", &TtsProviderConfig::default());
+        let provider = PiperTtsProvider::new("default", &TtsProviderConfig::default()).unwrap();
         assert_eq!(provider.output_format(), "wav");
+    }
+
+    #[tokio::test]
+    async fn synthesize_piper_posts_native_request_to_synthesize() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/synthesize"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"NATIVE_WAV".to_vec()))
+            .mount(&server)
+            .await;
+
+        let cfg = TtsProviderConfig {
+            uri: Some(format!("{}/synthesize", server.uri())),
+            ..TtsProviderConfig::default()
+        };
+        let provider = PiperTtsProvider::new("default", &cfg).unwrap();
+
+        let audio = provider
+            .synthesize("hello world", "en_US-lessac-medium")
+            .await
+            .unwrap();
+        assert_eq!(audio, b"NATIVE_WAV");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["text"], "hello world");
+        assert_eq!(body["voice"], "en_US-lessac-medium");
+        assert!(
+            body.get("input").is_none(),
+            "must not send OpenAI speech-protocol fields to Piper: {body}"
+        );
+        assert!(
+            body.get("model").is_none(),
+            "must not send a hard-coded OpenAI model to Piper: {body}"
+        );
     }
 
     #[test]
