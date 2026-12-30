@@ -374,7 +374,8 @@ impl AuthTokenSource {
 
     /// Record a terminal daemon refusal (`-32010` or `-32601`) for the current
     /// credential generation so neither proactive refresh nor repeated mid-
-    /// session errors hammer `auth/refresh`.
+    /// session errors hammer `auth/refresh`. A refreshed token rejected by the
+    /// retried RPC is also terminal for this generation.
     pub(crate) fn mark_refresh_refused(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

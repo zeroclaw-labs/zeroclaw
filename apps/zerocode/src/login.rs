@@ -488,17 +488,20 @@ pub(crate) async fn run(args: &LoginArgs, cli: &Cli, config_dir: &Path) -> Resul
 /// with `-32010`). When the device certificate is still valid and `force` is
 /// false, an expired access token is deferred to the pre-`initialize` mTLS
 /// `auth/refresh` exchange so daemon-held refresh grants renew silently.
+/// `uri` is the explicitly selected connection, which can differ from the
+/// config's default `wss.uri` when `--connect` overrides it.
 pub(crate) async fn renew_expired(
     config_dir: &Path,
     loaded: &mut config::ZerocodeConfig,
+    uri: Option<&str>,
     force: bool,
     cli: &Cli,
 ) -> Result<()> {
-    let Some(uri) = loaded.connection.wss.uri.clone() else {
+    let Some(uri) = uri else {
         return Ok(());
     };
     let persisted = config::load_persisted(config_dir)?;
-    let Some(login) = persisted.connection.logins.get(&uri) else {
+    let Some(login) = persisted.connection.logins.get(uri) else {
         return Ok(());
     };
     if std::env::var("ZEROCLAW_AUTH_TOKEN").is_ok_and(|token| !token.is_empty()) {
@@ -506,7 +509,7 @@ pub(crate) async fn renew_expired(
     }
     let mut section = login.tls.clone();
     apply_tls_overrides(&mut section, cli)?;
-    let credentials = active_credential_dir(config_dir, &uri, &login.tls)?;
+    let credentials = active_credential_dir(config_dir, uri, &login.tls)?;
     if !force && !prepare_generation_for_login(&credentials, &section, false)? {
         loaded.connection.wss.tls = section;
         return Ok(());
@@ -515,7 +518,7 @@ pub(crate) async fn renew_expired(
     let mut gateway_section = login.gateway_tls.clone();
     eprintln!("{}", i18n::t("zc-login-expired"));
     let mut renewed = authenticate(
-        &uri,
+        uri,
         &login.enroll_url,
         alias,
         &mut section,
@@ -532,7 +535,7 @@ pub(crate) async fn renew_expired(
         renewed.login.tls.skip_verify = login.tls.skip_verify;
     }
     if cli.tls_ca_cert.is_some() {
-        let old_credentials = active_credential_dir(config_dir, &uri, &login.tls)?;
+        let old_credentials = active_credential_dir(config_dir, uri, &login.tls)?;
         renewed.login.tls.ca_cert_path = if let Some(generation) = renewed.generation.as_ref()
             && (login.tls.ca_cert_path.is_empty()
                 || Path::new(&login.tls.ca_cert_path) == old_credentials.join("tls/ca.crt"))
@@ -550,9 +553,9 @@ pub(crate) async fn renew_expired(
             renewed.login.tls.client_key_path = login.tls.client_key_path.clone();
         }
     }
-    let renewed = renewed.persist(config_dir, &uri, false)?;
-    loaded.connection.logins.insert(uri.clone(), renewed);
-    loaded.connection.wss = loaded.connection.wss_for(Some(&uri));
+    let renewed = renewed.persist(config_dir, uri, false)?;
+    loaded.connection.logins.insert(uri.to_string(), renewed);
+    loaded.connection.wss = loaded.connection.wss_for(Some(uri));
     loaded.connection.wss.tls = effective_tls;
     Ok(())
 }

@@ -23,7 +23,7 @@ use crate::config;
 use crate::config_manager;
 use crate::dashboard;
 use crate::doctor;
-use crate::keymap::{GlobalAction, ModalAction, SearchBoxAction};
+use crate::keymap::{GlobalAction, ModalAction, ReloginAction, SearchBoxAction};
 use crate::logs;
 use crate::mouse;
 use crate::quickstart_pane;
@@ -731,6 +731,53 @@ pub struct CrossReconnectState {
 
 pub type SharedReconnectState = Arc<Mutex<CrossReconnectState>>;
 
+/// State carried across an interactive OIDC re-login so the reconnected
+/// client reclaims its TUI identity and reattaches to every open session
+/// with its daemon-retained history instead of starting blank and orphaning
+/// the previous sessions on the daemon.
+pub(crate) struct ReloginCarryover {
+    pub prev_tui_id: Option<String>,
+    pub prev_tui_sig: Option<String>,
+    pub resume_chat: Vec<chat::ResumeEntry>,
+    pub resume_acp: Vec<chat::ResumeEntry>,
+    pub sidebar_order: Vec<(chat::PaneKind, String)>,
+    pub mode: Mode,
+    pub last_session_pane: Option<chat::PaneKind>,
+}
+
+/// How [`run`] ended: normal user quit, or an interactive OIDC re-login
+/// request carrying the open sessions and TUI identity to reclaim.
+pub(crate) enum RunOutcome {
+    Quit,
+    Relogin(Box<ReloginCarryover>),
+}
+
+/// Reconnect state shared with the process owner, plus whether this route can
+/// offer an interactive OIDC renewal when authentication is rejected.
+pub(crate) struct AppReconnectOptions {
+    state: SharedReconnectState,
+    relogin_available: bool,
+    relogin_carryover: Option<Box<ReloginCarryover>>,
+}
+
+impl AppReconnectOptions {
+    pub(crate) fn new(state: SharedReconnectState, relogin_available: bool) -> Self {
+        Self {
+            state,
+            relogin_available,
+            relogin_carryover: None,
+        }
+    }
+
+    pub(crate) fn with_relogin_carryover(
+        mut self,
+        carryover: Option<Box<ReloginCarryover>>,
+    ) -> Self {
+        self.relogin_carryover = carryover;
+        self
+    }
+}
+
 /// Whether this launch reopens the saved sidebar list and keeps it current.
 /// `save` is the `[sidebar] restore_sessions` setting; `restore` is that and
 /// not `--fresh`. A `--fresh` launch still saves, so the next ordinary launch
@@ -788,7 +835,7 @@ impl PostPollDispatchState {
     }
 
     fn rpc_allowed(&self) -> bool {
-        !matches!(self.0, ConnectionState::Disconnected { .. })
+        self.0.is_connected()
     }
 
     async fn run_rpc_dispatch<F, Fut, T>(&self, dispatch: F) -> Option<T>
@@ -812,7 +859,7 @@ fn terminal_status_for_connection<'a>(
     connection: &ConnectionState,
     sessions: impl IntoIterator<Item = (Option<&'a crate::turn_status::TurnStatus>, Option<&'a str>)>,
 ) -> (Option<&'a crate::turn_status::TurnStatus>, Option<&'a str>) {
-    if matches!(connection, ConnectionState::Disconnected { .. }) {
+    if connection.is_disconnected() {
         (None, None)
     } else {
         crate::osc_status::most_urgent(sessions)
@@ -1175,6 +1222,24 @@ fn parse_sgr_mouse_button(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
 /// events so text or file paths cannot mutate a hidden composer.
 fn confirmation_modal_owns_event(event: &Event, reload_confirm: bool, quit_confirm: bool) -> bool {
     matches!(event, Event::Paste(_)) && (reload_confirm || quit_confirm)
+}
+
+fn relogin_reason(state: &ConnectionState) -> Option<&str> {
+    match state {
+        ConnectionState::AuthenticationRequired { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+fn relogin_modal_open(state: &ConnectionState, relogin_available: bool) -> bool {
+    relogin_available && relogin_reason(state).is_some()
+}
+
+fn relogin_modal_action(key: &KeyEvent) -> Option<ReloginAction> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    ReloginAction::from_chord(key)
 }
 
 fn mouse_drag_button(event: &Event) -> Option<crossterm::event::MouseButton> {
@@ -1712,19 +1777,24 @@ fn ephemeral_daemon_pid_alive(_pid: u32) -> bool {
 /// Run the TUI event loop. Owns the full session lifecycle: when the
 /// daemon disconnects it reconnects in-loop (keeping the cached UI alive
 /// and responsive) and rebuilds its panes against the recovered client.
-/// Returns when the user quits.
+/// Returns when the user quits or requests interactive re-login.
 pub async fn run(
     rpc: Arc<RpcClient>,
     term: &mut config_manager::Term,
     connect_label: &str,
     insecure_tls: bool,
-    reconnect_state: SharedReconnectState,
+    reconnect_options: AppReconnectOptions,
     config_dir: &std::path::Path,
     target: &crate::ConnectTarget,
     mut owned_daemon_pid: Option<u32>,
     initial_leg: crate::ActiveLeg,
     open_sessions: OpenSessionsLaunch,
-) -> Result<()> {
+) -> Result<RunOutcome> {
+    let AppReconnectOptions {
+        state: reconnect_state,
+        relogin_available,
+        relogin_carryover,
+    } = reconnect_options;
     let mut mode = Mode::Dashboard;
     let max_tracked_sessions_per_pane =
         crate::config::resolve_max_tracked_sessions_per_pane_checked(config_dir)?;
@@ -1834,18 +1904,30 @@ pub async fn run(
         }
     }
     let mut restored = None;
-    if let Some(store) = open_sessions_store.as_mut() {
-        let outcome = store.start(&rpc, open_sessions.restore).await;
-        reload_status = restore_status(&outcome);
-        restored = outcome.snapshot;
-    }
-    let (resume_chat, resume_acp) = restored
-        .as_ref()
-        .map(|snapshot| snapshot.resume_entries(max_tracked_sessions_per_pane))
-        .unwrap_or_default();
-    if let Some(snapshot) = &restored {
-        sidebar.restore_order(snapshot.sidebar_order());
-    }
+    let (resume_chat, resume_acp, carryover_last_session_pane) =
+        if let Some(carryover) = relogin_carryover {
+            mode = carryover.mode;
+            sidebar.restore_order(carryover.sidebar_order);
+            (
+                carryover.resume_chat,
+                carryover.resume_acp,
+                carryover.last_session_pane,
+            )
+        } else {
+            if let Some(store) = open_sessions_store.as_mut() {
+                let outcome = store.start(&rpc, open_sessions.restore).await;
+                reload_status = restore_status(&outcome);
+                restored = outcome.snapshot;
+            }
+            let (resume_chat, resume_acp) = restored
+                .as_ref()
+                .map(|snapshot| snapshot.resume_entries(max_tracked_sessions_per_pane))
+                .unwrap_or_default();
+            if let Some(snapshot) = &restored {
+                sidebar.restore_order(snapshot.sidebar_order());
+            }
+            (resume_chat, resume_acp, None)
+        };
     let (
         mut dashboard_pane,
         mut config_app,
@@ -1873,9 +1955,11 @@ pub async fn run(
     let mut last_session_pane = match mode {
         Mode::Acp => Some(chat::PaneKind::Acp),
         Mode::Chat => Some(chat::PaneKind::Chat),
-        _ => restored
-            .as_ref()
-            .and_then(crate::open_sessions::Snapshot::start_pane),
+        _ => carryover_last_session_pane.or_else(|| {
+            restored
+                .as_ref()
+                .and_then(crate::open_sessions::Snapshot::start_pane)
+        }),
     };
 
     // Route one sidebar event: switch to the owning pane's mode and call
@@ -2072,7 +2156,7 @@ pub async fn run(
         pause_config_query_outside_mode(mode, &mut config_app);
         // Draw
         let conn_state = rpc.connection_state();
-        if matches!(conn_state, ConnectionState::Disconnected { .. }) {
+        if conn_state.is_disconnected() {
             chrome_status.clear();
             // The picker's agent list would be stale by reconnect time.
             sidebar.close_picker();
@@ -2081,15 +2165,13 @@ pub async fn run(
             chrome_status.tick(&rpc);
             sidebar.drain_picker_fetch();
         }
-        config_app.tick_application_status(
-            mode == Mode::Config && !matches!(conn_state, ConnectionState::Disconnected { .. }),
-        );
+        config_app.tick_application_status(mode == Mode::Config && conn_state.is_connected());
         inbound_router.drain(&mut chat_pane, &mut acp_pane);
         acp_pane.tick_transport_events();
         chat_pane.tick_transport_events();
         let chrome_summary = chrome_status.summary_line();
         doctor_pane.poll_refresh().await;
-        if mode == Mode::Doctor && !matches!(conn_state, ConnectionState::Disconnected { .. }) {
+        if mode == Mode::Doctor && conn_state.is_connected() {
             doctor_pane.refresh_if_inactive();
         }
         let base_theme = theme::active_raw();
@@ -2123,7 +2205,7 @@ pub async fn run(
         // Save only while connected: a dropped socket is not the user closing
         // sessions, and the rebuild that follows carries the same list.
         if let Some(store) = open_sessions_store.as_mut()
-            && !matches!(conn_state, ConnectionState::Disconnected { .. })
+            && conn_state.is_connected()
         {
             let snapshot =
                 crate::open_sessions::Snapshot::from_rows(&sidebar_rows, last_session_pane);
@@ -2153,7 +2235,7 @@ pub async fn run(
                 _ => None,
             },
             quickstart_active: mode == Mode::Quickstart,
-            connected: !matches!(conn_state, ConnectionState::Disconnected { .. }),
+            connected: conn_state.is_connected(),
         };
 
         // Report whichever session most wants the operator, not whichever is
@@ -2245,6 +2327,7 @@ pub async fn run(
                         rpc.tui_id(),
                         CtxBar::new(ctx_input, ctx_input_source, ctx_max, ctx_model_window),
                         needs_intervention,
+                        relogin_available,
                         browse_mode,
                     );
                 },
@@ -2276,6 +2359,9 @@ pub async fn run(
             if quit_confirm {
                 draw_quit_confirm_modal(frame, frame.area());
             }
+            if relogin_available && let Some(reason) = relogin_reason(&conn_state) {
+                draw_relogin_modal(frame, frame.area(), reason);
+            }
             if let Some(msg) = &reload_status {
                 draw_reload_status_toast(frame, frame.area(), msg);
             }
@@ -2306,7 +2392,7 @@ pub async fn run(
         // episode an owned ephemeral daemon is respawned at most once — only once the
         // process is confirmed dead or the reload grace period elapses — attached
         // daemons are never spawned, and both modes keep polling for manual recovery.
-        if matches!(rpc.connection_state(), ConnectionState::Disconnected { .. }) {
+        if rpc.connection_state().is_disconnected() {
             // A direct-path probe belongs to the relay session that started it.
             // Do not retain a candidate across a disconnect or transport change.
             direct_reprobe_attempt = None;
@@ -2344,6 +2430,21 @@ pub async fn run(
                         ),
                     }
                 }
+            }
+
+            if matches!(
+                rpc.connection_state(),
+                ConnectionState::AuthenticationRequired { .. }
+            ) && !auth_reconnect_halted
+            {
+                // Do not dial again with a credential the daemon has already
+                // rejected. The modal (or the generic intervention status)
+                // owns the next user action.
+                auth_reconnect_halted = true;
+                needs_intervention = true;
+                reconnect_attempt = None;
+                direct_reprobe_attempt = None;
+                rpc.shutdown();
             }
 
             if !auth_reconnect_halted {
@@ -2418,7 +2519,7 @@ pub async fn run(
                             // daemon with rejected credentials and flag the user.
                             needs_intervention = true;
                             auth_reconnect_halted = true;
-                            rpc.set_disconnected_reason(err.to_string());
+                            rpc.mark_authentication_required(err.to_string());
                         }
                         Err(_) if owned_daemon_pid.is_some() && ephemeral_respawn_done => {
                             // The one permitted respawn did not come back — flag
@@ -2527,6 +2628,41 @@ pub async fn run(
                 .await;
             continue;
         };
+
+        if relogin_modal_open(&dispatch_state.0, relogin_available) {
+            // The authentication modal owns every event, including paste and
+            // mouse input, so hidden composers cannot mutate underneath it.
+            if let Event::Key(key) = input_event {
+                match relogin_modal_action(&key) {
+                    Some(ReloginAction::LogInAgain) => {
+                        let sidebar_rows = session_summaries_in_sidebar_order(
+                            &sidebar,
+                            acp_pane.session_summaries(),
+                            chat_pane.session_summaries(),
+                        );
+                        let carryover = ReloginCarryover {
+                            prev_tui_id: rpc.tui_id().map(String::from),
+                            prev_tui_sig: rpc.tui_sig(),
+                            resume_chat: chat_pane.resume_entries(),
+                            resume_acp: acp_pane.resume_entries(),
+                            sidebar_order: sidebar_rows
+                                .into_iter()
+                                .map(|row| (row.pane_kind, row.session_id))
+                                .collect(),
+                            mode,
+                            last_session_pane,
+                        };
+                        chat_pane.commit_reconnect_handoff();
+                        acp_pane.commit_reconnect_handoff();
+                        let _ = inbound_router.cancel_pending().await;
+                        return Ok(RunOutcome::Relogin(Box::new(carryover)));
+                    }
+                    Some(ReloginAction::Exit) => break,
+                    None => {}
+                }
+            }
+            continue;
+        }
 
         if confirmation_modal_owns_event(&input_event, reload_confirm, quit_confirm) {
             // The visible confirmation modal is the authoritative input
@@ -3082,7 +3218,7 @@ pub async fn run(
     // by their input state and must never be treated as active turn files.
     chat_pane.cleanup_active_turn_on_shutdown();
     acp_pane.cleanup_active_turn_on_shutdown();
-    Ok(())
+    Ok(RunOutcome::Quit)
 }
 
 /// A reconnect rebuilds every pane around the new RPC client. The SOP list is
@@ -3452,6 +3588,7 @@ fn draw_status_bar(
     tui_id: Option<&str>,
     ctx: CtxBar,
     needs_intervention: bool,
+    relogin_available: bool,
     browse_mode: bool,
 ) {
     let (dot, label, style) = match state {
@@ -3459,6 +3596,22 @@ fn draw_status_bar(
             "\u{25cf}",
             " Connected".to_string(),
             Style::default().fg(HEALTHY_GREEN),
+        ),
+        ConnectionState::AuthenticationRequired { reason } if relogin_available => (
+            "\u{25cf}",
+            format!(
+                " {}",
+                crate::i18n::t_args("zc-app-relogin-status", &[("reason", reason)])
+            ),
+            Style::default().fg(DEAD_RED),
+        ),
+        ConnectionState::AuthenticationRequired { reason } => (
+            "\u{25cf}",
+            format!(
+                " {}",
+                crate::i18n::t_args("zc-app-auth-required-status", &[("reason", reason)])
+            ),
+            Style::default().fg(DEAD_RED),
         ),
         ConnectionState::Disconnected { reason } if needs_intervention => (
             "\u{25cf}",
@@ -3913,6 +4066,68 @@ fn draw_reload_confirm_modal(frame: &mut ratatui::Frame, area: Rect) {
             crate::i18n::t_args(
                 "zc-app-reload-confirm-row",
                 &[("confirm_chord", "Enter / y"), ("cancel_chord", "Esc / n")],
+            ),
+            theme::dim_style(),
+        ))
+        .style(theme::fill_style()),
+        footer_rect,
+    );
+}
+
+fn draw_relogin_modal(frame: &mut ratatui::Frame, area: Rect, reason: &str) {
+    let login = crate::i18n::t("zc-app-relogin-login");
+    let exit = crate::i18n::t("zc-app-relogin-exit");
+    let login_chords = chords_for(
+        ReloginAction::resolved_bindings(),
+        ReloginAction::LogInAgain,
+    );
+    let exit_chords = chords_for(ReloginAction::resolved_bindings(), ReloginAction::Exit);
+    let body_lines = vec![
+        Line::from(Span::styled(
+            crate::i18n::t_args("zc-app-relogin-body", &[("reason", reason)]),
+            theme::body_style(),
+        )),
+        Line::from(""),
+    ];
+
+    let box_w = area.width.saturating_sub(8).min(72);
+    let box_h = (body_lines.len() as u16 + 5).min(area.height.saturating_sub(4));
+    let x = area.x + area.width.saturating_sub(box_w) / 2;
+    let y = area.y + area.height.saturating_sub(box_h) / 2;
+    let rect = Rect::new(x, y, box_w, box_h);
+
+    frame.render_widget(Clear, rect);
+    let block = theme::modal_block(&format!(" {} ", crate::i18n::t("zc-app-relogin-title")));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let body = Paragraph::new(body_lines)
+        .style(theme::fill_style())
+        .wrap(ratatui::widgets::Wrap { trim: false });
+    let body_rect = Rect::new(
+        inner.x.saturating_add(1),
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height.saturating_sub(2),
+    );
+    frame.render_widget(body, body_rect);
+
+    let footer_rect = Rect::new(
+        inner.x.saturating_add(1),
+        inner.y + inner.height.saturating_sub(1),
+        inner.width.saturating_sub(2),
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            crate::i18n::t_args(
+                "zc-app-relogin-controls",
+                &[
+                    ("login_chords", &login_chords),
+                    ("login", &login),
+                    ("exit_chords", &exit_chords),
+                    ("exit", &exit),
+                ],
             ),
             theme::dim_style(),
         ))
@@ -5575,6 +5790,111 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn relogin_modal_renders_log_in_and_exit_choices() {
+        use crate::keymap::overrides;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        overrides::reset();
+        let backend = TestBackend::new(100, 14);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_relogin_modal(frame, frame.area(), "token expired (-32010)"))
+            .expect("draw re-login modal");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            rendered.contains("Enter/l/L = log in again"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("Esc/q/Q = exit"), "{rendered:?}");
+        assert!(rendered.contains("token expired (-32010)"), "{rendered:?}");
+        overrides::reset();
+    }
+
+    #[test]
+    fn relogin_carryover_preserves_tui_identity_and_sessions() {
+        let carryover = ReloginCarryover {
+            prev_tui_id: Some("tui_deadbeef".to_string()),
+            prev_tui_sig: Some("sig_deadbeef".to_string()),
+            resume_chat: vec![chat::ResumeEntry::saved(
+                "chat-1".to_string(),
+                "default".to_string(),
+                true,
+            )],
+            resume_acp: vec![chat::ResumeEntry::saved(
+                "acp-1".to_string(),
+                "coder".to_string(),
+                false,
+            )],
+            sidebar_order: vec![
+                (chat::PaneKind::Chat, "chat-1".to_string()),
+                (chat::PaneKind::Acp, "acp-1".to_string()),
+            ],
+            mode: Mode::Chat,
+            last_session_pane: Some(chat::PaneKind::Chat),
+        };
+        let options = AppReconnectOptions::new(SharedReconnectState::default(), true)
+            .with_relogin_carryover(Some(Box::new(carryover)));
+        let carried = options
+            .relogin_carryover
+            .expect("relogin carryover should be retained on reconnect options");
+        assert_eq!(carried.prev_tui_id.as_deref(), Some("tui_deadbeef"));
+        assert_eq!(carried.prev_tui_sig.as_deref(), Some("sig_deadbeef"));
+        assert_eq!(carried.resume_chat.len(), 1);
+        assert_eq!(carried.resume_chat[0].session_id, "chat-1");
+        assert_eq!(carried.resume_acp.len(), 1);
+        assert_eq!(carried.resume_acp[0].session_id, "acp-1");
+        assert_eq!(carried.sidebar_order.len(), 2);
+        assert_eq!(carried.mode, Mode::Chat);
+        assert_eq!(carried.last_session_pane, Some(chat::PaneKind::Chat));
+    }
+
+    #[test]
+    fn relogin_modal_keys_and_state_gate_the_choices() {
+        for code in [KeyCode::Enter, KeyCode::Char('l'), KeyCode::Char('L')] {
+            assert_eq!(
+                relogin_modal_action(&KeyEvent::new(code, KeyModifiers::NONE)),
+                Some(ReloginAction::LogInAgain)
+            );
+        }
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('Q')] {
+            assert_eq!(
+                relogin_modal_action(&KeyEvent::new(code, KeyModifiers::NONE)),
+                Some(ReloginAction::Exit)
+            );
+        }
+        assert_eq!(
+            relogin_modal_action(&KeyEvent::new_with_kind(
+                KeyCode::Char('l'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            None
+        );
+
+        let state = ConnectionState::AuthenticationRequired {
+            reason: "token expired (-32010)".to_string(),
+        };
+        assert!(relogin_modal_open(&state, true));
+        assert!(!relogin_modal_open(&state, false));
+        assert!(!relogin_modal_open(
+            &ConnectionState::Disconnected {
+                reason: "network lost".to_string(),
+            },
+            true
+        ));
+    }
+
+    #[test]
     fn chrome_process_summary_shows_cpu_loading_without_health() {
         let cpu = crate::i18n::t("zc-chrome-summary-cpu");
         let loading = crate::i18n::t("zc-chrome-summary-loading");
@@ -5932,6 +6252,7 @@ pub(crate) mod tests {
                     &ConnectionState::Connected,
                     Some("tui-1"),
                     ctx,
+                    false,
                     false,
                     false,
                 );

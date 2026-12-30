@@ -481,10 +481,7 @@ impl Dashboard {
 
         // Clear stale data when disconnected so panels don't show
         // ghost entries from a previous daemon lifetime.
-        if matches!(
-            self.rpc.connection_state(),
-            crate::client::ConnectionState::Disconnected { .. }
-        ) {
+        if self.rpc.connection_state().is_disconnected() {
             self.tuis.clear();
             self.invalidate_agent_profiles();
         }

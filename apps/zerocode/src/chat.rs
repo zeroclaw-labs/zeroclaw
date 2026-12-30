@@ -4347,11 +4347,7 @@ impl Chat {
                 params["attachments"] = serde_json::Value::Array(attachments_json);
             }
             let result = rpc_arc.request(method::SESSION_PROMPT, params).await;
-            let transport_closed = result.is_err()
-                && matches!(
-                    client.connection_state(),
-                    crate::client::ConnectionState::Disconnected { .. }
-                );
+            let transport_closed = result.is_err() && client.connection_state().is_disconnected();
             let error_code = result.as_ref().err().map(|e| e.code);
             let cancelled = result
                 .as_ref()
@@ -5259,10 +5255,7 @@ impl Chat {
                     if state.can_steer_running_turn(&prompt, &attachments) {
                         let session_id = state.session_id.clone();
                         let reply = self.rpc.session_steer(&session_id, &prompt).await;
-                        let transport_down = matches!(
-                            self.rpc.connection_state(),
-                            crate::client::ConnectionState::Disconnected { .. }
-                        );
+                        let transport_down = self.rpc.connection_state().is_disconnected();
                         let outcome = SteerOutcome::from_reply(reply, transport_down);
                         let steered = outcome == SteerOutcome::Accepted;
                         if let ChatPhase::Active(ref mut state) = self.phase

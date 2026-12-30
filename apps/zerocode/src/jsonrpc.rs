@@ -285,16 +285,43 @@ impl RpcOutbound {
     /// Close request admission and fail every request still awaiting a response
     /// when the owning transport terminates. Responders are woken after release.
     pub fn fail_pending(&self, message: &str) {
+        self.fail_pending_with_code(message, error_codes::INTERNAL_ERROR);
+    }
+
+    /// Close request admission with a specific JSON-RPC error code. Authentication
+    /// failures use this instead of the generic transport error so later calls
+    /// retain the daemon's structured `-32010` verdict.
+    pub(crate) fn fail_pending_with_code(&self, message: &str, code: i32) {
         let (responders, error) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let error = state
-                .closed_error
-                .get_or_insert_with(|| JsonRpcError {
-                    code: error_codes::INTERNAL_ERROR,
-                    message: message.to_string(),
-                    data: None,
-                })
-                .clone();
+            let error = match state.closed_error.as_ref() {
+                Some(existing)
+                    if code == zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED
+                        && existing.code != zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED =>
+                {
+                    // A transport close may have won the race before the
+                    // daemon's structured authentication verdict arrived.
+                    // Upgrade that generic close error so calls admitted after
+                    // the verdict retain the same -32010 contract.
+                    let error = JsonRpcError {
+                        code,
+                        message: message.to_string(),
+                        data: None,
+                    };
+                    state.closed_error = Some(error.clone());
+                    error
+                }
+                Some(existing) => existing.clone(),
+                None => {
+                    let error = JsonRpcError {
+                        code,
+                        message: message.to_string(),
+                        data: None,
+                    };
+                    state.closed_error = Some(error.clone());
+                    error
+                }
+            };
             (std::mem::take(&mut state.pending), error)
         };
         for (_, responder) in responders {

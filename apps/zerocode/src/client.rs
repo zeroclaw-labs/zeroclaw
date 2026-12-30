@@ -698,12 +698,31 @@ pub enum Transport {
 
 // ── Connection state ──────────────────────────────────────────────
 
-/// Observable connection state, written by the socket read task.
-/// This is the single source of truth for daemon connectivity.
+/// Observable connection state, written by the socket and auth-recovery tasks.
+/// This is the single source of truth for daemon connectivity and credential
+/// validity.
 #[derive(Clone, Debug)]
 pub enum ConnectionState {
     Connected,
-    Disconnected { reason: String },
+    Disconnected {
+        reason: String,
+    },
+    /// The daemon definitively rejected the current credential. This is not a
+    /// transient transport failure: reconnecting with the same credential
+    /// cannot recover the session.
+    AuthenticationRequired {
+        reason: String,
+    },
+}
+
+impl ConnectionState {
+    pub(crate) fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        !self.is_connected()
+    }
 }
 
 fn replace_connection_state(state: &Mutex<ConnectionState>, next: ConnectionState) {
@@ -714,13 +733,28 @@ fn replace_connection_state(state: &Mutex<ConnectionState>, next: ConnectionStat
 }
 
 fn disconnect_rpc(rpc: &RpcOutbound, state: &Mutex<ConnectionState>, reason: String) {
+    {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*state, ConnectionState::AuthenticationRequired { .. }) {
+            *state = ConnectionState::Disconnected {
+                reason: reason.clone(),
+            };
+        }
+    }
+    rpc.fail_pending(&format!("Connection closed: {reason}"));
+}
+
+fn authentication_required_rpc(rpc: &RpcOutbound, state: &Mutex<ConnectionState>, reason: String) {
     replace_connection_state(
         state,
-        ConnectionState::Disconnected {
+        ConnectionState::AuthenticationRequired {
             reason: reason.clone(),
         },
     );
-    rpc.fail_pending(&format!("Connection closed: {reason}"));
+    rpc.fail_pending_with_code(
+        &format!("Authentication required: {reason}"),
+        zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+    );
 }
 
 fn clone_connection_state(state: &Mutex<ConnectionState>) -> ConnectionState {
@@ -1280,23 +1314,49 @@ fn spawn_proactive_refresh_task(controller: Arc<WssAuthController>) -> tokio::ta
                         // and honors the shared cooldown before retrying.
                         continue;
                     }
-                    Err(
-                        RefreshRpcError::Refused
-                        | RefreshRpcError::MethodNotFound
-                        | RefreshRpcError::TransportClosed,
-                    ) => break,
+                    Err(RefreshRpcError::Refused) => {
+                        authentication_required_rpc(
+                            &controller.rpc,
+                            &controller.conn_state,
+                            "authentication required (-32010)".to_string(),
+                        );
+                        break;
+                    }
+                    Err(RefreshRpcError::MethodNotFound) => {
+                        if controller.auth.token_missing_or_expired() {
+                            authentication_required_rpc(
+                                &controller.rpc,
+                                &controller.conn_state,
+                                "authentication required (-32010)".to_string(),
+                            );
+                        }
+                        break;
+                    }
+                    Err(RefreshRpcError::TransportClosed) => break,
                 },
                 ProactiveAction::Wait(delay) => {
                     if needs_rebind && !controller.auth.in_transient_backoff() {
                         match controller.proactive_refresh_step().await {
                             Ok(()) | Err(RefreshRpcError::Retryable(_)) => continue,
-                            Err(
-                                RefreshRpcError::Refused
-                                | RefreshRpcError::MethodNotFound
-                                | RefreshRpcError::TransportClosed,
-                            ) => {
+                            Err(RefreshRpcError::Refused) => {
+                                authentication_required_rpc(
+                                    &controller.rpc,
+                                    &controller.conn_state,
+                                    "authentication required (-32010)".to_string(),
+                                );
                                 break;
                             }
+                            Err(RefreshRpcError::MethodNotFound) => {
+                                if controller.auth.token_missing_or_expired() {
+                                    authentication_required_rpc(
+                                        &controller.rpc,
+                                        &controller.conn_state,
+                                        "authentication required (-32010)".to_string(),
+                                    );
+                                }
+                                break;
+                            }
+                            Err(RefreshRpcError::TransportClosed) => break,
                         }
                     }
                     tokio::select! {
@@ -3045,16 +3105,36 @@ impl RpcClient {
 
         // At most one refresh-and-reinitialize attempt per failing call.
         if ctrl.recover_after_auth_required(seen_bound_gen).await {
-            tokio::time::timeout(timeout, self.rpc.request(method, params))
+            let retry = tokio::time::timeout(timeout, self.rpc.request(method, params))
                 .await
                 .map_err(|_| {
                     RpcCallError::Timeout(DaemonRpcTimeout {
                         method: method.to_string(),
                         timeout,
                     })
-                })?
-                .map_err(RpcCallError::Rpc)
+                })?;
+            match retry {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    if err.code == zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED {
+                        // The refreshed credential was accepted by
+                        // re-initialize but rejected by the actual method. Do
+                        // not leave the UI connected with a credential that
+                        // cannot complete the session.
+                        ctrl.auth.mark_refresh_refused();
+                        self.mark_authentication_required(err.to_string());
+                    }
+                    Err(RpcCallError::Rpc(err))
+                }
+            }
         } else {
+            if ctrl.auth.is_refresh_refused() {
+                // A definitive refresh/re-initialize refusal means the current
+                // credential cannot recover this connection. Preserve the
+                // original RPC error for the caller, but make the terminal
+                // authentication state visible to the app as well.
+                self.mark_authentication_required(err.to_string());
+            }
             Err(RpcCallError::Rpc(err))
         }
     }
@@ -3090,17 +3170,12 @@ impl RpcClient {
         clone_connection_state(&self.connection_state)
     }
 
-    /// Update the surfaced disconnect reason when already disconnected (for
-    /// example, when a reconnect attempt fails with terminal authentication
-    /// refusal).
-    pub(crate) fn set_disconnected_reason(&self, reason: String) {
-        let mut state = self
-            .connection_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if matches!(*state, ConnectionState::Disconnected { .. }) {
-            *state = ConnectionState::Disconnected { reason };
-        }
+    /// Mark a definitive credential refusal and stop this client's transport
+    /// tasks. The app uses the structured state to offer interactive renewal
+    /// instead of retrying the rejected credential forever.
+    pub(crate) fn mark_authentication_required(&self, reason: String) {
+        authentication_required_rpc(&self.rpc, &self.connection_state, reason);
+        self.shutdown();
     }
 
     pub async fn flush_outbound(&self) -> bool {
@@ -7392,6 +7467,54 @@ mod notification_tests {
     }
 
     #[tokio::test]
+    async fn authentication_required_fails_pending_and_future_requests() {
+        let (rpc, _notif_tx, _notif_rx, _inbound_tx, _inbound_rx, mut writer_rx) = route_fixture();
+        let call = {
+            let rpc = Arc::clone(&rpc);
+            tokio::spawn(async move { rpc.request("long-running", Value::Null).await })
+        };
+        writer_rx.recv().await.expect("request wrote a frame");
+        let connection_state = Mutex::new(ConnectionState::Connected);
+
+        authentication_required_rpc(&rpc, &connection_state, "token expired".to_string());
+
+        let error = call.await.unwrap().unwrap_err();
+        assert_eq!(
+            error.code,
+            zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED
+        );
+        disconnect_rpc(&rpc, &connection_state, "late socket close".to_string());
+        let future_error = rpc.request("too-late", Value::Null).await.unwrap_err();
+        assert_eq!(
+            future_error.code,
+            zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED
+        );
+        assert!(matches!(
+            clone_connection_state(&connection_state),
+            ConnectionState::AuthenticationRequired { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn authentication_required_upgrades_a_prior_transport_close() {
+        let (rpc, _notif_tx, _notif_rx, _inbound_tx, _inbound_rx, _writer_rx) = route_fixture();
+        let connection_state = Mutex::new(ConnectionState::Connected);
+        disconnect_rpc(&rpc, &connection_state, "socket closed".to_string());
+
+        authentication_required_rpc(&rpc, &connection_state, "token expired".to_string());
+
+        let error = rpc.request("too-late", Value::Null).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED
+        );
+        assert!(matches!(
+            clone_connection_state(&connection_state),
+            ConnectionState::AuthenticationRequired { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn writer_failure_settles_admitted_and_rejects_future_request() {
         let (rpc, _notif_tx, _notif_rx, _inbound_tx, _inbound_rx, mut writer_rx) = route_fixture();
         let admitted = {
@@ -9247,6 +9370,11 @@ mod oidc_refresh_tests {
             rpc_err.code,
             zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED
         );
+        assert!(auth.is_refresh_refused());
+        assert!(matches!(
+            client.connection_state(),
+            ConnectionState::AuthenticationRequired { .. }
+        ));
 
         client.shutdown();
         let (refresh_count, health_count) = server.await.unwrap();
@@ -9322,6 +9450,15 @@ mod oidc_refresh_tests {
             zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED
         );
         assert!(auth.is_refresh_refused());
+        assert!(matches!(
+            client.connection_state(),
+            ConnectionState::AuthenticationRequired { .. }
+        ));
+        client.disconnect_for_test("late transport close");
+        assert!(matches!(
+            client.connection_state(),
+            ConnectionState::AuthenticationRequired { .. }
+        ));
 
         // A second call hitting -32010 must not attempt auth/refresh again.
         let err2 = client.health().await.unwrap_err();

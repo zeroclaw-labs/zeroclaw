@@ -540,6 +540,49 @@ impl Drop for StdioPendingGuard {
     }
 }
 
+/// Drop guard that SIGKILLs an MCP stdio child's process group if the
+/// connection is dropped without going through [`StdioTransport::reap_conn`]
+/// or if graceful EOF shutdown times out. Disarmed once `child.wait()` reaps
+/// the leader so it can never signal a recycled PID.
+#[cfg(unix)]
+struct StdioGroupGuard {
+    pgid: std::sync::atomic::AtomicI32,
+}
+
+#[cfg(unix)]
+impl StdioGroupGuard {
+    fn new(child_pid: Option<u32>) -> Self {
+        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+        Self {
+            pgid: std::sync::atomic::AtomicI32::new(pgid),
+        }
+    }
+
+    fn kill_now(&self) {
+        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
+        if pgid <= 0 {
+            return;
+        }
+        // SAFETY: `pgid` was published only after the child spawned in its own
+        // process group (`process_group(0)`); a negative PID targets that
+        // process group and passes no pointers.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+
+    fn disarm(&self) {
+        self.pgid.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdioGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 struct StdioConn {
     generation: u64,
     /// Shared so both the child-exit watcher (nonblocking `try_wait`) and the
@@ -555,6 +598,8 @@ struct StdioConn {
     child_exited: Arc<AtomicBool>,
     /// Background task that watches the direct child for exit.
     exit_watcher: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
+    group_guard: Option<StdioGroupGuard>,
 }
 
 impl Drop for StdioConn {
@@ -700,6 +745,8 @@ impl StdioTransport {
         {
             cmd.current_dir(dir);
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -707,6 +754,8 @@ impl StdioTransport {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn MCP server `{}`", config.name))?;
+        #[cfg(unix)]
+        let group_guard = StdioGroupGuard::new(child.id());
 
         let stdin = child.stdin.take().ok_or_else(|| {
             ::zeroclaw_log::record!(
@@ -760,6 +809,8 @@ impl StdioTransport {
             reader,
             child_exited,
             exit_watcher,
+            #[cfg(unix)]
+            group_guard: Some(group_guard),
         })
     }
 
@@ -782,10 +833,15 @@ impl StdioTransport {
         Ok(())
     }
 
-    async fn reap_conn(conn: StdioConn, server_name: &str) -> Result<()> {
+    async fn reap_conn(mut conn: StdioConn, server_name: &str) -> Result<()> {
         // Clone the shared handles needed after the connection is gone.
         let child = Arc::clone(&conn.child);
         let child_exited = Arc::clone(&conn.child_exited);
+        // Take the process-group guard before dropping `conn` so dropping
+        // `conn` delivers EOF without immediately SIGKILLing the group ahead
+        // of the graceful shutdown window.
+        #[cfg(unix)]
+        let group_guard = conn.group_guard.take();
         // Dropping the connection runs `StdioConn::Drop`, which aborts the
         // background tasks (releasing their `Arc<Mutex<Child>>` clones so they
         // cannot race the reaping `wait`) AND drops the sole `ChildStdin`. That
@@ -801,6 +857,10 @@ impl StdioTransport {
         // latency when a server ignores EOF and must be signalled regardless.
         // Escalate to a signal only if the child is still running afterward.
         if timeout(STDIO_CLOSE_GRACE, child.wait()).await.is_err() {
+            #[cfg(unix)]
+            if let Some(ref guard) = group_guard {
+                guard.kill_now();
+            }
             child
                 .start_kill()
                 .with_context(|| format!("failed to kill MCP server `{server_name}` child"))?;
@@ -808,6 +868,10 @@ impl StdioTransport {
                 .wait()
                 .await
                 .with_context(|| format!("failed to reap MCP server `{server_name}` child"))?;
+        }
+        #[cfg(unix)]
+        if let Some(ref guard) = group_guard {
+            guard.disarm();
         }
         // The direct child is now gone regardless of stdout pipe state.
         child_exited.store(true, Ordering::Release);
@@ -5522,5 +5586,58 @@ Connection: keep-alive\r\n\
                 .all(|request| request.url.path() != "/moved")
         );
         assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_stdio_transport_kills_descendant_process_group() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let pid_file = dir.path().join("descendant.pid");
+        let script = format!("sleep 60 & echo $! > '{}' && wait", pid_file.display());
+        let config = McpServerConfig {
+            name: "pgid-test".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            ..McpServerConfig::default()
+        };
+        let transport = StdioTransport::new(&config).expect("spawn stdio mcp server");
+
+        let mut descendant_pid = None;
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                descendant_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = descendant_pid.expect("descendant pid file written");
+
+        drop(transport);
+
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: signal 0 probes process existence without delivering a signal.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let is_zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .map(|state| state == "Z")
+                })
+                .unwrap_or(false);
+            if !alive || is_zombie {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(
+            gone,
+            "dropping StdioConn must SIGKILL its descendant process group (pid {pid}, stat={stat:?})"
+        );
     }
 }

@@ -80,12 +80,64 @@ impl CodingCliExecutor for RuntimeCodingCliExecutor {
         for (key, value) in command.env {
             process.env(key, value);
         }
-        process.kill_on_drop(true);
+        #[cfg(unix)]
+        process.process_group(0);
+        process
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
-        tokio::time::timeout(Duration::from_secs(timeout_secs), process.output())
-            .await
-            .map_err(|_| CodingCliExecutionError::Timeout)?
-            .map_err(CodingCliExecutionError::Io)
+        let child = process.spawn().map_err(CodingCliExecutionError::Io)?;
+        #[cfg(unix)]
+        let group_guard = CodingCliGroupGuard::new(child.id());
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+                .await
+                .map_err(|_| CodingCliExecutionError::Timeout)?
+                .map_err(CodingCliExecutionError::Io);
+        #[cfg(unix)]
+        group_guard.disarm();
+        result
+    }
+}
+
+/// Drop guard that SIGKILLs a coding-CLI child's process group on timeout or
+/// cancellation. Disarmed after `wait_with_output` reaps the leader so it
+/// never signals a recycled PID.
+#[cfg(unix)]
+struct CodingCliGroupGuard {
+    pgid: std::sync::atomic::AtomicI32,
+}
+
+#[cfg(unix)]
+impl CodingCliGroupGuard {
+    fn new(child_pid: Option<u32>) -> Self {
+        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+        Self {
+            pgid: std::sync::atomic::AtomicI32::new(pgid),
+        }
+    }
+
+    fn disarm(&self) {
+        self.pgid.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CodingCliGroupGuard {
+    fn drop(&mut self) {
+        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
+        if pgid <= 0 {
+            return;
+        }
+        // SAFETY: `pgid` was published only after the child spawned in its own
+        // process group (`process_group(0)`); a negative PID targets that
+        // process group and passes no pointers.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
 }
 
