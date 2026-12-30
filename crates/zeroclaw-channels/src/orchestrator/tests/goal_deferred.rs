@@ -1613,6 +1613,11 @@ enum MatrixFailureDeliveryCase {
     AckFailure,
 }
 
+// These fixture commands occupy one timestamped line before channel metadata.
+fn fixture_command(content: &str) -> &str {
+    content.lines().next().unwrap_or_default()
+}
+
 #[tokio::test]
 async fn matrix_goal_ack_failure_delivery_releases_goal_command_lock() {
     if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
@@ -1679,7 +1684,7 @@ impl ModelProvider for GoalOrdinaryLaneFailureProvider {
             .iter()
             .rev()
             .find(|message| message.role == "user");
-        let text = match user.map(|message| message.content.as_str()) {
+        let text = match user.map(|message| fixture_command(&message.content)) {
             Some(user) if user.ends_with("fixture-held-ordinary-lane") => {
                 self.ordinary_entered.notify_one();
                 self.ordinary_release.notified().await;
@@ -5725,8 +5730,7 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
                 .expect("earlier ordinary turn must run after the Goal worker releases its lease");
                 assert!(provider.requests.lock().unwrap()[1].iter().any(|row| {
                     row.role == "user"
-                        && row
-                            .content
+                        && fixture_command(&row.content)
                             .ends_with("ordinary request queued before reset")
                 }));
                 // BR69(j): deletion and earlier ordinary admission are unordered after drain.

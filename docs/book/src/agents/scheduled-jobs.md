@@ -246,7 +246,7 @@ longer. Without `delivery`, or with
 
 One case announces without being asked. When an agent calls `cron_add` for an
 agent job, or with any non-empty `prompt`, from a conversation on Telegram,
-Discord, Slack, Mattermost, Matrix, DingTalk, Lark or Feishu, the delivery
+Discord, Slack, Mattermost, Matrix, DingTalk, Lark, Feishu or Nostr, the delivery
 fields the call leaves out default to an
 announcement back to that chat or channel: `mode` becomes `"announce"`, and
 `channel` and `to` are filled in. `thread_id` is not, so a job created inside a

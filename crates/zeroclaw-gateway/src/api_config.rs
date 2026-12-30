@@ -8225,7 +8225,7 @@ mod tests {
         let revision_before = state.config.revision();
 
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
@@ -11590,14 +11590,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
 
         // Persist failed -> error response, not a clean rename.
@@ -11659,14 +11659,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(resp.status().is_success(), "a clean rename returns success");
 
@@ -11746,14 +11746,14 @@ mod tests {
         // Re-issue the SAME rename. Beforethis returned 404 (from absent in
         // the committed config); now it resumes and re-runs the lagging effects.
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(
             resp.status().is_success(),

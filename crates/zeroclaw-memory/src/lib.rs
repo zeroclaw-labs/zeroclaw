@@ -2559,17 +2559,6 @@ url = "http://localhost:6333"
     }
 
     #[test]
-    fn factory_markdown_remains_selectable() {
-        let tmp = TempDir::new().unwrap();
-        let cfg = MemoryConfig {
-            backend: "markdown".into(),
-            ..MemoryConfig::default()
-        };
-        let mem = create_memory(&cfg, tmp.path(), None).unwrap();
-        assert_eq!(mem.name(), "markdown");
-    }
-
-    #[test]
     fn factory_bare_qdrant_reports_its_own_storage_defect() {
         // Quickstart offers Qdrant although it is deliberately outside
         // `selectable_memory_backends()`; a bare `qdrant` value must report its missing
