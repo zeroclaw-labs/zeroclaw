@@ -1,6 +1,6 @@
 use super::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, PrincipalScope, ProceduralMessage,
-    StoreOptions,
+    RecallOptions, StoreOptions,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -126,12 +126,9 @@ impl AgentScopedMemory {
 
     async fn recall_with_category_refill(
         &self,
-        allowed_agent_ids: &[&str],
         query: &str,
         limit: usize,
-        session_id: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
+        options: RecallOptions<'_>,
     ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -141,14 +138,7 @@ impl AgentScopedMemory {
         loop {
             let entries = self
                 .inner
-                .recall_for_agents(
-                    allowed_agent_ids,
-                    query,
-                    fetch_limit,
-                    session_id,
-                    since,
-                    until,
-                )
+                .recall_with_options(query, fetch_limit, options)
                 .await?;
             let backend_may_have_more = entries.len() >= fetch_limit;
             let filtered = self.filter_entries(entries);
@@ -409,8 +399,7 @@ impl Memory for AgentScopedMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        let allowed = self.allowed_slice();
-        self.recall_with_category_refill(&allowed, query, limit, session_id, since, until)
+        self.recall_with_options(query, limit, RecallOptions::new(session_id, since, until))
             .await
     }
 
@@ -423,22 +412,28 @@ impl Memory for AgentScopedMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        if caller_allowed.is_empty() {
-            let bound: Vec<&str> = self.allowed_agent_ids.iter().map(String::as_str).collect();
-            return self
-                .recall_with_category_refill(&bound, query, limit, session_id, since, until)
-                .await;
-        }
+        let options = RecallOptions::new(session_id, since, until).for_agents(caller_allowed);
+        self.recall_with_options(query, limit, options).await
+    }
 
-        let intersected: Vec<&str> = caller_allowed
-            .iter()
-            .copied()
-            .filter(|id| self.allowed_agent_ids.contains(*id))
-            .collect();
-        if intersected.is_empty() {
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> Result<Vec<MemoryEntry>> {
+        let allowed = match options.allowed_agent_ids {
+            None | Some([]) => self.allowed_slice(),
+            Some(ids) => ids
+                .iter()
+                .copied()
+                .filter(|id| self.allowed_agent_ids.contains(*id))
+                .collect(),
+        };
+        if allowed.is_empty() {
             return Ok(Vec::new());
         }
-        self.recall_with_category_refill(&intersected, query, limit, session_id, since, until)
+        self.recall_with_category_refill(query, limit, options.for_agents(&allowed))
             .await
     }
 
@@ -653,17 +648,11 @@ impl Memory for AgentScopedMemory {
                 {
                     return false;
                 }
-                if let Some(ref since) = filter.since
-                    && e.timestamp.as_str() < since.as_str()
-                {
-                    return false;
-                }
-                if let Some(ref until) = filter.until
-                    && e.timestamp.as_str() > until.as_str()
-                {
-                    return false;
-                }
-                true
+                crate::timestamp_in_range(
+                    &e.timestamp,
+                    filter.since.as_deref(),
+                    filter.until.as_deref(),
+                )
             })
             .collect())
     }
@@ -1514,6 +1503,45 @@ mod tests {
             !hits.iter().any(|e| e.key == "rogue-key"),
             "caller allowlist must be intersected, not unioned"
         );
+    }
+
+    #[tokio::test]
+    async fn export_compares_rfc3339_bounds_as_instants() {
+        let (_tmp, inner) = fresh_sqlite();
+        let alpha = inner.ensure_agent_uuid("alpha").await.unwrap();
+        let wrapper = AgentScopedMemory::new(as_dyn(inner.clone()), &alpha, Vec::<String>::new());
+        let rows = [
+            ("inside", "2026-09-26T12:30:00+08:00"),       // 04:30Z
+            ("previous_day", "2026-09-26T04:30:00+08:00"), // 2026-09-25T20:30Z
+        ];
+        for (key, created_at) in rows {
+            wrapper
+                .store(key, key, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            inner
+                .connection()
+                .lock()
+                .execute(
+                    "UPDATE memories SET created_at = ?1 WHERE key = ?2",
+                    rusqlite::params![created_at, key],
+                )
+                .unwrap();
+        }
+
+        let filter = ExportFilter {
+            since: Some("2026-09-26T04:00:00Z".into()),
+            until: Some("2026-09-26T05:00:00Z".into()),
+            ..Default::default()
+        };
+        let keys: Vec<_> = wrapper
+            .export(&filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(keys, ["inside"]);
     }
 
     #[tokio::test]

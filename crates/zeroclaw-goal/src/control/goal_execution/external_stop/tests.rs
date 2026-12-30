@@ -656,22 +656,31 @@ async fn held_launch_holder_lookup_error_preserves_earlier_external_pause_fault(
         state.lookup_failure_text = Some("holder lookup unavailable");
     }
     let error = launch.reconcile_held().await.unwrap_err();
-    assert_fault(&error, "fixture cleanup pause unavailable");
-    let layer = error.downcast_ref::<GoalLifecycleSecondaryError>().unwrap();
-    assert_fault(&layer.secondary, "holder lookup unavailable");
-    assert_fault(&layer.primary, "fixture cleanup pause unavailable");
-    assert!(
-        layer
-            .primary
-            .downcast_ref::<GoalLifecycleSecondaryError>()
-            .is_none()
-    );
-    for text in [
-        "fixture cleanup pause unavailable",
-        "holder lookup unavailable",
-    ] {
-        assert_eq!(format!("{error:#}").matches(text).count(), 1);
+    fn assert_attempts(error: &anyhow::Error) {
+        assert_fault(error, "fixture cleanup pause unavailable");
+        let layer = error.downcast_ref::<GoalLifecycleSecondaryError>().unwrap();
+        assert_fault(&layer.secondary, "holder lookup unavailable");
+        assert_fault(&layer.primary, "fixture cleanup pause unavailable");
+        assert!(
+            layer
+                .primary
+                .downcast_ref::<GoalLifecycleSecondaryError>()
+                .is_none()
+        );
+        // Both the external stop and the launch holder attempted a pause.
+        // The lookup fault belongs only to the holder's attempt.
+        let counts = |cause: &anyhow::Error| {
+            let chain = format!("{cause:#}");
+            (
+                chain.matches("fixture cleanup pause unavailable").count(),
+                chain.matches("holder lookup unavailable").count(),
+            )
+        };
+        assert_eq!(counts(&layer.primary), (1, 0));
+        assert_eq!(counts(&layer.secondary), (1, 1));
+        assert_eq!(counts(error), (2, 1));
     }
+    assert_attempts(&error);
     assert!(
         fixture
             .supervisor
@@ -681,7 +690,7 @@ async fn held_launch_holder_lookup_error_preserves_earlier_external_pause_fault(
             .is::<GoalExternalStopClosed>()
     );
     assert!(!fixture.supervisor.try_retire().await);
-    assert_eq!(fixture.registry.0.lock().unwrap().pause_calls, 1);
+    assert_eq!(fixture.registry.0.lock().unwrap().pause_calls, 2);
     {
         let mut state = fixture.registry.0.lock().unwrap();
         state.fail_pause = false;
@@ -689,23 +698,8 @@ async fn held_launch_holder_lookup_error_preserves_earlier_external_pause_fault(
         state.lookup_failure_text = None;
     }
     let error = launch.reconcile_held().await.unwrap_err();
-    assert_fault(&error, "fixture cleanup pause unavailable");
-    let layer = error.downcast_ref::<GoalLifecycleSecondaryError>().unwrap();
-    assert_fault(&layer.secondary, "holder lookup unavailable");
-    assert_fault(&layer.primary, "fixture cleanup pause unavailable");
-    assert!(
-        layer
-            .primary
-            .downcast_ref::<GoalLifecycleSecondaryError>()
-            .is_none()
-    );
-    for text in [
-        "fixture cleanup pause unavailable",
-        "holder lookup unavailable",
-    ] {
-        assert_eq!(format!("{error:#}").matches(text).count(), 1);
-    }
-    assert_eq!(fixture.registry.0.lock().unwrap().pause_calls, 2);
+    assert_attempts(&error);
+    assert_eq!(fixture.registry.0.lock().unwrap().pause_calls, 3);
     launch.settled();
     assert!(fixture.supervisor.try_retire().await);
 }

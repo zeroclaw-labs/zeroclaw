@@ -56,10 +56,12 @@ impl From<GoalParentTurnCheckpoint> for PendingBoundary {
     }
 }
 
+type WorkerTicket = Result<GoalDeferredControlTicket, GoalCheckpointRegistrationError>;
+
 struct EpochHandoff {
     task_id: String,
     execution_epoch: i64,
-    sender: oneshot::Sender<GoalDeferredControlTicket>,
+    sender: oneshot::Sender<WorkerTicket>,
 }
 
 enum WaitResource {
@@ -67,7 +69,7 @@ enum WaitResource {
     Boundary {
         checkpoint: GoalParentTurnCheckpoint,
         settle_predecessor: bool,
-        handoff: Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+        handoff: Option<oneshot::Receiver<WorkerTicket>>,
     },
     Predecessor {
         scope: GoalExecutionScope,
@@ -133,8 +135,10 @@ impl fmt::Debug for GoalDeferredCommit {
     }
 }
 
-/// A wait ended before it could obtain live command authority. `response` is
-/// the current durable outcome, not an inferred lifecycle transition.
+/// A wait ended before it could obtain live command authority. `response`
+/// returns [`GoalResponse::Stale`] without projecting durable Goal state.
+/// Use [`Self::registration_error`] for a typed rejection even if
+/// settling the rejected intent also fails.
 #[derive(Debug)]
 pub struct GoalDeferredClosed {
     response: GoalResponse,
@@ -145,10 +149,18 @@ impl GoalDeferredClosed {
     pub fn response(&self) -> &GoalResponse {
         &self.response
     }
+
+    /// The typed registration rejection, if the deferred wait ended with one.
+    pub fn registration_error(&self) -> Option<GoalCheckpointRegistrationError> {
+        self.cause.downcast_ref().copied()
+    }
 }
 
 impl fmt::Display for GoalDeferredClosed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(rejection) = self.registration_error() {
+            return fmt::Display::fmt(&rejection, formatter);
+        }
         formatter.write_str("Goal deferred control closed before admission")
     }
 }
@@ -156,6 +168,12 @@ impl fmt::Display for GoalDeferredClosed {
 impl std::error::Error for GoalDeferredClosed {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.cause.as_ref())
+    }
+}
+
+fn ticket_exhaustion_settlement() -> GoalControlIntentSettlement {
+    GoalControlIntentSettlement::Abandoned {
+        reason: "checkpoint_ticket_sequence_exhausted".into(),
     }
 }
 
@@ -167,10 +185,13 @@ struct IntentGuard {
     open: bool,
     cleanup: Option<(Weak<GoalExecutionSupervisor>, String, Uuid)>,
     drop_reason: GoalControlAbandonReason,
+    /// Retain the canonical outcome across projection and audit awaits.
+    decision: Option<GoalControlIntentSettlement>,
 }
 
 impl IntentGuard {
     async fn settle(&mut self, settlement: GoalControlIntentSettlement) -> Result<()> {
+        self.decision = Some(settlement.clone());
         self.registry
             .settle_control_intent(&self.intent.intent_id, settlement)
             .await?;
@@ -189,17 +210,17 @@ impl Drop for IntentGuard {
         let registry = self.registry.clone();
         let intent_id = self.intent.intent_id.clone();
         let open = self.open;
-        let reason = self.drop_reason.token();
+        let settlement =
+            self.decision
+                .take()
+                .unwrap_or_else(|| GoalControlIntentSettlement::Abandoned {
+                    reason: self.drop_reason.token().into(),
+                });
         let cleanup = self.cleanup.take();
         zeroclaw_spawn::spawn!(async move {
             if open
                 && registry
-                    .settle_control_intent(
-                        &intent_id,
-                        GoalControlIntentSettlement::Abandoned {
-                            reason: reason.into(),
-                        },
-                    )
+                    .settle_control_intent(&intent_id, settlement)
                     .await
                     .is_err()
             {
@@ -208,7 +229,7 @@ impl Drop for IntentGuard {
                 zeroclaw_log::record!(ERROR,
                     zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note)
                         .with_attrs(serde_json::json!({"error_key": "goal_control_intent_settlement_failed"})),
-                    "Goal control intent abandonment could not be persisted");
+                    "Goal control intent settlement could not be persisted");
             }
             if let Some((supervisor, session, generation)) = cleanup
                 && let Some(supervisor) = supervisor.upgrade()
@@ -348,27 +369,34 @@ impl GoalExecutionSupervisor {
                 task.execution_epoch,
             )?;
             if self.owns_scope(&scope).await {
-                guard = Some(
-                    self.record_intent(settings, &ingress, &command, current.as_ref())
-                        .await?,
-                );
-                if let Some(ticket) = self.register_deferred_control(&scope).await? {
-                    drop(submission);
-                    let control = GoalDeferredControl {
-                        supervisor: self.clone(),
-                        driver,
-                        ingress,
-                        command: Some(command),
-                        guard: guard
-                            .take()
-                            .context("Goal intent missing after registration")?,
-                        resource: Some(WaitResource::Worker(ticket)),
-                        custody,
-                    };
-                    return Ok(GoalControlAdmission::Queued {
-                        response: GoalResponse::Queued(kind),
-                        deferred: control,
-                    });
+                let mut worker_guard = self
+                    .record_intent(settings, &ingress, &command, current.as_ref())
+                    .await?;
+                match self.register_deferred_control(&scope).await {
+                    Ok(Some(ticket)) => {
+                        drop(submission);
+                        let control = GoalDeferredControl {
+                            supervisor: self.clone(),
+                            driver,
+                            ingress,
+                            command: Some(command),
+                            guard: worker_guard,
+                            resource: Some(WaitResource::Worker(ticket)),
+                            custody,
+                        };
+                        return Ok(GoalControlAdmission::Queued {
+                            response: GoalResponse::Queued(kind),
+                            deferred: control,
+                        });
+                    }
+                    Ok(None) => guard = Some(worker_guard),
+                    Err(rejection) => {
+                        drop(submission);
+                        return match worker_guard.settle(ticket_exhaustion_settlement()).await {
+                            Ok(()) => Err(rejection.into()),
+                            Err(cause) => Err(cause.context(rejection)),
+                        };
+                    }
                 }
             }
         }
@@ -415,7 +443,11 @@ impl GoalExecutionSupervisor {
             let result = self
                 .engine
                 .runtime
-                .apply_submission_with_launch_guard(settings, submission, Some(&mut launch_guard))
+                .apply_submission(
+                    settings,
+                    submission,
+                    SubmissionGuards::direct(&mut launch_guard),
+                )
                 .await?;
             return Ok(GoalControlAdmission::Direct(self.execution_submission(
                 result,
@@ -462,7 +494,7 @@ impl GoalExecutionSupervisor {
         guard: &mut IntentGuard,
     ) -> (
         GoalParentTurnCheckpoint,
-        Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+        Option<oneshot::Receiver<WorkerTicket>>,
     ) {
         let checkpoint = GoalParentTurnCheckpoint::new();
         let session = ingress.session_key().durable_id();
@@ -520,10 +552,10 @@ impl GoalExecutionSupervisor {
             });
             if matches && let Some(handoff) = entry.handoff.take() {
                 match worker.register_control() {
-                    Ok(ticket) => {
-                        let _ = handoff.sender.send(ticket);
+                    Err(GoalCheckpointRegistrationError::Closed) => entry.checkpoint.close(),
+                    result => {
+                        let _ = handoff.sender.send(result);
                     }
-                    Err(_) => entry.checkpoint.close(),
                 }
             } else {
                 retained.push(entry);
@@ -586,6 +618,7 @@ impl GoalExecutionSupervisor {
             open: true,
             cleanup: None,
             drop_reason: GoalControlAbandonReason::ControlDropped,
+            decision: None,
         })
     }
 
@@ -649,9 +682,12 @@ impl GoalDeferredControl {
                 boundary,
             }),
             Err(error) => {
-                let closed = error.is::<GoalCheckpointClosed>();
-                let settlement = match (&self.resource, closed) {
-                    (Some(WaitResource::Worker(_)), true) => {
+                let rejection = error
+                    .downcast_ref::<GoalCheckpointRegistrationError>()
+                    .copied();
+                let settlement = match &self.resource {
+                    _ if rejection.is_some() => ticket_exhaustion_settlement(),
+                    Some(WaitResource::Worker(_)) if error.is::<GoalCheckpointClosed>() => {
                         GoalControlIntentSettlement::Superseded {
                             reason: "checkpoint_closed".into(),
                         }
@@ -663,7 +699,10 @@ impl GoalDeferredControl {
                 if let Err(cause) = self.guard.settle(settlement).await {
                     return Err(GoalDeferredClosed {
                         response: GoalResponse::Stale,
-                        cause,
+                        cause: match rejection {
+                            Some(rejection) => cause.context(rejection),
+                            None => cause.context(error),
+                        },
                     });
                 }
                 // This error path has no fresh host settings. Do not expose
@@ -715,7 +754,7 @@ impl GoalDeferredControl {
 
         loop {
             enum Next<T> {
-                Handoff(Result<GoalDeferredControlTicket, oneshot::error::RecvError>),
+                Handoff(Result<WorkerTicket, oneshot::error::RecvError>),
                 Value(T),
             }
             let has_handoff = handoff.is_some();
@@ -728,7 +767,7 @@ impl GoalDeferredControl {
             let lease = match next {
                 Next::Value(lease) => lease,
                 Next::Handoff(Ok(ticket)) => {
-                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.resource = Some(WaitResource::Worker(ticket?));
                     self.guard.cleanup = None;
                     return self.wait_for_worker().await;
                 }
@@ -750,7 +789,9 @@ impl GoalDeferredControl {
                 self.guard.cleanup = None;
                 if let Some(mut receiver) = handoff.take() {
                     receiver.close();
-                    drop(receiver.try_recv());
+                    if let Ok(ticket) = receiver.try_recv() {
+                        drop(ticket?);
+                    }
                 }
                 return Ok((lease, Some(boundary)));
             }
@@ -765,7 +806,7 @@ impl GoalDeferredControl {
             match next {
                 Next::Value(boundary) => drop(boundary),
                 Next::Handoff(Ok(ticket)) => {
-                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.resource = Some(WaitResource::Worker(ticket?));
                     self.guard.cleanup = None;
                     return self.wait_for_worker().await;
                 }
@@ -937,13 +978,16 @@ impl GoalDeferredReady {
             Some(gate) => match gate.admit(&command).await {
                 Ok(admission) => admission,
                 Err(error) => {
-                    control
+                    return match control
                         .guard
                         .settle(GoalControlIntentSettlement::Abandoned {
                             reason: "refused_admission".into(),
                         })
-                        .await?;
-                    return Err(error);
+                        .await
+                    {
+                        Ok(()) => Err(error),
+                        Err(cause) => Err(cause.context(error)),
+                    };
                 }
             },
             None => None,
@@ -1012,29 +1056,36 @@ impl GoalDeferredReady {
                 lease: Some(lease),
             }
         } else {
-            control
+            match control
                 .supervisor
                 .engine
                 .runtime
-                .submit_bound_with_launch_guard(
+                .submit_bound(
                     settings,
                     control.ingress.clone(),
                     control.driver.clone(),
                     command,
                     lease,
-                    &mut launch_guard,
+                    SubmissionGuards {
+                        launch: Some(&mut launch_guard),
+                        decision: Some(&mut control.guard.decision),
+                    },
                 )
-                .await?
+                .await
+            {
+                Ok(submission) => submission,
+                Err(error) => {
+                    drop(launch_guard);
+                    if let Some(decision) = control.guard.decision.clone()
+                        && let Err(audit) = control.guard.settle(decision).await
+                    {
+                        return Err(error
+                            .context(format!("persist Goal control transition audit: {audit:#}")));
+                    }
+                    return Err(error);
+                }
+            }
         };
-        let applied = matches!(
-            runtime_submission.response(),
-            GoalResponse::Started(_)
-                | GoalResponse::CreatedPaused(_)
-                | GoalResponse::Resumed(_)
-                | GoalResponse::Paused(_)
-                | GoalResponse::BudgetUpdated(_)
-                | GoalResponse::ObjectiveUpdated
-        );
         // Own the durable admission before audit persistence can suspend.
         let mut submission = control.supervisor.execution_submission(
             runtime_submission,
@@ -1046,13 +1097,11 @@ impl GoalDeferredReady {
             settings,
         );
         if needs_audit {
-            let settlement = if applied {
-                GoalControlIntentSettlement::Applied
-            } else {
+            let settlement = control.guard.decision.clone().unwrap_or_else(|| {
                 GoalControlIntentSettlement::Superseded {
                     reason: "transition_not_applied".into(),
                 }
-            };
+            });
             if let Err(error) = control.guard.settle(settlement).await {
                 let error = error.context("persist Goal control transition audit");
                 if submission.launch_guard.scope().is_none() {

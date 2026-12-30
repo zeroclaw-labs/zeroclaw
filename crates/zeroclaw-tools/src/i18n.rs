@@ -350,7 +350,7 @@ mod tests {
             (
                 "tool-model-call-gate-goal-unsupported",
                 vec![],
-                "This tool cannot report its model usage to the Goal, so its model call is not available inside a Goal operation. No request was sent.",
+                "This tool is temporarily unavailable during a Goal because its model usage cannot yet be accounted. No request was sent; the Goal can continue.",
                 "Appel indisponible.",
             ),
             (

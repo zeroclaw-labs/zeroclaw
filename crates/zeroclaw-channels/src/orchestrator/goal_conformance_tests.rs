@@ -349,7 +349,7 @@ async fn boot_daemon(
     config: Config,
 ) -> tokio::task::JoinHandle<anyhow::Result<zeroclaw_runtime::daemon::DaemonExit>> {
     let mut registry = zeroclaw_runtime::daemon::DaemonRegistry::new();
-    registry.register_gateway(Box::new(|_, _, _, _, _, controls, _, _, _| {
+    registry.register_gateway(Box::new(|_, _, _, _, _, controls, _, _, _, _| {
         Box::pin(async move {
             let mut shutdown = controls.unwrap().shutdown_tx.subscribe();
             while !*shutdown.borrow_and_update() {

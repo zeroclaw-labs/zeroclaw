@@ -3,6 +3,7 @@
     clippy::useless_format,
     clippy::manual_inspect
 )]
+#![recursion_limit = "256"]
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 //! Agent runtime — orchestration, security, observability, cron, SOP, skills, hardware, and more.
 
@@ -36,7 +37,15 @@ pub use zeroclaw_kernel::control_plane;
 // `crate::observability::*` / `crate::process_stats::*` / `crate::cost::*`
 // paths so internal code and open PRs don't churn on move days.
 pub use zeroclaw_observability::cost;
-pub use zeroclaw_observability::observability;
+pub mod observability {
+    pub use zeroclaw_observability::observability::*;
+
+    pub fn create_observer(
+        config: &zeroclaw_config::schema::ObservabilityConfig,
+    ) -> Box<dyn Observer> {
+        create_observer_with_tool_scrubber(config, crate::agent::loop_::scrub_for_export)
+    }
+}
 pub use zeroclaw_observability::process_stats;
 pub mod cron;
 pub mod daemon;

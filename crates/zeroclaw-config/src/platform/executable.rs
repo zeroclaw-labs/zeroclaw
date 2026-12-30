@@ -237,8 +237,20 @@ mod tests {
 
     fn executable(dir: &Path, name: &str, mode: u32) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        if mode & 0o111 != 0 {
+            // Copy an existing binary from a child so this process never writes
+            // a fresh executable, and the result stays a regular file.
+            let copied = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+                .arg("/usr/bin/true")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(copied.success(), "copy executable fixture");
+        } else {
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
         path
     }
 

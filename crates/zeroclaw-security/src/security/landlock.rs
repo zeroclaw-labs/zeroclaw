@@ -4,8 +4,8 @@
 
 #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
 use landlock::{
-    AccessFs, BitFlags, Errno, PathBeneath, PathFd, PathFdError, Ruleset, RulesetAttr,
-    RulesetCreated, RulesetCreatedAttr,
+    ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, Errno, PathBeneath, PathFd,
+    PathFdError, Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr,
 };
 #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
 use std::os::unix::process::CommandExt;
@@ -13,6 +13,41 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use crate::security::traits::Sandbox;
+
+/// Whether this kernel implements Landlock at all.
+///
+/// The question has to be asked explicitly, because the default ruleset
+/// cannot answer it: `Ruleset::default()` is `CompatLevel::BestEffort`, and
+/// best effort on a kernel without Landlock is *success* — the ruleset is
+/// created, carries nothing, and `restrict_self` reports `NotEnforced` in the
+/// forked child, where no caller is left to read it. Availability therefore
+/// answered "landlock" on kernels that enforce nothing, auto-detection picked
+/// it ahead of every working backend, and commands ran unconfined while the
+/// daemon named a sandbox. Measured on Astra Linux SE 1.8.7 (kernel 6.18,
+/// Landlock compiled in but absent from the LSM list): `with_roots` returned
+/// `Ok`, `restrict_self` returned `NotEnforced`, and a path outside every rule
+/// stayed readable.
+///
+/// `CompatLevel::HardRequirement` over the ABI 1 access set is the crate's own
+/// way to turn that absence into an error. ABI 1 (Linux 5.13) and not the
+/// current ABI on purpose: this asks whether Landlock exists, not whether this
+/// kernel is new enough for the newest rights — the ruleset the sandbox
+/// actually builds stays best-effort, so a 5.13 kernel still enforces what it
+/// can.
+#[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
+fn kernel_enforces_landlock() -> std::io::Result<()> {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .and_then(|ruleset| ruleset.create())
+        .map(|_| ())
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("Landlock is not enforced by this kernel: {e}"),
+            )
+        })
+}
 
 /// Landlock sandbox backend for Linux
 #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
@@ -337,6 +372,8 @@ impl LandlockSandbox {
     /// child process via `pre_exec` (see `wrap_command`), so only the
     /// child is restricted — the daemon (parent) process is never affected.
     fn build_ruleset(&self) -> std::io::Result<RulesetCreated> {
+        kernel_enforces_landlock()?;
+
         let mut ruleset = Ruleset::default()
             .handle_access(handled_access())
             .and_then(|ruleset| ruleset.create())
@@ -654,11 +691,7 @@ impl Sandbox for LandlockSandbox {
     }
 
     fn is_available(&self) -> bool {
-        // Try to create a minimal ruleset to verify availability
-        Ruleset::default()
-            .handle_access(AccessFs::ReadFile)
-            .and_then(|ruleset| ruleset.create())
-            .is_ok()
+        kernel_enforces_landlock().is_ok()
     }
 
     fn name(&self) -> &str {
@@ -736,6 +769,43 @@ impl Sandbox for LandlockSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Availability must agree with the kernel, asked the one way that never
+    /// degrades: `landlock_create_ruleset(NULL, 0,
+    /// LANDLOCK_CREATE_RULESET_VERSION)` answers with the ABI version where
+    /// Landlock exists and fails where it does not. The crate's default
+    /// compatibility layer cannot be that oracle — it is what reported a
+    /// ruleset as created on a kernel that enforces nothing.
+    ///
+    /// Compare only the hard-requirement probe. Building the full ruleset
+    /// can also fail if a required path is missing, even on a kernel that
+    /// supports Landlock.
+    #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
+    #[test]
+    fn availability_agrees_with_what_the_kernel_reports() {
+        const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+        // SAFETY: a version query, not a ruleset: the null attribute pointer
+        // with size 0 is exactly what this flag requires, and the kernel
+        // either answers with a version or fails. Nothing is created and the
+        // calling process is not restricted.
+        let abi = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0_usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        let kernel_enforces = abi > 0;
+
+        let available = kernel_enforces_landlock().is_ok();
+
+        assert_eq!(
+            available, kernel_enforces,
+            "landlock availability ({available}) must follow the kernel's own answer \
+             (ABI query returned {abi})"
+        );
+    }
 
     /// The overlap predicate that decides whether a tier stays authoritative.
     ///
@@ -849,16 +919,19 @@ mod tests {
         assert_eq!(LandlockSandbox.name(), "landlock");
     }
 
+    #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
     #[test]
     fn landlock_with_none_workspace() {
-        // Should work even without a workspace directory
-        let result = LandlockSandbox::with_workspace(None);
-        // On Linux with sandbox-landlock feature, this must succeed.
-        // On other platforms or without the feature, failure is acceptable.
-        if cfg!(all(feature = "sandbox-landlock", target_os = "linux")) {
-            let sandbox = result.expect("landlock should succeed on linux with feature enabled");
-            assert!(sandbox.is_available());
+        // Nothing to assert on a kernel without Landlock: the backend
+        // correctly refuses to exist there. Same early return the Seatbelt
+        // tests use when `sandbox-exec` is absent.
+        if kernel_enforces_landlock().is_err() {
+            return;
         }
+        // Should work even without a workspace directory
+        let sandbox = LandlockSandbox::with_workspace(None)
+            .expect("landlock should succeed on linux with feature enabled");
+        assert!(sandbox.is_available());
     }
 
     // ── Parent-process protection ──
@@ -1002,6 +1075,12 @@ mod tests {
     #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
     #[test]
     fn wrap_command_multiple_distinct_commands() {
+        // Nothing to assert on a kernel without Landlock: the backend
+        // correctly refuses to exist there. Same early return the Seatbelt
+        // tests use when `sandbox-exec` is absent.
+        if kernel_enforces_landlock().is_err() {
+            return;
+        }
         let sandbox = LandlockSandbox::new().expect("Failed to create landlock sandbox");
 
         for i in 0..3 {
@@ -1017,6 +1096,12 @@ mod tests {
     #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
     #[test]
     fn wrap_command_with_workspace_does_not_restrict_parent() {
+        // Nothing to assert on a kernel without Landlock: the backend
+        // correctly refuses to exist there. Same early return the Seatbelt
+        // tests use when `sandbox-exec` is absent.
+        if kernel_enforces_landlock().is_err() {
+            return;
+        }
         let tmp = tempfile::TempDir::new().expect("must create temp dir");
 
         let sandbox = LandlockSandbox::with_workspace(Some(tmp.path().to_path_buf()))

@@ -12,9 +12,9 @@
 //! when it should wait.
 //!
 //! The responder accepts on the already-bound listener during that window and
-//! answers `GET {prefix}/health` with the same body as the real handler
-//! (including the runtime health components), closing the connection after
-//! the response. Every other plain-HTTP connection is left unread and handed
+//! answers `GET {prefix}/health` with the runtime health and pairing fields,
+//! closing the connection after the response. The full router also reports
+//! its chat transport. Every other plain-HTTP connection is left unread and handed
 //! to the gateway's accept loop ([`DeferredConnections`]), so a request for a
 //! real route waits for the real router exactly as it waited in the listen
 //! backlog before, instead of failing. Over TLS the request path is only
@@ -174,9 +174,10 @@ impl Drop for StartupHealthResponder {
 /// cleared once the responder has handed over its last connection.
 /// Cancel-safe, like `TcpListener::accept`.
 pub(crate) async fn accept_next(
-    listener: &TcpListener,
+    accept: impl std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
     deferred: &mut Option<DeferredConnections>,
 ) -> std::io::Result<(TcpStream, SocketAddr)> {
+    tokio::pin!(accept);
     let drained = match deferred.as_mut() {
         Some(handed_over) => tokio::select! {
             biased;
@@ -184,14 +185,14 @@ pub(crate) async fn accept_next(
                 Some(connection) => return Ok(connection),
                 None => true,
             },
-            accepted = listener.accept() => return accepted,
+            accepted = &mut accept => return accepted,
         },
         None => false,
     };
     if drained {
         *deferred = None;
     }
-    listener.accept().await
+    accept.await
 }
 
 /// Accept on the listener in `slot`; `Ready(None)` once it has been taken.
@@ -439,11 +440,13 @@ mod tests {
         deferred: &mut Option<DeferredConnections>,
         expected_head: &[u8],
     ) {
-        let (mut accepted, _) =
-            tokio::time::timeout(Duration::from_secs(1), accept_next(listener, deferred))
-                .await
-                .expect("connection must reach the gateway's accept loop")
-                .unwrap();
+        let (mut accepted, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            accept_next(listener.accept(), deferred),
+        )
+        .await
+        .expect("connection must reach the gateway's accept loop")
+        .unwrap();
         // Read the whole request head: closing with unread bytes would RST.
         let mut head = Vec::new();
         let mut buf = [0u8; 256];

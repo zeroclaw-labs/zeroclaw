@@ -145,8 +145,9 @@ impl FenceLease {
                         output_tokens: Some(2),
                         cached_input_tokens: Some(0),
                         cache_creation_input_tokens: Some(0),
+                        ..Default::default()
                     },
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -206,6 +207,13 @@ impl FenceLease {
 
 #[async_trait]
 impl GoalSessionExecutionLease for FenceLease {
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &zeroclaw_goal::GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture does not own a refused parent checkpoint")
+    }
+
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }
@@ -591,7 +599,7 @@ async fn run_case(
             }
             Uncertainty::Pending => (
                 concat!(
-                    "core_error:Goal failure lost its execution fence: Goal accounting is ",
+                    "core_error:Goal accounting is ",
                     "incomplete: an earlier Goal model call has not settled; ",
                     "no further Goal model call will be admitted"
                 ),
@@ -599,7 +607,7 @@ async fn run_case(
             ),
             Uncertainty::Missing => (
                 concat!(
-                    "core_error:Goal failure lost its execution fence: Goal accounting is ",
+                    "core_error:Goal accounting is ",
                     "incomplete: usage was not reported for an earlier Goal model call; ",
                     "no further Goal model call will be admitted"
                 ),
