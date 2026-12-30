@@ -5478,6 +5478,7 @@ impl DelegateTool {
             autonomy_level,
             inject_memory,
             shell_profile,
+            is_messaging_channel_turn: false,
             identity_snapshot: None,
         };
 

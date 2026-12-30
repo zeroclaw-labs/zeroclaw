@@ -3954,6 +3954,7 @@ struct GatewayChatDispatchCapture {
     message: String,
     session_id: Option<String>,
     agent_override: Option<String>,
+    is_messaging_channel_turn: bool,
     link_conversation: Option<String>,
     ingress: zeroclaw_api::ingress::IngressContext,
 }
@@ -4029,6 +4030,7 @@ fn record_gateway_chat_dispatch_for_test(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    is_messaging_channel_turn: bool,
     link_conversation: Option<&str>,
     ingress: &zeroclaw_api::ingress::IngressContext,
 ) {
@@ -4039,6 +4041,7 @@ fn record_gateway_chat_dispatch_for_test(
             message: message.to_string(),
             session_id: session_id.map(ToString::to_string),
             agent_override: agent_override.map(ToString::to_string),
+            is_messaging_channel_turn,
             link_conversation: link_conversation.map(ToString::to_string),
             ingress: ingress.clone(),
         });
@@ -4067,6 +4070,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    is_messaging_channel_turn: bool,
     link_conversation: Option<&str>,
     prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
@@ -4089,6 +4093,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
             message,
             session_id,
             agent_override,
+            is_messaging_channel_turn,
             link_conversation,
             &ingress,
         );
@@ -4158,6 +4163,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
                         ingress,
                         Some(execution_admission),
                         prior_history,
+                        is_messaging_channel_turn,
                     ),
                 ),
             ),
@@ -4695,6 +4701,7 @@ async fn handle_webhook(
         message,
         session_id.as_deref(),
         agent_override,
+        false,
         session_id.as_deref().map(gateway_session_key).as_deref(),
         Vec::new(),
     )
@@ -5193,6 +5200,7 @@ async fn dispatch_gateway_turn_streaming(
             message,
             session_id,
             agent_override,
+            false,
             Some(session_key),
             &ingress,
         );
@@ -13325,6 +13333,89 @@ data: [DONE]\n\n";
         );
     }
 
+    #[cfg(feature = "a2a")]
+    #[tokio::test]
+    async fn a2a_dispatch_is_not_a_messaging_channel_turn() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use zeroclaw_config::{multi_agent::AgentA2aConfig, schema::AliasedAgentConfig};
+
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
+        let mut config = Config::default();
+        config.a2a.server.enabled = true;
+        config.agents.insert(
+            "surface-agent".to_string(),
+            AliasedAgentConfig {
+                enabled: true,
+                a2a: AgentA2aConfig {
+                    published: true,
+                    exposed_skills: Vec::new(),
+                },
+                ..Default::default()
+            },
+        );
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        state.config = authority.live_handle();
+        state.agent_lifecycle = authority.agent_lifecycle();
+        state.config_authority = authority;
+        state.pairing = Arc::new(PairingGuard::new(true, &[], PairingCodePolicy::default()));
+        let code = state
+            .pairing
+            .generate_new_pairing_code(PairingCodePolicy::default())
+            .expect("pairing code");
+        let token = state
+            .pairing
+            .try_pair(&code, "surface-fixture")
+            .await
+            .expect("pairing request")
+            .expect("paired token");
+        let message = "a2a non-messaging surface";
+        let response = a2a::a2a_task_route()
+            .with_state(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/surface-agent")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("A2A-Version", "1.0")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "SendMessage",
+                            "params": { "message": {
+                                "messageId": "surface-message", "role": "ROLE_USER",
+                                "parts": [{ "text": message }]
+                            }}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            result["result"]["task"]["status"]["state"],
+            "TASK_STATE_COMPLETED"
+        );
+        let captures = gateway_chat_dispatch_captures_for_test();
+        let capture = captures
+            .iter()
+            .find(|capture| capture.message == message)
+            .expect("authenticated A2A request must dispatch");
+        assert!(
+            !capture.is_messaging_channel_turn,
+            "A2A must remain a direct surface"
+        );
+        assert_eq!(capture.agent_override.as_deref(), Some("surface-agent"));
+    }
+
     #[tokio::test]
     async fn webhook_sse_streams_cumulative_token_then_done() {
         let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
@@ -13376,7 +13467,8 @@ data: [DONE]\n\n";
         assert!(
             captures
                 .iter()
-                .any(|capture| capture.message == "sse cumulative hello"),
+                .any(|capture| capture.message == "sse cumulative hello"
+                    && !capture.is_messaging_channel_turn),
             "streamed dispatch must record the same capture as the JSON path"
         );
         assert_dispatched_as_untrusted("sse cumulative hello");
@@ -13488,9 +13580,11 @@ data: [DONE]\n\n";
 
     #[tokio::test]
     async fn webhook_stream_true_without_sse_accept_keeps_json() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
         let state = sse_test_state(Arc::new(MockModelProvider::default()));
+        let message = "generic webhook direct surface";
         let body = Ok(Json(WebhookBody {
-            message: "hello".into(),
+            message: message.into(),
             stream: true,
             continue_on_disconnect: false,
         }));
@@ -13509,6 +13603,15 @@ data: [DONE]\n\n";
         let payload = response.into_body().collect().await.unwrap().to_bytes();
         let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(parsed["response"], "ok");
+        let captures = gateway_chat_dispatch_captures_for_test();
+        let capture = captures
+            .iter()
+            .find(|capture| capture.message == message)
+            .expect("generic JSON webhook must dispatch");
+        assert!(
+            !capture.is_messaging_channel_turn,
+            "generic webhooks must remain a direct surface"
+        );
     }
 
     #[tokio::test]
@@ -17016,6 +17119,15 @@ data: [DONE]\n\n";
             .expect("started_tx sender was dropped");
         assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
         assert_dispatched_as_untrusted("hello from nextcloud");
+        let captures = gateway_chat_dispatch_captures_for_test();
+        let capture = captures
+            .iter()
+            .find(|capture| capture.message == "hello from nextcloud")
+            .expect("authenticated Nextcloud must dispatch before the provider completes");
+        assert!(
+            capture.is_messaging_channel_turn,
+            "fast-ack Nextcloud is a messaging turn"
+        );
     }
 
     // ══════════════════════════════════════════════════════════
@@ -18740,6 +18852,10 @@ backend = "markdown"
             .find(|capture| capture.message == message)
             .expect("Linq webhook should dispatch the inbound message");
         assert_eq!(capture.agent_override.as_deref(), Some("beta"));
+        assert!(
+            capture.is_messaging_channel_turn,
+            "authenticated Linq is a messaging turn"
+        );
         let session_id = capture
             .session_id
             .as_deref()
@@ -19877,10 +19993,12 @@ backend = "markdown"
         assert_eq!(
             gateway_chat_dispatch_captures_for_test()
                 .iter()
-                .filter(|capture| capture.message == ordinary_text)
+                .filter(
+                    |capture| capture.message == ordinary_text && capture.is_messaging_channel_turn
+                )
                 .count(),
             1,
-            "a non-approval message must still dispatch through the gateway"
+            "an authenticated WhatsApp non-approval message must dispatch as a messaging turn"
         );
         assert_dispatched_as_untrusted(ordinary_text);
     }

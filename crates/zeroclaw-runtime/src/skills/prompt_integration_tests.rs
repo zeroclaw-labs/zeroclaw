@@ -121,6 +121,7 @@ fn identity_precedes_tools_and_skills_in_channel_and_direct_builders() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: true,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
     let channel_prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
@@ -155,6 +156,7 @@ fn identity_precedes_tools_and_skills_in_channel_and_direct_builders() {
         true,
         false,
         None,
+        false,
     );
     let direct_project = direct_prompt
         .find("## Project Context")
@@ -216,6 +218,7 @@ fn skills_section_includes_instructions_and_tools_in_full_mode() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: true,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
 
@@ -273,6 +276,7 @@ fn skills_section_compact_mode_omits_instructions_but_keeps_tools() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: true,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
 
@@ -319,6 +323,7 @@ fn skills_section_preserves_instructions_when_compact_loader_is_unavailable() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: true,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
 
@@ -372,6 +377,7 @@ fn skills_section_compact_mode_keeps_instructions_for_always_skill() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: true,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
 
@@ -425,6 +431,7 @@ fn prompt_builder_inlines_and_escapes_skills() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: true,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
 
@@ -477,6 +484,7 @@ fn compact_skills_fall_back_to_full_when_loader_is_described_but_unavailable() {
         false,
         false,
         None,
+        false,
     );
 
     assert!(prompt.contains("INLINE_FALLBACK_INSTRUCTIONS"));
@@ -521,6 +529,7 @@ fn compact_prompt_prioritizes_bootstrap_before_skills_and_runtime_metadata() {
         true,
         false,
         None,
+        false,
     );
 
     let project = prompt.find("## Project Context").expect("project context");
@@ -634,6 +643,7 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
         false,
         None,
         None,
+        false,
     )
     .expect("turn prompt should build");
 
@@ -690,6 +700,7 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
         false,
         None,
         None,
+        false,
     )
     .expect("strict turn prompt should build");
     assert!(!strict_prompt.contains("<callable_tools"));
@@ -745,6 +756,7 @@ fn compact_text_prompt_advertises_read_skill_and_omits_inlined_instructions() {
         false,
         None,
         None,
+        false,
     )
     .expect("compact-mode text prompt should build");
 

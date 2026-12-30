@@ -20296,6 +20296,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     true,
                     prompt_config.channels.show_tool_calls,
                     shell_profile.as_ref(),
+                    true,
                 );
                 prompt.push_str(&prompt_tail);
                 prompt
@@ -24337,6 +24338,7 @@ fixture output",
             false,
             false,
             None,
+            true,
         );
         prompt.push_str(&build_channel_text_tool_instructions(&tools, &names));
         assert!(prompt.contains("Without `body`"));
@@ -37481,6 +37483,7 @@ BTC is currently around $65,000 based on latest tool output."#
             true,
             false,
             None,
+            true,
         );
         let callable = prompt
             .split_once("<callable_tools")
@@ -49356,6 +49359,7 @@ api_key = "other-key"
             false,
             false,
             None,
+            true,
         );
         if expose_text_protocol {
             let tools_registry: Vec<Box<dyn Tool>> = vec![Box::new(MockPriceTool)];
@@ -49420,6 +49424,7 @@ api_key = "other-key"
             false,
             false,
             None,
+            true,
         );
 
         assert!(!prompt.contains("<callable_tools"));
@@ -49912,6 +49917,7 @@ api_key = "other-key"
             false,
             false,
             None,
+            true,
         );
 
         assert!(
@@ -49946,6 +49952,7 @@ api_key = "other-key"
             false,
             false,
             None,
+            true,
         );
 
         assert!(

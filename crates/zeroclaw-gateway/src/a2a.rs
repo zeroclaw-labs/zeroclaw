@@ -85,6 +85,7 @@ impl A2aExecutor for GatewayA2aExecutor {
             &prompt,
             Some(&session_id),
             Some(&self.alias),
+            false,
             None,
             Vec::new(),
         )

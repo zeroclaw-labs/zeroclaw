@@ -595,6 +595,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
             true,
             None,
             None,
+            false,
         )
         .unwrap();
 

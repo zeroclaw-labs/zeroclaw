@@ -236,6 +236,7 @@ fn skill_port_registration_is_first_wins_and_routes_kernel_callers() {
         autonomy_level: AutonomyLevel::Supervised,
         inject_memory: false,
         shell_profile: None,
+        is_messaging_channel_turn: false,
         identity_snapshot: None,
     };
     let section_out = SkillsSection.build(&ctx).expect("skills section renders");

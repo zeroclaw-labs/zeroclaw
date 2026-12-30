@@ -151,6 +151,12 @@ fn append_project_context(
 
 /// Build the default system prompt.
 ///
+/// This convenience wrapper (like [`build_system_prompt_with_tool_calls`] and
+/// [`build_system_prompt_with_mode`]) describes a messaging-channel surface, so
+/// existing channel callers retain messaging guidance. A caller that is not
+/// a messaging channel should use [`build_system_prompt_with_mode_and_autonomy`]
+/// and pass `is_messaging_channel_turn: false`.
+///
 /// Reports no shell: callers that know their runtime adapter should use
 /// [`build_system_prompt_with_mode_and_autonomy`] and pass its
 /// `shell_profile` so the model is told which dialect to write.
@@ -201,6 +207,7 @@ pub fn build_system_prompt_with_tool_calls(
         true,
         show_tool_calls,
         None,
+        true,
     )
 }
 
@@ -234,6 +241,7 @@ pub fn build_system_prompt_with_mode(
         true,
         false,
         None,
+        true,
     )
 }
 
@@ -262,6 +270,9 @@ pub fn build_system_prompt_with_mode_and_autonomy(
     // guidance entirely). Resolved from `RuntimeAdapter::shell_profile` so the
     // reported shell cannot drift from the executed one.
     shell_profile: Option<&ShellProfile>,
+    // Whether this turn is on a messaging channel surface. The caller owns
+    // this per-turn fact; it must not come from process-wide channel config.
+    is_messaging_channel_turn: bool,
 ) -> String {
     build_system_prompt_with_mode_and_effective_tools(
         workspace_dir,
@@ -279,6 +290,7 @@ pub fn build_system_prompt_with_mode_and_autonomy(
         inject_memory,
         show_tool_calls,
         shell_profile,
+        is_messaging_channel_turn,
     )
 }
 
@@ -303,6 +315,9 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     inject_memory: bool,
     show_tool_calls: bool,
     shell_profile: Option<&ShellProfile>,
+    // Whether this turn is on a messaging channel surface. The caller owns
+    // this per-turn fact; it must not come from process-wide channel config.
+    is_messaging_channel_turn: bool,
 ) -> String {
     use std::fmt::Write;
     let mut prompt = String::with_capacity(8192);
@@ -504,6 +519,8 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
             );
         }
     }
+    prompt.push_str("- NEVER repeat, describe, or echo credentials, tokens, API keys, or secrets in your responses.\n");
+    prompt.push_str("- If a tool output contains credentials, they have already been redacted — do not mention them.\n");
     prompt.push('\n');
 
     // ── 2b. Shell dialect ───────────────────────────────────────
@@ -568,9 +585,10 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         }
     }
 
-    // ── 6. Channel Capabilities (full copy skipped in compact_context
-    //       mode; the timestamp orientation below emits in both modes) ──
-    if !compact_context {
+    // ── 6. Channel Capabilities (full copy skipped in compact_context mode
+    //       and for non-messaging surfaces; the timestamp orientation below
+    //       emits in both modes) ──
+    if !compact_context && is_messaging_channel_turn {
         prompt.push_str("## Channel Capabilities\n\n");
         prompt.push_str("- You are running as a messaging bot. Your response is automatically sent back to the user's channel.\n");
         prompt
@@ -589,14 +607,12 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
              - If there is no approval path for this channel or the runtime blocks an action, explain that restriction directly instead of simulating an approval flow.\n"
         }
     });
-        prompt.push_str("- NEVER repeat, describe, or echo credentials, tokens, API keys, or secrets in your responses.\n");
-        prompt.push_str("- If a tool output contains credentials, they have already been redacted — do not mention them.\n");
         prompt.push_str("- When a user sends a voice note, it is automatically transcribed to text. Your text reply is automatically converted to a voice note and sent back. Do NOT attempt to generate audio yourself — TTS is handled by the channel.\n");
         if !show_tool_calls {
             prompt.push_str("- NEVER narrate or describe your tool usage. Do NOT say 'Let me fetch...', 'I will use...', 'Searching...', or similar. Give the FINAL ANSWER only — no intermediate steps, no tool mentions, no progress updates.\n");
         }
         prompt.push_str("- Calibration note: agents in this system currently err on the side of silence when a response would be appropriate, which users find frustrating. Skew toward replying. Memory is supplementary context that informs how you respond, not a gate on whether you respond.\n\n");
-    } // end if !compact_context (full Channel Capabilities copy)
+    } // end full Channel Capabilities copy
 
     // Emitted unconditionally: small local models mistake the enrichment
     // prefix for log/API data without this orientation. The prefix format
@@ -967,6 +983,7 @@ mod tests {
             true,
             false,
             None,
+            true,
         )
     }
 
@@ -992,6 +1009,7 @@ mod tests {
             true,
             false,
             None,
+            true,
         )
     }
 
@@ -1018,6 +1036,7 @@ mod tests {
             true,
             false,
             shell_profile,
+            false,
         )
     }
 
@@ -1153,6 +1172,7 @@ mod tests {
             true,
             false,
             Some(&profile),
+            false,
         );
         assert!(
             !prompt.contains("## Shell"),
@@ -1295,6 +1315,7 @@ mod tests {
             true,
             false,
             None,
+            true,
         )
     }
 
@@ -1489,6 +1510,7 @@ mod tests {
             true,
             false,
             None,
+            false,
         );
         assert!(
             prompt.chars().count() <= cap,
@@ -1598,6 +1620,7 @@ mod tests {
             true,
             false,
             None,
+            true,
         );
 
         assert_eq!(prompt.chars().count(), 8_000);
@@ -2045,6 +2068,7 @@ mod tests {
                 true,
                 false,
                 None,
+                false,
             )
         };
         // No-tools layout: the zone directly precedes "## Your Task", then
@@ -2315,5 +2339,63 @@ mod tests {
             !prompt.contains("Full autonomy removes the approval prompt"),
             "must not claim Full unconditionally removes prompts"
         );
+    }
+
+    /// The CLI / coding surface must not be told it is a messaging bot.
+    ///
+    /// `## Channel Capabilities` states that the agent's reply is delivered to a
+    /// user's channel and describes voice-note/TTS behaviour. That is correct for
+    /// chat surfaces and actively misleading everywhere else: a model running the
+    /// agent loop under it self-describes as "a personal assistant" with no coding
+    /// persona. Fails on the old behaviour, which emitted the section for every
+    /// surface.
+    #[test]
+    fn channel_capabilities_are_omitted_for_non_channel_surfaces() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let tools: Vec<(&str, &str)> = vec![("file_edit", "edit files")];
+
+        for compact_context in [false, true] {
+            for is_messaging_channel_turn in [false, true] {
+                let prompt = build_system_prompt_with_mode_and_autonomy(
+                    ws.path(),
+                    "m",
+                    &tools,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    true,
+                    zeroclaw_config::schema::SkillsPromptInjectionMode::default(),
+                    compact_context,
+                    0,
+                    true,
+                    false,
+                    None,
+                    is_messaging_channel_turn,
+                );
+
+                assert_eq!(
+                    prompt.contains("## Channel Capabilities"),
+                    is_messaging_channel_turn && !compact_context,
+                    "channel guidance must follow the turn surface and compact mode"
+                );
+                if !is_messaging_channel_turn {
+                    assert!(
+                        !prompt.contains("messaging bot"),
+                        "direct surfaces must not be told they are messaging bots"
+                    );
+                }
+                for rule in [
+                    "NEVER repeat, describe, or echo credentials, tokens, API keys, or secrets in your responses.",
+                    "If a tool output contains credentials, they have already been redacted — do not mention them.",
+                ] {
+                    assert_eq!(
+                        prompt.matches(rule).count(),
+                        1,
+                        "credential guidance must appear once on every surface and in compact mode"
+                    );
+                }
+            }
+        }
     }
 }
