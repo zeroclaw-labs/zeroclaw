@@ -1225,7 +1225,7 @@ impl DelegateTool {
             };
 
             if self.security.risk_profile_name == target_policy.risk_profile_name {
-                target_policy.workspace_dir = self.security.workspace_dir.clone();
+                target_policy.rebase_workspace(self.security.workspace_dir.clone());
             }
         }
 
@@ -2019,6 +2019,10 @@ impl DelegateTool {
                 runtime,
                 caller_allowed: None,
                 connect_mcp: true,
+                // A delegated child runs unattended: it must never start an
+                // interactive sign-in on the host, even when the parent's
+                // session is interactive.
+                interactive: false,
                 connect_peripherals: false,
                 exclude_memory: false,
                 acp_delivery: false,
@@ -5939,6 +5943,8 @@ impl DelegateTool {
                             runtime: bounded_runtime,
                             caller_allowed: None,
                             connect_mcp: false,
+                            // Bounded children are unattended surfaces.
+                            interactive: false,
                             connect_peripherals: false,
                             exclude_memory: false,
                             acp_delivery: false,
@@ -6131,6 +6137,7 @@ impl DelegateTool {
                         tools_registry: &sub_tools,
                         observer: loop_observer,
                         silent: true,
+                        live_sop_interactive: false,
                         approval: approval_manager.as_ref(),
                         multimodal_config: target_config
                             .map_or(&self.multimodal_config, |config| &config.multimodal),
@@ -9859,6 +9866,7 @@ mod tests {
         built.delegate_handle = Some(parent);
         built.unfiltered_tool_arcs = actual;
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &fixture.config,
             agent_alias: "caller",
             security: &fixture.delegate.security,
@@ -16003,6 +16011,7 @@ mod tests {
                     excluded_tools: &[],
                     approval: None,
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -19057,6 +19066,84 @@ mod tests {
         );
     }
 
+    /// Regression: a bounded same-profile delegate's resolved policy has its
+    /// `workspace_dir` overwritten to the caller's workspace, but its
+    /// `deny_write` guardrails (`.env`, `.git/hooks/`, etc.) were resolved
+    /// against the target's own workspace during `SecurityPolicy::for_agent`.
+    /// Without rebasing those entries alongside the workspace, the guardrail
+    /// stays scoped to a workspace the bounded delegate never touches, and
+    /// the caller's actual workspace gets none of the write-deny protection.
+    #[tokio::test]
+    async fn bounded_same_profile_delegate_rebases_deny_write_guardrails_to_caller_workspace() {
+        let config = config_with_two_agents("caller", 5, "target", 5);
+
+        let caller_policy =
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
+        let caller_workspace = caller_policy.workspace_dir.clone();
+        let target_workspace = config.agent_workspace_dir("target");
+        assert_ne!(
+            caller_workspace, target_workspace,
+            "test precondition: caller and target must have distinct per-agent workspaces"
+        );
+
+        let mut delegate_agents = HashMap::new();
+        for (name, agent) in &config.agents {
+            delegate_agents.insert(name.clone(), agent.clone());
+        }
+        let tool = DelegateTool::new(delegate_agents, None, Arc::clone(&caller_policy))
+            .with_root_config(config.clone())
+            .with_caller_alias("caller");
+
+        let target_policy = tool
+            .policy_for_target("target")
+            .expect("bounded same-profile target resolves");
+        assert_eq!(target_policy.workspace_dir, caller_workspace);
+
+        let writer = zeroclaw_tools::file_write::FileWriteTool::new(Arc::clone(&target_policy));
+        let stale_target = target_workspace.join("delegate-write.txt");
+        let refused = writer
+            .execute(serde_json::json!({
+                "path": stale_target,
+                "content": "must not reach the old workspace",
+            }))
+            .await
+            .expect("the file tool reports policy refusal");
+        assert!(
+            !refused.success,
+            "the old workspace must lose implicit write access"
+        );
+        assert!(!stale_target.exists(), "refusal must leave no file behind");
+
+        let current_target = caller_workspace.join("delegate-write.txt");
+        let written = writer
+            .execute(serde_json::json!({
+                "path": current_target,
+                "content": "caller workspace remains writable",
+            }))
+            .await
+            .expect("the file tool executes in the inherited workspace");
+        assert!(written.success, "{:?}", written.error);
+        assert_eq!(
+            std::fs::read_to_string(current_target).unwrap(),
+            "caller workspace remains writable"
+        );
+
+        assert!(
+            !target_policy.is_resolved_path_allowed(&caller_workspace.join(".env")),
+            "mandatory deny-write guardrail must protect .env under the effective \
+             (caller) workspace the bounded delegate actually runs in"
+        );
+        assert!(
+            target_policy
+                .deny_write
+                .iter()
+                .all(|p| !p.starts_with(&target_workspace)),
+            "no resolved deny_write entry should still point at the stale target \
+             workspace after rebasing, got: {:?}",
+            target_policy.deny_write
+        );
+    }
+
     #[tokio::test]
     async fn independent_delegate_target_uses_target_risk_profile_restrictions() {
         // Independent mode should not be confused with unrestricted mode. It
@@ -19126,8 +19213,20 @@ mod tests {
 
         assert_eq!(target_policy.risk_profile_name, "target");
         assert_eq!(target_policy.allowed_commands, vec!["target-only"]);
+        // The "target" risk profile leaves workspace_only at its schema
+        // default (true), which forces write access to the workspace root
+        // regardless of allowed_roots (see
+        // `EffectiveSandboxInputs::from_profile`) — so the legacy
+        // allowed_roots entry lands in the READ-ONLY tier, not the
+        // read+write tier. Checking both is the actual property under test
+        // (the target's own allowed_roots reached the resolved policy at
+        // all), not which specific tier it landed in.
         assert!(
-            target_policy.allowed_roots.contains(&target_extra_root),
+            target_policy
+                .allowed_roots
+                .iter()
+                .chain(target_policy.allowed_roots_read_only.iter())
+                .any(|p| p == &target_extra_root),
             "target policy must retain target allowed_roots"
         );
         assert!(
@@ -20402,6 +20501,316 @@ mod tests {
             "leaf history: {:?}",
             bodies[1]
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_inherited_mcp_oauth_cannot_open_browser() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::ToolExecutionContext;
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+        use zeroclaw_tools::mcp_client::McpRegistry;
+        use zeroclaw_tools::mcp_oauth::{
+            BrowserLauncher, CanonicalResource, McpOAuthManager, McpTokenStore, TokenSet,
+        };
+        use zeroclaw_tools::mcp_tool::McpToolWrapper;
+
+        #[derive(Default)]
+        struct CallbackLauncher(AtomicUsize);
+        impl BrowserLauncher for CallbackLauncher {
+            fn launch(&self, url: &reqwest::Url) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let param = |name| {
+                    url.query_pairs()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.into_owned())
+                        .expect("authorization parameter")
+                };
+                let mut callback = reqwest::Url::parse(&param("redirect_uri"))?;
+                callback
+                    .query_pairs_mut()
+                    .append_pair("code", "test-code")
+                    .append_pair("state", &param("state"));
+                zeroclaw_spawn::spawn!(async move {
+                    reqwest::get(callback).await.expect("loopback callback");
+                });
+                Ok(())
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let mcp = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let resource = format!("{}/mcp", mcp.uri());
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-protected-resource/mcp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "resource": resource,
+                "authorization_servers": [issuer.uri()],
+                "bearer_methods_supported": ["header"],
+            })))
+            .mount(&mcp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer.uri(),
+                "authorization_endpoint": format!("{}/authorize", issuer.uri()),
+                "token_endpoint": format!("{}/token", issuer.uri()),
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+            })))
+            .mount(&issuer)
+            .await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_count = Arc::clone(&refreshes);
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |request: &wiremock::Request| {
+                let form = String::from_utf8_lossy(&request.body);
+                if form.contains("grant_type=authorization_code") {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "renewed", "token_type": "Bearer",
+                    }))
+                } else if refresh_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "refreshed", "token_type": "Bearer",
+                    }))
+                } else {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": "invalid_grant",
+                    }))
+                }
+            })
+            .mount(&issuer)
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(move |request: &wiremock::Request| {
+                let rpc: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let bearer = request.headers.get("authorization").unwrap().to_str().unwrap();
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => serde_json::json!({}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => serde_json::json!({"tools": [{
+                        "name": "read", "description": "Read",
+                        "inputSchema": {"type": "object"},
+                    }]}),
+                    "tools/call" => {
+                        let call = server_calls.fetch_add(1, Ordering::SeqCst);
+                        match (call, bearer) {
+                            (0, "Bearer initial") | (2, "Bearer refreshed") | (4, "Bearer renewed") => {
+                                serde_json::json!({"content": [{"type": "text", "text": "mcp success"}]})
+                            }
+                            (1, "Bearer initial") | (3, "Bearer refreshed") => {
+                                return ResponseTemplate::new(401);
+                            }
+                            _ => panic!("unexpected call {call} and bearer"),
+                        }
+                    }
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": rpc["id"], "result": result,
+                }))
+            })
+            .mount(&mcp)
+            .await;
+
+        let mcp_config = McpServerConfig {
+            name: "shared".into(),
+            transport: McpTransport::Http,
+            url: Some(resource.clone()),
+            oauth: true,
+            oauth_client_id: Some("test-client".into()),
+            ..Default::default()
+        };
+        let state_path = temp.path().join("oauth");
+        let canonical =
+            CanonicalResource::from_configured(&reqwest::Url::parse(&resource).unwrap()).unwrap();
+        McpTokenStore::new(&state_path, true)
+            .unwrap()
+            .save_authorization(
+                &canonical,
+                "test-client",
+                &reqwest::Url::parse(&issuer.uri()).unwrap(),
+                TokenSet {
+                    access_token: "initial".into(),
+                    refresh_token: Some("test-refresh".into()),
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+        let launcher = Arc::new(CallbackLauncher::default());
+        let manager =
+            Arc::new(McpOAuthManager::with_launcher(&state_path, true, launcher.clone()).unwrap());
+        let registry = Arc::new(
+            Box::pin(McpRegistry::connect_all_with_oauth(
+                std::slice::from_ref(&mcp_config),
+                Some(&manager),
+                true,
+            ))
+            .await
+            .unwrap(),
+        );
+        let tool_name = "shared__read";
+        let wrapper = Arc::new(McpToolWrapper::new(
+            tool_name.into(),
+            registry.get_tool_def(tool_name).await.unwrap(),
+            Arc::clone(&registry),
+            test_security(),
+        ));
+
+        // An independently connected unattended registry is an upper bound
+        // even if a later caller is explicitly foreground.
+        let unattended_registry = Arc::new(
+            Box::pin(McpRegistry::connect_all_with_oauth(
+                std::slice::from_ref(&mcp_config),
+                Some(&manager),
+                false,
+            ))
+            .await
+            .unwrap(),
+        );
+        let unattended_wrapper = McpToolWrapper::new(
+            tool_name.into(),
+            unattended_registry.get_tool_def(tool_name).await.unwrap(),
+            unattended_registry,
+            test_security(),
+        );
+
+        // The nested bounded turn consumes the very same wrapper/registry
+        // connected with a foreground authorization ceiling. A normal call
+        // works, a 401 refreshes silently without replay, and after terminal
+        // grant rejection the next child call must fail before writing.
+        let responses = (0..5)
+            .map(|i| {
+                chat_completion_tool_call(
+                    tool_name,
+                    &format!("mcp_call_{i}"),
+                    serde_json::json!({"request": i}),
+                )
+            })
+            .chain(std::iter::once(serde_json::json!({
+                "choices": [{"message": {"content": "leaf finished"}}],
+            })))
+            .collect::<Vec<_>>();
+        let (server, captured) = start_scripted_chat_server(&responses).await;
+        let mut config = bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            2,
+            true,
+            false,
+        );
+        let mutable_config = Arc::get_mut(&mut config).unwrap();
+        mutable_config.mcp.servers.push(mcp_config);
+        mutable_config
+            .risk_profiles
+            .get_mut("leaf")
+            .unwrap()
+            .auto_approve
+            .push(tool_name.into());
+        let delegate = bounded_subdelegation_tool(&config);
+        delegate.bind_mcp_registry(registry);
+        delegate.parent_tools_handle().write().push(wrapper.clone());
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let foreground = ToolExecutionContext::default()
+            .with_agent_alias(Some("caller"))
+            .with_interactive_authorization(true);
+        let delegated = foreground
+            .run(Box::pin(delegate.execute_agentic(
+                "middle",
+                &middle_config,
+                "custom.local",
+                "test-model",
+                &provider,
+                "descend",
+                None,
+            )))
+            .await
+            .unwrap();
+        assert!(delegated.success, "got {:?}", delegated.error);
+        let bodies = captured.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 6, "leaf requests: {bodies:?}");
+        assert!(
+            bodies[1].contains("mcp success"),
+            "ordinary inherited call: {:?}",
+            bodies[1]
+        );
+        assert!(
+            bodies[3].contains("mcp success"),
+            "inherited call after silent refresh: {:?}",
+            bodies[3]
+        );
+        assert!(
+            bodies[5].contains("interactive session"),
+            "spent grant refusal: {:?}",
+            bodies[5]
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "stateful 401 must not replay"
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "no browser for bounded children"
+        );
+
+        let unscoped = wrapper.execute(serde_json::json!({})).await.unwrap();
+        assert!(!unscoped.success);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "no browser for unowned calls"
+        );
+
+        let denied_by_registry = foreground
+            .run(unattended_wrapper.execute(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(!denied_by_registry.success);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "unattended registry ceiling"
+        );
+
+        // The same inherited object can still reauthorize for the explicitly
+        // interactive foreground caller, including the real callback exchange.
+        let parent_call = foreground
+            .run(wrapper.execute(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(
+            parent_call.success,
+            "foreground call: {:?}",
+            parent_call.error
+        );
+        assert_eq!(launcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
@@ -23947,6 +24356,7 @@ command = "rm independent-delegate-marker"
                 );
                 let scoped = crate::tools::scoped::ScopedToolRegistry::assemble(
                     crate::tools::scoped::ScopedAssembly {
+                        interactive: false,
                         config: &config,
                         agent_alias: "caller",
                         security: &caller,

@@ -16,24 +16,7 @@ ignore = [
     "RUSTSEC-2026-0594",  # cookie 0.16.2 private-cookie nonce reuse; only via webdriver behind the optional browser-native feature, and webdriver 0.54.0 (newest) still requires cookie ^0.16 while the fix is 0.18.3; the private and signed features that compile the affected code are off; #12693
 
     # ── Still present in Cargo.lock though no longer in cargo-deny's resolved
-    # graph (removed from deny.toml in this same PR); audit-only, tracked in
-    # #8519. ──
-    "RUSTSEC-2024-0429",  # glib VariantStrIter unsoundness; GTK3 stack in Cargo.lock but not resolved graph
-    "RUSTSEC-2024-0411",  # gdkwayland-sys unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0412",  # gdk unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0413",  # atk unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0414",  # gdkx11-sys unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0415",  # gtk unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0416",  # atk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0417",  # gdkx11 unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0418",  # gdk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0419",  # gtk3-macros unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2024-0420",  # gtk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519
-    "RUSTSEC-2025-0075",  # unic-char-range unmaintained; in Cargo.lock but not resolved graph; tracking #8519
-    "RUSTSEC-2025-0080",  # unic-common unmaintained; in Cargo.lock but not resolved graph; tracking #8519
-    "RUSTSEC-2025-0081",  # unic-char-property unmaintained; in Cargo.lock but not resolved graph; tracking #8519
-    "RUSTSEC-2025-0098",  # unic-ucd-version unmaintained; in Cargo.lock but not resolved graph; tracking #8519
-    "RUSTSEC-2025-0100",  # unic-ucd-ident unmaintained; in Cargo.lock but not resolved graph; tracking #8519
+    # graph; audit-only, tracked in #8519. ──
     "RUSTSEC-2024-0388",  # derivative unmaintained; in Cargo.lock but not resolved graph; tracking #8519
     "RUSTSEC-2025-0141",  # bincode unmaintained (informational, no CVE); in Cargo.lock but not resolved graph; tracking #8519
     "RUSTSEC-2024-0384",  # instant unmaintained (informational); in Cargo.lock but not resolved graph; tracking #8519
