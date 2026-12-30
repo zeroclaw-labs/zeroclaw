@@ -38,7 +38,7 @@ pub mod openrouter_catalog;
 mod output;
 pub mod pricing;
 mod qwen_video;
-pub use qwen_video::with_video_read_policy;
+pub use qwen_video::{strip_video_markers, with_video_read_policy};
 pub mod reliable;
 mod request_payload;
 pub mod router;

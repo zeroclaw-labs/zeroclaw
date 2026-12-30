@@ -250,6 +250,7 @@ async fn drive_step(
         &LoopKnobs::default(),
         "cli",
         None,
+        &zeroclaw_api::ingress::Transport::Internal,
         None,
         None,
         None,

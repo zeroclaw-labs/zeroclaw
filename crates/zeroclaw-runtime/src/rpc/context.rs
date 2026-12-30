@@ -236,6 +236,11 @@ impl ApprovalPendingMap {
 
 /// Daemon-wide state shared across all RPC connections.
 pub struct RpcContext {
+    /// Standalone contexts without a host inventory cannot offer channels.
+    pub(crate) channel_available: crate::quickstart::ChannelAvailable,
+    /// Gateway lifecycle authority shared by this daemon generation. `None`
+    /// means this context runs without a supervised gateway.
+    pub gateway_sessions: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination>,
     /// Read-only live config handle: RPC readers observe the published
     /// config and its revision as one pair and cannot bypass publication
     /// with a raw write. Mutating handlers admit through
@@ -380,6 +385,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             // Persistence fixtures exercise the same durable session path as
             // the daemon.  Keeping the repository without its engine source
@@ -428,6 +434,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -460,6 +467,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -501,6 +509,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -583,6 +592,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -619,6 +629,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -661,6 +672,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -696,6 +708,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: Some(memory),
@@ -732,6 +745,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,
@@ -773,6 +787,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions,
             memory: None,
@@ -810,6 +825,7 @@ impl RpcContext {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions,
             native_sessions: None,
             memory: None,

@@ -15246,7 +15246,10 @@ impl RpcDispatcher {
 
     fn handle_quickstart_state(&self) -> RpcResult {
         let cfg = self.ctx.config.read().clone();
-        to_result(crate::quickstart::snapshot_state(&cfg))
+        to_result(crate::quickstart::snapshot_state(
+            &cfg,
+            self.ctx.channel_available,
+        ))
     }
 
     fn handle_quickstart_fields(&self, params: &Value) -> RpcResult {
@@ -15264,6 +15267,7 @@ impl RpcDispatcher {
             &req.submission,
             &cfg,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
         ) {
             Ok(()) => QuickstartValidateResult::Ok,
             Err(errors) => QuickstartValidateResult::Errors { errors },
@@ -16129,6 +16133,7 @@ impl RpcDispatcher {
             req.submission,
             &mut working,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
             &|staged| {
                 self.ctx
                     .auth
@@ -31016,6 +31021,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickstart_rpc_rejects_unavailable_matrix_without_publishing_or_reloading() {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(false);
+        let mut ctx =
+            RpcContext::minimal_with_reload_controls(config, sessions, None, Some(reload_tx));
+        Arc::get_mut(&mut ctx).unwrap().channel_available = |kind| kind == "telegram";
+        let revision = ctx.config.revision();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher =
+            RpcDispatcher::new(ctx, tx, "test-peer-quickstart-availability:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+        let state = dispatcher.handle_quickstart_state().unwrap();
+        assert_eq!(state["channel_types"].as_array().unwrap().len(), 1);
+        assert_eq!(state["channel_types"][0]["kind"], "telegram");
+        let mut submission = quickstart_apply_test_submission();
+        submission
+            .channels
+            .push(zeroclaw_config::presets::SelectorChoice::Fresh(
+                zeroclaw_config::presets::ChannelQuickStart {
+                    channel_type: "matrix".into(),
+                    alias: "room".into(),
+                    fields: Default::default(),
+                },
+            ));
+        let params = json!({ "submission": submission });
+        let validated = dispatcher.handle_quickstart_validate(&params).unwrap();
+        let applied = dispatcher.handle_quickstart_apply(&params).await.unwrap();
+        assert_eq!(validated["errors"][0]["field"], "channels[0].channel_type");
+        assert_eq!(validated["errors"], applied["errors"]);
+        assert_eq!(dispatcher.ctx.config.revision(), revision);
+        assert_eq!(
+            std::fs::read(&dispatcher.ctx.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(!*reload_rx.borrow());
+    }
+
+    #[tokio::test]
     async fn quickstart_apply_shuts_down_gateway_before_daemon_reload() {
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -37203,6 +37257,65 @@ mod tests {
         dispatcher
     }
 
+    fn make_supervised_generation_dispatcher(
+        config: zeroclaw_config::schema::Config,
+    ) -> (RpcDispatcher, Arc<std::sync::atomic::AtomicUsize>) {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        crate::agent::loop_::register_approval_channel_map_fn(Box::new(|_| HashMap::new()));
+        let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clear_count = Arc::clone(&clears);
+        let control = Arc::new(crate::daemon::ChannelGenerationControl::new(Some(
+            Arc::new(move || {
+                clear_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )));
+        let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
+        let authority = crate::LiveConfigAuthority::for_tests(config);
+        let data_dir = authority.live_handle().read().data_dir.clone();
+        let acp_session_store = Some(Arc::new(
+            zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir)
+                .expect("supervised test ACP store"),
+        ));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(
+            16,
+            Arc::new(SessionActorQueue::new(4, 10, 60)),
+        ));
+        let (reload_tx, _) = tokio::sync::watch::channel(false);
+        let ctx = Arc::new(RpcContext {
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
+            agent_lifecycle: authority.agent_lifecycle(),
+            channel_generation_control: Some(control),
+            channel_available: |_| false,
+            config_commit_pause: None,
+            sessions,
+            session_backend: None,
+            gateway_sessions: None,
+            memory: None,
+            cost_tracker: None,
+            event_tx: None,
+            event_history: None,
+            subscriptions: Arc::new(crate::rpc::subscription::SubscriptionHub::new()),
+            reload_tx: Some(reload_tx),
+            gateway_shutdown_tx: None,
+            approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
+            tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
+            acp_session_store,
+            expect_both_session_stores: false,
+            sop_engine: None,
+            sop_driver_handles: None,
+            sop_audit: None,
+            hooks: None,
+            cert_audit: None,
+            auth,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-supervised-generation".to_string());
+        dispatcher.set_authenticated_for_test();
+        (dispatcher, clears)
+    }
+
     fn make_secret_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
         let mut cfg = zeroclaw_config::schema::Config {
             config_path: tmp.path().join("config.toml"),
@@ -43348,6 +43461,7 @@ mod tests {
             config_authority: test_authority.clone(),
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions: Arc::clone(&sessions),
             native_sessions: None,
             memory: None,
@@ -43403,6 +43517,9 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             native_sessions: None,
+            channel_available: |_| false,
+            session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -43592,6 +43709,9 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             native_sessions: None,
+            channel_available: |_| false,
+            session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,

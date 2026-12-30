@@ -154,6 +154,7 @@ pub type MqttStarter = Box<dyn Fn(MqttConfig) -> StarterFuture + Send + Sync>;
 #[derive(Default)]
 pub struct DaemonRegistry {
     session_source: Option<SessionSourceBuilder>,
+    pub(super) channel_available: Option<crate::quickstart::ChannelAvailable>,
     gateway_start: Option<GatewayStarter>,
     channels_start: Option<ChannelsStarter>,
     channel_registry_clearer: Option<ChannelRegistryClearer>,
@@ -194,6 +195,14 @@ impl DaemonRegistry {
         self.session_source.take()
     }
 
+    /// Quickstart needs build capabilities even before any channel is configured.
+    pub fn register_channel_availability(
+        &mut self,
+        available: crate::quickstart::ChannelAvailable,
+    ) -> &mut Self {
+        self.channel_available = Some(available);
+        self
+    }
     pub fn register_gateway(&mut self, starter: GatewayStarter) -> &mut Self {
         self.gateway_start = Some(starter);
         self
