@@ -1473,6 +1473,19 @@ impl CoreCaller {
                 identity: identity.clone(),
             },
         );
+        // A direct core caller may outlive the dashboard socket that opened
+        // it. End its transport as soon as the owning dashboard session is
+        // revoked or signed out so the core's orphan reaper can retire the
+        // conversation even while the caller still holds `CoreChat`.
+        let session_ended = self.session.ended.clone();
+        let close_done = closing.done.clone();
+        let watched_client = Arc::clone(&client);
+        zeroclaw_spawn::spawn!(async move {
+            tokio::select! {
+                () = session_ended.cancelled() => watched_client.shutdown(),
+                () = close_done.cancelled() => {}
+            }
+        });
         self.end_before_expiry(closing.done.clone());
         Ok(CoreChat {
             caller: self.clone(),
