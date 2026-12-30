@@ -240,37 +240,7 @@ struct InlineData {
     data: String,
 }
 
-/// Build Gemini Parts from a message content string.
-/// If the content contains [IMAGE:data:...] markers (already normalized by the
-/// multimodal pipeline), they are extracted as inline_data parts. The remaining
-/// text becomes a text part. Falls back to a single text part if no markers.
-fn build_parts(content: &str) -> Vec<Part> {
-    let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
-    let mut parts = Vec::new();
-    let trimmed = text.trim();
-    if !trimmed.is_empty() {
-        parts.push(Part::text(trimmed));
-    }
-    for uri in &image_refs {
-        if let Some(rest) = uri.strip_prefix("data:")
-            && let Some((mime, after_semi)) = rest.split_once(';')
-            && let Some(b64) = after_semi.strip_prefix("base64,")
-        {
-            parts.push(Part::Inline {
-                inline_data: InlineData {
-                    mime_type: mime.to_string(),
-                    data: b64.to_string(),
-                },
-            });
-        }
-    }
-    if parts.is_empty() {
-        parts.push(Part::text(content));
-    }
-    parts
-}
-
-fn build_parts_from_message(message: &ChatMessage) -> Vec<Part> {
+fn build_parts(message: &ChatMessage) -> Vec<Part> {
     let (text, image_refs) = crate::multimodal::parse_user_message(message);
     let mut parts = Vec::new();
     let trimmed = text.trim();
@@ -4736,11 +4706,11 @@ pub(crate) mod tests {
         assert!(parts[1].get("inline_data").is_some());
     }
 
-    // ── build_parts tests ────────────────────────────────────────────────
+    // ── typed attachment rendering tests ────────────────────────────────
 
     #[test]
     fn build_parts_plain_text_returns_single_text_part() {
-        let parts = build_parts("Hello, world!");
+        let parts = build_parts(&ChatMessage::user("Hello, world!"));
         assert_eq!(parts.len(), 1);
         assert_eq!(
             serde_json::to_value(&parts[0]).unwrap(),
@@ -4749,66 +4719,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn build_parts_empty_string_returns_single_text_part() {
-        let parts = build_parts("");
-        assert_eq!(parts.len(), 1);
-        // Falls back to original content when no markers and trimmed is empty
-        assert_eq!(
-            serde_json::to_value(&parts[0]).unwrap(),
-            serde_json::json!({"text": ""})
-        );
-    }
-
-    #[test]
-    fn build_parts_extracts_data_uri_as_inline_part() {
-        let content = "Check this [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
-        let parts = build_parts(content);
+    fn build_parts_uses_declared_data_attachment() {
+        let message = ChatMessage::user("Check this").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                target: "data:image/png;base64,AAAA".into(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            },
+        ]);
+        let parts = build_parts(&message);
         assert_eq!(parts.len(), 2);
-        // First part is text
-        assert_eq!(
-            serde_json::to_value(&parts[0]).unwrap(),
-            serde_json::json!({"text": "Check this"})
-        );
-        // Second part is inline image
-        assert_eq!(
-            serde_json::to_value(&parts[1]).unwrap(),
-            serde_json::json!({"inline_data": {"mime_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"}})
-        );
+        assert!(matches!(&parts[1], Part::Inline { .. }));
     }
 
     #[test]
-    fn build_parts_multiple_images() {
-        let content = "Image A: [IMAGE:data:image/png;base64,AAAA] Image B: [IMAGE:data:image/jpeg;base64,BBBB]";
-        let parts = build_parts(content);
-        assert_eq!(parts.len(), 3); // text + 2 images
-        // Verify both inline parts
-        let inline_parts: Vec<_> = parts
-            .iter()
-            .filter(|p| matches!(p, Part::Inline { .. }))
-            .collect();
-        assert_eq!(inline_parts.len(), 2);
-    }
-
-    #[test]
-    fn build_parts_ignores_non_data_uri_markers() {
-        // File paths and URLs are not data URIs — build_parts should only
-        // extract data: URIs, leaving non-data markers as stripped text.
-        let content = "Look [IMAGE:/tmp/photo.png]";
-        let parts = build_parts(content);
-        // parse_image_markers extracts the marker, but build_parts only
-        // converts data: URIs to inline parts. The text remains.
-        for part in &parts {
-            assert!(matches!(part, Part::Text { .. }));
-        }
-    }
-
-    #[test]
-    fn build_parts_image_only_still_produces_inline_part() {
-        let content = "[IMAGE:data:image/gif;base64,R0lGODlh]";
-        let parts = build_parts(content);
-        // Should have just the inline part (text is empty after marker removal)
+    fn build_parts_keeps_marker_looking_text_literal() {
+        let parts = build_parts(&ChatMessage::user("Look [IMAGE:/tmp/photo.png]"));
         assert_eq!(parts.len(), 1);
-        assert!(matches!(&parts[0], Part::Inline { .. }));
+        assert!(matches!(&parts[0], Part::Text { text } if text == "Look [IMAGE:/tmp/photo.png]"));
     }
 
     // ── chat_with_history uses build_parts for user messages ─────────────

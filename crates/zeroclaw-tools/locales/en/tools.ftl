@@ -12,6 +12,7 @@
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
 tool-ask-user-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
+tool-ask-user-listener-failed = Failed to receive an answer on channel '{ $channel }': { $error }
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 
