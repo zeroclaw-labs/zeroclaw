@@ -228,7 +228,8 @@ impl RpcGoalCommandSubmission {
 
     async fn finish(self, acknowledged: bool) -> Result<()> {
         if let Some(post_response) = self.post_response {
-            // Keep deferred Goal work off the RPC worker stack on both delivery paths.
+            // Keep the admission and cleanup future off the RPC worker's
+            // completion frame on both delivery paths.
             Box::pin(post_response.finish(acknowledged)).await?;
         }
         Ok(())

@@ -22,7 +22,17 @@ fn mcp_video_resources_declare_only_valid_mp4_and_preserve_metadata() {
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].kind, MarkerKind::Video);
         let path = Path::new(&attachments[0].target);
-        assert!(path.starts_with(dir.path().canonicalize().unwrap().join("uploads")));
+        // Windows canonicalize returns a verbatim path, while the attachment
+        // target drops that prefix for display; compare both in one spelling.
+        let uploads = dir.path().canonicalize().unwrap().join("uploads");
+        let uploads =
+            PathBuf::from(strip_windows_verbatim_prefix(&uploads.to_string_lossy()).into_owned());
+        assert!(
+            path.starts_with(&uploads),
+            "{} vs {}",
+            path.display(),
+            uploads.display()
+        );
         assert_eq!(path.extension().unwrap(), "mp4");
         assert_eq!(std::fs::read(path).unwrap(), MP4);
         assert!(!text.contains(&blob));

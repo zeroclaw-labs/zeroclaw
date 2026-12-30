@@ -5084,6 +5084,7 @@ impl ScriptedLease {
                     source_max_chars: 4000,
                     timeout_secs: 10,
                     tool_result_chars: 200,
+                    max_history_turns: 50,
                 },
             ),
             ..Default::default()
@@ -10142,17 +10143,31 @@ impl GoalOperationAccounting for SummaryFaultAccounting {
         if admission == self.probe.operation
             && matches!(self.probe.fault, SummaryAccountingFault::LedgerUnreadable)
         {
-            use std::io::Write as _;
+            use std::io::{Seek as _, SeekFrom, Write as _};
 
+            // Windows append-only handles cannot truncate the injected tail during recovery.
             let mut ledger = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&self.probe.ledger_file)?;
-            let valid_len = ledger.metadata()?.len();
-            ledger.write_all(b"{\"partial\":")?;
+                .write(true)
+                .open(&self.probe.ledger_file)
+                .expect("open the existing usage ledger for fault injection");
+            let valid_len = ledger
+                .seek(SeekFrom::End(0))
+                .expect("seek to the end of the valid usage ledger");
+            ledger
+                .write_all(b"{\"partial\":")
+                .expect("inject an incomplete usage record");
             let result = self.inner.admit(request).await;
             if self.probe.operation == COMPACTION_OPERATION {
-                ledger.set_len(valid_len)?;
-                let error = result.as_ref().unwrap_err();
+                ledger
+                    .set_len(valid_len)
+                    .expect("restore the usage ledger after the failed admission");
+                let error = result
+                    .as_ref()
+                    .expect_err("reject the incomplete usage record");
+                assert!(
+                    error.root_cause().is::<serde_json::Error>(),
+                    "expected a ledger JSON parse failure: {error:#}"
+                );
                 *self.probe.read_detail.lock().unwrap() = Some(format!("{:#}", error.root_cause()));
             }
             return result;
