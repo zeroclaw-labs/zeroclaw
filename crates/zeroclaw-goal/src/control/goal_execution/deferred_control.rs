@@ -141,13 +141,12 @@ impl fmt::Debug for GoalDeferredCommit {
 /// settling the rejected intent also fails.
 #[derive(Debug)]
 pub struct GoalDeferredClosed {
-    response: GoalResponse,
     cause: anyhow::Error,
 }
 
 impl GoalDeferredClosed {
     pub fn response(&self) -> &GoalResponse {
-        &self.response
+        &GoalResponse::Stale
     }
 
     /// The typed registration rejection, if the deferred wait ended with one.
@@ -698,7 +697,6 @@ impl GoalDeferredControl {
                 };
                 if let Err(cause) = self.guard.settle(settlement).await {
                     return Err(GoalDeferredClosed {
-                        response: GoalResponse::Stale,
                         cause: match rejection {
                             Some(rejection) => cause.context(rejection),
                             None => cause.context(error),
@@ -708,10 +706,7 @@ impl GoalDeferredControl {
                 // This error path has no fresh host settings. Do not expose
                 // a projection based on the settings from initial admission.
                 drop(self.resource.take());
-                Err(GoalDeferredClosed {
-                    response: GoalResponse::Stale,
-                    cause: error,
-                })
+                Err(GoalDeferredClosed { cause: error })
             }
         }
     }

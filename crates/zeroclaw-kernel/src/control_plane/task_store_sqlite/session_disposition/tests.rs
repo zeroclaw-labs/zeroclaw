@@ -135,8 +135,8 @@ async fn additive_v14_migration_preserves_populated_rows_and_reopens() {
     ordinary.session_id = None;
     ordinary.execution_epoch = 0;
     store.create(ordinary).await.unwrap();
-    // The v15 migration adds only this table. Remove it to build the
-    // previous on-disk schema without rewriting its populated rows.
+    // Remove the v16 objective changes before removing the v15 disposition table.
+    super::super::goal::restore_v15_objective_schema(&store);
     store
         .conn
         .lock()
@@ -155,7 +155,10 @@ async fn additive_v14_migration_preserves_populated_rows_and_reopens() {
             .unwrap()
     };
     let tasks = snapshot("SELECT * FROM tasks ORDER BY id", &store);
-    let goals = snapshot("SELECT * FROM goal_tasks ORDER BY task_id", &store);
+    let goals = snapshot(
+        "SELECT *, 1 AS objective_revision FROM goal_tasks ORDER BY task_id",
+        &store,
+    );
     let controls = snapshot(
         "SELECT * FROM goal_control_intents ORDER BY intent_id",
         &store,
@@ -168,7 +171,7 @@ async fn additive_v14_migration_preserves_populated_rows_and_reopens() {
         .lock()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, super::super::CONTROL_PLANE_SCHEMA_VERSION);
     assert_eq!(snapshot("SELECT * FROM tasks ORDER BY id", &store), tasks);
     assert_eq!(
         snapshot("SELECT * FROM goal_tasks ORDER BY task_id", &store),
