@@ -1702,6 +1702,78 @@ mod tests {
     }
 
     #[test]
+    fn append_exchange_adds_every_row_after_what_is_already_stored() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let key = "exchange_rows";
+        store.append(key, &ChatMessage::user("earlier")).unwrap();
+
+        store
+            .append_exchange(
+                key,
+                &[
+                    ChatMessage::user("question\nwith a second line"),
+                    ChatMessage::assistant("answer"),
+                ],
+            )
+            .unwrap();
+
+        let loaded = store.try_load(key).unwrap();
+        let texts: Vec<&str> = loaded.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["earlier", "question\nwith a second line", "answer"]);
+        let raw = std::fs::read_to_string(store.session_path(key)).unwrap();
+        assert_eq!(raw.lines().count(), 3, "one line per message");
+    }
+
+    #[test]
+    fn append_exchange_creates_the_session_when_there_is_none() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        store
+            .append_exchange(
+                "fresh",
+                &[ChatMessage::user("q"), ChatMessage::assistant("a")],
+            )
+            .unwrap();
+        assert_eq!(store.try_load("fresh").unwrap().len(), 2);
+    }
+
+    /// The exchange is appended, never a rewrite of the file: a row another
+    /// handle wrote after this one last read stays where it is.
+    #[test]
+    fn append_exchange_keeps_a_row_another_store_handle_wrote() {
+        let tmp = TempDir::new().unwrap();
+        let key = "two_handles";
+        let ours = SessionStore::new(tmp.path()).unwrap();
+        let theirs = SessionStore::new(tmp.path()).unwrap();
+        ours.append(key, &ChatMessage::user("first")).unwrap();
+        let _stale_read = ours.try_load(key).unwrap();
+        theirs
+            .append(key, &ChatMessage::user("written by another handle"))
+            .unwrap();
+
+        ours.append_exchange(
+            key,
+            &[
+                ChatMessage::user("question"),
+                ChatMessage::assistant("answer"),
+            ],
+        )
+        .unwrap();
+
+        let texts: Vec<String> = ours
+            .try_load(key)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(
+            texts,
+            ["first", "written by another handle", "question", "answer"]
+        );
+    }
+
+    #[test]
     fn multiline_unicode_messages_keep_jsonl_framing_after_reopen_and_compact() {
         let tmp = TempDir::new().unwrap();
         let key = "framing_test";

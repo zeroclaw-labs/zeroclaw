@@ -4016,6 +4016,25 @@ fn clear_gateway_chat_dispatch_captures_for_test() {
         .clear();
 }
 
+/// What the production runtime would be handed as the turn's prior history, per
+/// message: the row count and whether the first row is the recorded trim
+/// marker. The mock dispatch below does not assemble a history, so this is how
+/// a test sees what the webhook passed on.
+#[cfg(test)]
+static GATEWAY_PRIOR_HISTORY_CAPTURES: std::sync::Mutex<Vec<(String, usize, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn gateway_prior_history_for_test(message: &str) -> Option<(usize, bool)> {
+    GATEWAY_PRIOR_HISTORY_CAPTURES
+        .lock()
+        .expect("prior history capture mutex poisoned")
+        .iter()
+        .rev()
+        .find(|(captured, ..)| captured == message)
+        .map(|(_, rows, marker)| (*rows, *marker))
+}
+
 #[cfg(test)]
 fn gateway_chat_dispatch_captures_for_test() -> Vec<GatewayChatDispatchCapture> {
     GATEWAY_CHAT_DISPATCH_CAPTURES
@@ -4082,9 +4101,17 @@ pub(crate) async fn run_gateway_chat_with_tools(
     #[cfg(test)]
     {
         // The mock provider doesn't assemble a real history, so `prior_history`
-        // is only consumed by the production runtime path. The transcript
+        // is only consumed by the production runtime path. Record what it
+        // carries so a test can see what the webhook handed on; the transcript
         // round-trip itself is covered by the webhook-ingress unit tests.
-        let _ = &prior_history;
+        GATEWAY_PRIOR_HISTORY_CAPTURES
+            .lock()
+            .expect("prior history capture mutex poisoned")
+            .push((
+                message.to_string(),
+                prior_history.messages.len(),
+                prior_history.has_trim_breadcrumb,
+            ));
         record_gateway_chat_dispatch_for_test(
             message,
             session_id,
@@ -18637,6 +18664,57 @@ backend = "markdown"
         assert_eq!(loaded[2].content, "Can you run it");
         assert_eq!(loaded[3].role, "assistant");
         assert_eq!(loaded[3].content, "ok");
+    }
+
+    /// The recorded trim state, not the text of a row, is what the webhook hands
+    /// the runtime: a real first message equal to the notice goes on as an
+    /// ordinary row, and a recorded marker goes on as a marker.
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn webhook_hands_the_recorded_marker_state_to_the_runtime() {
+        const NOTICE: &str = zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL;
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+
+        // A first message that is the notice: an ordinary row, no marker.
+        dispatch_linq_message(&state, &channel, "+15551234567", NOTICE).await;
+        dispatch_linq_message(&state, &channel, "+15551234567", "second turn").await;
+        assert_eq!(
+            gateway_prior_history_for_test("second turn"),
+            Some((2, false)),
+            "the notice sent as a real first message must not be handed on as a marker"
+        );
+
+        // The same room with a recorded marker as its first row.
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "second turn"),
+        );
+        backend
+            .rewrite_messages(
+                &history_key,
+                &[
+                    zeroclaw_providers::ChatMessage::user(NOTICE),
+                    zeroclaw_providers::ChatMessage::user("kept question"),
+                    zeroclaw_providers::ChatMessage::assistant("kept answer"),
+                ],
+            )
+            .expect("seed the transcript");
+        backend
+            .set_session_trim_breadcrumb(&history_key, true)
+            .expect("record the marker");
+        dispatch_linq_message(&state, &channel, "+15551234567", "third turn").await;
+        assert_eq!(
+            gateway_prior_history_for_test("third turn"),
+            Some((3, true)),
+            "a recorded marker must be handed on as a marker"
+        );
     }
 
     #[cfg(feature = "channel-linq")]

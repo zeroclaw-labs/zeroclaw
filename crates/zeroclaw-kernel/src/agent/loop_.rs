@@ -4918,6 +4918,23 @@ mod tests {
         assert_eq!(history.len(), 2);
     }
 
+    /// A marker flag with nothing to be a marker of is not a history a turn can
+    /// start from: the turn is seeded as if there were no marker, so the trim
+    /// later neither counts nor removes a row that is not there.
+    #[test]
+    fn a_marker_flag_with_no_rows_is_not_carried_into_the_turn() {
+        let (history, marker) = super::seed_turn_history(
+            "system",
+            super::PriorHistory {
+                messages: Vec::new(),
+                has_trim_breadcrumb: true,
+            },
+            "next",
+        );
+        assert!(!marker);
+        assert_eq!(history.len(), 2);
+    }
+
     #[test]
     fn admitted_subagent_uses_only_inheritable_mcp_servers() {
         use zeroclaw_config::schema::McpServerConfig;
