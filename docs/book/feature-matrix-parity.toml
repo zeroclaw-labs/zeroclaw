@@ -59,6 +59,16 @@
 #     tools    -> tools/toolsets.py _HERMES_CORE_TOOLS, tools/{memory,cronjob,mcp,browser,web}_*.py,
 #                 apps/docs/content/en/user-guide/features/mcp.md, skills/email/
 #
+# Built-in tool recheck (2026-12-30, same remaining-slice pins above).
+# Compare tools callable by an agent. CLI commands, connector transport
+# internals and optional third-party catalog entries alone do not qualify.
+# OpenClaw: src/agents/core-tool-facts.ts and src/agents/tools/ expose
+# session_status and message. extensions/a2a/src/protocol.ts explicitly
+# lists CancelTask as unsupported.
+# Hermes: tools/toolsets.py and tools/registry.py list the core tools.
+# plugins/platforms/a2a/__init__.py registers the config-gated client in
+# tools.py. Its history reads saved conversations, not remote task status.
+#
 # Speech-provider walk (checked 2026-12-23). Channel, model-provider, and
 # default-tool cells above stay pinned to the 2026-12-09 SHAs. TTS and
 # transcription cells were walked at:
@@ -835,7 +845,8 @@ openclaw = "supported"
 hermes = "none"
 
 [builtin_tools.model_switch]
-openclaw = "none"
+# session_status sets a session override via src/agents/tools/session-status-tool.ts.
+openclaw = "partial"
 hermes = "none"
 
 [builtin_tools.model_routing_config]
@@ -859,7 +870,8 @@ openclaw = "partial"
 hermes = "partial"
 
 [builtin_tools.poll]
-openclaw = "none"
+# The message action dispatches polls only on supported channels (src/infra/outbound/message-action-execution.ts).
+openclaw = "partial"
 hermes = "none"
 
 [builtin_tools.channel_room]
@@ -956,11 +968,13 @@ hermes = "none"
 
 [builtin_tools.a2a_discover]
 openclaw = "partial"
-hermes = "none"
+# The optional a2a toolset fetches an Agent Card with a2a_discover.
+hermes = "partial"
 
 [builtin_tools.a2a_send]
 openclaw = "partial"
-hermes = "none"
+# The same toolset sends a task to a peer with a2a_call.
+hermes = "partial"
 
 [builtin_tools.a2a_get_task]
 openclaw = "partial"
