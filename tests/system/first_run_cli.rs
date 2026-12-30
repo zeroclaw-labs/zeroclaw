@@ -162,7 +162,7 @@ fn launch_quickstart(dir: &std::path::Path) -> Terminal {
     // give the child its own session and controlling terminal.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -288,7 +288,7 @@ fn first_run_cli_quickstart_persists_provider_webhook_and_agent() {
         "channel doctor must not report an empty CLI first-run webhook config; got:\n{channel_doctor}"
     );
     assert!(
-        channel_doctor.contains("Webhook") && channel_doctor.contains("healthy"),
+        super::first_run_webhook_healthy(&channel_doctor),
         "channel doctor must report the CLI first-run webhook as healthy; got:\n{channel_doctor}"
     );
 
@@ -319,7 +319,7 @@ fn run_zeroclaw(install_root: &Path, args: &[&str], path: Option<&Path>) -> std:
         }
     }
     if let Some(path) = path {
-        command.env("PATH", path);
+        super::isolate_first_run_doctor(&mut command, path);
     }
     command
         .args(args)

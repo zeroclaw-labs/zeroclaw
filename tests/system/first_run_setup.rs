@@ -478,7 +478,7 @@ fn run_zeroclaw_with_timeout(
         }
     }
     if let Some(path) = path {
-        command.env("PATH", path);
+        super::isolate_first_run_doctor(&mut command, path);
     }
     command
         .args(args)
@@ -981,7 +981,7 @@ async fn first_run_webhook_channel_doctor_agrees_the_channel_is_configured() {
         "channel doctor must not report an empty first-run webhook config; got:\n{doctor}"
     );
     assert!(
-        doctor.contains("Webhook") && doctor.contains("healthy"),
+        super::first_run_webhook_healthy(&doctor),
         "channel doctor must report the first-run webhook as healthy; got:\n{doctor}"
     );
 }
@@ -1542,7 +1542,7 @@ async fn guard_channel_doctor_reports_a_webhook_that_is_no_longer_configured() {
         "channel doctor must report an empty config after the webhook block is removed; got:\n{doctor}"
     );
     assert!(
-        !doctor.contains("healthy"),
+        !super::first_run_webhook_healthy(&doctor),
         "the healthy marker the positive test matches on must not survive the block's removal; got:\n{doctor}"
     );
 }
