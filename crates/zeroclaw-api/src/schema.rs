@@ -235,9 +235,7 @@ impl SchemaCleanr {
     ///   arrays;
     /// - any `anyOf`/`oneOf`, which covers union simplification and Gemini's
     ///   empty-branch pruning or combinator removal;
-    /// - Gemini only: an `allOf` that is empty, has a `{}` branch, or can be
-    ///   merged into its parent. A branch that only becomes `{}` or mergeable
-    ///   through cleaning is flagged by the recursion.
+    /// - Gemini only: any `allOf` array, including one that cannot merge.
     ///
     /// Like the cleaner, the scan treats `properties` keys as names and looks
     /// only at their values, and never looks inside data-valued keywords
@@ -253,12 +251,9 @@ impl SchemaCleanr {
                     match key.as_str() {
                         "$ref" | "const" | "anyOf" | "oneOf" => return true,
                         "allOf"
-                            if strategy == CleaningStrategy::Gemini
-                                && value.as_array().is_some_and(|arr| {
-                                    arr.is_empty()
-                                        || arr.iter().any(Self::is_empty_schema_object)
-                                        || Self::merge_all_of(obj, arr).is_some()
-                                }) =>
+                            // An array can merge even without a nested rewrite.
+                            // Do not clone and merge the parent in the pre-scan.
+                            if strategy == CleaningStrategy::Gemini && value.is_array() =>
                         {
                             return true;
                         }
@@ -3169,6 +3164,27 @@ mod tests {
         for schema in cases {
             assert_eq!(gemini_stable(schema.clone()), schema);
         }
+    }
+
+    #[test]
+    fn gemini_preserves_all_of_metadata_without_picking_between_conflicting_defaults() {
+        let literal = json!({"oneOf": 1, "allOf": [2]});
+        let schema = json!({"allOf":[
+            {"type":"object", "title":"shared", "description":"first", "default":literal.clone()},
+            {"title":"shared", "description":"second", "default":literal.clone()}
+        ]});
+        let cleaned = gemini_stable(schema.clone());
+        assert_eq!(
+            cleaned,
+            json!({"type":"object", "title":"shared", "default":literal})
+        );
+        assert_eq!(
+            *SchemaCleanr::clean_shared(&Arc::new(schema.clone()), CleaningStrategy::Gemini),
+            cleaned
+        );
+        let mut conflict = schema;
+        conflict["allOf"][1]["default"] = json!({"other":true});
+        assert_eq!(gemini_stable(conflict.clone()), conflict);
     }
 
     #[test]
