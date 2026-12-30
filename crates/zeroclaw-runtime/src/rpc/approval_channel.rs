@@ -179,6 +179,7 @@ impl RpcApprovalChannel {
         let mut pending_request =
             self.pending
                 .register(request_id.clone(), self.session_id.clone(), tx);
+        pending_request.set_allow_always(!request.strict_session_prompt_approval);
 
         let response = async {
             let send_prompt = async {

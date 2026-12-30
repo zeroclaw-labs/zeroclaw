@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -39,11 +40,20 @@ struct PendingApprovalEntry {
 pub struct ApprovalRegistration {
     session_id: String,
     audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+    allow_always: AtomicBool,
 }
 
 impl ApprovalRegistration {
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn set_allow_always(&self, allowed: bool) {
+        self.allow_always.store(allowed, Ordering::Release);
+    }
+
+    pub fn allows_always(&self) -> bool {
+        self.allow_always.load(Ordering::Acquire)
     }
 
     pub async fn record_reply(
@@ -94,6 +104,10 @@ impl PendingApproval {
     pub fn disarm(&mut self) {
         self.active = false;
     }
+
+    pub fn set_allow_always(&self, allowed: bool) {
+        self.registration.set_allow_always(allowed);
+    }
 }
 
 impl Drop for PendingApproval {
@@ -130,6 +144,7 @@ impl ApprovalPendingMap {
         let registration = Arc::new(ApprovalRegistration {
             session_id,
             audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+            allow_always: AtomicBool::new(true),
         });
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
             request_id,

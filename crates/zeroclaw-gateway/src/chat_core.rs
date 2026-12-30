@@ -809,27 +809,6 @@ impl Chat {
                                 }
                             } else if let Some((request_id, decision)) = approval_decision(&parsed) {
                                 let shown = turn.approval_receipts.remove(request_id);
-                                if decision == "allow_always"
-                                    && shown.as_ref().is_some_and(|frame| {
-                                        frame["allow_always"].as_bool() == Some(false)
-                                    })
-                                {
-                                    if let Some(frame) = shown {
-                                        turn.approval_receipts
-                                            .insert(request_id.to_string(), frame);
-                                    }
-                                    if send(sender, &unacknowledged_approval(true)).await.is_err()
-                                        || if let Some(frame) = turn.approval_receipts.get(request_id)
-                                        {
-                                            send(sender, frame).await.is_err()
-                                        } else {
-                                            false
-                                        }
-                                    {
-                                        turn.disconnect().await;
-                                    }
-                                    continue;
-                                }
                                 match self.approve(request_id, decision).await {
                                     Ok(result) if result.acknowledged => {}
                                     Ok(result) => {

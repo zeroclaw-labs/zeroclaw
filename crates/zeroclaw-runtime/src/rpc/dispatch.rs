@@ -11654,6 +11654,26 @@ impl RpcDispatcher {
             return Err(error);
         }
 
+        if p.decision == "allow_always"
+            && registration
+                .as_ref()
+                .is_some_and(|registration| !registration.allows_always())
+        {
+            self.record_session_approval_rejection(
+                registration.as_ref(),
+                &p.session_id,
+                Some(&p.request_id),
+                "decision_not_allowed",
+            )
+            .await?;
+            return to_result(SessionApproveResult {
+                session_id: p.session_id,
+                request_id: p.request_id,
+                acknowledged: false,
+                retryable: Some(true),
+            });
+        }
+
         let response = match p.decision.as_str() {
             "allow_once" => zeroclaw_api::channel::ChannelApprovalResponse::Approve,
             "allow_always" => zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
