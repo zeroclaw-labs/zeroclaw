@@ -21,7 +21,7 @@ use zeroclaw_runtime::skills::SkillsService;
 use crate::{
     AppState,
     api::require_auth,
-    run_gateway_chat_with_tools,
+    run_gateway_chat_with_parts,
     session_history::{self, IngressProof},
 };
 
@@ -81,6 +81,26 @@ impl A2aExecutor for GatewayA2aExecutor {
             .filter_map(|p| p.as_text())
             .collect::<Vec<_>>()
             .join("\n");
+        let parts: Vec<_> = message
+            .parts
+            .iter()
+            .map(|part| -> anyhow::Result<_> {
+                if let Some(text) = part.as_text() {
+                    Ok(
+                        zeroclaw_api::session_events::capture::EngineInputPart::Text(
+                            text.to_owned(),
+                        ),
+                    )
+                } else {
+                    Ok(
+                        zeroclaw_api::session_events::capture::EngineInputPart::Opaque {
+                            type_name: "a2a.part/v1".into(),
+                            body: serde_json::to_value(part)?,
+                        },
+                    )
+                }
+            })
+            .collect::<anyhow::Result<_>>()?;
 
         // A supplied contextId is a continuation this stateless server cannot
         // honor; the protocol layer already rejects it before reaching here.
@@ -90,7 +110,13 @@ impl A2aExecutor for GatewayA2aExecutor {
                 subject: None,
                 secret_hash: None,
             },
-            run_gateway_chat_with_tools(&self.state, &prompt, Some(&session_id), Some(&self.alias)),
+            run_gateway_chat_with_parts(
+                &self.state,
+                &prompt,
+                Some(&session_id),
+                Some(&self.alias),
+                Some(parts),
+            ),
         )
         .await?;
 

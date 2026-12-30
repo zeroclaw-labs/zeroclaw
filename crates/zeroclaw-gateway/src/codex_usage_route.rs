@@ -80,7 +80,11 @@ impl RouteFacts<'_> {
 
 fn installed_facts(agent: &Agent) -> Option<RouteFacts<'_>> {
     let route = agent.installed_model_route();
-    if route.has_supplied_capabilities || route.model_provider.is_empty() {
+    // A capability-backed Agent can still carry the canonical configured
+    // route. Only reject routes that have no bound config (for example a
+    // standalone test/provider) or no provider identity; otherwise operator
+    // metadata disappears for ACP sessions even though their route is known.
+    if route.model_provider.is_empty() || route.config.is_none() {
         return None;
     }
     let config = route.config?;

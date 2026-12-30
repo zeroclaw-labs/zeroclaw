@@ -1301,7 +1301,24 @@ async fn handle_socket(
     // Process the first message if it was not a connect frame
     if let Some(ref text) = first_msg_fallback {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-            if parsed["type"].as_str() == Some("message") {
+            if parsed["type"].as_str() == Some(usage::REQUEST) {
+                if let Some(id) = usage::request_id(&parsed)
+                    && !send_codex_usage(
+                        &mut sender,
+                        &mut receiver,
+                        &state,
+                        &mut session_watch,
+                        &mut gateway_stopping,
+                        &mut ping_interval,
+                        usage_context,
+                        id,
+                        None,
+                    )
+                    .await
+                {
+                    return;
+                }
+            } else if parsed["type"].as_str() == Some("message") {
                 if let Some(content) = first_chat_message_content(text) {
                     if !live_agent_takes_turns(&state, &agent_alias) {
                         let _ = sender
@@ -1639,22 +1656,6 @@ async fn handle_socket(
                     }
                 };
 
-                // A reconnect may have constructed its Agent while a previous
-                // turn was still committing. Refresh from the durable session
-                // after acquiring the per-session permit so the follow-up sees
-                // the completed turn, including tool results and approvals.
-                if let Some(port) = &native {
-                    if let Err(error) = crate::session_history::restore(port.as_ref(), &mut agent).await {
-                        let err = serde_json::json!({
-                            "type": "error",
-                            "message": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
-                            "code": "SESSION_HISTORY_UNAVAILABLE",
-                        });
-                        let _ = sender.send(Message::Text(err.to_string().into())).await;
-                        break;
-                    }
-                }
-
                 // The wait for the permit is unbounded, so the agent can be
                 // disabled while this prompt is parked. Judge it again now,
                 // with nothing awaited in between.
@@ -1667,6 +1668,23 @@ async fn handle_socket(
                         ))
                         .await;
                     continue;
+                }
+
+                // A reconnect may have constructed its Agent while a previous
+                // turn was still committing. Refresh from the durable session
+                // only after admission is still valid, so a revoked/disabled
+                // agent reports its dispatch refusal instead of a secondary
+                // history-permission error.
+                if let Some(port) = &native {
+                    if let Err(error) = crate::session_history::restore(port.as_ref(), &mut agent).await {
+                        let err = serde_json::json!({
+                            "type": "error",
+                            "message": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
+                            "code": "SESSION_HISTORY_UNAVAILABLE",
+                        });
+                        let _ = sender.send(Message::Text(err.to_string().into())).await;
+                        break;
+                    }
                 }
 
                 let client_gone = process_chat_message(
@@ -2258,6 +2276,7 @@ async fn process_chat_message(
             port: port.clone(),
             turn: turn_id.clone(),
         });
+    let native_context = native.clone();
     let turn_fut =
         Box::pin(async {
             let Some(port) = native else {
@@ -2663,6 +2682,47 @@ async fn process_chat_message(
         Err(e) => zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e.error),
         Ok(_) => false,
     };
+
+    // The execution capture records the durable event trace, while the
+    // context projection is the canonical provider-facing continuation. Keep
+    // the two updates together for WebSocket turns as the HTTP/webhook path
+    // already does; otherwise a reconnect can observe the accepted user input
+    // but miss the completed assistant/tool context until another turn.
+    if !was_cancelled
+        && let Ok(_) = &result
+        && let Some(port) = &native_context
+    {
+        let context = zeroclaw_api::session_events::capture::ContextSnapshot {
+            messages: agent
+                .history()
+                .iter()
+                .filter(|message| {
+                    !matches!(
+                        message,
+                        zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
+                            if chat.role == "system"
+                    )
+                })
+                .cloned()
+                .collect(),
+            history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
+        };
+        if let Err(error) = port
+            .replace_context(context, "gateway_ws_turn_complete")
+            .await
+        {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "session_id": session_id,
+                        "error": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
+                    })),
+                "websocket_context_persistence_failed"
+            );
+        }
+    }
 
     if was_cancelled {
         // Inform the client the turn was aborted

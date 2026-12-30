@@ -192,6 +192,7 @@ impl RpcApprovalChannel {
                             "tool_name": request.tool_name,
                             "arguments_summary": request.arguments_summary,
                             "timeout_secs": timeout.as_secs(),
+                            "allow_always": !request.strict_session_prompt_approval,
                         }),
                     )
                     .await;

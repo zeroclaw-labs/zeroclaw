@@ -715,6 +715,20 @@ async fn persist_and_swap_prepared(
     test_pre_save_pause_gate::pause(&config_path).await;
 
     if let Err(e) = new_config.save_dirty().await {
+        // The file can change after the pre-save snapshot (the pause is also
+        // a real race window in production). Preserve an external document and
+        // report the same conflict as the preflight path instead of exposing a
+        // generic reload failure or rolling the external write back.
+        let current = tokio::fs::read(&config_path).await.ok();
+        let externally_changed = current.as_deref() != snapshot.as_deref();
+        if externally_changed
+            && (ensure_config_snapshot_parseable(current.as_deref()).is_err() || current.is_some())
+        {
+            return Err(error_response(ConfigApiError::new(
+                ConfigApiCode::ConfigChangedExternally,
+                "Configuration changed on disk while it was being edited; no change was saved.",
+            )));
+        }
         if let Some(prev) = snapshot {
             let _ = tokio::fs::write(&config_path, prev).await;
         }
