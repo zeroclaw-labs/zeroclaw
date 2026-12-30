@@ -686,7 +686,7 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
 #[cfg(feature = "agent-runtime")]
 type OwnedStateHandles = (
     std::sync::Arc<dyn zeroclaw_memory::Memory>,
-    Option<std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend>>,
+    Option<std::sync::Arc<dyn zeroclaw_api::session_backend::SessionBackend>>,
 );
 
 #[cfg(not(feature = "agent-runtime"))]
