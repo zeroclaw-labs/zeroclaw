@@ -696,7 +696,7 @@ pub(crate) async fn prepare_tool_calls(
         executable_calls.push(ParsedToolCall {
             name: tool_name,
             arguments: tool_args,
-            tool_call_id: Some(call_id),
+            tool_call_id: Some(call_id.clone()),
         });
         if durable_preparation.is_none()
             && let Some(admission) = current_tool_admission()
