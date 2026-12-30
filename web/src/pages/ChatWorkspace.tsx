@@ -389,8 +389,8 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
           // Allow short panes to scroll when the controls alone exceed their height.
           const paneClass = visible
             ? effectiveLayout === 'split'
-              ? `flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain${tab.key === splitKeys[1] ? ' border-t md:border-t-0 md:border-l border-pc-border' : ''}`
-              : 'flex flex-col h-full overflow-y-auto overscroll-contain'
+              ? `flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain [container-type:size]${tab.key === splitKeys[1] ? ' border-t md:border-t-0 md:border-l border-pc-border' : ''}`
+              : 'flex flex-col h-full overflow-y-auto overscroll-contain [container-type:size]'
             : 'hidden';
           return (
             <div

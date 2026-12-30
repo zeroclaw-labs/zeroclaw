@@ -131,8 +131,23 @@ test("chat survives fold and rotation readings without losing keyboard sizing", 
     assert.equal(pane.scrollTop, 0, "leave zoomed views alone");
     viewport.scale = 1;
     fieldBottom = 250;
-    viewport.dispatchEvent(new Event("resize"));
+    page.dispatchEvent(new Event("focusin"));
     assert.equal(pane.scrollTop, 0, "leave a visible composer alone");
+    fieldBottom = 300;
+    Object.assign(viewport, { height: 315, offsetTop: 30 });
+    viewport.dispatchEvent(new Event("resize"));
+    for (const bad of [{ height: 0 }, { scale: 2 }]) {
+      Object.assign(viewport, bad);
+      viewport.dispatchEvent(new Event("scroll"));
+      assert.equal(el.style.cssText, "");
+      pane.scrollTop = 0;
+      Object.assign(viewport, { height: 315, scale: 1 });
+      viewport.dispatchEvent(new Event("scroll"));
+      assert.equal(pane.scrollTop, 20, "restore a focused field after an invalid or zoom reading");
+      pane.scrollTop = 0;
+      viewport.dispatchEvent(new Event("scroll"));
+      assert.equal(pane.scrollTop, 0, "do not undo a later manual scroll");
+    }
     page.activeElement = null;
     for (const [height, offsetTop] of [[0, 0], [668, 82], [300, -5], [NaN, 0]] as const) {
       Object.assign(viewport, { height, offsetTop });

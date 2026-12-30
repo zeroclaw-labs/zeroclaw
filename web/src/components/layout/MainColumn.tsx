@@ -3,7 +3,7 @@ import { RelayNotice } from '@/components/auth/RelayNotice';
 
 /**
  * The dashboard's column beside the rail. It is exactly the window's height
- * and scrolling stays within `<main>`, so the page itself never does. The relay
+ * and only the content inside `<main>` scrolls, not the whole page. The relay
  * notice is its first row: it takes part of that height and stays on screen.
  * Above the column it would make the page taller than the window, and any
  * scroll, such as chat jumping to its latest message, would carry it away.
@@ -17,7 +17,8 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
     const viewport = window.visualViewport;
     const el = column.current;
     if (!chat || !viewport || !el) return;
-    const reset = () => {
+    let lastHeight: number | undefined;
+    const clearStyles = () => {
       for (const prop of ['max-height', 'top', 'position', 'inset-inline']) {
         el.style.removeProperty(prop);
       }
@@ -30,11 +31,11 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
       const maxTop = full - height;
       if (scale !== 1 || !Number.isFinite(full) || !Number.isFinite(height + offsetTop)
         || height <= 0 || offsetTop < 0 || offsetTop > maxTop + 1) {
-        reset();
+        clearStyles();
         return;
       }
       if (height >= full) {
-        reset();
+        clearStyles();
         return full;
       }
       // offsetTop is relative to the layout viewport, not the document. Match
@@ -52,15 +53,26 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
       if (viewport.scale !== 1 || field?.tagName !== 'TEXTAREA' || !el.contains(field)) return;
       const pane = field.closest<HTMLElement>('[data-chat-pane]');
       if (!pane || pane.scrollHeight <= pane.clientHeight) return;
-      const hidden = field.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom;
-      if (hidden > 0) pane.scrollTop += hidden;
+      const bottom = pane.getBoundingClientRect().bottom;
+      const fieldRect = field.getBoundingClientRect();
+      if (fieldRect.bottom <= bottom) return;
+      // Keep the status row too if the space permits; prioritize the actual
+      // field and Send/Stop over that row in a short stacked split pane.
+      const composer = field.closest('[data-chat-composer]');
+      const end = composer?.getBoundingClientRect().bottom ?? fieldRect.bottom;
+      const target = end - fieldRect.top <= pane.clientHeight ? end : fieldRect.bottom;
+      pane.scrollTop += Math.ceil(target - bottom);
     };
-    let lastHeight = window.innerHeight;
     const measure = () => {
       const height = fit();
-      if (height === undefined) return;
+      if (height === undefined) {
+        // Unfitting the column can clear the pane scroll. Reveal again on
+        // the first valid measurement, even a scroll at the old height.
+        lastHeight = undefined;
+        return;
+      }
       // Never undo a manual scroll or re-scroll on an unchanged settle reading.
-      if (height < lastHeight) revealComposer();
+      if (lastHeight === undefined || height < lastHeight) revealComposer();
       lastHeight = height;
     };
     // The final visual viewport can settle without a second resize event.
@@ -73,8 +85,8 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
     const listeners = new AbortController();
     const { signal } = listeners;
     viewport.addEventListener('resize', update, { signal });
-    viewport.addEventListener('scroll', fit, { signal });
-    window.addEventListener('scroll', fit, { signal });
+    viewport.addEventListener('scroll', measure, { signal });
+    window.addEventListener('scroll', measure, { signal });
     window.addEventListener('resize', update, { signal });
     window.addEventListener('orientationchange', update, { signal });
     window.addEventListener('pageshow', update, { signal });
@@ -84,7 +96,7 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
     return () => {
       listeners.abort();
       window.clearTimeout(settle);
-      reset();
+      clearStyles();
     };
   }, [chat]);
   return (
