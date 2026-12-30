@@ -5241,6 +5241,7 @@ mod tests {
     /// few dozen bytes, so it sails past `validate_size`; only the decode
     /// limits stop it. Used to prove a decompression bomb is refused before
     /// the declared pixel buffer is ever allocated.
+    #[cfg(any())]
     fn png_bomb(width: u32, height: u32) -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut table = [0u32; 256];
@@ -5552,6 +5553,7 @@ mod tests {
 
     /// The image targets a native carrier declares, read at the fixed
     /// position.
+    #[cfg(any())]
     fn carrier_image_targets(content: &str) -> Vec<String> {
         zeroclaw_api::tool_carrier::parse_native_tool_carrier(content)
             .map(|parsed| {
@@ -7901,6 +7903,7 @@ mod tests {
     /// rejected before or after `STANDARD.decode`. This one observes the base64
     /// decode itself, which is the allocation the encoded-length ceiling exists
     /// to prevent.
+    #[cfg(any())]
     async fn counting_base64_decodes<F, T>(body: F) -> (T, usize)
     where
         F: std::future::Future<Output = T>,
@@ -7924,6 +7927,7 @@ mod tests {
     /// marker span into an owned `String`. A production-path run whose
     /// counting passes stay non-owning can only accumulate bytes for the
     /// candidates the cap actually chose.
+    #[cfg(any())]
     async fn counting_candidate_ownership<F, T>(body: F) -> (T, usize)
     where
         F: std::future::Future<Output = T>,
@@ -13896,6 +13900,7 @@ mod tests {
         path
     }
 
+    #[cfg(any())]
     fn contents(prepared: &PreparedMessages) -> Vec<&str> {
         prepared
             .messages
@@ -13904,6 +13909,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(any())]
     fn image_turn_history(dir: &std::path::Path) -> Vec<ChatMessage> {
         let path = write_png(dir, "photo.png");
         vec![
