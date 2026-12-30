@@ -714,6 +714,7 @@ mod tests {
             turn_id: "trace-approval-gate",
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         }
     }
@@ -1155,6 +1156,7 @@ mod tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -1468,6 +1470,7 @@ mod tests {
                 session_prompt_approval_required: false,
                 channel_name: "test-channel",
                 channel_reply_target: Some("operator"),
+                channel_alias: None,
                 channel_thread_ts: None,
                 cancellation_token: None,
                 on_delta: None,
