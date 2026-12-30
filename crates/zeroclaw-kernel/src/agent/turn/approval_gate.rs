@@ -17,6 +17,37 @@ pub(crate) enum ApprovalGateOutcome {
     Cancelled,
 }
 
+async fn persist_approval_request() -> anyhow::Result<()> {
+    let Some(prepared) = zeroclaw_api::session_events::capture::current_tool_preparation() else {
+        return Ok(());
+    };
+    prepared
+        .request_approval(zeroclaw_api::session_events::capture::ApprovalRequestIntent::default())
+        .await
+}
+
+fn approval_persistence_failure(error: &anyhow::Error) -> ApprovalGateOutcome {
+    let output =
+        format!("Tool call was not executed because its approval could not be recorded: {error}");
+    ::zeroclaw_log::record!(
+        ERROR,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_category(::zeroclaw_log::EventCategory::Tool)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"error": format!("{error:#}")})),
+        "approval request persistence failed"
+    );
+    ApprovalGateOutcome::Deny(ToolExecutionOutcome {
+        output,
+        success: false,
+        error_reason: Some("approval request persistence failed".into()),
+        duration: Duration::ZERO,
+        receipt: None,
+        output_data: None,
+        attachments: Vec::new(),
+    })
+}
+
 /// Run the approval flow for one tool call (upstream loop body, approval
 /// section): resolve the tool's approval requirement, prompt interactively on
 /// CLI or via the channel's inline approval on non-interactive channels
@@ -49,6 +80,9 @@ pub(crate) async fn gate_tool_approval(
     }
     let session_prompt_mutation = is_session_prompt_mutation(tool_name);
     if session_prompt_mutation && ctx.session_prompt_approval_required {
+        if let Err(error) = persist_approval_request().await {
+            return approval_persistence_failure(&error);
+        }
         return gate_session_prompt_approval(ctx, tool_name, tool_args, position).await;
     }
 
@@ -59,6 +93,9 @@ pub(crate) async fn gate_tool_approval(
     if let Some(mgr) = ctx.approval
         && approval_requirement == ApprovalRequirement::Prompt
     {
+        if let Err(error) = persist_approval_request().await {
+            return approval_persistence_failure(&error);
+        }
         // The relaxed session-prompt policy skips only the dedicated exact
         // confirmation. Ordinary approval and audit surfaces remain exports,
         // so they receive stable metadata rather than attachment content.

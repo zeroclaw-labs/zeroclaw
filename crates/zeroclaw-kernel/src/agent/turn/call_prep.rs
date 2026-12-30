@@ -340,7 +340,10 @@ pub(crate) async fn prepare_tool_calls(
 
         let requires_prompt = ctx
             .approval
-            .map(|mgr| mgr.needs_approval(&tool_name))
+            .map(|mgr| {
+                mgr.needs_approval(&tool_name)
+                    || (ctx.session_prompt_approval_required && sensitive_session_prompt)
+            })
             .unwrap_or(false);
 
         // A call that would prompt but names a tool this turn cannot dispatch
