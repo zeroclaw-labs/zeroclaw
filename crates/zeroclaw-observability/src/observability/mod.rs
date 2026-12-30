@@ -147,6 +147,7 @@ impl Drop for AgentTurnGuard<'_> {
 /// observability channel on subsequent calls.
 static BROADCAST_HOOK: OnceLock<RwLock<BroadcastHookState>> = OnceLock::new();
 
+#[derive(Clone)]
 struct BroadcastHookEntry {
     scoped_id: Option<u64>,
     observer: Arc<dyn Observer>,
@@ -155,26 +156,9 @@ struct BroadcastHookEntry {
 #[derive(Default)]
 struct BroadcastHookState {
     next_scoped_id: u64,
-    entries: Vec<BroadcastHookEntry>,
-    /// Precomputed fan-out over `entries`, rebuilt on every install/remove so
-    /// the per-event path stays a single `Arc` clone under the read lock.
-    composite: Option<Arc<dyn Observer>>,
-}
-
-impl BroadcastHookState {
-    fn current(&self) -> Option<Arc<dyn Observer>> {
-        self.composite.clone()
-    }
-
-    fn rebuild_composite(&mut self) {
-        self.composite = match self.entries.as_slice() {
-            [] => None,
-            [single] => Some(single.observer.clone()),
-            many => Some(Arc::new(MultiObserver::from_shared(
-                many.iter().map(|entry| entry.observer.clone()).collect(),
-            ))),
-        };
-    }
+    // Delivery holds one snapshot while callbacks run outside the lock.
+    // Writers copy the list only when a delivery is still using it.
+    entries: Arc<Vec<BroadcastHookEntry>>,
 }
 
 fn broadcast_hook_slot() -> &'static RwLock<BroadcastHookState> {
@@ -187,12 +171,10 @@ fn broadcast_hook_slot() -> &'static RwLock<BroadcastHookState> {
 /// [`set_scoped_broadcast_hook`] when other hooks must keep receiving events.
 pub fn set_broadcast_hook(observer: Arc<dyn Observer>) {
     let mut slot = broadcast_hook_slot().write();
-    slot.entries.clear();
-    slot.entries.push(BroadcastHookEntry {
+    slot.entries = Arc::new(vec![BroadcastHookEntry {
         scoped_id: None,
         observer,
-    });
-    slot.rebuild_composite();
+    }]);
 }
 
 #[must_use = "hold the guard for as long as the broadcast hook should remain installed"]
@@ -203,9 +185,7 @@ pub struct BroadcastHookGuard {
 impl Drop for BroadcastHookGuard {
     fn drop(&mut self) {
         let mut slot = broadcast_hook_slot().write();
-        slot.entries
-            .retain(|entry| entry.scoped_id != Some(self.scoped_id));
-        slot.rebuild_composite();
+        Arc::make_mut(&mut slot.entries).retain(|entry| entry.scoped_id != Some(self.scoped_id));
     }
 }
 
@@ -218,23 +198,20 @@ pub fn set_scoped_broadcast_hook(observer: Arc<dyn Observer>) -> BroadcastHookGu
     let mut slot = broadcast_hook_slot().write();
     let scoped_id = slot.next_scoped_id;
     slot.next_scoped_id = slot.next_scoped_id.wrapping_add(1);
-    slot.entries.push(BroadcastHookEntry {
+    Arc::make_mut(&mut slot.entries).push(BroadcastHookEntry {
         scoped_id: Some(scoped_id),
         observer,
     });
-    slot.rebuild_composite();
     BroadcastHookGuard { scoped_id }
 }
 
 /// Remove all broadcast hooks, if any. Intended for tests and orderly shutdown.
 pub fn clear_broadcast_hook() {
-    let mut slot = broadcast_hook_slot().write();
-    slot.entries.clear();
-    slot.rebuild_composite();
+    broadcast_hook_slot().write().entries = Arc::default();
 }
 
-fn current_broadcast_hook() -> Option<Arc<dyn Observer>> {
-    broadcast_hook_slot().read().current()
+fn current_broadcast_hooks() -> Arc<Vec<BroadcastHookEntry>> {
+    Arc::clone(&broadcast_hook_slot().read().entries)
 }
 
 /// Guard that flushes its observer on drop — the telemetry analogue of
@@ -297,8 +274,8 @@ struct TeeObserver {
 impl Observer for TeeObserver {
     fn record_event(&self, event: &ObserverEvent) {
         self.primary.record_event(event);
-        if let Some(hook) = current_broadcast_hook() {
-            hook.record_event(event);
+        for hook in current_broadcast_hooks().iter() {
+            hook.observer.record_event(event);
         }
     }
 
@@ -308,8 +285,8 @@ impl Observer for TeeObserver {
 
     fn flush(&self) {
         self.primary.flush();
-        if let Some(hook) = current_broadcast_hook() {
-            hook.flush();
+        for hook in current_broadcast_hooks().iter() {
+            hook.observer.flush();
         }
     }
 
