@@ -5477,6 +5477,18 @@ async fn run_native_gateway_turn(
             delivery: delivery.clone(),
         })
     })?;
+    let context = zeroclaw_api::session_events::capture::ContextSnapshot {
+        messages: agent
+            .history()
+            .iter()
+            .filter(|message| message.role != "system")
+            .cloned()
+            .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
+            .collect(),
+        history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
+    };
+    port.replace_context(context, "gateway_turn_complete")
+        .await?;
     Ok(GatewayChatOutcome {
         response,
         delivery: Some(delivery),

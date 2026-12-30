@@ -39,6 +39,7 @@ pub struct PendingApproval {
     pub(crate) registration_id: Uuid,
     pub(crate) sender: oneshot::Sender<ApprovalReplyResult>,
     pub(crate) audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+    pub(crate) strict_session_prompt_approval: bool,
 }
 
 struct PendingApprovalGuard {
@@ -53,6 +54,15 @@ impl PendingApprovalGuard {
         request_id: String,
         sender: oneshot::Sender<ApprovalReplyResult>,
     ) -> Self {
+        Self::register_with_policy(pending, request_id, sender, false)
+    }
+
+    fn register_with_policy(
+        pending: PendingApprovals,
+        request_id: String,
+        sender: oneshot::Sender<ApprovalReplyResult>,
+        strict_session_prompt_approval: bool,
+    ) -> Self {
         let registration_id = Uuid::new_v4();
         pending.lock().insert(
             request_id.clone(),
@@ -60,6 +70,7 @@ impl PendingApprovalGuard {
                 registration_id,
                 sender,
                 audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                strict_session_prompt_approval,
             },
         );
         Self {
@@ -68,6 +79,16 @@ impl PendingApprovalGuard {
             registration_id,
         }
     }
+}
+
+/// Persistent approval is unavailable for strict session-prompt mutations.
+/// Missing entries fail closed, because a frame without a live registration
+/// must not invent an approval action.
+pub(crate) fn allow_always(pending: &PendingApprovals, request_id: &str) -> bool {
+    pending
+        .lock()
+        .get(request_id)
+        .is_some_and(|entry| !entry.strict_session_prompt_approval)
 }
 
 impl Drop for PendingApprovalGuard {
@@ -278,8 +299,12 @@ impl Channel for WsApprovalChannel {
     ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
         let request_id = Uuid::new_v4().to_string();
         let (tx, mut rx) = oneshot::channel();
-        let registration =
-            PendingApprovalGuard::register(self.pending.clone(), request_id.clone(), tx);
+        let registration = PendingApprovalGuard::register_with_policy(
+            self.pending.clone(),
+            request_id.clone(),
+            tx,
+            request.strict_session_prompt_approval,
+        );
 
         let event = TurnEvent::ApprovalRequest {
             request_id: request_id.clone(),

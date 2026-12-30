@@ -7,7 +7,7 @@
 use super::{AppState, gateway_cancel_key, register_cancel_token, remove_cancel_token_if_current};
 use crate::api_codex_usage as usage;
 use crate::ws_approval::{
-    PendingApprovals, WsApprovalChannel, WsApprovalReply, new_pending_approvals,
+    PendingApprovals, WsApprovalChannel, WsApprovalReply, allow_always, new_pending_approvals,
     record_rejected_reply, resolve_approval_reply,
 };
 use axum::{
@@ -294,6 +294,8 @@ pub async fn handle_ws_chat(
     let caller = SocketCaller {
         approval_subject: auth_subject,
         session: session_watch,
+        #[cfg(test)]
+        codex_usage_lookup: None,
     };
     let history = caller
         .session
@@ -689,6 +691,162 @@ struct SocketCaller {
     /// The dashboard session that opened the socket, if one did. The socket
     /// closes when the session stops admitting it.
     session: Option<crate::dashboard_session::SessionWatch>,
+    #[cfg(test)]
+    codex_usage_lookup: Option<Arc<dyn usage::CodexUsageLookup>>,
+}
+
+#[derive(Clone, Copy)]
+struct UsageContext<'a> {
+    auth_subject: Option<&'a str>,
+    agent_alias: &'a str,
+    lookup: &'a dyn usage::CodexUsageLookup,
+}
+
+type ChatReceiver = futures_util::stream::Peekable<futures_util::stream::SplitStream<WebSocket>>;
+
+#[derive(Clone, Copy)]
+struct InstalledUsageRoute<'a> {
+    agent: &'a zeroclaw_runtime::agent::Agent,
+    revision: zeroclaw_config::live::ConfigRevision,
+    generation: u64,
+}
+
+/// Wait beside a usage lookup, leaving the first text frame for the normal
+/// handshake or chat loop. Non-text control frames are handled here so a
+/// usage request cannot block keepalives or session revocation.
+async fn wait_for_chat_text(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    receiver: &mut ChatReceiver,
+    ping_interval: &mut Option<tokio::time::Interval>,
+) -> bool {
+    loop {
+        let control = tokio::select! {
+            _ = tick_websocket_ping(ping_interval) => Message::Ping(Vec::new().into()),
+            frame = std::pin::Pin::new(&mut *receiver)
+                .next_if(|frame| !matches!(frame, Ok(Message::Text(_)))) => {
+                match frame {
+                    None => return !receiver.is_terminated(),
+                    Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
+                    Some(Ok(Message::Close(_)) | Err(_)) => return false,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        };
+        if sender.send(control).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// Resolve a Codex usage request against the route installed on this socket.
+/// The request never accepts a caller supplied provider or profile.
+async fn send_codex_usage(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    receiver: &mut ChatReceiver,
+    state: &AppState,
+    session: &mut Option<crate::dashboard_session::SessionWatch>,
+    gateway_stopping: &mut tokio::sync::watch::Receiver<bool>,
+    ping_interval: &mut Option<tokio::time::Interval>,
+    context: UsageContext<'_>,
+    id: u64,
+    installed: Option<InstalledUsageRoute<'_>>,
+) -> bool {
+    let UsageContext {
+        auth_subject,
+        agent_alias,
+        lookup,
+    } = context;
+    if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
+        close_with(sender, receiver, code, "dashboard session ended").await;
+        return false;
+    }
+    let admin = session
+        .as_ref()
+        .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    let is_operator = || usage::operator(&state.pairing, auth_subject, admin);
+    let reply = if !is_operator() {
+        usage::unavailable(id, "not_permitted")
+    } else if let Ok(_reservation) = state.agent_lifecycle.reserve_admission(agent_alias) {
+        let cold_config = installed
+            .is_none()
+            .then(|| state.config.snapshot_with_revision());
+        let revision = installed
+            .map(|route| route.revision)
+            .or_else(|| cold_config.as_ref().map(|(_, revision)| *revision));
+        let generation = installed.map_or_else(
+            || state.agent_lifecycle.alias_generation(agent_alias),
+            |route| route.generation,
+        );
+        let route_is_current = || {
+            if state.agent_lifecycle.alias_generation(agent_alias) != generation {
+                return false;
+            }
+            let published = state.config.read();
+            Some(published.revision()) == revision
+                && published
+                    .agent(agent_alias)
+                    .is_some_and(|agent| agent.enabled)
+        };
+        let resolve = || {
+            if !route_is_current() {
+                return None;
+            }
+            if let Some(installed) = installed {
+                return crate::codex_usage_route::installed(installed.agent);
+            }
+            let (config, _) = cold_config.as_ref()?;
+            crate::codex_usage_route::configured(config, agent_alias).map(|route| (config, route))
+        };
+        let check = usage::check(id, is_operator, resolve, lookup);
+        let reply = tokio::select! {
+            biased;
+            code = crate::dashboard_session::session_lost(session, state) => {
+                close_with(sender, receiver, code, "dashboard session ended").await;
+                return false;
+            }
+            _ = gateway_stop_signal(gateway_stopping) => {
+                close_for_reconnect(sender, receiver, "gateway restarting").await;
+                return false;
+            }
+            reply = check => reply,
+            queued = wait_for_chat_text(sender, receiver, ping_interval) => {
+                if !queued { return false; }
+                usage::unavailable(id, "unavailable")
+            }
+        };
+        if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
+            close_with(sender, receiver, code, "dashboard session ended").await;
+            return false;
+        }
+        if gateway_stopping.has_changed().unwrap_or(true) {
+            close_for_reconnect(sender, receiver, "gateway restarting").await;
+            return false;
+        }
+        if !is_operator() {
+            usage::unavailable(id, "not_permitted")
+        } else if !route_is_current() {
+            usage::unavailable(id, "route_unavailable")
+        } else {
+            reply
+        }
+    } else {
+        usage::unavailable(id, "route_unavailable")
+    };
+    match send_unless_lost(
+        sender,
+        Message::Text(reply.to_string().into()),
+        session,
+        state,
+    )
+    .await
+    {
+        Sent::Delivered => true,
+        Sent::PeerGone => false,
+        Sent::SessionLost(code) => {
+            close_with(sender, receiver, code, "dashboard session ended").await;
+            false
+        }
+    }
 }
 
 /// How often a cold operator socket looks for a config change that moved its
@@ -744,8 +902,22 @@ async fn handle_socket(
     let SocketCaller {
         approval_subject: auth_subject,
         session: mut session_watch,
+        #[cfg(test)]
+        codex_usage_lookup,
     } = caller;
-    let (mut sender, mut receiver) = socket.split();
+    #[cfg(test)]
+    let codex_usage_lookup = codex_usage_lookup
+        .as_deref()
+        .unwrap_or(&usage::NativeCodexUsage);
+    #[cfg(not(test))]
+    let codex_usage_lookup = &usage::NativeCodexUsage;
+    let usage_context = UsageContext {
+        auth_subject: auth_subject.as_deref(),
+        agent_alias: &agent_alias,
+        lookup: codex_usage_lookup,
+    };
+    let (mut sender, receiver) = socket.split();
+    let mut receiver = receiver.peekable();
     // An upgraded socket outlives the listener it arrived on, so a reload or
     // stop of this gateway instance has to end it here. Subscribed before any
     // setup awaits so a stop during setup is still seen.
@@ -1301,6 +1473,28 @@ async fn handle_socket(
 
                 let msg_type = parsed["type"].as_str().unwrap_or("");
 
+                if msg_type == usage::REQUEST {
+                    let Some(id) = usage::request_id(&parsed) else {
+                        continue;
+                    };
+                    if !send_codex_usage(
+                        &mut sender,
+                        &mut receiver,
+                        &state,
+                        &mut session_watch,
+                        &mut gateway_stopping,
+                        &mut ping_interval,
+                        usage_context,
+                        id,
+                        None,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 // ── approval_response (operator answered a tool prompt) ──
                 if msg_type == "approval_response" {
                     // A SOP-kind frame resolves a SOP gate via the shared
@@ -1445,6 +1639,22 @@ async fn handle_socket(
                     }
                 };
 
+                // A reconnect may have constructed its Agent while a previous
+                // turn was still committing. Refresh from the durable session
+                // after acquiring the per-session permit so the follow-up sees
+                // the completed turn, including tool results and approvals.
+                if let Some(port) = &native {
+                    if let Err(error) = crate::session_history::restore(port.as_ref(), &mut agent).await {
+                        let err = serde_json::json!({
+                            "type": "error",
+                            "message": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
+                            "code": "SESSION_HISTORY_UNAVAILABLE",
+                        });
+                        let _ = sender.send(Message::Text(err.to_string().into())).await;
+                        break;
+                    }
+                }
+
                 // The wait for the permit is unbounded, so the agent can be
                 // disabled while this prompt is parked. Judge it again now,
                 // with nothing awaited in between.
@@ -1534,6 +1744,7 @@ async fn handle_socket(
                         "tool": tool_name,
                         "arguments_summary": arguments_summary,
                         "timeout_secs": timeout_secs,
+                        "allow_always": allow_always(&pending_approvals, &request_id),
                     }),
                     other => {
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"kind": format!("{:?}", other)})), "non-ApprovalRequest event leaked into approval channel");
@@ -1876,7 +2087,7 @@ async fn process_chat_message(
     state: &AppState,
     agent: &mut zeroclaw_runtime::agent::Agent,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    receiver: &mut ChatReceiver,
     approval_event_rx: &mut tokio::sync::mpsc::Receiver<zeroclaw_api::agent::TurnEvent>,
     pending_approvals: &PendingApprovals,
     ping_interval: &mut Option<tokio::time::Interval>,
@@ -2394,6 +2605,7 @@ async fn process_chat_message(
                                             "tool": tool_name,
                                             "arguments_summary": arguments_summary,
                                             "timeout_secs": timeout_secs,
+                                            "allow_always": allow_always(&pending_approvals, &request_id),
                                         })
                                     }
                                     TurnEvent::HistoryTrimmed {
@@ -7761,6 +7973,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 audit: None,
+                strict_session_prompt_approval: false,
             },
         );
 

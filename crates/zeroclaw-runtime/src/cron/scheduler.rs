@@ -4398,11 +4398,14 @@ mod tests {
             let family = format!("main-{TEST_AGENT}");
             let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
                 .expect("stream");
-            let store = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
+            let pool = zeroclaw_infra::session_events::scoped::EventStorePool::default();
+            let catalog = zeroclaw_infra::session_events::catalog::SessionCatalog::open(
                 &config.data_dir,
-                &family,
+                &pool,
             )
-            .expect("family");
+            .expect("session catalog")
+            .expect("native session catalog");
+            let store = catalog.store();
             let page = store
                 .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");

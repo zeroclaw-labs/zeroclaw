@@ -69,6 +69,7 @@ impl zeroclaw_api::attribution::Attributable for SopEntryProbe {
 
 #[tokio::test]
 async fn sop_entry_tools_and_aliases_cannot_escape_principal_ceilings() {
+    crate::install_default_ports();
     use zeroclaw_infra::session_queue::SessionActorQueue;
 
     for target in ["sop_execute", "sop_approve", "sop_advance"] {

@@ -704,6 +704,7 @@ async fn persist_and_swap_prepared(
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(error_response)?;
+    ensure_config_snapshot_parseable(snapshot.as_deref()).map_err(error_response)?;
     if scoped_credential_mutation {
         let expected = scoped_credential_expectations(commit, &new_config.dirty_paths);
         ensure_scoped_credential_disk_unchanged(&expected, snapshot.as_deref())
@@ -734,6 +735,21 @@ async fn persist_and_swap_prepared(
         pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(prepared_channel_generation)
+}
+
+fn ensure_config_snapshot_parseable(snapshot: Option<&[u8]>) -> Result<(), ConfigApiError> {
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    let conflict = || {
+        ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "Configuration changed on disk and is no longer parseable. Reload the daemon configuration before editing; no change was saved.",
+        )
+    };
+    let text = std::str::from_utf8(snapshot).map_err(|_| conflict())?;
+    toml::from_str::<toml::Value>(text).map_err(|_| conflict())?;
+    Ok(())
 }
 
 fn scoped_credential_expectations(

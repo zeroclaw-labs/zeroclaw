@@ -266,7 +266,20 @@ impl PreparedTool {
 #[async_trait::async_trait]
 impl PreparedToolPort for PreparedTool {
     async fn verify_action(&self, name: &str, arguments: &serde_json::Value) -> anyhow::Result<()> {
-        if self.live_name != name || &self.live_arguments != arguments {
+        let same_arguments = if crate::agent::is_runtime_approved_arg_tool(name) {
+            let mut prepared = self.live_arguments.clone();
+            let mut live = arguments.clone();
+            if let Some(object) = prepared.as_object_mut() {
+                object.remove("approved");
+            }
+            if let Some(object) = live.as_object_mut() {
+                object.remove("approved");
+            }
+            prepared == live
+        } else {
+            &self.live_arguments == arguments
+        };
+        if self.live_name != name || !same_arguments {
             anyhow::bail!("tool_action_changed_after_durable_preparation");
         }
         Ok(())

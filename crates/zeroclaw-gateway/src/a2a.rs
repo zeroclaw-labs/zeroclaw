@@ -18,7 +18,12 @@ use zeroclaw_a2a::a2a_server::protocol::{
 use zeroclaw_config::schema::Config;
 use zeroclaw_runtime::skills::SkillsService;
 
-use crate::{AppState, api::require_auth, run_gateway_chat_with_tools};
+use crate::{
+    AppState,
+    api::require_auth,
+    run_gateway_chat_with_tools,
+    session_history::{self, IngressProof},
+};
 
 /// JSON-RPC is the spec-mandated baseline transport binding.
 const A2A_PROTOCOL_BINDING: &str = "JSONRPC";
@@ -80,9 +85,14 @@ impl A2aExecutor for GatewayA2aExecutor {
         // A supplied contextId is a continuation this stateless server cannot
         // honor; the protocol layer already rejects it before reaching here.
         let session_id = format!("a2a_{}_{}", self.alias, Uuid::new_v4());
-        let outcome =
-            run_gateway_chat_with_tools(&self.state, &prompt, Some(&session_id), Some(&self.alias))
-                .await?;
+        let outcome = session_history::scope_ingress(
+            IngressProof::Webhook {
+                subject: None,
+                secret_hash: None,
+            },
+            run_gateway_chat_with_tools(&self.state, &prompt, Some(&session_id), Some(&self.alias)),
+        )
+        .await?;
 
         Ok(Task {
             id: Uuid::new_v4().to_string(),

@@ -450,6 +450,54 @@ pub(crate) async fn prepare_tool_calls(
             }
         }
 
+        // Prepare the durable proposal before entering the approval wait. The
+        // approval gate uses this bound handle to persist `ApprovalRequested`
+        // before it sends the prompt, so a disconnected or revoked viewer
+        // still leaves a complete audit trail. The private runtime `approved`
+        // bit is injected only after the decision and is deliberately ignored
+        // by `verify_action` as an internal execution control.
+        let call_id = super::events::resolve_tool_call_id(call);
+        let mut durable_preparation = if requires_prompt {
+            if let Some(admission) = current_tool_admission() {
+                match admission
+                    .prepare(ToolPreparationIntent {
+                        proposed_name: call.name.clone(),
+                        tool_call_id: call_id.clone(),
+                        proposal_index: idx,
+                        name: tool_name.clone(),
+                        arguments: tool_args.clone(),
+                        approval_requirement: "prompt".into(),
+                        trusted_route: serde_json::json!({
+                            "channel": ctx.channel_name,
+                            "target": ctx.channel_reply_target,
+                            "thread": ctx.channel_thread_ts,
+                            "agent": ctx.agent_alias,
+                            "turn_id": ctx.turn_id,
+                        }),
+                    })
+                    .await
+                {
+                    Ok(prepared) => Some(prepared),
+                    Err(error) => {
+                        for (retained_context, retained_tool) in &retained_hook_contexts {
+                            abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                        }
+                        if let Some(hook_context) = hook_context.as_ref() {
+                            abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                        }
+                        return Err(PreparationAborted {
+                            error: error.context("durable tool preparation failed"),
+                            ordered_results,
+                        });
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // ── Approval hook ────────────────────────────────
         // The batch position comes from this enumeration, so the card can say
         // which of the model's calls it is describing. It counts every call in
@@ -458,40 +506,48 @@ pub(crate) async fn prepare_tool_calls(
             index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
             total: u32::try_from(tool_calls.len()).unwrap_or(u32::MAX),
         };
-        let approved =
-            match gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position).await {
-                ApprovalGateOutcome::Proceed { approved } => approved,
-                ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
-                    // The before phase ran but this call will never execute:
-                    // its only terminal lifecycle operation is abandonment.
-                    if let Some(hook_context) = hook_context.as_ref() {
-                        abandon_prepared_context(ctx, hook_context, &tool_name).await;
-                    }
-                    // Streaming consumers see the denied/replaced call and its
-                    // synthesized result (e.g. a DenyWithEdit replacement) as a
-                    // ToolCall/ToolResult pair, as the direct path always did.
-                    if !sensitive_session_prompt && let Some(tx) = ctx.event_tx {
-                        emit_tool_call_pair(tx, call, &outcome).await;
-                    }
-                    ordered_results[idx] =
-                        Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
-                    continue;
+        let approval = gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position);
+        let approved = match if let Some(prepared) = durable_preparation.as_ref() {
+            zeroclaw_api::session_events::capture::scope_tool_preparation(
+                Arc::clone(prepared),
+                approval,
+            )
+            .await
+        } else {
+            approval.await
+        } {
+            ApprovalGateOutcome::Proceed { approved } => approved,
+            ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
+                // The before phase ran but this call will never execute:
+                // its only terminal lifecycle operation is abandonment.
+                if let Some(hook_context) = hook_context.as_ref() {
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
                 }
-                ApprovalGateOutcome::Cancelled => {
-                    // Preparation aborts before execution takes ownership of
-                    // the retained contexts or the call awaiting approval.
-                    for (retained_context, retained_tool) in &retained_hook_contexts {
-                        abandon_prepared_context(ctx, retained_context, retained_tool).await;
-                    }
-                    if let Some(hook_context) = hook_context.as_ref() {
-                        abandon_prepared_context(ctx, hook_context, &tool_name).await;
-                    }
-                    return Err(PreparationAborted {
-                        error: ToolLoopCancelled.into(),
-                        ordered_results,
-                    });
+                // Streaming consumers see the denied/replaced call and its
+                // synthesized result (e.g. a DenyWithEdit replacement) as a
+                // ToolCall/ToolResult pair, as the direct path always did.
+                if !sensitive_session_prompt && let Some(tx) = ctx.event_tx {
+                    emit_tool_call_pair(tx, call, &outcome).await;
                 }
-            };
+                ordered_results[idx] =
+                    Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+                continue;
+            }
+            ApprovalGateOutcome::Cancelled => {
+                // Preparation aborts before execution takes ownership of
+                // the retained contexts or the call awaiting approval.
+                for (retained_context, retained_tool) in &retained_hook_contexts {
+                    abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                }
+                if let Some(hook_context) = hook_context.as_ref() {
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                }
+                return Err(PreparationAborted {
+                    error: ToolLoopCancelled.into(),
+                    ordered_results,
+                });
+            }
+        };
         // An approved call is not an approval loop: drop its signature from
         // the turn-scoped guard so a later identical call (a rerun the user
         // asked for, a re-check after an edit) gets a fresh approval prompt.
@@ -633,25 +689,32 @@ pub(crate) async fn prepare_tool_calls(
         if let Some(hook_context) = hook_context {
             retained_hook_contexts.push((hook_context, tool_name.clone()));
         }
-        let call_id = super::events::resolve_tool_call_id(&ParsedToolCall {
-            name: tool_name.clone(),
-            arguments: tool_args.clone(),
-            tool_call_id: call.tool_call_id.clone(),
+        // Pin the resolved id onto the executable call so the pending ToolCall
+        // and the terminal ToolResult (both emitted by the executor at dispatch
+        // and completion) share one correlation id, even for id-less
+        // text-protocol calls.
+        executable_calls.push(ParsedToolCall {
+            name: tool_name,
+            arguments: tool_args,
+            tool_call_id: Some(call_id),
         });
-        let durable_preparation = if let Some(admission) = current_tool_admission() {
-            let approval_requirement = if requires_prompt {
-                if approved { "approved" } else { "prompt" }
-            } else {
-                "not_required"
-            };
-            match admission
+        if durable_preparation.is_none()
+            && let Some(admission) = current_tool_admission()
+        {
+            durable_preparation = match admission
                 .prepare(ToolPreparationIntent {
                     proposed_name: call.name.clone(),
                     tool_call_id: call_id.clone(),
                     proposal_index: idx,
-                    name: tool_name.clone(),
-                    arguments: tool_args.clone(),
-                    approval_requirement: approval_requirement.into(),
+                    name: executable_calls
+                        .last()
+                        .map(|call| call.name.clone())
+                        .unwrap_or_default(),
+                    arguments: executable_calls
+                        .last()
+                        .map(|call| call.arguments.clone())
+                        .unwrap_or_default(),
+                    approval_requirement: "not_required".into(),
                     trusted_route: serde_json::json!({
                         "channel": ctx.channel_name,
                         "target": ctx.channel_reply_target,
@@ -672,19 +735,8 @@ pub(crate) async fn prepare_tool_calls(
                         ordered_results,
                     });
                 }
-            }
-        } else {
-            None
-        };
-        // Pin the resolved id onto the executable call so the pending ToolCall
-        // and the terminal ToolResult (both emitted by the executor at dispatch
-        // and completion) share one correlation id, even for id-less
-        // text-protocol calls.
-        executable_calls.push(ParsedToolCall {
-            name: tool_name,
-            arguments: tool_args,
-            tool_call_id: Some(call_id),
-        });
+            };
+        }
         prepared_tools.push(durable_preparation);
     }
 

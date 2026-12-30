@@ -1516,7 +1516,7 @@ pub(crate) struct SessionWatch {
 
 impl SessionWatch {
     pub(crate) fn is_operator(&self) -> bool {
-        self.require_admin
+        self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
     }
 
     pub(crate) fn new(
