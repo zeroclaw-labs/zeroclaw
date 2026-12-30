@@ -11431,7 +11431,8 @@ mod tests {
                     &zeroclaw_api::channel::SendMessage::new(prompt, "!room:localhost"),
                     "APPROVAL",
                 )
-                .await;
+                .await
+                .expect("missing bot identity should skip reactions without an error");
             assert!(
                 !try_resolve_reaction(
                     &channel.pending_approvals,

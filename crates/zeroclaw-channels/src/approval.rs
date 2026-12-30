@@ -56,17 +56,7 @@ impl PendingApprovalReply<'_> {
     }
 }
 
-#[cfg(any(
-    feature = "channel-whatsapp-cloud",
-    feature = "whatsapp-web",
-    feature = "channel-mattermost",
-    test,
-    feature = "channel-lark",
-    feature = "channel-discord",
-    feature = "channel-signal",
-    feature = "channel-slack",
-    feature = "channel-telegram"
-))]
+#[cfg(feature = "channel-mattermost")]
 pub(crate) fn reply_actor(
     channel: &impl zeroclaw_api::attribution::Attributable,
     responder_id: &str,
