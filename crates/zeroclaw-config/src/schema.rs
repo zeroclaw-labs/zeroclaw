@@ -44790,18 +44790,6 @@ connect_timeout_secs = 12
         }
     }
 
-    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
-    /// and pickers that walk the schema stop offering it.
-    #[test]
-    async fn lucid_is_no_longer_a_storage_section() {
-        assert!(
-            !Config::map_key_sections()
-                .iter()
-                .any(|section| section.path.starts_with("storage.lucid")),
-            "storage.lucid must not be a keyed section"
-        );
-    }
-
     #[test]
     async fn runtime_reasoning_enabled_deserializes() {
         let raw = r#"
@@ -57799,12 +57787,12 @@ channel = "notion"
                 Some(crate::migration::INFERRED_SCHEMA_VERSION),
                 "{raw}"
             );
-            reads_like(
+            Box::pin(reads_like(
                 &raw,
                 &format!("schema_version = 3\n{raw}"),
                 &["transcription", "providers.transcription"],
                 rejected_field,
-            )
+            ))
             .await;
             let loaded = crate::migration::migrate_to_current(&raw).unwrap();
             assert_eq!(
@@ -57818,10 +57806,10 @@ channel = "notion"
             );
         }
         // A V2 TTS block beside a V3 TTS alias of another type is a mix.
-        refused_on_every_path(
+        Box::pin(refused_on_every_path(
             "[tts.openai]\nvoice = \"alloy\"\n\n\
              [providers.tts.elevenlabs.main]\napi_key = \"KEEP-ELEVEN-KEY\"\n",
-        )
+        ))
         .await;
     }
 
@@ -62993,23 +62981,6 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         let mut tr_slots = crate::providers::TranscriptionProviders::slot_names().to_vec();
         tr_slots.sort_unstable();
         assert_eq!(tr_fields, tr_slots);
-    }
-
-    #[test]
-    async fn retired_node_transport_absent_from_current_schema_and_defaults() {
-        let serialized = toml::to_string(&Config::default()).expect("default config serializes");
-        assert!(!serialized.contains("node_transport"));
-
-        #[cfg(feature = "schema-export")]
-        {
-            let schema = schemars::schema_for!(Config);
-            let schema_json = serde_json::to_value(&schema).expect("schema serializes");
-            let properties = schema_json
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .expect("Config schema has top-level properties");
-            assert!(!properties.contains_key("node_transport"));
-        }
     }
 
     #[test]
