@@ -5619,7 +5619,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("restored.png");
         let reference = image_path.to_string_lossy().to_string();
-        let messages = vec![ChatMessage::user(format!("Look [IMAGE:{reference}]"))];
+        let messages =
+            vec![ChatMessage::user("Look").with_attachments(vec![image_marker(reference)])];
         let config = MultimodalConfig::default();
         let mut cache = LocalImageCache::new();
 
@@ -5645,9 +5646,9 @@ mod tests {
             .unwrap();
         assert!(restored.contains_images);
         assert!(
-            restored.messages[0]
-                .content
-                .contains("data:image/png;base64,")
+            restored.messages[0].attachments[0]
+                .target
+                .starts_with("data:image/png;base64,")
         );
         assert!(cache.reported_failures.is_empty());
 
@@ -7676,10 +7677,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("truncated.png");
         std::fs::write(&path, [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']).unwrap();
-        let history = vec![ChatMessage::user(format!(
-            "what is in this? [IMAGE:{}]",
-            path.display()
-        ))];
+        let history = vec![
+            ChatMessage::user("what is in this?")
+                .with_attachments(vec![image_marker(path.display().to_string())]),
+        ];
 
         let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
             .await
@@ -7707,11 +7708,12 @@ mod tests {
         let bad = temp.path().join("bad.png");
         std::fs::write(&good, valid_png()).unwrap();
         std::fs::write(&bad, [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']).unwrap();
-        let history = vec![ChatMessage::user(format!(
-            "compare [IMAGE:{}] and [IMAGE:{}]",
-            good.display(),
-            bad.display()
-        ))];
+        let history = vec![
+            ChatMessage::user("Compare the two images").with_attachments(vec![
+                image_marker(good.display().to_string()),
+                image_marker(bad.display().to_string()),
+            ]),
+        ];
 
         let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
             .await
@@ -8014,8 +8016,10 @@ mod tests {
         std::fs::write(&new_path, real_png(512, 512)).unwrap();
 
         let history = vec![
-            ChatMessage::user(format!("old [IMAGE:{}]", old_path.display())),
-            ChatMessage::user(format!("new [IMAGE:{}]", new_path.display())),
+            ChatMessage::user("old")
+                .with_attachments(vec![image_marker(old_path.display().to_string())]),
+            ChatMessage::user("new")
+                .with_attachments(vec![image_marker(new_path.display().to_string())]),
         ];
 
         let (prepared, decodes) = counting_decodes(async {
@@ -8175,11 +8179,12 @@ mod tests {
         // Put the corrupt GIF first so it reaches the shared budget before the
         // valid PNG. A generic "GIF error closes the budget" rule would discard
         // the valid sibling as collateral damage.
-        let history = vec![ChatMessage::user(format!(
-            "compare [IMAGE:{}] with [IMAGE:{}]",
-            bad.display(),
-            good.display()
-        ))];
+        let history = vec![
+            ChatMessage::user("Compare the two images").with_attachments(vec![
+                image_marker(bad.display().to_string()),
+                image_marker(good.display().to_string()),
+            ]),
+        ];
         let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
             .await
             .expect("a corrupt animation must be skipped without failing preparation");
@@ -8258,8 +8263,10 @@ mod tests {
         // therefore still pass validation despite the GIF having been rejected
         // before it.
         let history = vec![
-            ChatMessage::user(format!("here is [IMAGE:{}]", old_png.display())),
-            ChatMessage::user(format!("check this [IMAGE:{}]", new_gif.display())),
+            ChatMessage::user("here is")
+                .with_attachments(vec![image_marker(old_png.display().to_string())]),
+            ChatMessage::user("check this")
+                .with_attachments(vec![image_marker(new_gif.display().to_string())]),
         ];
         let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
             .await
@@ -10528,8 +10535,10 @@ mod tests {
         std::fs::write(&new_webp, oversized_canvas_webp(true)).unwrap();
 
         let history = vec![
-            ChatMessage::user(format!("photo [IMAGE:{}]", old_png.display())),
-            ChatMessage::user(format!("check this [IMAGE:{}]", new_webp.display())),
+            ChatMessage::user("photo")
+                .with_attachments(vec![image_marker(old_png.display().to_string())]),
+            ChatMessage::user("check this")
+                .with_attachments(vec![image_marker(new_webp.display().to_string())]),
         ];
         let (prepared, decodes) = counting_decodes(prepare_messages_for_provider(
             &history,
@@ -11029,10 +11038,10 @@ mod tests {
         // Minimal PNG signature bytes are enough for MIME detection.
         std::fs::write(&image_path, valid_png()).unwrap();
 
-        let messages = vec![ChatMessage::user(format!(
-            "Please inspect this screenshot [IMAGE:{}]",
-            image_path.display()
-        ))];
+        let messages = vec![
+            ChatMessage::user("Please inspect this screenshot")
+                .with_attachments(vec![image_marker(image_path.display().to_string())]),
+        ];
 
         let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
             .await
@@ -11041,7 +11050,7 @@ mod tests {
         assert!(prepared.contains_images);
         assert_eq!(prepared.messages.len(), 1);
 
-        let (cleaned, refs) = parse_image_markers(&prepared.messages[0].content);
+        let (cleaned, refs) = parse_user_message(&prepared.messages[0]);
         assert_eq!(cleaned, "Please inspect this screenshot");
         assert_eq!(refs.len(), 1);
         assert!(refs[0].starts_with("data:image/png;base64,"));

@@ -682,10 +682,16 @@ mod tests {
         assert_eq!(result.error, None);
         let history = vec![
             zeroclaw_providers::ChatMessage::user("inspect this image"),
-            zeroclaw_providers::ChatMessage::tool(serde_json::json!({
-                "content": result.output.as_str(),
-                "attachments": zeroclaw_api::tool_carrier::render_native_attachments(result.output.attachments()),
-            }).to_string()),
+            zeroclaw_providers::ChatMessage::tool_result(
+                zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "read-image-fixture".into(),
+                    tool_name: "read_image".into(),
+                    content: result.output.as_str().into(),
+                    success: Some(true),
+                    attachments: result.output.attachments().iter().map(Into::into).collect(),
+                    session_prompt_tool_result: false,
+                },
+            ),
         ];
         let prepared = zeroclaw_providers::multimodal::prepare_messages_for_provider(
             &history,

@@ -9,7 +9,6 @@ use tokio::sync::Semaphore;
 use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
 use zeroclaw_config::schema::{HailoOllamaEndpoint, ModelEndpoint};
 
-use crate::multimodal;
 use crate::ollama::OllamaTuning;
 use crate::ollama_wire::{
     ApiChatResponse, ChatRequest as WireChatRequest, Message, Options, OutgoingFunction,
@@ -511,37 +510,6 @@ impl HailoOllamaModelProvider {
         serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}))
     }
 
-    fn convert_user_message_content(content: &str) -> (Option<String>, Option<Vec<String>>) {
-        let (cleaned, image_refs) = multimodal::parse_user_message_image_refs(content);
-        if image_refs.is_empty() {
-            return (Some(content.to_string()), None);
-        }
-
-        let images: Vec<String> = image_refs
-            .iter()
-            .map(|reference| {
-                multimodal::extract_ollama_image_payload(reference)
-                    .unwrap_or_else(|| reference.clone())
-            })
-            .collect();
-
-        let cleaned = cleaned.trim();
-        let content = (!cleaned.is_empty()).then(|| cleaned.to_string());
-        (content, Some(images))
-    }
-
-    fn convert_user_message(message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
-        if message.attachments.is_empty() {
-            return Self::convert_user_message_content(&message.content);
-        }
-        let (text, refs) = multimodal::parse_user_message(message);
-        let images = refs
-            .iter()
-            .filter_map(|reference| multimodal::extract_ollama_image_payload(reference))
-            .collect::<Vec<_>>();
-        (Some(text), (!images.is_empty()).then_some(images))
-    }
-
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
@@ -611,17 +579,6 @@ impl HailoOllamaModelProvider {
                     };
                 }
 
-                if message.role == "user" {
-                    let (content, images) = Self::convert_user_message(message);
-                    return Message {
-                        role: "user".to_string(),
-                        content,
-                        images,
-                        tool_calls: None,
-                        tool_name: None,
-                    };
-                }
-
                 Message {
                     role: message.role.clone(),
                     content: Some(message.content.clone()),
@@ -688,22 +645,6 @@ impl HailoOllamaModelProvider {
         let mut candidates = Vec::new();
 
         for message in messages {
-            // System prompts legitimately document the marker syntax. Only
-            // non-system content can carry image residue into this provider.
-            if message
-                .images
-                .as_ref()
-                .is_some_and(|images| !images.is_empty())
-                || (message.role != "system"
-                    && message
-                        .content
-                        .as_deref()
-                        .is_some_and(multimodal::carries_image_marker))
-            {
-                return Err(anyhow::Error::new(NonRetryableProviderError::new(
-                    "Hailo-Ollama does not support image inputs",
-                )));
-            }
             let mut content = Self::normalize_content(message.content.as_deref().unwrap_or(""));
             if message.role == "system" {
                 if !content.is_empty() {
@@ -1252,6 +1193,17 @@ impl HailoOllamaModelProvider {
         temperature: Option<f64>,
         budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ApiChatResponse> {
+        if messages.iter().any(|message| {
+            matches!(message.role.as_str(), "user" | "tool")
+                && message
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment.kind == zeroclaw_api::media::AttachmentKind::Image)
+        }) {
+            return Err(anyhow::Error::new(NonRetryableProviderError::new(
+                "Hailo-Ollama does not support image inputs",
+            )));
+        }
         let messages = self.convert_messages(messages);
         self.send_request(messages, model, temperature, budget)
             .await
