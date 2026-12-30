@@ -631,12 +631,13 @@ test('jump to latest resumes a paused transcript without sending the draft', asy
     assert.ok(pane);
     const jump = () => panel.querySelector<HTMLButtonElement>(`button[aria-label="${t('agent.jump_to_latest')}"]`);
     // happy-dom has no layout. Clamp scrollTop at the end like a browser.
+    let viewport = 800;
     let height = 2000;
     let top = 1200;
     Object.defineProperties(pane, {
-      clientHeight: { value: 800 },
+      clientHeight: { get: () => viewport },
       scrollHeight: { get: () => height },
-      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 800); } },
+      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - viewport); } },
     });
     const scroll = async (offset: number) => {
       top = offset;
@@ -667,7 +668,11 @@ test('jump to latest resumes a paused transcript without sending the draft', asy
     assert.equal(top, 400, 'streaming respects the paused reader');
     const button = jump();
     assert.ok(button);
-    await act(async () => { button.click(); });
+    await act(async () => {
+      button.focus();
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    });
+    assert.equal(document.activeElement, chat.box().parentElement, 'keyboard jump focuses the row, not Stop');
     assert.equal(top, 1200);
     assert.equal(jump(), null);
     assert.equal(pane.hasAttribute('tabindex'), false, 'the transcript is not an extra tab stop');
@@ -678,6 +683,28 @@ test('jump to latest resumes a paused transcript without sending the draft', asy
     assert.deepEqual(socket.sent, []);
     await act(async () => { socket.emit({ type: 'done', full_response: 'First next' }); });
     assert.equal(document.activeElement, chat.box(), 'the composer gets focus back after streaming');
+
+    const OriginalObserver = globalThis.ResizeObserver;
+    let resized: (() => void) | undefined;
+    try {
+      globalThis.ResizeObserver = class extends OriginalObserver {
+        constructor(private readonly callback: ResizeObserverCallback) { super(callback); }
+        override observe(element: Element) {
+          if (element === pane) resized = () => this.callback([], this);
+          else super.observe(element);
+        }
+      };
+      await scroll(0);
+      assert.ok(jump());
+      assert.ok(resized);
+      viewport = height;
+      await act(async () => { resized?.(); });
+      assert.equal(jump(), null, 'a taller pane resumes following without a scroll event');
+      assert.equal(top, 0);
+    } finally {
+      globalThis.ResizeObserver = OriginalObserver;
+      viewport = 800;
+    }
 
     // Both changes shrink the range without firing scroll (top is unchanged).
     await scroll(400);

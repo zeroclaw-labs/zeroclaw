@@ -446,6 +446,7 @@ export function AgentChatInner({
   // hidden or the user focused something else meanwhile.
   const refocusArmedRef = useRef(false);
   const composerActionRef = useRef<HTMLSpanElement>(null);
+  const composerRowRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = inputRef.current;
     const action = nextChatInputRefocus({
@@ -456,7 +457,7 @@ export function AgentChatInner({
       inputEnabled: canSend && hydrated,
       inputVisible: el !== null && el.getClientRects().length > 0,
       focusOwner: chatInputFocusOwner(
-        document.activeElement,
+        document.activeElement === composerRowRef.current ? null : document.activeElement,
         document.body,
         el,
         composerActionRef.current?.querySelector('button') ?? null,
@@ -504,16 +505,22 @@ export function AgentChatInner({
   // Content can shrink without moving scrollTop (for example Clear all at
   // the very top). Resume only if a paused reader is now near the end.
   useEffect(() => {
-    if (showJumpToLatest) handleMessagesScroll();
-  }, [showJumpToLatest, messages, typing, compact, showToolActivity, handleMessagesScroll]);
+    if (visible && showJumpToLatest) handleMessagesScroll();
+  }, [visible, showJumpToLatest, messages, typing, compact, showToolActivity, handleMessagesScroll]);
 
   // A Thinking or tool disclosure can collapse without a scroll event.
   useEffect(() => {
     const pane = messagesContainerRef.current;
-    if (!pane || !showJumpToLatest) return;
+    if (!visible || !pane || !showJumpToLatest) return;
+    // The pane can grow to fit the transcript without a scroll event.
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(handleMessagesScroll);
+    observer?.observe(pane);
     pane.addEventListener('toggle', handleMessagesScroll, true);
-    return () => pane.removeEventListener('toggle', handleMessagesScroll, true);
-  }, [showJumpToLatest, handleMessagesScroll]);
+    return () => {
+      observer?.disconnect();
+      pane.removeEventListener('toggle', handleMessagesScroll, true);
+    };
+  }, [visible, showJumpToLatest, handleMessagesScroll]);
 
   // Close model dropdown when clicking outside
   useEffect(() => {
@@ -1168,14 +1175,18 @@ export function AgentChatInner({
             title={t('agent.jump_to_latest')}
             className="absolute bottom-3 left-1/2 -translate-x-1/2 grid size-11 place-items-center rounded-full border border-pc-border bg-pc-elevated text-pc-text shadow-lg hover:border-pc-border-strong hover:text-pc-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
             onMouseDown={(event) => {
-              if (document.activeElement === inputRef.current) event.preventDefault();
+              // A pointer jump should not blur a draft in either split pane.
+              if (document.activeElement?.tagName === 'TEXTAREA') event.preventDefault();
             }}
             onClick={(event) => {
               jumpToLatest();
               // The button disappears. Keep keyboard users past the message
-              // controls, without raising the soft keyboard on touch. During
-              // a turn the disabled box gets focus back via the existing effect.
-              if (event.detail === 0 && !composerDisabled) inputRef.current?.focus({ preventScroll: true });
+              // controls, without raising the soft keyboard on touch. Never
+              // focus Stop: a held Enter key could cancel the current turn.
+              if (event.detail === 0) {
+                const target = composerDisabled ? composerRowRef.current : inputRef.current;
+                target?.focus({ preventScroll: true });
+              }
             }}
           >
             <ArrowDown className="size-5" aria-hidden />
@@ -1219,7 +1230,7 @@ export function AgentChatInner({
             </div>
           </div>
         )}
-        <div className="flex items-end gap-3 max-w-4xl mx-auto">
+        <div ref={composerRowRef} tabIndex={-1} className="flex items-end gap-3 max-w-4xl mx-auto">
           <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} autoSendCancelRef={cancelVoiceAutoSend} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
           {operator && (
             <>
