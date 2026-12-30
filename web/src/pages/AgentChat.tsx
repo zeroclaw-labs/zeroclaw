@@ -3,8 +3,6 @@ import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
-import FollowUpList from '@/components/FollowUpList';
-import { plainFollowUp, QUEUE_LIMIT } from '@/contexts/followUps';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
@@ -29,6 +27,8 @@ import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
 import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
+import FollowUpList from '@/components/FollowUpList';
+import { plainFollowUp, QUEUE_LIMIT } from '@/contexts/followUps';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
@@ -690,6 +690,8 @@ export function AgentChatInner({
     if (typing) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
       e.preventDefault();
+      // Holding Enter on Jump to latest can move focus here mid-keypress.
+      // Only a new press in the composer may send its draft.
       if (!e.repeat) handleSend();
     }
   };
@@ -1094,9 +1096,9 @@ export function AgentChatInner({
           still near the tail; it never treats scroll events as a gesture, so
           the component's own scroll-to-bottom keeps following intact. */}
       <div
+        data-chat-transcript=""
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
-        data-chat-transcript=""
         className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (

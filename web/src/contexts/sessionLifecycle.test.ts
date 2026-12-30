@@ -3628,38 +3628,6 @@ test('Escape in the composer closes the command hint, not the model menu', async
   await unmount(mounted.renderer);
 });
 
-// The live bubble renders the stream verbatim with `whitespace-pre-wrap`, and
-// a model can stream blank lines — or nothing but blank lines — around a tool
-// call. None of that may reach the bubble.
-test('whitespace streamed around a tool call never renders as blank lines', async () => {
-  const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime, true);
-  await openSocket(runtime, 0);
-  await settle();
-
-  const streamedParagraphs = () => mounted.renderer.root
-    .findAllByType('p')
-    .filter((paragraph) => String(paragraph.props.className ?? '').includes('whitespace-pre-wrap'))
-    .map(nodeText);
-
-  await act(async () => {
-    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
-  });
-  assert.deepEqual(streamedParagraphs(), []);
-
-  await act(async () => {
-    runtime.sockets[0]!.emitMessage({ type: 'tool_call', id: 'call-1', name: 'web_search', args: { query: 'x' } } as WsMessage);
-    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
-  });
-  assert.deepEqual(streamedParagraphs(), []);
-
-  await act(async () => {
-    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: 'Latest is 1.2.3.' });
-  });
-  assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
-  await unmount(mounted.renderer);
-});
-
 async function queueFixture() {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime, true);
@@ -3987,4 +3955,36 @@ test('full parked-chat capacity refuses enqueue until a slot opens', async () =>
   queue.forget('0');
   assert.ok(!queue.snapshot().parkedFull);
   assert.ok(queue.change('32', { type: 'add', text: 'next' }));
+});
+
+// The live bubble renders the stream verbatim with `whitespace-pre-wrap`, and
+// a model can stream blank lines — or nothing but blank lines — around a tool
+// call. None of that may reach the bubble.
+test('whitespace streamed around a tool call never renders as blank lines', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const streamedParagraphs = () => mounted.renderer.root
+    .findAllByType('p')
+    .filter((paragraph) => String(paragraph.props.className ?? '').includes('whitespace-pre-wrap'))
+    .map(nodeText);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
+  });
+  assert.deepEqual(streamedParagraphs(), []);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'tool_call', id: 'call-1', name: 'web_search', args: { query: 'x' } } as WsMessage);
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
+  });
+  assert.deepEqual(streamedParagraphs(), []);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: 'Latest is 1.2.3.' });
+  });
+  assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
+  await unmount(mounted.renderer);
 });
