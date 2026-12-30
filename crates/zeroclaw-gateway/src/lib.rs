@@ -3093,18 +3093,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .merge(long_running_router)
         .layer(axum::Extension(core_rpc));
 
-    // Nest under path prefix when configured (axum strips prefix before routing).
-    // nest() at "/prefix" handles both "/prefix" and "/prefix/*" but not "/prefix/"
-    // with a trailing slash, so we add a fallback redirect for that case.
-    let app = if let Some(prefix) = path_prefix {
-        let redirect_target = prefix.to_string();
-        Router::new().nest(prefix, inner).route(
-            &format!("{prefix}/"),
-            get(|| async move { axum::response::Redirect::permanent(&redirect_target) }),
-        )
-    } else {
-        inner
-    };
+    let app = mount_gateway(inner, path_prefix);
 
     // Dashboard sign-in sessions: classified once per request for every
     // route, upgrades and the fallback included. A no-op unless
@@ -3374,6 +3363,15 @@ pub async fn run_gateway_with_plugin_webhooks(
 
     drop(broadcast_hook_guard);
     Ok(())
+}
+
+fn mount_gateway(inner: Router, prefix: Option<&str>) -> Router {
+    // Serve both /prefix and /prefix/ through the same router. Redirecting
+    // the latter to the former takes an installed dashboard out of scope.
+    match prefix {
+        Some(prefix) => Router::new().nest_service(prefix, inner),
+        None => inner,
+    }
 }
 
 fn static_file_routes() -> Router<AppState> {
@@ -7034,16 +7032,14 @@ path = "{trigger_path}"
     }
 
     async fn static_route_response(
-        path: &'static str,
+        path: &str,
         prefix: Option<&str>,
         state: AppState,
     ) -> axum::response::Response {
-        let routes = static_file_routes();
-        let app = match prefix {
-            Some(prefix) => Router::new().nest(prefix, routes),
-            None => routes,
-        }
-        .with_state(state);
+        let routes = static_file_routes()
+            .fallback(get(static_files::handle_spa_fallback))
+            .with_state(state);
+        let app = mount_gateway(routes, prefix);
 
         app.oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
@@ -7729,6 +7725,52 @@ path = "{trigger_path}"
     fn app_state_is_clone() {
         fn assert_clone<T: Clone>() {}
         assert_clone::<AppState>();
+    }
+
+    #[tokio::test]
+    async fn web_manifest_launch_stays_in_scope_through_gateway_routing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = spa_fallback_state(&tmp);
+        let manifest = include_str!("../../../web/public/manifest.webmanifest");
+        std::fs::write(tmp.path().join("web/dist/manifest.webmanifest"), manifest).unwrap();
+
+        for prefix in [None, Some("/gw"), Some("/team/zeroclaw")] {
+            let base = prefix.unwrap_or_default();
+            state.path_prefix = base.into();
+            let url = url::Url::parse(&format!(
+                "https://gateway.example{base}/_app/manifest.webmanifest"
+            ))
+            .unwrap();
+            let response = static_route_response(url.path(), prefix, state.clone()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let served: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let start = url.join(served["start_url"].as_str().unwrap()).unwrap();
+            let scope = url.join(served["scope"].as_str().unwrap()).unwrap();
+            let launch = static_route_response(start.path(), prefix, state.clone()).await;
+            assert_eq!(
+                launch.status(),
+                StatusCode::OK,
+                "unexpected redirect for {start}: {:?}",
+                launch.headers().get(header::LOCATION)
+            );
+            assert!(
+                launch.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/html")
+            );
+            assert!(start.as_str().starts_with(scope.as_str()));
+
+            if let Some(prefix) = prefix {
+                let bare = static_route_response(prefix, Some(prefix), state.clone()).await;
+                assert_eq!(bare.status(), StatusCode::OK);
+                let sibling =
+                    static_route_response(&format!("{prefix}-other/"), Some(prefix), state.clone())
+                        .await;
+                assert_eq!(sibling.status(), StatusCode::NOT_FOUND);
+            }
+        }
     }
 
     #[tokio::test]

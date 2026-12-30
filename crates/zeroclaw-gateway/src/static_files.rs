@@ -331,10 +331,8 @@ mod tests {
     /// The dashboard's web manifest is served verbatim from `{prefix}/_app/`.
     /// Unlike `index.html`, nothing rewrites it for `gateway.path_prefix`, so
     /// its launch and scope URLs have to be relative to where it is served and
-    /// resolve to the dashboard root under every mount. An absolute `/` sends
-    /// an installed dashboard to the host root instead, fails Chrome's scope
-    /// check because the dashboard page sits outside `/`, and gives every
-    /// prefixed dashboard on one origin the same app identity.
+    /// resolve to the dashboard root under every mount. An absolute `/` would
+    /// launch at the host root and give different mounts the same identity.
     #[test]
     fn web_manifest_resolves_to_the_dashboard_root_under_any_prefix() {
         let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
