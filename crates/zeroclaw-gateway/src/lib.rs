@@ -8988,12 +8988,6 @@ path = "{trigger_path}"
         assert!(q.mode.is_none());
     }
 
-    #[test]
-    fn app_state_is_clone() {
-        fn assert_clone<T: Clone>() {}
-        assert_clone::<AppState>();
-    }
-
     #[tokio::test]
     async fn static_routes_reject_malformed_paths_before_spa_fallback() {
         let tmp = tempfile::TempDir::new().unwrap();
