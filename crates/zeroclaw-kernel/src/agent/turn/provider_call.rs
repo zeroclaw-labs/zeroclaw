@@ -968,6 +968,7 @@ mod payload_capture_tests {
             turn_id: "trace-req-test",
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         }
     }
@@ -1685,6 +1686,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         }
     }
@@ -2806,6 +2808,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -2926,6 +2929,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -3035,6 +3039,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -3183,6 +3188,7 @@ mod streaming_fallback_tests {
                 parent_agent_alias: None,
                 serving_provider_name: None,
                 serving_model: None,
+                channel_alias: None,
                 channel_thread_ts: None,
             };
 
@@ -5377,6 +5383,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -5494,6 +5501,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -5578,6 +5586,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -5663,6 +5672,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -6681,6 +6691,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -6799,6 +6810,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -7072,6 +7084,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -7161,6 +7174,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
