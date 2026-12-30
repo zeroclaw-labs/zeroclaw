@@ -40,9 +40,11 @@ type TokenCache = Arc<Mutex<Option<(String, std::time::Instant)>>>;
 const SESSION_WEBHOOK_TTL_SECS: u64 = 5400;
 const DINGTALK_API_BASE: &str = "https://api.dingtalk.com";
 
-/// One inbound session, keyed in the channel map by both the chat id
-/// (sender staff id for private chat, conversation id for group) and the
-/// sender staff id. In-memory only: Open API sends need just the routing
+/// One inbound session, keyed in the channel map by chat id only
+/// (sender staff id for private chat, conversation id for group) — a
+/// group session must never be reachable via the sender's staff id, or
+/// a private announce to that person would route into the group.
+/// In-memory only: Open API sends need just the routing
 /// ids, and the webhook URL (which embeds a session token, never log it)
 /// is a short-lived fallback.
 #[derive(Clone)]
@@ -72,19 +74,62 @@ enum FallbackTarget {
     Group(String),
 }
 
+/// Classify a recipient with no remembered session. Explicit
+/// `user:<staffId>` / `group:<conversationId>` prefixes win (cron
+/// `delivery.to` can carry them). Otherwise a DingTalk
+/// openConversationId (`cid` + base64-ish body) is a group and
+/// everything else is a private staff id — staff ids are not
+/// guaranteed numeric, so digits must not decide this, and the safe
+/// default for an unknown id is the private chat, never a group.
+fn classify_recipient(recipient: &str) -> FallbackTarget {
+    if let Some(staff_id) = recipient.strip_prefix("user:") {
+        return FallbackTarget::Oto(staff_id.to_string());
+    }
+    if let Some(conversation_id) = recipient.strip_prefix("group:") {
+        return FallbackTarget::Group(conversation_id.to_string());
+    }
+    let is_conversation_id = recipient.strip_prefix("cid").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    });
+    if is_conversation_id {
+        FallbackTarget::Group(recipient.to_string())
+    } else {
+        FallbackTarget::Oto(recipient.to_string())
+    }
+}
+
+/// Bare routing id for session lookup: strips an explicit
+/// `user:`/`group:` prefix when present.
+fn bare_recipient(recipient: &str) -> &str {
+    recipient
+        .strip_prefix("user:")
+        .or_else(|| recipient.strip_prefix("group:"))
+        .unwrap_or(recipient)
+}
+
 fn fallback_target(entry: Option<&SessionWebhook>, recipient: &str) -> FallbackTarget {
+    // A remembered session only routes the send when the recipient
+    // actually identifies that session: group sessions by their
+    // conversation id, private sessions by the sender staff id. A
+    // mismatched entry (e.g. a group session found via a person) must
+    // never turn a private destination into a group send.
     match entry {
-        Some(entry) if entry.conversation_type == "2" => {
+        Some(entry)
+            if entry.conversation_type == "2"
+                && bare_recipient(recipient) == entry.conversation_id =>
+        {
             FallbackTarget::Group(entry.conversation_id.clone())
         }
-        Some(entry) => FallbackTarget::Oto(entry.sender_staff_id.clone()),
-        // No session on record (e.g. cron announce before any inbound, or
-        // after a restart without state): a numeric recipient is a staff
-        // id, anything else is treated as a group conversation id.
-        None if !recipient.is_empty() && recipient.bytes().all(|b| b.is_ascii_digit()) => {
-            FallbackTarget::Oto(recipient.to_string())
+        Some(entry)
+            if entry.conversation_type != "2"
+                && bare_recipient(recipient) == entry.sender_staff_id =>
+        {
+            FallbackTarget::Oto(entry.sender_staff_id.clone())
         }
-        None => FallbackTarget::Group(recipient.to_string()),
+        _ => classify_recipient(recipient),
     }
 }
 
@@ -472,7 +517,17 @@ impl DingTalkChannel {
             .await
             .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
-        let data: serde_json::Value = resp.json().await.unwrap_or_default();
+        // A truncated/timed-out body must not read as success: the
+        // missing `code` would pass the check below and skip the
+        // webhook fallback. Propagate the read/parse error (URL
+        // stripped) so the caller falls back.
+        let data: serde_json::Value = resp.json().await.map_err(|e| {
+            anyhow::Error::msg(format!(
+                "dingtalk open api send failed: status={} unreadable response body: {}",
+                status.as_u16(),
+                e.without_url()
+            ))
+        })?;
         // v1.0 errors surface as HTTP status and/or a non-zero `code`.
         let code = data.get("code").and_then(|c| c.as_str()).unwrap_or("");
         if !status.is_success() || (!code.is_empty() && code != "0") {
@@ -741,7 +796,7 @@ impl Channel for DingTalkChannel {
             let title = message.subject.as_deref().unwrap_or("ZeroClaw");
             let entry = {
                 let webhooks = self.session_webhooks.read().await;
-                webhooks.get(&message.recipient).cloned()
+                webhooks.get(bare_recipient(&message.recipient)).cloned()
             };
             // 1) Open API primary. The recipient already carries what it
             // needs: private-chat recipient is the sender staff id
@@ -1071,9 +1126,12 @@ impl Channel for DingTalkChannel {
                                 time::timeout_at(stall_deadline, self.session_webhooks.write())
                                     .await
                                     .context("DingTalk session webhook update timed out")?;
-                            // Use both keys so reply routing works for both group and private flows.
-                            webhooks.insert(chat_id.clone(), entry.clone());
-                            webhooks.insert(sender_id.to_string(), entry);
+                            // Key by chat id only (staff id for private,
+                            // conversation id for group). Indexing a
+                            // group session by sender staff id too would
+                            // let a private announce to that person
+                            // route into the group.
+                            webhooks.insert(chat_id.clone(), entry);
                         }
                     }
 
@@ -1802,8 +1860,8 @@ client_secret = "secret"
 
     #[test]
     fn fallback_target_selects_oto_or_group() {
-        // Private session -> oTo by staff id; group session -> group send
-        // by conversation id, regardless of which key routed the send.
+        // Private session -> oTo by staff id; group session -> group
+        // send by conversation id, when the recipient identifies it.
         assert_eq!(
             fallback_target(Some(&fake_session("1", u64::MAX)), "12345678901234567890"),
             FallbackTarget::Oto("12345678901234567890".into())
@@ -1812,8 +1870,8 @@ client_secret = "secret"
             fallback_target(Some(&fake_session("2", u64::MAX)), "cid-9"),
             FallbackTarget::Group("cid-9".into())
         );
-        // No session on record (cron announce first): numeric recipient
-        // is a staff id, anything else a group conversation id.
+        // No session on record (cron announce first / after restart):
+        // numeric staff id -> oTo, conversation id -> group.
         assert_eq!(
             fallback_target(None, "12345678901234567890"),
             FallbackTarget::Oto("12345678901234567890".into())
@@ -1821,6 +1879,41 @@ client_secret = "secret"
         assert_eq!(
             fallback_target(None, "cid-group"),
             FallbackTarget::Group("cid-group".into())
+        );
+    }
+
+    #[test]
+    fn group_session_never_routes_private_announce_to_group() {
+        // Person last spoke in a group; a private cron announce to
+        // their staff id must stay private even if that group session
+        // is what the lookup returned.
+        let group = fake_session("2", u64::MAX);
+        assert_eq!(
+            fallback_target(Some(&group), "12345678901234567890"),
+            FallbackTarget::Oto("12345678901234567890".into())
+        );
+        assert_eq!(
+            fallback_target(Some(&group), "user:12345678901234567890"),
+            FallbackTarget::Oto("12345678901234567890".into())
+        );
+    }
+
+    #[test]
+    fn non_numeric_staff_id_after_restart_is_private() {
+        // senderStaffId is not guaranteed numeric; with no session on
+        // record it must go to oTo batchSend, not the group endpoint.
+        assert_eq!(
+            fallback_target(None, "staff-1"),
+            FallbackTarget::Oto("staff-1".into())
+        );
+        // Explicit prefixes override format guessing both ways.
+        assert_eq!(
+            fallback_target(None, "user:cid-lookalike"),
+            FallbackTarget::Oto("cid-lookalike".into())
+        );
+        assert_eq!(
+            fallback_target(None, "group:12345"),
+            FallbackTarget::Group("12345".into())
         );
     }
 
@@ -1929,6 +2022,54 @@ client_secret = "secret"
         ch.send(&SendMessage::new("reply", "cid-9"))
             .await
             .expect("webhook fallback delivers");
+    }
+
+    /// Open API HTTP 200 with an unreadable body is a failure, not a
+    /// success: the fresh session webhook fallback must still run.
+    #[tokio::test]
+    async fn open_api_unreadable_body_falls_back_to_webhook() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/oauth2/accessToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "tok", "expireIn": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path(
+                "/v1.0/robot/oToMessages/batchSend",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut ch = DingTalkChannel::new(
+            "robot-code".into(),
+            "secret".into(),
+            "test",
+            Arc::new(Vec::new),
+        );
+        ch.api_base = Some(server.uri());
+        let mut entry = fake_session("1", now_unix() + 3600);
+        entry.session_webhook = format!("{}/hook", server.uri());
+        ch.session_webhooks
+            .write()
+            .await
+            .insert("12345678901234567890".to_string(), entry);
+        ch.send(&SendMessage::new("reply", "12345678901234567890"))
+            .await
+            .expect("webhook fallback delivers after unreadable open api body");
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        assert!(
+            paths.contains(&"/hook"),
+            "webhook fallback must run, got {paths:?}"
+        );
     }
 
     #[test]
