@@ -12,19 +12,14 @@ fn path_with_fixture_first(dir: &Path) -> OsString {
 
 #[cfg(unix)]
 fn write_fake_zeroclaw(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = dir.join("zeroclaw");
-    std::fs::write(
-        &path,
-        "#!/bin/sh\nprintf '%s\\n' '{\"error\":null,\"migrated\":false,\"schema_version\":3,\"valid\":true}'\n",
-    )
-    .expect("write fake zeroclaw");
-    let mut permissions = std::fs::metadata(&path)
-        .expect("stat fake zeroclaw")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).expect("make fake zeroclaw executable");
+    let written = Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+        .arg("#!/bin/sh\nprintf '%s\\n' '{\"error\":null,\"migrated\":false,\"schema_version\":3,\"valid\":true}'\n")
+        .arg(&path)
+        .status()
+        .expect("write fake zeroclaw");
+    assert!(written.success(), "writing fake zeroclaw failed");
     path
 }
 

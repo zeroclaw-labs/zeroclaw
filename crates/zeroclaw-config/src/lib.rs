@@ -21,6 +21,7 @@ pub use model_edit::ModelEditError;
 pub mod multi_agent;
 pub mod opt_in_tools;
 pub mod pairing;
+pub mod password_hash;
 pub mod paths;
 pub mod platform;
 pub mod policy;
@@ -29,6 +30,7 @@ pub mod provider_aliases;
 pub mod provider_registry;
 pub mod providers;
 pub mod runtime_defaults;
+pub mod sandbox_policy;
 pub mod scattered_types;
 pub mod schema;
 #[cfg(feature = "schema-export")]
