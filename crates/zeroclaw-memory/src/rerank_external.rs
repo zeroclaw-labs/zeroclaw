@@ -697,13 +697,18 @@ mod tests {
                 "{endpoint}"
             );
         }
-        // Windows retries a refused loopback connection for about two seconds
-        // before it reports the refusal.
-        let mut allowed = settings("http://127.0.0.1:1");
-        allowed.timeout = Duration::from_secs(10);
-        assert_eq!(
-            allowed.rerank("query", &["one", "two"]).await,
-            Err(RerankFailure::Transport)
+        // Windows can take longer than the request timeout to report the
+        // refused loopback connection, so the failure may surface as Timeout.
+        // Either outcome shows the request got past the guard.
+        let outcome = settings("http://127.0.0.1:1")
+            .rerank("query", &["one", "two"])
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(RerankFailure::Transport | RerankFailure::Timeout)
+            ),
+            "{outcome:?}"
         );
     }
 
