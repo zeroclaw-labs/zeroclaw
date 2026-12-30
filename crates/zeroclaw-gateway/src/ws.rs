@@ -1500,15 +1500,16 @@ async fn handle_socket(
                         "type": "connected",
                         "message": "Connection established"
                     });
-                    if send_unless_lost(
+                    if !matches!(
+                        send_unless_lost(
                         &mut sender,
                         Message::Text(ack.to_string().into()),
                         &mut session_watch,
                         &state,
                     )
-                    .await
-                        != Sent::Delivered
-                    {
+                    .await,
+                        Sent::Delivered
+                    ) {
                         break;
                     }
                     continue;
