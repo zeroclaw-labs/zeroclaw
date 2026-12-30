@@ -1560,6 +1560,7 @@ impl AgentBuilder {
 struct MemoryPreambleTarget<'a> {
     preamble: &'a str,
     index: usize,
+    placement: super::turn::MemoryPlacement,
 }
 
 impl Agent {
@@ -1735,7 +1736,7 @@ impl Agent {
         true
     }
 
-    /// Degrade image references in the trailing turn of live history.
+    /// Degrade attachment references in the trailing turn of live history.
     ///
     /// A turn that just ended in a non-retryable failure is the newest whole
     /// turn: its opening user prompt is the last turn-opening user message and
@@ -1749,7 +1750,7 @@ impl Agent {
     /// `media_degrade::degrade_media_in_messages`); the durable transcript
     /// keeps the original content for client replay.
     ///
-    /// Returns the number of image references degraded.
+    /// Returns the number of attachment references degraded.
     pub fn degrade_trailing_turn_media(&mut self) -> usize {
         let Some(start) = self
             .history
@@ -4772,7 +4773,17 @@ impl Agent {
         let strip_at = injected.as_ref().and_then(|target| {
             loop_messages
                 .get(target.index)
-                .filter(|msg| msg.role == "user" && msg.content.starts_with(target.preamble))
+                .filter(|msg| {
+                    msg.role == "user"
+                        && match target.placement {
+                            super::turn::MemoryPlacement::Prefix => {
+                                msg.content.starts_with(target.preamble)
+                            }
+                            super::turn::MemoryPlacement::Suffix => {
+                                msg.content.ends_with(target.preamble)
+                            }
+                        }
+                })
                 .map(|_| target.index)
         });
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
@@ -4889,10 +4900,23 @@ impl Agent {
                 }
             }
             let stripped = if strip_at == Some(index) {
-                crate::agent::memory_inject::strip_memory_context_preamble(
-                    &msg.content,
-                    injected.as_ref().map(|target| target.preamble),
-                )
+                match injected.as_ref() {
+                    Some(target) => match target.placement {
+                        super::turn::MemoryPlacement::Prefix => {
+                            crate::agent::memory_inject::strip_memory_context_preamble(
+                                &msg.content,
+                                Some(target.preamble),
+                            )
+                        }
+                        super::turn::MemoryPlacement::Suffix => {
+                            crate::agent::memory_inject::strip_memory_context_suffix(
+                                &msg.content,
+                                Some(target.preamble),
+                            )
+                        }
+                    },
+                    None => msg.content.as_str(),
+                }
             } else {
                 msg.content.as_str()
             };
@@ -4917,10 +4941,15 @@ impl Agent {
         loop_messages: &[ChatMessage],
         preamble: &str,
         index: usize,
+        placement: super::turn::MemoryPlacement,
     ) -> Vec<ConversationMessage> {
         Self::replay_loop_messages(
             loop_messages,
-            Some(MemoryPreambleTarget { preamble, index }),
+            Some(MemoryPreambleTarget {
+                preamble,
+                index,
+                placement,
+            }),
         )
     }
 
@@ -5341,6 +5370,7 @@ impl Agent {
                     .map(|target| MemoryPreambleTarget {
                         preamble: &target.preamble,
                         index: target.index,
+                        placement: target.placement,
                     });
             self.history.clear();
             self.history
@@ -6171,6 +6201,7 @@ impl Agent {
                         .map(|target| MemoryPreambleTarget {
                             preamble: &target.preamble,
                             index: target.index,
+                            placement: target.placement,
                         });
                 self.history.clear();
                 self.history
@@ -6748,6 +6779,7 @@ mod tests {
             Some(MemoryPreambleTarget {
                 preamble: preamble.as_str(),
                 index: 0,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             }),
         );
 
@@ -6763,6 +6795,39 @@ mod tests {
                 .content
                 .contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN),
             "durable history must never carry the recalled-memory preamble"
+        );
+    }
+
+    #[test]
+    fn replay_loop_messages_strips_the_memory_context_suffix() {
+        let suffix = format!(
+            "\n\n{}\n- k: recalled fact\n{}",
+            zeroclaw_memory::MEMORY_CONTEXT_OPEN,
+            zeroclaw_memory::MEMORY_CONTEXT_CLOSE,
+        );
+        let with_suffix = ChatMessage::user(format!("what's the weather like{suffix}"));
+        let assistant = ChatMessage::assistant("it's sunny".to_string());
+        let replayed = Agent::replay_loop_messages(
+            &[with_suffix, assistant],
+            Some(MemoryPreambleTarget {
+                preamble: suffix.as_str(),
+                index: 0,
+                placement: crate::agent::turn::MemoryPlacement::Suffix,
+            }),
+        );
+
+        let ConversationMessage::Chat(user_msg) = &replayed[0] else {
+            panic!(
+                "expected the user message to replay as Chat, got {:?}",
+                replayed[0]
+            );
+        };
+        assert_eq!(user_msg.content, "what's the weather like");
+        assert!(
+            !user_msg
+                .content
+                .contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN),
+            "durable history must never carry the recalled-memory suffix"
         );
     }
 
@@ -6845,6 +6910,7 @@ mod tests {
             Some(MemoryPreambleTarget {
                 preamble: preamble.as_str(),
                 index: 1,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             }),
         );
 
@@ -6893,6 +6959,7 @@ mod tests {
             Some(MemoryPreambleTarget {
                 preamble: preamble.as_str(),
                 index: 0,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             }),
         );
 
@@ -20136,7 +20203,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn non_streamed_turn_forwards_session_agent_to_task_helper() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         if let Some(capture) = std::env::var_os("ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE") {
             let provider = Box::new(TranscriptCaptureModelProvider {
@@ -20186,9 +20252,15 @@ mod tests {
         }
         // Run with an isolated process environment: other tests must never
         // inherit the synthetic helper or either session's agent socket.
+        // Symlink to a checked-in helper instead of writing a fresh executable
+        // inside this already-multithreaded test process: a concurrently forked
+        // child can inherit the write descriptor and make the subsequent exec
+        // fail with ETXTBSY. Creating a symlink does not open an executable
+        // for writing, so it removes that race.
         let helper = directory.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\nprintf '%s' \"$SSH_AUTH_SOCK\" > \"$ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE\"\nprintf '{\"ready\":true,\"state_dir\":\"/tmp\"}\\n'\ncat >/dev/null\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ssh-task-helper.sh");
+        std::os::unix::fs::symlink(&fixture, &helper).expect("symlink ssh task helper fixture");
         let (_, module) = module_path!().split_once("::").unwrap();
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
         child

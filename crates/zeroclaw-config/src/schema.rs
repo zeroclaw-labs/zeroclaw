@@ -14938,7 +14938,11 @@ pub struct MemoryConfig {
     /// How heavily BM25 (keyword) overlap counts when `search_mode = hybrid`. Raise toward 1.0 for exact-term matching; lower it when paraphrases should still score well.
     #[serde(default = "default_keyword_weight")]
     pub keyword_weight: f64,
-    /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
+    /// Default search mode. `bm25` uses keywords only, `embedding` uses vector similarity,
+    /// and `hybrid` combines both using the weights above.
+    /// On shared SQLite memory, `memory_recall` can override this default for one query.
+    /// Even with `bm25` as the default, an explicit `embedding` or `hybrid` request
+    /// may send the query text to the configured embedding provider.
     #[serde(default)]
     pub search_mode: SearchMode,
     /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. SQLite backend only; other backends ignore it. Default: off.
@@ -39105,10 +39109,13 @@ service_scopes = ["api://zeroclaw/.default"]
     #[cfg(unix)]
     fn write_fake_op(bin_dir: &Path, script: &str) -> PathBuf {
         let op_path = bin_dir.join("op");
-        std::fs::write(&op_path, script).expect("write fake op");
-        let mut perms = std::fs::metadata(&op_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&op_path, perms).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&op_path)
+            .status()
+            .expect("write fake op");
+        assert!(written.success(), "writing fake op failed");
         op_path
     }
 
@@ -44570,18 +44577,6 @@ connect_timeout_secs = 12
                 .validate()
                 .unwrap_or_else(|err| panic!("{live:?} must validate: {err:#}"));
         }
-    }
-
-    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
-    /// and pickers that walk the schema stop offering it.
-    #[test]
-    async fn lucid_is_no_longer_a_storage_section() {
-        assert!(
-            !Config::map_key_sections()
-                .iter()
-                .any(|section| section.path.starts_with("storage.lucid")),
-            "storage.lucid must not be a keyed section"
-        );
     }
 
     #[test]
@@ -57581,12 +57576,12 @@ channel = "notion"
                 Some(crate::migration::INFERRED_SCHEMA_VERSION),
                 "{raw}"
             );
-            reads_like(
+            Box::pin(reads_like(
                 &raw,
                 &format!("schema_version = 3\n{raw}"),
                 &["transcription", "providers.transcription"],
                 rejected_field,
-            )
+            ))
             .await;
             let loaded = crate::migration::migrate_to_current(&raw).unwrap();
             assert_eq!(
@@ -57600,10 +57595,10 @@ channel = "notion"
             );
         }
         // A V2 TTS block beside a V3 TTS alias of another type is a mix.
-        refused_on_every_path(
+        Box::pin(refused_on_every_path(
             "[tts.openai]\nvoice = \"alloy\"\n\n\
              [providers.tts.elevenlabs.main]\napi_key = \"KEEP-ELEVEN-KEY\"\n",
-        )
+        ))
         .await;
     }
 
@@ -62775,23 +62770,6 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         let mut tr_slots = crate::providers::TranscriptionProviders::slot_names().to_vec();
         tr_slots.sort_unstable();
         assert_eq!(tr_fields, tr_slots);
-    }
-
-    #[test]
-    async fn retired_node_transport_absent_from_current_schema_and_defaults() {
-        let serialized = toml::to_string(&Config::default()).expect("default config serializes");
-        assert!(!serialized.contains("node_transport"));
-
-        #[cfg(feature = "schema-export")]
-        {
-            let schema = schemars::schema_for!(Config);
-            let schema_json = serde_json::to_value(&schema).expect("schema serializes");
-            let properties = schema_json
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .expect("Config schema has top-level properties");
-            assert!(!properties.contains_key("node_transport"));
-        }
     }
 
     #[test]

@@ -207,14 +207,32 @@ async fn scope_with_helper_and_agent<T>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn helper(directory: &std::path::Path) -> std::path::PathBuf {
         let file = directory.join("helper");
-        let marker = directory.join("closed");
-        std::fs::write(&file, format!("#!/bin/sh\nprintf '{{\"ready\":true,\"state_dir\":\"/tmp\"}}\\n'\ncat >/dev/null\nprintf closed > '{}'\n", marker.display())).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Copy from a child process so this test process never holds the
+        // executable open, and later rewrites stay on the per-test copy.
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+            .arg(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/ssh-task-helper.sh"),
+            )
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy ssh task helper fixture");
         file
+    }
+
+    fn rewrite_helper(path: &std::path::Path, contents: &str) {
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(contents)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(written.success(), "rewrite ssh task helper fixture");
     }
 
     #[tokio::test]
@@ -257,17 +275,16 @@ mod tests {
             let command = helper(directory.path());
             let marker = directory.path().join("agent");
             let source = std::fs::read_to_string(&command).unwrap();
-            std::fs::write(
+            rewrite_helper(
                 &command,
-                source.replace(
+                &source.replace(
                     "cat >/dev/null",
                     &format!(
                         "printf '%s' \"$SSH_AUTH_SOCK\" > '{}'\ncat >/dev/null",
                         marker.display()
                     ),
                 ),
-            )
-            .unwrap();
+            );
             scope_with_helper_and_agent(
                 Some(command.into_os_string()),
                 Some(agent.into()),
@@ -312,7 +329,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let command = helper(directory.path());
             let source = std::fs::read_to_string(&command).unwrap();
-            std::fs::write(&command, format!("{source}\nexit 7\n")).unwrap();
+            rewrite_helper(&command, &format!("{source}\nexit 7\n"));
             let result = scope_with_helper(
                 Some(command.into_os_string()),
                 Box::pin(async move {
@@ -336,11 +353,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let command = helper(directory.path());
         let source = std::fs::read_to_string(&command).unwrap();
-        std::fs::write(
+        rewrite_helper(
             &command,
-            source.replace("cat >/dev/null", "cat >/dev/null\nsleep 11"),
-        )
-        .unwrap();
+            &source.replace("cat >/dev/null", "cat >/dev/null\nsleep 11"),
+        );
         let result = scope_with_helper(Some(command.into_os_string()), Box::pin(async { Ok(42) }))
             .await
             .unwrap();
@@ -357,8 +373,13 @@ mod tests {
     #[tokio::test]
     async fn readiness_failure_reports_only_a_bounded_stderr_tail() {
         let directory = tempfile::tempdir().unwrap();
-        let command = helper(directory.path());
-        std::fs::write(&command, "#!/bin/sh\nprintf 'discarded-prefix' >&2\ni=0\nwhile [ $i -lt 5000 ]; do printf x >&2; i=$((i + 1)); done\nprintf 'diagnostic-tail' >&2\nexit 1\n").unwrap();
+        let command = directory.path().join("helper");
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/ssh-task-helper-stderr-tail.sh"),
+            &command,
+        )
+        .unwrap();
         let error = scope_with_helper(Some(command.into_os_string()), Box::pin(async { Ok(()) }))
             .await
             .unwrap_err();

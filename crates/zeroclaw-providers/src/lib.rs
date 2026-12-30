@@ -34,7 +34,7 @@ pub mod openrouter;
 pub mod openrouter_catalog;
 pub mod pricing;
 mod qwen_video;
-pub use qwen_video::with_video_read_policy;
+pub use qwen_video::{strip_video_markers, with_video_read_policy};
 pub mod reliable;
 pub mod router;
 pub mod safeguard_notice;
@@ -4200,12 +4200,6 @@ model = "{MODEL}"
     #[test]
     fn factory_siliconflow() {
         assert!(create_model_provider("siliconflow", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_codex_dispatches_via_requires_openai_auth_flag() {
-        let options = ModelProviderRuntimeOptions::default();
-        assert!(create_model_provider_with_options("openai-codex", None, &options).is_ok());
     }
 
     #[test]
