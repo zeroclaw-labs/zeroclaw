@@ -29806,7 +29806,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 }
             }
 
-            let provider_inner = Arc::new(PrimaryDownProvider::default());
+            let provider_inner = Arc::new(PrimaryDownProvider);
             let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new_pinned_for_test(
                 "custom.primary",
                 vec![
