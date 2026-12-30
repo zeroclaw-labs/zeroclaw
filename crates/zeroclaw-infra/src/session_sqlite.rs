@@ -5028,6 +5028,20 @@ mod tests {
         assert_eq!(results[0].key, "chat");
     }
 
+    // MATCH counts index rowids without loading the external content row.
+    // A stale entry can otherwise disappear from search when that row is gone.
+    fn indexed(backend: &SqliteSessionBackend, keyword: &str) -> i64 {
+        backend
+            .conn
+            .lock()
+            .query_row(
+                "SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?1",
+                [format!("\"{keyword}\"")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[test]
     fn fts_index_tracks_public_mutations_and_reopening() {
         let tmp = TempDir::new().unwrap();
@@ -5043,19 +5057,6 @@ mod tests {
                 .collect();
             keys.sort();
             keys
-        };
-        // MATCH counts index rowids without loading the external content row.
-        // A stale entry can otherwise disappear from search when that row is gone.
-        let indexed = |backend: &SqliteSessionBackend, keyword: &str| -> i64 {
-            backend
-                .conn
-                .lock()
-                .query_row(
-                    "SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?1",
-                    [format!("\"{keyword}\"")],
-                    |row| row.get(0),
-                )
-                .unwrap()
         };
         backend
             .append("chat", &ChatMessage::user("originaltoken 中文🦀"))
@@ -5157,6 +5158,7 @@ mod tests {
         writer.set_session_prompt("s1", "task", "keep").unwrap();
         let reader = SqliteSessionBackend::new(tmp.path()).unwrap();
         let generation = reader.transcript_token("s1").unwrap();
+        assert_eq!(indexed(&reader, "original"), 1);
         {
             let conn = writer.conn.lock();
             conn.execute_batch(
@@ -5175,6 +5177,7 @@ mod tests {
             "metadata failure must not delete the transcript"
         );
         assert_eq!(rows[0].content, "original message");
+        assert_eq!(indexed(&reader, "original"), 1);
         assert_eq!(reader.transcript_token("s1"), Some(generation));
         assert_eq!(reader.get_session_metadata("s1").unwrap().message_count, 1);
 
@@ -5185,6 +5188,7 @@ mod tests {
             .unwrap();
         assert_eq!(writer.clear_messages("s1").unwrap(), 1);
         assert!(reader.try_load("s1").unwrap().is_empty());
+        assert_eq!(indexed(&reader, "original"), 0);
         assert_eq!(reader.get_session_metadata("s1").unwrap().message_count, 0);
         assert_eq!(reader.transcript_token("s1"), Some(generation + 1));
         assert_eq!(reader.list_session_prompts("s1").unwrap().len(), 1);
