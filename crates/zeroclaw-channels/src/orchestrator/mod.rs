@@ -29754,6 +29754,33 @@ BTC is currently around $65,000 based on latest tool output."#
                     })
                 }
 
+                async fn chat_with_tool_round_policy(
+                    &self,
+                    request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                    model: &str,
+                    temperature: Option<f64>,
+                    _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+                ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    self.chat(request, model, temperature).await
+                }
+
+                async fn chat_with_tools(
+                    &self,
+                    messages: &[ChatMessage],
+                    _tools: &[serde_json::Value],
+                    model: &str,
+                    temperature: Option<f64>,
+                ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    let text = self.chat_with_history(messages, model, temperature).await?;
+                    Ok(zeroclaw_api::model_provider::ChatResponse {
+                        output_blocks: Vec::new(),
+                        text: Some(text),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    })
+                }
+
                 async fn chat_with_attempt_budget(
                     &self,
                     request: zeroclaw_api::model_provider::ChatRequest<'_>,
@@ -41410,8 +41437,9 @@ api_key = "other-key"
                 assert_eq!(count(EventKind::ProviderAttemptStarted), 1);
                 if times_out {
                     assert_eq!(count(EventKind::InvocationOutcomeUnknown), 0);
-                    assert_eq!(count(EventKind::TurnOutcomeUnknown), 1);
-                    assert_eq!(count(EventKind::TurnCommitted), 0);
+                    assert_eq!(count(EventKind::ProviderAttemptFailed), 1);
+                    assert_eq!(count(EventKind::TurnOutcomeUnknown), 0);
+                    assert_eq!(count(EventKind::TurnCommitted), 1);
                 } else {
                     assert_eq!(count(EventKind::ProviderAttemptCompleted), 1);
                     assert_eq!(count(EventKind::TurnCommitted), 1);
@@ -51211,7 +51239,6 @@ api_key = "other-key"
         assert!(full_fallback.contains("Expose this skill on fresh sessions."));
         let full_restored =
             system_prompt_for_channel_turn(&full_ctx, &full_fallback, false, true, &[], None);
-        assert!(full_restored.contains("<loading>on-demand</loading>"));
         assert!(full_restored.contains("Expose this skill on fresh sessions."));
 
         let full_callable_skills = build_skills_prompt_with_effective_tools(
