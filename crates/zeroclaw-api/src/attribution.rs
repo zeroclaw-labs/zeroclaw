@@ -109,11 +109,14 @@ pub enum ChannelKind {
     Mattermost,
     #[strum(serialize = "mochat")]
     MoChat,
+    #[strum(serialize = "msteams")]
+    MsTeams,
     NextcloudTalk,
     Nostr,
     Notion,
     Qq,
     Reddit,
+    Sendblue,
     Signal,
     Slack,
     Telegram,
@@ -122,6 +125,7 @@ pub enum ChannelKind {
     /// deserialize.
     Twitch,
     Twitter,
+    SpeechToSpeech,
     VoiceCall,
     VoiceWake,
     /// Retained after the WATI channel was removed so historical
@@ -135,6 +139,7 @@ pub enum ChannelKind {
     Wechat,
     WhatsappBusiness,
     WhatsappWeb,
+    Zulip,
     Plugin,
     Xmpp,
 }
@@ -382,6 +387,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
+    Mariadb,
     None,
     Plugin,
 }
@@ -481,6 +487,11 @@ impl Role {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_to_speech_channel_kind_as_wire() {
+        assert_eq!(ChannelKind::SpeechToSpeech.as_wire(), "speech_to_speech");
+    }
 
     #[test]
     fn channel_kind_snake_case() {

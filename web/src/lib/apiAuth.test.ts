@@ -311,6 +311,94 @@ test("403 csrf re-reads the session once and retries with its new token", async 
   assert.equal(events.resumed, 1);
 });
 
+const retained = { code: "pre_existing_validation_error", path: "fixture.path", message: "retained" };
+
+function retryConfigWrite(
+  refresh: () => OidcSession | Promise<OidcSession>,
+  reply: (method: string) => Response | Promise<Response>,
+) {
+  auth.setOidcSession(session());
+  let refused = false;
+  responder = async (url, method) => {
+    if (url.endsWith("/api/auth/session")) return json(200, await refresh());
+    if (refused) return reply(method);
+    refused = true;
+    return json(403, { reason: "csrf" });
+  };
+}
+
+function warningReceiver() {
+  const reports: Array<typeof retained[]> = [];
+  const warningTarget = () => (warnings: typeof retained[]) => { reports.push(warnings); };
+  return { reports, save: () => api.patchConfig([], { warningTarget }) };
+}
+
+for (const method of ["PUT", "DELETE", "PATCH", "POST"] as const) {
+  test(method + " preserves config warnings from the successful retry", async () => {
+    retryConfigWrite(() => session({ csrf_token: "csrf-2" }),
+      () => json(200, { saved: true, warnings: [retained] }));
+    const { reports, save } = warningReceiver();
+    const write = {
+      PUT: () => api.putProp("fixture.path", true),
+      DELETE: () => api.deleteProp("fixture.path"),
+      PATCH: save,
+      POST: () => api.initSection("fixture"),
+    };
+    const result = await write[method]();
+    assert.deepEqual(requests.filter(r => r.method === method).map(r => r.headers.get(auth.CSRF_HEADER)),
+      ["csrf-1", "csrf-2"]);
+    assert.deepEqual(result.warnings, [retained]);
+    if (method === "PATCH") assert.deepEqual(reports, [[retained]]);
+  });
+}
+
+test("the retry delivers only the warning details allowed by the refreshed session", async () => {
+  const hidden = { code: "config_warning_details_hidden", path: "", message: "hidden" };
+  retryConfigWrite(() => session({ csrf_token: "csrf-2", admin: false,
+    features: { ...session().features, config: false } }), () => json(200, { saved: true, warnings: [hidden] }));
+  const { reports, save } = warningReceiver();
+  assert.deepEqual((await save()).warnings, [hidden]);
+  assert.deepEqual(reports, [[hidden]]);
+});
+
+for (const change of ["revocation", "sign-out"] as const) {
+  test("a retry reply after " + change + " cannot show config warnings", async () => {
+    retryConfigWrite(() => session({ csrf_token: "csrf-2" }), () => {
+      auth.setOidcSession(change === "sign-out" ? null : session({ admin: false,
+        features: { ...session().features, config: false } }));
+      return json(200, { saved: true, warnings: [retained] });
+    });
+    const { reports, save } = warningReceiver();
+    assert.deepEqual((await save()).warnings, []);
+    assert.deepEqual(reports, []);
+  });
+}
+
+test("an account change during recovery never resends the write", async (t) => {
+  const reload = t.mock.fn();
+  Object.assign(fakeWindow.location, { reload });
+  t.after(() => { Reflect.deleteProperty(fakeWindow.location, "reload"); });
+  retryConfigWrite(() => session({ principal_id: "principal-b" }), () => assert.fail("unexpected retry"));
+  const { reports, save } = warningReceiver();
+  await assert.rejects(save());
+  assert.equal(reload.mock.callCount(), 1);
+  assert.equal(requests.filter(r => r.method === "PATCH").length, 1);
+  assert.deepEqual(reports, []);
+});
+
+test("a config retry is submitted after a clean write completed during recovery", async () => {
+  const refreshed = session({ csrf_token: "csrf-2" });
+  retryConfigWrite(async () => {
+    auth.setOidcSession(refreshed);
+    await api.putProp("fixture.path", true);
+    return refreshed;
+  }, method => json(200, { saved: true, warnings: method === "PUT" ? [] : [retained] }));
+  const { reports, save } = warningReceiver();
+  await save();
+  assert.deepEqual(requests.map(r => r.method), ["PATCH", "GET", "PUT", "PATCH"]);
+  assert.deepEqual(reports, [[retained]]);
+});
+
 test("a second CSRF refusal is not retried again", async () => {
   auth.setOidcSession(session());
   responder = (url) =>
