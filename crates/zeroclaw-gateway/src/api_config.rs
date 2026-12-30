@@ -714,6 +714,19 @@ async fn persist_and_swap_prepared(
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
+    // Recheck the canonical file after the admission window. An external
+    // writer can race between the initial snapshot and the atomic save even
+    // when the save itself succeeds; never overwrite that newer document.
+    let current_snapshot = read_config_snapshot(&config_path)
+        .await
+        .map_err(error_response)?;
+    if current_snapshot.as_deref() != snapshot.as_deref() {
+        return Err(error_response(ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "Configuration changed on disk while it was being edited; no change was saved.",
+        )));
+    }
+
     if let Err(e) = new_config.save_dirty().await {
         // The file can change after the pre-save snapshot (the pause is also
         // a real race window in production). Preserve an external document and
