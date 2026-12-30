@@ -5,6 +5,11 @@ use serde_json::Value;
 
 use zeroclaw_api::task::{TaskRecord, TaskStatus};
 
+/// Durable terminal reason for missing or invalid Goal usage.
+pub const GOAL_ACCOUNTING_INCOMPLETE_REASON: &str = "accounting_missing_or_invalid";
+/// Durable terminal reason when an admitted Goal operation's usage is unknown.
+pub const GOAL_ACCOUNTING_OUTCOME_UNKNOWN_REASON: &str = "accounting_outcome_unknown";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalTaskRecord {
     /// Foreign key to the canonical [`TaskRecord`].
@@ -40,6 +45,13 @@ pub struct GoalTaskRecord {
     /// Epoch that admitted `pending_call_id`; always paired with the identifier.
     #[serde(default)]
     pub pending_call_epoch: Option<i64>,
+    /// Durable fence for an executable tool batch whose assistant tool-use
+    /// record has not yet been paired with every result in session history.
+    #[serde(default)]
+    pub pending_tool_batch_id: Option<String>,
+    /// Epoch that admitted `pending_tool_batch_id`; always paired with it.
+    #[serde(default)]
+    pub pending_tool_epoch: Option<i64>,
     /// Whether all Goal-attributed usage is known enough to admit another operation.
     #[serde(default)]
     pub accounting_state: GoalAccountingState,
@@ -57,6 +69,8 @@ impl Default for GoalTaskRecord {
             blockers: Vec::new(),
             pending_call_id: None,
             pending_call_epoch: None,
+            pending_tool_batch_id: None,
+            pending_tool_epoch: None,
             accounting_state: GoalAccountingState::Complete,
         }
     }
@@ -89,6 +103,102 @@ pub enum GoalTransitionResult {
     Stale,
     /// No canonical task row exists for the requested task id.
     Missing,
+}
+
+/// Audit-only record of a normal control waiting for its session's turn boundary.
+///
+/// This record is not lifecycle or authorization authority. User objectives and
+/// resume answers remain process-local until the canonical transition commits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalControlIntent {
+    /// Fresh UUID v4 identifying this intent, not a task or session identity.
+    pub intent_id: String,
+    /// Session identity captured at authenticated admission.
+    pub session_id: String,
+    /// Exact current task, absent only for Start.
+    pub task_id: Option<String>,
+    /// Admitted task epoch, absent only for Start.
+    pub expected_epoch: Option<i64>,
+    /// Terminal predecessor captured for Start; not a replacement authority.
+    pub predecessor_task_id: Option<String>,
+    pub kind: GoalControlIntentKind,
+    pub owner_pid: u32,
+    pub owner_boot_id: String,
+    pub created_at: String,
+}
+
+/// Bounded control parameters: deliberately contains no objective or answer text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GoalControlIntentKind {
+    Start {
+        budget: zeroclaw_commands::goal::GoalBudgetSelection,
+    },
+    Resume {
+        has_response: bool,
+    },
+    Pause,
+    SetBudget {
+        budget: zeroclaw_commands::goal::GoalBudgetSelection,
+    },
+}
+
+/// Final audit disposition, independent of the canonical Goal lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalControlIntentSettlement {
+    /// The claimed control committed its canonical transition.
+    Applied,
+    /// A competing canonical transition invalidated this control.
+    Superseded { reason: String },
+    /// The control was not applied (for example after cancellation or restart).
+    Abandoned { reason: String },
+}
+
+/// Exact durable identity captured while preparing a prospective-policy
+/// cutover. It prevents a policy decision made for one Goal epoch from
+/// cancelling a later replacement or resumed executor.
+/// This observation is not an authorization grant or a reservation of the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalPolicyTarget {
+    pub task_id: String,
+    pub session_id: String,
+    pub execution_epoch: i64,
+}
+
+impl GoalPolicyTarget {
+    /// Check the existing exact-scope identity invariants without normalizing
+    /// opaque IDs or consulting policy. Storage must check these again before
+    /// its guarded transaction; a valid observation may still be stale.
+    ///
+    /// # Errors
+    ///
+    /// Rejects blank or padded task/session IDs and nonpositive epochs.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        crate::control::GoalExecutionScope::new(
+            self.task_id.clone(),
+            self.session_id.clone(),
+            self.execution_epoch,
+        )?;
+        Ok(())
+    }
+
+    /// Validate a complete cancellation set before its first storage effect.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid identities and repeated task IDs, including observations
+    /// of the same task with conflicting sessions or epochs. No successor may
+    /// be silently selected in place of the observed exact target.
+    pub fn validate_batch(targets: &[Self]) -> anyhow::Result<()> {
+        let mut tasks = std::collections::HashSet::with_capacity(targets.len());
+        for target in targets {
+            target.validate()?;
+            anyhow::ensure!(
+                tasks.insert(target.task_id.as_str()),
+                "Goal policy cancellation contains a repeated task identity"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -280,8 +390,56 @@ pub enum TaskContinuationConversationScope {
     ReplyTarget,
 }
 
+/// Proof that an admitted operation passed its final lifecycle check while
+/// holding its session's dispatch gate. Only the final budget check may
+/// intervene before the first provider poll, and it must not suspend.
+/// Release the gate on refusal or immediately after that first poll.
+#[must_use = "dropping before dispatch entry reopens the fence race"]
+pub struct GoalDispatchStart {
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl GoalDispatchStart {
+    pub fn new(gate: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self { _gate: gate }
+    }
+}
+
+impl std::fmt::Debug for GoalDispatchStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GoalDispatchStart")
+            .finish_non_exhaustive()
+    }
+}
+
 #[async_trait::async_trait]
 pub trait GoalTaskRegistry: Send + Sync {
+    /// Persist a pending audit intent before acknowledging deferred work.
+    async fn record_control_intent(&self, _intent: &GoalControlIntent) -> anyhow::Result<()> {
+        anyhow::bail!("Goal registry does not support deferred control intents")
+    }
+
+    /// Claim pending audit work once, only for the boot that recorded it.
+    /// Returns Missing for an absent intent and Stale for any other failed guard.
+    async fn claim_control_intent(
+        &self,
+        _intent_id: &str,
+        _owner_boot_id: &str,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("Goal registry does not support deferred control intents")
+    }
+
+    /// Settle claimed work as applied, or pending/claimed work as not applied.
+    /// Settled records cannot be changed or replayed.
+    async fn settle_control_intent(
+        &self,
+        _intent_id: &str,
+        _settlement: GoalControlIntentSettlement,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("Goal registry does not support deferred control intents")
+    }
+
     /// Resolve an observational latest non-terminal goal for `agent`.
     ///
     /// This is not a V1 control or attribution authority: multiple sessions
@@ -344,6 +502,37 @@ pub trait GoalTaskRegistry: Send + Sync {
         session_id: &str,
     ) -> anyhow::Result<Option<TaskRecord>>;
 
+    /// Enumerate every Running/Paused Goal for prospective-policy classification,
+    /// including rows with absent or malformed required session identity. Never
+    /// hide those rows behind a session-validity SQL/filter predicate: malformed
+    /// identity must refuse the cutover before any cancellation or publication.
+    /// Returned records are observations only, not reservations or authority.
+    /// Use `cancel_policy_targets` for one exact guarded cancellation transaction.
+    /// The default explicitly refuses an unsupported backend.
+    async fn list_nonterminal_session_goals(&self) -> anyhow::Result<Vec<TaskRecord>> {
+        anyhow::bail!("goal registry does not support policy classification")
+    }
+
+    /// Atomically cancel the complete exact nonterminal set selected by policy.
+    /// Validate all targets and reject repeated task IDs before writing. One
+    /// transaction guards task ID, Goal kind, session, nonterminal status and
+    /// epoch; any stale/missing target or storage failure rolls back the set.
+    /// Set Cancelled and a policy-revocation reason, preserve finished_at if set,
+    /// and advance the epoch with terminal saturation rather than overflow.
+    /// Never erase Goal extension/history, blockers, pending-call/accounting or
+    /// usage audit. An already-admitted operation retains its settlement duty;
+    /// later settlement cannot make the cancelled task resumable.
+    /// No worker interruption/publication is authorized before commit. Do not
+    /// retry or retarget a successor internally. The unsupported default errs
+    /// even for an empty set; it never fabricates an Applied result.
+    async fn cancel_policy_targets(
+        &self,
+        targets: &[GoalPolicyTarget],
+    ) -> anyhow::Result<GoalTransitionResult> {
+        let _ = targets;
+        anyhow::bail!("goal registry does not support policy revocation")
+    }
+
     /// Read the raw terminal reason for one exact session-bound Goal. Callers
     /// must sanitize it before presenting it outside the control plane.
     async fn terminal_reason_for_session_goal(
@@ -372,7 +561,23 @@ pub trait GoalTaskRegistry: Send + Sync {
         goal: GoalTaskRecord,
     ) -> anyhow::Result<GoalTransitionResult>;
 
-    /// Fence a running Goal and persist its pause state. An operation already
+    /// Acquire this registry instance's session dispatch gate and atomically
+    /// confirm the exact running Goal and pending operation. Returns `None`
+    /// when any guard fails. A second registry instance or process does not
+    /// share this gate, although durable epoch and marker guards still apply.
+    /// Implementations must hold the same gate for pause and finish commits.
+    async fn begin_operation_dispatch(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        pending_call_id: &str,
+    ) -> anyhow::Result<Option<GoalDispatchStart>>;
+
+    /// Fence a running Goal and persist its pause state. The commit is
+    /// serialized with dispatch entry through this registry instance: a
+    /// fence that commits first prevents entry, and a waiting fence observes
+    /// an operation that has entered. An operation already
     /// admitted for the fenced epoch is allowed to settle; resume remains
     /// unavailable until that settlement clears the pending-operation slot.
     async fn pause_session_goal(
@@ -393,14 +598,20 @@ pub trait GoalTaskRegistry: Send + Sync {
         owner_boot_id: &str,
     ) -> anyhow::Result<GoalTransitionResult>;
 
-    /// Complete a lifecycle transition only for the exact running or paused
-    /// Goal epoch. Terminal state remains owned by the task record. This method
-    /// does not inspect or clear the pending-operation slot. Completion must
+    /// Complete a lifecycle transition for the exact running or paused Goal
+    /// epoch. A failure with [`GOAL_ACCOUNTING_INCOMPLETE_REASON`] or
+    /// [`GOAL_ACCOUNTING_OUTCOME_UNKNOWN_REASON`] may also
+    /// fail the immediately following paused epoch when its accounting is
+    /// incomplete or an operation remains pending. The check and transition
+    /// must be atomic; later epochs and other terminal states are not changed.
+    /// Terminal state remains owned by the task record. This method serializes
+    /// its commit with dispatch entry in the same way as pause. It does not
+    /// clear the pending-operation slot. Completion must
     /// settle the slot first. Cancellation may fence the Goal immediately
     /// while an operation is pending; the admitted operation still owns its
     /// exact settlement and the reservation still prevents replacement.
-    /// If an executor disappears with the
-    /// slot still reserved, the Goal remains fenced for the rest of that daemon
+    /// If an executor disappears with the slot still reserved, the Goal
+    /// remains fenced for the rest of that daemon
     /// boot. The store does not recover an abandoned reservation during the
     /// same daemon boot; a controller must explicitly classify or settle it
     /// before admitting further work. Startup recovery classifies a reservation
@@ -444,7 +655,63 @@ pub trait GoalTaskRegistry: Send + Sync {
         accounting_state: GoalAccountingState,
     ) -> anyhow::Result<GoalTransitionResult>;
 
+    /// Fence one executable tool batch for the exact running Goal epoch.
+    /// Re-admitting the same marker rechecks that epoch without clearing it;
+    /// a different marker cannot replace an unsettled one.
+    /// This is independent of the provider-operation fence: a tool batch has
+    /// no spend reservation, but it must be durably paired before resumption.
+    async fn admit_pending_tool_batch(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _expected_epoch: i64,
+        _batch_id: &str,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("goal registry does not support durable tool pairing")
+    }
+
+    /// Clear the matching tool-batch fence after complete history pairing.
+    /// Settlement remains legal after a pause has fenced the Goal to a later
+    /// epoch, because it cannot admit a successor operation.
+    async fn settle_pending_tool_batch(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _admitted_epoch: i64,
+        _batch_id: &str,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("goal registry does not support durable tool pairing")
+    }
+
+    /// Atomically terminalize a running or paused Goal whose exact admitted
+    /// tool batch could not be paired. Clearing the marker separately would
+    /// create a resumable gap, so storage owns both mutations in one guard.
+    async fn fail_unpaired_tool_batch(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _expected_epoch: i64,
+        _admitted_epoch: i64,
+        _batch_id: &str,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("goal registry does not support durable tool pairing")
+    }
+
+    /// Remove a matching marker from a terminal Goal. Terminal Goals cannot
+    /// resume, so this preserves replacement/disposal progress without
+    /// claiming that an interrupted batch paired cleanly.
+    async fn clear_terminal_tool_batch(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _admitted_epoch: i64,
+        _batch_id: &str,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("goal registry does not support durable tool pairing")
+    }
+
     /// Atomically replace both effective limits for a running or paused Goal.
+    /// Serialize updates against the same session's provider dispatch entry.
     async fn update_session_goal_limits(
         &self,
         task_id: &str,
