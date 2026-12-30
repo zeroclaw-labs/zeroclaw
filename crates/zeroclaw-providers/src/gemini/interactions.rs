@@ -636,6 +636,8 @@ pub(crate) fn parse_interactions_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens,
         cached_input_tokens,
         cache_creation_input_tokens: None,
+        // Already counted in `output_tokens` above.
+        reasoning_tokens: thought_tokens,
         provider_total_tokens,
         ..Default::default()
     })
@@ -1075,6 +1077,7 @@ mod tests {
                 assert_eq!(u.input_tokens, Some(100));
                 assert_eq!(u.cached_input_tokens, Some(40));
                 assert_eq!(u.output_tokens, Some(35));
+                assert_eq!(u.reasoning_tokens, Some(15));
             }
             other => panic!("expected Usage, got {other:?}"),
         }

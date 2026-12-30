@@ -1053,6 +1053,7 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     let mut minimal = Config {
         tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
             optional: Vec::new(),
+            ..Default::default()
         },
         data_dir: minimal_tmp.path().join("data"),
         config_path: minimal_tmp.path().join("config.toml"),

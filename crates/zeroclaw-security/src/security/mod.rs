@@ -53,7 +53,7 @@ pub use external_content::{
 pub use ingress::{IngressPolicy, ingress_policy};
 pub use otp::OtpValidator;
 pub use pairing::PairingGuard;
-pub use policy::{AutonomyLevel, SecurityPolicy};
+pub use policy::{AutonomyLevel, SandboxPolicy, SecurityPolicy};
 pub use secrets::SecretStore;
 pub use traits::{NoopSandbox, Sandbox};
 // Prompt injection defense exports
