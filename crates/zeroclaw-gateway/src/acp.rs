@@ -47,10 +47,9 @@ pub async fn handle_ws_acp(
         .map(|Extension(caller)| caller)
         .or_else(crate::dashboard_session::current_caller);
     let (dashboard_subject, dashboard_operator) = match caller.as_ref() {
-        Some(crate::dashboard_session::DashboardCaller::Session(session)) => (
-            Some(session.principal().id.0.clone()),
-            session.admit_operator().is_ok(),
-        ),
+        Some(crate::dashboard_session::DashboardCaller::Session(session)) => {
+            (Some(session.principal().id.0.clone()), session.is_admin())
+        }
         _ => (None, false),
     };
     if state.pairing.require_pairing() {
