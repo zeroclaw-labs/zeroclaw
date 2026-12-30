@@ -41,7 +41,8 @@ const DRAFT_KEY_PREFIX = 'agent-chat';
 function chatMarkdownComponents(workspace: string | null): Components {
   return {
     a: ({ node: _node, href, ...props }) => {
-      if (!href || href.startsWith('#')) return <a {...props} href={href} />;
+      if (!href?.trim()) return <span>{props.children}</span>;
+      if (href.startsWith('#')) return <a {...props} href={href} />;
       const file = workspaceFilePath(href);
       if (file) {
         if (!workspace) return <span>{props.children}</span>;

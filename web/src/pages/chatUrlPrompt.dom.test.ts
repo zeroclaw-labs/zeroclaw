@@ -727,6 +727,20 @@ test('split chat links use their own pane’s agent even when the URL names the 
   } finally { await chat.unmount(); }
 });
 
+test('empty and sanitized Markdown links keep their label without navigating the chat', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  try {
+    await act(async () => { chat.socket().emit({ type: 'done', full_response:
+      '[empty]() [local](file:///fixture/report) [note](#note)' }); });
+    await settle();
+    const pane = chat.activePane();
+    assert.match(pane.textContent ?? '', /empty local note/);
+    const links = pane.querySelectorAll<HTMLAnchorElement>('.chat-markdown a');
+    assert.deepEqual(Array.from(links, a => a.getAttribute('href')), ['#note']);
+    assert.deepEqual(chat.workspaceReads, []);
+  } finally { await chat.unmount(); }
+});
+
 test('a relative link opens the pane’s workspace preview under the router prefix, without reading on render', async () => {
   const chat = await mountChatRoute('/agent/ops');
   try {
