@@ -99,7 +99,7 @@ async fn quickstart_config(root: &TempDir, uri: &str, preset: &str) -> Config {
             personality_files: vec![],
         },
     };
-    zeroclaw_runtime::quickstart::apply(submission, &mut config)
+    zeroclaw_runtime::quickstart::apply(submission, &mut config, |_| true)
         .await
         .unwrap_or_else(|errors| panic!("{preset}: Quickstart must apply: {errors:?}"));
     config
