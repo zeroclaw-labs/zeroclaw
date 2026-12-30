@@ -181,6 +181,13 @@ pub async fn handle_ws_chat(
                 .clone()
                 .map(crate::dashboard_session::DashboardCaller::Session)
         });
+    let dashboard_caller = match (dashboard.as_ref(), dashboard_caller) {
+        (
+            Some(Extension(auth)),
+            Some(crate::dashboard_session::DashboardCaller::Session(session)),
+        ) => Some(auth.recheck(&state, &session).await),
+        (_, caller) => caller,
+    };
     if state.pairing.require_pairing()
         && extract_ws_token(&headers, params.token.as_deref()).is_none()
         && let Some(caller) = crate::dashboard_core::core_caller_with_dashboard_caller(

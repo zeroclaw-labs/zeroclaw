@@ -31,6 +31,7 @@ pub struct AcpQuery {
 
 pub async fn handle_ws_acp(
     State(state): State<AppState>,
+    dashboard: Option<Extension<Arc<crate::dashboard_session::DashboardAuth>>>,
     dashboard_caller: Option<Extension<crate::dashboard_session::DashboardCaller>>,
     dashboard_session: Option<Extension<Arc<crate::dashboard_session::SessionAuth>>>,
     Query(params): Query<AcpQuery>,
@@ -49,6 +50,18 @@ pub async fn handle_ws_acp(
         .or_else(crate::dashboard_session::current_caller);
     let dashboard_session = dashboard_session.map(|Extension(session)| session);
     let session = dashboard_session.clone().or_else(|| match caller.as_ref() {
+        Some(crate::dashboard_session::DashboardCaller::Session(session)) => Some(session.clone()),
+        _ => None,
+    });
+    // The request layer admitted the cookie before the upgrade, but the
+    // upgrade can be queued behind a policy change. Re-resolve the same
+    // session against the current authority before deciding whether this
+    // socket may receive operator-only route metadata.
+    let caller = match (dashboard, session.as_ref()) {
+        (Some(Extension(auth)), Some(session)) => Some(auth.recheck(&state, session).await),
+        _ => caller,
+    };
+    let session = session.or_else(|| match caller.as_ref() {
         Some(crate::dashboard_session::DashboardCaller::Session(session)) => Some(session.clone()),
         _ => None,
     });
