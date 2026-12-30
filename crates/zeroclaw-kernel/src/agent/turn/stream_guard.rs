@@ -2167,12 +2167,10 @@ mod stream_text_guard_tests {
 
     /// The bare fragment after a preamble, which reaches the finish-time
     /// detector (preamble in the same delta) or the finish fallback
-    /// (preamble in an earlier delta): both withhold it. The `TOOL_CALL`
-    /// form is covered only when the fragment's first line arrives in a
-    /// delta of its own: a delta carrying the whole unfenced fragment has
-    /// its last brace inside the `args` block, so the candidate finder
-    /// seeds nothing and the text is delivered as prose. That finder is
-    /// unchanged from base, which delivers the same text.
+    /// (preamble in an earlier delta): both withhold it. When one delta
+    /// carries the preamble and the whole `TOOL_CALL` fragment, the candidate
+    /// is the block itself: the quoted result ahead of it is delivered and
+    /// the block is withheld.
     #[test]
     fn prose_prefix_bare_untagged_call_fragment_is_withheld_at_finish() {
         let prose = "Result shape: ";
@@ -2184,12 +2182,22 @@ mod stream_text_guard_tests {
                 expected,
                 "{label}: fragment split before the call line"
             );
-            if label == "TOOL_CALL" {
-                continue;
-            }
+            let one_delta = if label == "TOOL_CALL" {
+                let (quoted, _) = fragment.split_once(label).expect("fragment has a block");
+                (
+                    format!("{prose}{quoted}"),
+                    true,
+                    Some(ProtocolSuppressionDiagnostic {
+                        detector: "tagged",
+                        candidate_offset: prose.len() + quoted.len(),
+                    }),
+                )
+            } else {
+                expected.clone()
+            };
             assert_eq!(
                 guard_outcome(&[format!("{prose}{fragment}").as_str()]),
-                expected,
+                one_delta,
                 "{label}: one delta"
             );
             assert_eq!(

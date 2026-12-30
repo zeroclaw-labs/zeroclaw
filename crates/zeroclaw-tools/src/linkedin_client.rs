@@ -57,20 +57,21 @@ impl LinkedInClient {
     fn parse_env_value(raw: &str) -> String {
         let raw = raw.trim();
 
-        let unquoted = raw
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| {
-                raw.strip_prefix('\'')
-                    .and_then(|rest| rest.strip_suffix('\''))
-            })
-            .unwrap_or(raw);
+        // Quoted value: keep what sits between the quotes and drop anything
+        // after the closing quote, such as KEY="value" # comment
+        for quote in ['"', '\''] {
+            if let Some(rest) = raw.strip_prefix(quote)
+                && let Some((inner, _)) = rest.split_once(quote)
+            {
+                return inner.trim().to_string();
+            }
+        }
 
         // Strip inline comments in unquoted values: KEY=value # comment
-        unquoted.split_once(" #").map_or_else(
-            || unquoted.trim().to_string(),
-            |(value, _)| value.trim().to_string(),
-        )
+        raw.split_once(" #")
+            .map_or(raw, |(value, _)| value)
+            .trim()
+            .to_string()
     }
 
     pub async fn get_credentials(&self) -> anyhow::Result<LinkedInCredentials> {
@@ -1711,6 +1712,23 @@ mod tests {
     #[test]
     fn parse_env_value_plain() {
         assert_eq!(LinkedInClient::parse_env_value("plain"), "plain");
+    }
+
+    #[test]
+    fn parse_env_value_strips_quotes_before_inline_comment() {
+        assert_eq!(
+            LinkedInClient::parse_env_value("\"hello\" # comment"),
+            "hello"
+        );
+        assert_eq!(
+            LinkedInClient::parse_env_value("'hello' # comment"),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn parse_env_value_keeps_a_hash_inside_quotes() {
+        assert_eq!(LinkedInClient::parse_env_value("\"abc #1\""), "abc #1");
     }
 
     #[test]

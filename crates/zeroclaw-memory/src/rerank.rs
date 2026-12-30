@@ -286,9 +286,7 @@ fn mmr_rerank_by(
     let mut selected: Vec<MemoryEntry> = Vec::with_capacity(candidates.len());
 
     // Seed with the relevance leader (the pool arrives sorted by score, so the
-    // head is the most relevant candidate). Without this, a diversity-only
-    // endpoint (`lambda = 0`) has every candidate tie at redundancy 0 on the
-    // first pass, and `max_by` would return the last, least-relevant item.
+    // head is the most relevant candidate), even for diversity-only ranking.
     // Keep each maximum with its candidate as earlier picks leave the pool.
     let mut remaining: Vec<_> = candidates
         .into_iter()
@@ -308,8 +306,10 @@ fn mmr_rerank_by(
                 let mmr_score = lambda * relevance - (1.0 - lambda) * *redundancy;
                 (index, mmr_score)
             })
-            .max_by(|(_, left), (_, right)| {
-                left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+            // min_by picks the first tie. Compare in descending score order
+            // so equal scores retain the incoming relevance or recency order.
+            .min_by(|(_, left), (_, right)| {
+                right.partial_cmp(left).unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(index, _)| index)
             .unwrap_or(0);
@@ -690,6 +690,40 @@ mod tests {
         // After choosing sky, related must still pay its overlap with leader.
         let keys: Vec<_> = ranked.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, ["leader", "sky", "grass", "related"]);
+    }
+
+    #[test]
+    fn mmr_ties_preserve_scoreless_recent_order_before_truncation() {
+        let pool = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .map(|id| {
+                let mut recent = entry(id, id, 0.0, 0.0);
+                recent.score = None;
+                recent
+            })
+            .collect();
+        let mut cfg = config(RerankStrategy::Mmr { lambda: 1.0 });
+        cfg.threshold = 5;
+        cfg.final_limit = 2;
+        cfg.candidate_pool_cap = 8;
+        let ranked = run(pool, &cfg, all_eligible);
+        let keys: Vec<_> = ranked.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["A", "B"]);
+    }
+
+    #[test]
+    fn mmr_ties_keep_the_earliest_remaining_candidate_after_diversification() {
+        let ranked = mmr_rerank(
+            vec![
+                entry("leader", "red apple", 1.0, 0.0),
+                entry("similar", "red orange", 0.8, 0.0),
+                entry("z", "blue sky", 0.8, 0.0),
+                entry("a", "green grass", 0.8, 0.0),
+            ],
+            0.5,
+        );
+        let keys: Vec<_> = ranked.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["leader", "z", "a", "similar"]);
     }
 
     /// Relevance-only endpoint: `lambda = 1` collapses MMR to pure relevance

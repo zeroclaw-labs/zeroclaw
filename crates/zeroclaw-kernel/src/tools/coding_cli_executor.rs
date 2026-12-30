@@ -133,12 +133,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn native_command_uses_the_command_specific_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let launcher_dir = tempfile::tempdir().unwrap();
         let launcher = launcher_dir.path().join("codex");
-        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
         let mut command = CodingCliCommand::new("codex", PathBuf::from("."), 1);
         command.env("PATH", launcher_dir.path().as_os_str());
 
