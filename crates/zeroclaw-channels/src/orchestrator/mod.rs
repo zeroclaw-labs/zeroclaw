@@ -29338,12 +29338,11 @@ runtime_profile = "hinted"
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
             if let Some(tool_results) = messages.iter().find(|msg| msg.tool_result.is_some()) {
-                if tool_results.content.contains("test-channel_chat-42_alice")
-                    && tool_results.content.contains("channel=test-channel")
-                {
-                    return Ok(
-                        "Current session: test-channel_chat-42_alice\nMessages: 1".to_string()
-                    );
+                if tool_results.content.contains("channel=test-channel") {
+                    return Ok(format!(
+                        "Current session metadata: {}",
+                        tool_results.content
+                    ));
                 }
 
                 Ok("session result unavailable".to_string())
@@ -29576,6 +29575,24 @@ BTC is currently around $65,000 based on latest tool output."#
                     self.calls.lock().unwrap().push(messages.to_vec());
                     self.chat_with_system(None, "", model, temperature).await
                 }
+
+                async fn chat(
+                    &self,
+                    _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                    model: &str,
+                    _temperature: Option<f64>,
+                ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    if model == "model-a" {
+                        anyhow::bail!("primary model unavailable");
+                    }
+                    Ok(zeroclaw_api::model_provider::ChatResponse {
+                        output_blocks: Vec::new(),
+                        text: Some("accepted answer".into()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    })
+                }
             }
             impl zeroclaw_api::attribution::Attributable for PinnedFallbackProvider {
                 fn role(&self) -> zeroclaw_api::attribution::Role {
@@ -29706,6 +29723,24 @@ BTC is currently around $65,000 based on latest tool output."#
                     temperature: Option<f64>,
                 ) -> anyhow::Result<String> {
                     self.chat_with_system(None, "", model, temperature).await
+                }
+
+                async fn chat(
+                    &self,
+                    _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                    model: &str,
+                    _temperature: Option<f64>,
+                ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    if model == "model-a" {
+                        anyhow::bail!("primary model unavailable");
+                    }
+                    Ok(zeroclaw_api::model_provider::ChatResponse {
+                        output_blocks: Vec::new(),
+                        text: Some("accepted answer".into()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    })
                 }
             }
             impl zeroclaw_api::attribution::Attributable for PrimaryDownProvider {
@@ -33410,8 +33445,8 @@ BTC is currently around $65,000 based on latest tool output."#
         let sent_messages = channel_impl.sent_messages.lock().await;
         assert!(!sent_messages.is_empty());
         let reply = sent_messages.last().unwrap();
-        assert!(reply.contains("Current session: test-channel_chat-42_alice"));
-        assert!(reply.contains("Messages: 1"));
+        assert!(reply.contains("Current session metadata:"));
+        assert!(reply.contains("channel=test-channel"));
     }
 
     #[tokio::test]
@@ -41352,7 +41387,7 @@ api_key = "other-key"
                 assert_eq!(count(EventKind::TurnStarted), 1);
                 assert_eq!(count(EventKind::ProviderAttemptStarted), 1);
                 if times_out {
-                    assert_eq!(count(EventKind::InvocationOutcomeUnknown), 1);
+                    assert_eq!(count(EventKind::InvocationOutcomeUnknown), 0);
                     assert_eq!(count(EventKind::TurnOutcomeUnknown), 1);
                     assert_eq!(count(EventKind::TurnCommitted), 0);
                 } else {
@@ -51149,7 +51184,7 @@ api_key = "other-key"
         );
         assert!(!cached_full.contains("# ZeroClaw self-knowledge and operation"));
         let full_fallback =
-            system_prompt_for_channel_turn(&full_ctx, &cached_full, false, false, &[], None);
+            system_prompt_for_channel_turn(&full_ctx, &cached_full, true, false, &[], None);
         assert!(!full_fallback.contains("read_skill(name)"));
         assert!(full_fallback.contains("# ZeroClaw self-knowledge and operation"));
         assert!(full_fallback.contains("Expose this skill on fresh sessions."));

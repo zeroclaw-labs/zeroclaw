@@ -193,11 +193,11 @@ pub fn resolve_message(
                         std::str::from_utf8(&present(store, &text_ref)?.body)
                             .map_err(|e| ReadError::Corrupt(e.to_string()))?,
                     ),
-                    _ => {
-                        return Err(ReadError::Corrupt(
-                            "content source requires a complete chat representation".into(),
-                        ));
-                    }
+                    // Unknown and non-text parts remain durable evidence, but
+                    // are omitted from the legacy chat projection. A newer
+                    // attachment or opaque part must not make an otherwise
+                    // resumable session unloadable.
+                    _ => continue,
                 }
             }
             let reasoning_content = content
