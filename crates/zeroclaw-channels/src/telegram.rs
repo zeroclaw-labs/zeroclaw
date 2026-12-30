@@ -5266,8 +5266,52 @@ impl TelegramChannel {
         }
     }
 
+    /// The Telegram `Message` object an update carries.
+    ///
+    /// Ordinary chats and groups deliver posts as `message`; a post published
+    /// in a broadcast channel arrives as `channel_post` instead. Both carry
+    /// the same `Message` shape, so every message-reading path resolves the
+    /// payload through this single accessor rather than reading `message`
+    /// directly and silently dropping channel posts.
+    fn update_message(update: &serde_json::Value) -> Option<&serde_json::Value> {
+        update.get("message").or_else(|| update.get("channel_post"))
+    }
+
+    /// Whether `message` is a broadcast-channel post: `chat.type == "channel"`.
+    ///
+    /// Channel posts carry no `from`; Telegram names the broadcaster in
+    /// `sender_chat` instead, which is why sender resolution needs to fall
+    /// back to it for these messages only.
+    fn is_channel_post(message: &serde_json::Value) -> bool {
+        message
+            .get("chat")
+            .and_then(|chat| chat.get("type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("channel")
+    }
+
+    /// The object naming who sent `message`.
+    ///
+    /// Ordinary messages (and channel posts forwarded by a user) carry
+    /// `from`. A broadcast-channel post has no `from` and is attributed to
+    /// the channel itself in `sender_chat`; for any other message `from`
+    /// remains the only sender source, so a missing `from` still yields no
+    /// identity (which keeps wildcard grants from admitting anonymous
+    /// senders).
+    fn sender_object(message: &serde_json::Value) -> Option<&serde_json::Value> {
+        if let Some(from) = message.get("from")
+            && from.as_object().is_some_and(|fields| !fields.is_empty())
+        {
+            return Some(from);
+        }
+        if Self::is_channel_post(message) {
+            return message.get("sender_chat");
+        }
+        None
+    }
+
     fn extract_update_message_target(update: &serde_json::Value) -> Option<(String, i64)> {
-        let message = update.get("message")?;
+        let message = Self::update_message(update)?;
         let chat_id = message
             .get("chat")
             .and_then(|chat| chat.get("id"))
@@ -5280,7 +5324,7 @@ impl TelegramChannel {
     }
 
     fn extract_media_group_key(update: &serde_json::Value) -> Option<MediaGroupKey> {
-        let message = update.get("message")?;
+        let message = Self::update_message(update)?;
         let chat_id = message
             .get("chat")
             .and_then(|chat| chat.get("id"))
@@ -5297,22 +5341,19 @@ impl TelegramChannel {
     }
 
     fn update_message_id(update: &serde_json::Value) -> Option<i64> {
-        update
-            .get("message")
+        Self::update_message(update)
             .and_then(|message| message.get("message_id"))
             .and_then(serde_json::Value::as_i64)
     }
 
     fn is_supported_media_group_update(update: &serde_json::Value) -> bool {
-        update
-            .get("message")
+        Self::update_message(update)
             .and_then(Self::parse_attachment_metadata)
             .is_some()
     }
 
     fn is_context_only_media_group_update(update: &serde_json::Value) -> bool {
-        update
-            .get("message")
+        Self::update_message(update)
             .and_then(|message| message.get("video"))
             .is_some()
     }
@@ -5369,13 +5410,11 @@ impl TelegramChannel {
         {
             return false;
         }
-        let caption = update
-            .get("message")
+        let caption = Self::update_message(update)
             .and_then(|message| message.get("caption"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
-        let scope = update
-            .get("message")
+        let scope = Self::update_message(update)
             .map(Self::media_group_scope)
             .unwrap_or_default();
         group.unsupported.push(UnsupportedMember {
@@ -5460,7 +5499,7 @@ impl TelegramChannel {
         now: Instant,
         completed_poll_generation: u64,
     ) -> Vec<MediaGroupBatch> {
-        let Some(message) = update.get("message") else {
+        let Some(message) = Self::update_message(update) else {
             return Vec::new();
         };
         let Some(chat_id) = message
@@ -6755,6 +6794,24 @@ impl TelegramChannel {
     /// Whether `message` originates from a group, supergroup, or forum topic
     /// listed in `channels.telegram.<alias>.trusted_groups`.
     fn is_trusted_group_message(&self, message: &serde_json::Value) -> bool {
+        if Self::is_channel_post(message) {
+            // A broadcast channel is admitted only by naming its chat id
+            // explicitly. The `*` wildcard stays scoped to groups and topics
+            // so it cannot silently open every channel the bot administers.
+            let Some(chat_id) = message
+                .get("chat")
+                .and_then(|chat| chat.get("id"))
+                .and_then(serde_json::Value::as_i64)
+            else {
+                return false;
+            };
+            return (self.trusted_group_resolver)()
+                .iter()
+                .filter_map(|entry| TrustedGroupScope::parse(entry))
+                .any(|scope| {
+                    matches!(scope, TrustedGroupScope::Group { chat_id: trusted } if trusted == chat_id)
+                });
+        }
         if !Self::is_group_message(message) {
             return false;
         }
@@ -6934,6 +6991,9 @@ impl TelegramChannel {
     }
 
     async fn handle_unauthorized_message(&self, update: &serde_json::Value) {
+        // Channel posts are broadcast to the channel: an unauthorized one
+        // must never draw a public approval notice, so the notice path stays
+        // scoped to ordinary `message` updates only.
         let Some(message) = update.get("message") else {
             return;
         };
@@ -7617,7 +7677,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         &self,
         update: &serde_json::Value,
     ) -> UpdateDisposition {
-        let Some(message) = update.get("message") else {
+        let Some(message) = Self::update_message(update) else {
             return UpdateDisposition::SkipPermanent;
         };
         let Some(attachment) = Self::parse_attachment_metadata(message) else {
@@ -7695,12 +7755,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let Some(anchor_update) = ordered.first().copied() else {
             return UpdateDisposition::SkipPermanent;
         };
-        let Some(anchor_message) = anchor_update.get("message") else {
+        let Some(anchor_message) = Self::update_message(anchor_update) else {
             return UpdateDisposition::SkipPermanent;
         };
         let anchor_scope = Self::media_group_scope(anchor_message);
         let supported_share_scope = ordered.iter().all(|update| {
-            update.get("message").is_some_and(|message| {
+            Self::update_message(update).is_some_and(|message| {
                 Self::media_group_members_share_scope(anchor_message, message)
             })
         });
@@ -7727,8 +7787,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .iter()
             .filter_map(|update| {
                 let message_id = Self::update_message_id(update)?;
-                let caption = update
-                    .get("message")
+                let caption = Self::update_message(update)
                     .and_then(|message| message.get("caption"))
                     .and_then(serde_json::Value::as_str)?;
                 Some((message_id, caption))
@@ -7765,7 +7824,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let mut contents = Vec::with_capacity(ordered.len());
         let mut attachments = Vec::with_capacity(ordered.len());
         for update in ordered {
-            let Some(message) = update.get("message") else {
+            let Some(message) = Self::update_message(update) else {
                 continue;
             };
             let Some(attachment) = Self::parse_attachment_metadata(message) else {
@@ -7942,7 +8001,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let Some(manager) = self.transcription_manager.as_deref() else {
             return UpdateDisposition::SkipPermanent;
         };
-        let Some(message) = update.get("message") else {
+        let Some(message) = Self::update_message(update) else {
             return UpdateDisposition::SkipPermanent;
         };
 
@@ -8199,7 +8258,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// sender genuinely named `unknown` still authorizes, because presence is
     /// read from the JSON field rather than from the placeholder's spelling.
     fn authorization_identities(message: &serde_json::Value) -> Vec<String> {
-        let from = message.get("from");
+        let from = Self::sender_object(message);
         let mut out = Vec::new();
         if let Some(username) = from
             .and_then(|from| from.get("username"))
@@ -8218,7 +8277,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     /// Extract sender username and display identity from a Telegram message object.
     fn extract_sender_info(message: &serde_json::Value) -> (String, Option<String>, String) {
-        let from = message.get("from");
+        let from = Self::sender_object(message);
         let username = from
             .and_then(|from| from.get("username"))
             .and_then(serde_json::Value::as_str)
@@ -8405,7 +8464,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     }
 
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
-        let message = update.get("message")?;
+        let message = Self::update_message(update)?;
 
         let text_owned = incoming_message_text(message)?;
         let text = text_owned.as_str();
@@ -10216,8 +10275,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// media groups - keeps retrying transient failures indefinitely, which
     /// is the lossless behavior this gate must not take away from them.
     fn transient_cap_applies(update: &serde_json::Value) -> bool {
-        update
-            .get("message")
+        Self::update_message(update)
             .and_then(Self::parse_voice_metadata)
             .is_some()
     }
@@ -10341,7 +10399,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .unwrap_or_default();
             // Recheck admission without another download. Passive recordings
             // stay silent, and an active notice has the usual bounded timeout.
-            if let Some(message) = update.get("message") {
+            if let Some(message) = Self::update_message(update) {
                 let identities = Self::authorization_identities(message);
                 if self.is_any_user_allowed(identities.iter().map(String::as_str))
                     && let Some(passive_context) = self.voice_passive_context(message)
@@ -11801,7 +11859,7 @@ impl Channel for TelegramChannel {
                 "offset": offset,
                 "limit": TELEGRAM_POLL_LIMIT,
                 "timeout": 0,
-                "allowed_updates": ["message", "callback_query"]
+                "allowed_updates": ["message", "channel_post", "callback_query"]
             });
             match self
                 .http_client()
@@ -11967,7 +12025,7 @@ impl Channel for TelegramChannel {
                 "offset": offset,
                 "limit": TELEGRAM_POLL_LIMIT,
                 "timeout": poll_timeout_secs,
-                "allowed_updates": ["message", "callback_query"]
+                "allowed_updates": ["message", "channel_post", "callback_query"]
             });
 
             let resp = match self
@@ -22947,6 +23005,93 @@ mod tests {
 
         assert_eq!(msg.sender, "555");
         assert_eq!(msg.reply_target, "12345");
+    }
+
+    fn telegram_channel_post(text: &str, channel_id: i64) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 140,
+            "channel_post": {
+                "message_id": 140,
+                "text": text,
+                "sender_chat": { "id": channel_id, "type": "channel", "title": "News" },
+                "chat": { "id": channel_id, "type": "channel", "title": "News" }
+            }
+        })
+    }
+
+    #[test]
+    fn channel_post_is_parsed_with_channel_sender_and_chat_reply_target() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let update = telegram_channel_post("hello from the channel", -100_200_300);
+
+        let msg = ch
+            .parse_update_message(&update)
+            .expect("a post from an explicitly trusted channel must be parsed");
+
+        assert_eq!(msg.content, "hello from the channel");
+        assert_eq!(msg.sender, "-100200300");
+        assert_eq!(msg.reply_target, "-100200300");
+        assert_eq!(msg.id, "telegram_-100200300_140");
+    }
+
+    #[test]
+    fn channel_post_requires_explicit_channel_grant() {
+        let untrusted = telegram_channel_with_trusted_groups(false, Vec::new());
+        assert!(
+            untrusted
+                .parse_update_message(&telegram_channel_post("hi", -100_200_300))
+                .is_none(),
+            "a channel that is not listed must not be admitted"
+        );
+
+        let wildcard = telegram_channel_with_trusted_groups(false, vec!["*".into()]);
+        assert!(
+            wildcard
+                .parse_update_message(&telegram_channel_post("hi", -100_200_300))
+                .is_none(),
+            "the wildcard is scoped to groups and topics, not broadcast channels"
+        );
+
+        let other_channel = telegram_channel_with_trusted_groups(false, vec!["-100999999".into()]);
+        assert!(
+            other_channel
+                .parse_update_message(&telegram_channel_post("hi", -100_200_300))
+                .is_none(),
+            "a grant for another channel must not admit this one"
+        );
+    }
+
+    #[test]
+    fn channel_post_accepts_authorized_sender_chat_identity_by_allowlist() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["-100200300".into()]),
+            false,
+        );
+        let update = telegram_channel_post("allowlisted channel", -100_200_300);
+
+        let msg = ch
+            .parse_update_message(&update)
+            .expect("an allowlisted channel chat id must admit its posts");
+
+        assert_eq!(msg.sender, "-100200300");
+        assert_eq!(msg.reply_target, "-100200300");
+    }
+
+    #[test]
+    fn channel_post_does_not_fall_back_to_unlisted_sender_chat() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        );
+        assert!(
+            ch.parse_update_message(&telegram_channel_post("hi", -100_200_300))
+                .is_none(),
+            "a channel post must not borrow another sender's grant"
+        );
     }
 
     #[test]
@@ -35216,7 +35361,7 @@ mod tests {
 
         let mock_server = MockServer::start().await;
         let get_updates_path = r"/bot[^/]+/getUpdates$";
-        let allowed_updates = serde_json::json!(["message", "callback_query"]);
+        let allowed_updates = serde_json::json!(["message", "channel_post", "callback_query"]);
 
         Mock::given(method("POST"))
             .and(path_regex(get_updates_path))
