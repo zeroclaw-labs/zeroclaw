@@ -47,7 +47,7 @@ async function withForm(
     failNextListResponses: (count?: number) => void;
     rejectNextPatch: (path: string, message: string) => void;
     holdNextPatchResponse: () => void;
-    releasePatchResponse: () => Promise<void>;
+    releasePatchResponse: (order?: "oldest-first" | "newest-first") => Promise<void>;
     setFormMounted: (mounted: boolean) => Promise<void>;
     holdEnabledPatch: () => void;
     finishEnabledPatch: () => Promise<void>;
@@ -283,8 +283,8 @@ async function withForm(
       failNextListResponses,
       rejectNextPatch: (path, message) => { patchFailure = { path, message }; },
       holdNextPatchResponse: () => { holdPatchResponse = true; },
-      releasePatchResponse: async () => {
-        const finish = heldPatches.shift();
+      releasePatchResponse: async (order = "oldest-first") => {
+        const finish = order === "newest-first" ? heldPatches.pop() : heldPatches.shift();
         assert.ok(finish, "expected a held PATCH response");
         await act(async () => {
           finish();
@@ -566,6 +566,39 @@ test("A newer Save all clears the late rejection of an older section Save", asyn
     assert.match(container.textContent ?? "", /Rejected older value/);
     await releasePatchResponse();
     assert.doesNotMatch(container.textContent ?? "", /Rejected older value/);
+    assert.equal(fieldValue(path), "accepted later");
+    assert.equal(button("Save").disabled, true);
+  });
+});
+
+test("An older section rejection cannot reappear after a newer Save all readback", async () => {
+  await withForm(async ({
+    container, patches, button, editField, fieldValue, holdNextPatchResponse,
+    rejectNextPatch, releasePatchResponse,
+  }) => {
+    const path = "browser.session_name";
+    await editField(path, "rejected");
+    rejectNextPatch(path, "Rejected superseded value");
+    holdNextPatchResponse();
+    await act(async () => {
+      button("Save").click();
+      await flushEffects();
+    });
+    assert.equal(patches.length, 1);
+
+    await editField(path, "accepted later");
+    holdNextPatchResponse();
+    await act(async () => {
+      button("Save all").click();
+      await flushEffects();
+    });
+    assert.equal(patches.length, 2);
+
+    await releasePatchResponse("newest-first");
+    assert.equal(fieldValue(path), "accepted later");
+    assert.doesNotMatch(container.textContent ?? "", /Rejected superseded value/);
+    await releasePatchResponse();
+    assert.doesNotMatch(container.textContent ?? "", /Rejected superseded value/);
     assert.equal(fieldValue(path), "accepted later");
     assert.equal(button("Save").disabled, true);
   });

@@ -203,6 +203,7 @@ mod tests {
                 .iter()
                 .map(|_| CompletedToolExecution {
                     outcome: ToolExecutionOutcome {
+                        terminal_error: None,
                         output: "same".into(),
                         attachments: Vec::new(),
                         output_data: None,
