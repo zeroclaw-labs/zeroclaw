@@ -59,6 +59,20 @@ async function exercise() {
   dialog.querySelector('button.btn-secondary').click();
   await nextFrame();
   check(!dialog.open && doc.activeElement === opener, 'Cancel did not restore focus');
+
+  frame.width = 320;
+  frame.height = 480;
+  await nextFrame();
+  const label = toggle().querySelector('span');
+  const dismiss = doc.querySelector('.reload-dismiss');
+  for (const [size, text] of [['200%', label.textContent], ['100%', 'LongUnbrokenTranslatedConfigurationLabel']]) {
+    doc.documentElement.style.fontSize = size;
+    label.textContent = text;
+    await nextFrame();
+    const arrow = toggle().querySelector('svg').getBoundingClientRect();
+    check(arrow.right <= dismiss.getBoundingClientRect().left, 'toggle overlaps dismiss at ' + size);
+    check(toggle().scrollWidth <= toggle().clientWidth, 'toggle text overflow at ' + size);
+  }
 }
 
 test('reload dialog survives desktop to phone and short landscape resizing', async () => {

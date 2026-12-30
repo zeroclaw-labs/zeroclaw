@@ -108,9 +108,9 @@ export default function ReloadBanner() {
         aria-expanded={expanded}
         aria-controls={detailsId}
         onClick={() => setExpanded((open) => !open)}
-        className="reload-toggle min-w-0 items-center justify-between gap-2 text-start text-sm font-medium text-pc-text"
+        className="reload-toggle items-center justify-between gap-2 text-start text-sm font-medium text-pc-text rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
       >
-        <span>{t('reload_banner.changed')}</span>
+        <span className="min-w-0">{t('reload_banner.changed')}</span>
         <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 ${expanded ? 'rotate-180' : ''}`} />
       </button>
       <div id={detailsId} className="reload-details min-w-0">
