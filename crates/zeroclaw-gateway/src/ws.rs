@@ -1490,6 +1490,30 @@ async fn handle_socket(
 
                 let msg_type = parsed["type"].as_str().unwrap_or("");
 
+                // A client may ask for usage before it sends the optional
+                // negotiation frame. Treat a later `connect` as the same
+                // idempotent handshake and acknowledge it after the socket
+                // has finished construction. This keeps the first-message
+                // fallback compatible with clients that probe usage first.
+                if msg_type == "connect" {
+                    let ack = serde_json::json!({
+                        "type": "connected",
+                        "message": "Connection established"
+                    });
+                    if send_unless_lost(
+                        &mut sender,
+                        Message::Text(ack.to_string().into()),
+                        &mut session_watch,
+                        &state,
+                    )
+                    .await
+                        != Sent::Delivered
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 if msg_type == usage::REQUEST {
                     let Some(id) = usage::request_id(&parsed) else {
                         continue;
