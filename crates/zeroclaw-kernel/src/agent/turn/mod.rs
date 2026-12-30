@@ -2189,19 +2189,23 @@ async fn run_tool_call_loop_impl<'a>(
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
-    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+    let ingress = p.ingress.clone();
+    zeroclaw_api::TOOL_LOOP_INGRESS
         .scope(
-            store,
-            zeroclaw_providers::with_video_read_policy(
-                policy,
-                Box::pin(run_tool_call_loop_scoped(
-                    p,
-                    initial_ingress,
-                    seed_reported_usage,
-                    repetition_guard,
-                    bridge_profile_effort,
-                    goal_tool_batch_started,
-                )),
+            Some(ingress),
+            zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                store,
+                zeroclaw_providers::with_video_read_policy(
+                    policy,
+                    Box::pin(run_tool_call_loop_scoped(
+                        p,
+                        initial_ingress,
+                        seed_reported_usage,
+                        repetition_guard,
+                        bridge_profile_effort,
+                        goal_tool_batch_started,
+                    )),
+                ),
             ),
         )
         .await
@@ -6182,7 +6186,7 @@ pub async fn drive_live_sop_actions(
                                     memory: None,
                                     ingress: IngressContext {
                                         transport: transport.clone(),
-                                        ..IngressContext::sub_turn()
+                                        ..IngressContext::derived_or_sub_turn()
                                     },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
