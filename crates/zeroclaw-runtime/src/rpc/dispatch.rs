@@ -16875,6 +16875,7 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
             tool_name,
             arguments_summary,
             timeout_secs,
+            strict_session_prompt_approval,
             ..
         } => SessionUpdateEvent::ApprovalRequest {
             session_id: session_id.to_string(),
@@ -16882,7 +16883,7 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
             tool_name: tool_name.clone(),
             arguments_summary: arguments_summary.clone(),
             timeout_secs: *timeout_secs,
-            allow_always: None,
+            allow_always: Some(!strict_session_prompt_approval),
         },
         TurnEvent::HistoryTrimmed {
             dropped_messages,
@@ -32720,6 +32721,7 @@ mod tests {
             arguments_summary: "rm -rf /".into(),
             arguments: None,
             timeout_secs: 30,
+            strict_session_prompt_approval: false,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
         let v = parse(&json);

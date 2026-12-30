@@ -313,6 +313,7 @@ impl Channel for WsApprovalChannel {
             arguments_summary: request.arguments_summary.clone(),
             arguments: request.raw_arguments.clone(),
             timeout_secs: self.timeout.as_secs(),
+            strict_session_prompt_approval: request.strict_session_prompt_approval,
         };
         let send_prompt = async { self.event_tx.send(event).await.map_err(anyhow::Error::new) };
         match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx).await
@@ -447,6 +448,7 @@ mod tests {
                     arguments_summary: "path=earlier.txt".into(),
                     arguments: None,
                     timeout_secs: 30,
+                    strict_session_prompt_approval: false,
                 })
                 .expect("fill outbound queue");
             }

@@ -151,6 +151,10 @@ pub enum TurnEvent {
         arguments: Option<serde_json::Value>,
         /// How long the channel will wait before auto-denying.
         timeout_secs: u64,
+        /// Whether this is the non-persistent, one-time confirmation used by
+        /// session-prompt mutations. Transport adapters must not expose an
+        /// "always allow" affordance for this request.
+        strict_session_prompt_approval: bool,
     },
     /// Older whole turns were dropped to fit either the context token budget or
     /// the configured turn limit. Surfaces a user-visible "context was cut
