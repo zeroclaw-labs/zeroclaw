@@ -1086,37 +1086,32 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
                             .as_str()
                             .is_some_and(|text| text.contains(&recall_prefix()[0].content))
                 }));
-                let count = rows
+                let hits: Vec<_> = rows
                     .iter()
-                    .filter(|row| {
-                        row["content"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .contains(RECALL_TEXT)
+                    .enumerate()
+                    .filter_map(|(index, row)| {
+                        let text = row["content"].as_str()?;
+                        text.contains(RECALL_TEXT).then_some((index, text))
                     })
-                    .count();
-                // RG46 characterizes the ordinary XML owner's stacked recall.
-                // Goal must not inherit that defect or change ordinary behavior.
-                assert_eq!(count, if xml && !isolated { 2 } else { 1 });
+                    .collect();
+                let [(index, text)] = hits.as_slice() else {
+                    panic!("expected one recalled row in request {iteration}");
+                };
+                assert_eq!(rows[*index]["role"], "user");
+                assert_eq!(text.matches(RECALL_TEXT).count(), 1);
+                assert!(text.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
                 let last_user = rows.iter().rposition(|row| row["role"] == "user").unwrap();
-                if iteration == 0 {
-                    assert!(
-                        rows[last_user]["content"]
-                            .as_str()
-                            .unwrap()
-                            .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
-                    );
-                    injection_row = Some((last_user, rows[last_user]["content"].clone()));
+                // Ordinary XML keeps recall on the input. Isolated XML moves
+                // it to the switch result before the next tool round.
+                if xml && !isolated {
+                    assert!(text.ends_with("finish"));
+                }
+                assert_eq!(*index == last_user, !xml || (isolated && iteration == 0));
+                let current = (*index, (*text).to_owned());
+                if let Some(original) = &injection_row {
+                    assert_eq!(&current, original);
                 } else {
-                    let (index, content) = injection_row.as_ref().unwrap();
-                    assert_eq!(&rows[*index]["content"], content);
-                    assert_eq!(
-                        rows[last_user]["content"]
-                            .as_str()
-                            .unwrap()
-                            .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN),
-                        !xml
-                    );
+                    injection_row = Some(current);
                 }
             }
             use zeroclaw_infra::session_backend::SessionBackend;
