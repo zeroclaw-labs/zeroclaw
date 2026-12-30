@@ -989,16 +989,10 @@ fn extract_text_from_items(items: &[serde_json::Value]) -> String {
                     .and_then(|t| t.as_str())
                 {
                     // Handle ref_msg (quoted message)
-                    let ref_prefix = if let Some(ref_msg) = item.get("ref_msg") {
-                        let title = ref_msg.get("title").and_then(|t| t.as_str()).unwrap_or("");
-                        if title.is_empty() {
-                            String::new()
-                        } else {
-                            format!("[引用: {title}]\n")
-                        }
-                    } else {
-                        String::new()
-                    };
+                    let ref_prefix = item
+                        .get("ref_msg")
+                        .map(quoted_message_prefix)
+                        .unwrap_or_default();
                     return format!("{ref_prefix}{text}");
                 }
             }
@@ -1017,6 +1011,32 @@ fn extract_text_from_items(items: &[serde_json::Value]) -> String {
         }
     }
     String::new()
+}
+
+/// Build the `[引用: ...]` prefix for a quoted message from its summary title
+/// and, when the quoted item is text or voice, its body. Quoted media has no
+/// body here; it is picked up as an attachment instead.
+fn quoted_message_prefix(ref_msg: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(title) = ref_msg
+        .get("title")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+    {
+        parts.push(title.to_string());
+    }
+    if let Some(item) = ref_msg.get("message_item") {
+        let body = extract_text_from_items(std::slice::from_ref(item));
+        if !body.is_empty() {
+            parts.push(body);
+        }
+    }
+
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("[引用: {}]\n", parts.join(" | "))
+    }
 }
 
 /// Return the transport message ID, or a deterministic fallback when an
@@ -4892,6 +4912,56 @@ mod tests {
             extract_text_from_items(&items),
             "[引用: original message]\nreply text"
         );
+    }
+
+    #[test]
+    fn extract_text_with_quoted_text_message_keeps_quoted_body() {
+        let items = vec![serde_json::json!({
+            "type": 1,
+            "text_item": { "text": "what does this mean?" },
+            "ref_msg": {
+                "message_item": {
+                    "type": 1,
+                    "text_item": { "text": "deploy is frozen until Monday" }
+                }
+            }
+        })];
+        assert_eq!(
+            extract_text_from_items(&items),
+            "[引用: deploy is frozen until Monday]\nwhat does this mean?"
+        );
+    }
+
+    #[test]
+    fn extract_text_with_quoted_voice_joins_title_and_transcript() {
+        let items = vec![serde_json::json!({
+            "type": 1,
+            "text_item": { "text": "ok" },
+            "ref_msg": {
+                "title": "Alice",
+                "message_item": {
+                    "type": 3,
+                    "voice_item": { "text": "call me back" }
+                }
+            }
+        })];
+        assert_eq!(
+            extract_text_from_items(&items),
+            "[引用: Alice | call me back]\nok"
+        );
+    }
+
+    #[test]
+    fn extract_text_with_quoted_media_keeps_title_only() {
+        let items = vec![serde_json::json!({
+            "type": 1,
+            "text_item": { "text": "caption" },
+            "ref_msg": {
+                "title": "photo",
+                "message_item": { "type": 2, "image_item": {} }
+            }
+        })];
+        assert_eq!(extract_text_from_items(&items), "[引用: photo]\ncaption");
     }
 
     #[test]
