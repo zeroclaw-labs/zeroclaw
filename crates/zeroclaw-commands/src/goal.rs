@@ -1,15 +1,11 @@
 //! Transport-neutral parsing for the fixed Goal Mode V1 command grammar.
 
+pub use zeroclaw_api::goal::{
+    GoalBudgetLimits, is_valid_finite_goal_cost_limit, is_valid_finite_goal_token_limit,
+};
+
 /// Maximum accepted length of the declared success criterion.
 pub const MAX_GOAL_OBJECTIVE_CHARS: usize = 4096;
-
-/// A finite limit selected by a command. `None` means unlimited in that
-/// dimension; it is deliberately distinct from omitted command flags.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GoalBudgetLimits {
-    pub token_limit: Option<u64>,
-    pub cost_limit_usd: Option<f64>,
-}
 
 /// Budget selection supplied by `start` or `budget set`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,7 +114,7 @@ fn parse_start(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
         let trimmed = remaining.trim_start();
         let (word, rest) = split_token(trimmed);
         if word.is_empty() {
-            validate_objective(remaining)?;
+            validate_goal_objective(remaining)?;
             return Err(GoalCommandParseError::MissingObjective);
         }
 
@@ -152,7 +148,7 @@ fn parse_start(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
     }
 
     let objective = remaining;
-    validate_objective(objective)?;
+    validate_goal_objective(objective)?;
 
     Ok(GoalCommand::Start {
         budget: parse_budget_selection(&flags, true)?,
@@ -160,7 +156,11 @@ fn parse_start(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
     })
 }
 
-fn validate_objective(objective: &str) -> Result<(), GoalCommandParseError> {
+/// Validate an objective supplied through either parsed or typed Goal input.
+///
+/// The runtime also calls this for directly constructed [`GoalCommand::Start`]
+/// values so command parsing and durable admission cannot drift.
+pub fn validate_goal_objective(objective: &str) -> Result<(), GoalCommandParseError> {
     let mut has_non_whitespace = false;
     for (index, character) in objective.chars().enumerate() {
         if index == MAX_GOAL_OBJECTIVE_CHARS {
@@ -229,7 +229,7 @@ fn parse_budget_selection(
                 let value = value
                     .parse::<u64>()
                     .map_err(|_| GoalCommandParseError::InvalidTokenLimit(value.to_string()))?;
-                if value == 0 || value > i64::MAX as u64 {
+                if !is_valid_finite_goal_token_limit(value) {
                     return Err(GoalCommandParseError::InvalidTokenLimit(value.to_string()));
                 }
                 token_limit = Some(value);
@@ -244,7 +244,7 @@ fn parse_budget_selection(
                 let value = value
                     .parse::<f64>()
                     .map_err(|_| GoalCommandParseError::InvalidCostLimit(value.to_string()))?;
-                if !value.is_finite() || value <= 0.0 {
+                if !is_valid_finite_goal_cost_limit(value) {
                     return Err(GoalCommandParseError::InvalidCostLimit(value.to_string()));
                 }
                 cost_limit_usd = Some(value);

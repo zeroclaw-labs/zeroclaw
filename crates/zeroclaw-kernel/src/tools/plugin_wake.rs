@@ -108,6 +108,9 @@ struct PendingWake {
     /// The headless SOP step this wake's caller ran under, restored around the
     /// turn it queues so the target cannot escape that step's tool scope.
     step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
+    /// The tools the channel instance this wake's caller ran on excludes,
+    /// restored around the turn it queues so the target cannot use them.
+    channel_restriction: Option<Arc<[String]>>,
 }
 
 /// Whether an `(instance, agent)` pair is currently held by a plugin wake.
@@ -475,8 +478,11 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
         let mut grant = self.resolve_wake_grant(&instance_key, target_agent)?;
         // Captured here, on the caller's task: a detached spawn does not
         // inherit task-locals, so the woken turn would otherwise rebuild its
-        // full tool surface and escape a headless SOP step's boundary.
+        // full tool surface and escape a headless SOP step's boundary or the
+        // tools its caller's channel excludes.
         let step_scope = crate::ports::sop::active_step_scope();
+        let channel_restriction =
+            crate::security::channel_restriction::active_channel_tool_restriction();
         let mut pending = Some(Box::new(PendingWake {
             prompt: prompt.to_string(),
             depth,
@@ -487,6 +493,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             // Stamped when the wake is actually accepted onto a running slot.
             target_generation: None,
             step_scope: step_scope.clone(),
+            channel_restriction: channel_restriction.clone(),
         }));
 
         // Claim the slot and reserve each turn's budget under one lock. The
@@ -688,6 +695,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             capabilities: self.capabilities.get().cloned(),
             live_config: self.live_config.clone(),
             step_scope,
+            channel_restriction,
             task,
         };
 
@@ -749,9 +757,12 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                     };
                 let result = crate::ports::sop::with_inherited_step_scope(
                     plan.step_scope.clone(),
-                    zeroclaw_spawn::scope_plugin_wake_depth(
-                        plan.depth,
-                        run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                    crate::security::channel_restriction::with_inherited_channel_tool_restriction(
+                        plan.channel_restriction.clone(),
+                        zeroclaw_spawn::scope_plugin_wake_depth(
+                            plan.depth,
+                            run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                        ),
                     ),
                 )
                 .await;
@@ -921,6 +932,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                         capabilities: next.capabilities,
                         live_config: next.live_config,
                         step_scope: next.step_scope,
+                        channel_restriction: next.channel_restriction,
                         task,
                     };
                 };
@@ -943,6 +955,8 @@ struct WakeTurnPlan {
     /// This turn's caller's live config; see [`PendingWake::live_config`].
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
+    /// See [`PendingWake::channel_restriction`].
+    channel_restriction: Option<Arc<[String]>>,
     task: WakeTask,
 }
 
@@ -4003,6 +4017,139 @@ mod tests {
             offered(&bodies[1]),
             vec!["glob_search".to_string()],
             "the coalesced follow-up must run under the scope of the call that queued it"
+        );
+        server.abort();
+    }
+
+    /// A turn on a channel that excludes tools must not hand them to an agent it
+    /// wakes through a plugin. Detached spawn drops the task's channel
+    /// restriction, so the wake carries it. Each wake carries its own caller's
+    /// restriction, so a coalesced follow-up runs under the one of the call that
+    /// queued it.
+    #[tokio::test]
+    async fn woken_turns_keep_each_callers_channel_tool_restriction() {
+        use axum::{Json, Router, extract::State, routing::post};
+
+        #[derive(Clone)]
+        struct RequestState {
+            bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        async fn capture_chat(
+            State(state): State<RequestState>,
+            Json(body): Json<serde_json::Value>,
+        ) -> Json<serde_json::Value> {
+            state.bodies.lock().push(body);
+            state.entered.notify_one();
+            state.release.notified().await;
+            Json(serde_json::json!({
+                "choices": [{"message": {"content": "ok"}}]
+            }))
+        }
+        fn offered(body: &serde_json::Value) -> Vec<String> {
+            body["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        fn excluding(tool: &str) -> Arc<[String]> {
+            vec![tool.to_string()].into()
+        }
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock provider listener should bind");
+        let mock_addr = listener.local_addr().expect("mock provider addr");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(capture_chat))
+            .with_state(RequestState {
+                bodies: Arc::clone(&bodies),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("mock provider server should run");
+        });
+
+        let workspace = tempfile::TempDir::new().expect("temp data dir");
+        let mut config = base_config(workspace.path());
+        config.providers.models.ollama.insert(
+            "default".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("mock-model".to_string()),
+                    uri: Some(format!("http://{mock_addr}")),
+                    timeout_secs: Some(10),
+                    ..ModelProviderConfig::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+        config.plugins.entries = vec![entry(&instance_key(), &["recipient"], None)];
+        let control_plane =
+            ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
+        let coordinator = Arc::new(SharedWakeCoordinator::new());
+        let backend = RuntimeAgentWakeBackend::for_tests(
+            Arc::new(config),
+            None,
+            None,
+            Some(control_plane),
+            Arc::clone(&coordinator),
+        );
+
+        // The first wake comes from a channel that excludes `file_read`.
+        assert_eq!(
+            crate::security::channel_restriction::with_channel_tool_restriction(
+                excluding("file_read"),
+                backend.wake(&scope(), Some("sender-1"), "recipient", "first"),
+            )
+            .await,
+            Ok(())
+        );
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("first turn reaches mock provider");
+
+        // A second wake, from a channel that excludes `glob_search`, coalesces
+        // meanwhile.
+        assert_eq!(
+            crate::security::channel_restriction::with_channel_tool_restriction(
+                excluding("glob_search"),
+                backend.wake(&scope(), Some("sender-2"), "recipient", "second"),
+            )
+            .await,
+            Ok(())
+        );
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the coalesced follow-up reaches mock provider");
+        release.notify_one();
+        await_slots_released(&coordinator).await;
+
+        let bodies = bodies.lock().clone();
+        assert_eq!(bodies.len(), 2, "one request per woken turn");
+        let has = |body: usize, tool: &str| offered(&bodies[body]).iter().any(|name| name == tool);
+        assert!(
+            !has(0, "file_read") && has(0, "glob_search"),
+            "the first woken turn escaped its caller's channel restriction: {:?}",
+            offered(&bodies[0])
+        );
+        assert!(
+            has(1, "file_read") && !has(1, "glob_search"),
+            "the coalesced follow-up must run under the restriction of the call that queued it: {:?}",
+            offered(&bodies[1])
         );
         server.abort();
     }

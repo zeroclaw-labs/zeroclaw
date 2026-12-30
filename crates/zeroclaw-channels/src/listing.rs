@@ -84,6 +84,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-linq"),
     },
     ChannelCompileSpec {
+        schema_name: Some("Sendblue"),
+        type_keys: &["sendblue"],
+        compiled: cfg!(feature = "channel-sendblue"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("NextCloud Talk"),
         type_keys: &["nextcloud", "nextcloud-talk", "nextcloud_talk"],
         compiled: cfg!(feature = "channel-nextcloud"),
@@ -177,6 +182,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("VoiceWake"),
         type_keys: &["voice-wake", "voice_wake"],
         compiled: cfg!(feature = "voice-wake"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Speech-to-Speech"),
+        type_keys: &["speech_to_speech", "speech-to-speech"],
+        compiled: cfg!(feature = "channel-speech-to-speech"),
     },
     ChannelCompileSpec {
         schema_name: Some("MQTT"),

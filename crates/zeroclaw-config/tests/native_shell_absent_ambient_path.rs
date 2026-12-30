@@ -74,11 +74,7 @@ fn absent_shell_on_ambient_path_with_unusable_entries_reports_no_shell() {
     // `sh` yields a runtime with a shell.
     let bin = tempfile::tempdir().unwrap();
     let shell = bin.path().join("sh");
-    std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
     let with_shell = std::env::join_paths([
         std::path::PathBuf::from(&dir.path().join("file")),
         bin.path().to_path_buf(),

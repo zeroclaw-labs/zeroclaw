@@ -149,6 +149,7 @@ pub struct SecretStore {
     key_source: Arc<dyn KeySource>,
     /// Whether encryption is enabled
     enabled: bool,
+    resolve_external: bool,
 }
 
 impl SecretStore {
@@ -158,6 +159,16 @@ impl SecretStore {
         Self {
             key_source: Arc::new(FileKeySource::new(zeroclaw_dir.join(".secret_key"))),
             enabled,
+            resolve_external: true,
+        }
+    }
+
+    /// Compare persisted references literally. Only local ciphertext needs
+    /// decryption when checking a config snapshot against the current file.
+    pub(crate) fn for_local_comparison(dir: &Path, enabled: bool) -> Self {
+        Self {
+            resolve_external: false,
+            ..Self::new(dir, enabled)
         }
     }
 
@@ -167,6 +178,7 @@ impl SecretStore {
         Self {
             key_source,
             enabled,
+            resolve_external: true,
         }
     }
 
@@ -313,7 +325,7 @@ impl SecretStore {
             self.decrypt_chacha20(hex_str)
         } else if let Some(hex_str) = value.strip_prefix("enc:") {
             self.decrypt_legacy_xor(hex_str)
-        } else if is_onepassword_ref(value) {
+        } else if self.resolve_external && is_onepassword_ref(value) {
             resolve_onepassword_ref(value)
         } else {
             Ok(value.to_string())
@@ -344,7 +356,7 @@ impl SecretStore {
             let plaintext = self.decrypt_legacy_xor(hex_str)?;
             let migrated = self.encrypt(&plaintext)?;
             Ok((plaintext, Some(migrated)))
-        } else if is_onepassword_ref(value) {
+        } else if self.resolve_external && is_onepassword_ref(value) {
             let plaintext = resolve_onepassword_ref(value)?;
             Ok((plaintext, None))
         } else {
@@ -1074,13 +1086,14 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_op(bin_dir: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
         let op_path = bin_dir.join("op");
-        fs::write(&op_path, script).expect("write fake op");
-        let mut perms = fs::metadata(&op_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&op_path, perms).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&op_path)
+            .status()
+            .expect("write fake op");
+        assert!(written.success(), "writing fake op failed");
     }
 
     #[test]
