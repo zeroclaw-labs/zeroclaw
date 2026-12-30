@@ -80,9 +80,8 @@ pub(crate) fn unavailable(id: u64, reason: &'static str) -> Value {
 /// The cookie's administrator grant must have been checked for this frame;
 /// a paired bearer must still exist, not just have passed the upgrade.
 pub(crate) fn operator(paired: &PairingGuard, bearer_hash: Option<&str>, admin: bool) -> bool {
-    admin
-        || (paired.require_pairing()
-            && bearer_hash.is_some_and(|hash| paired.token_hash_is_paired(hash)))
+    paired.require_pairing()
+        && (admin || bearer_hash.is_some_and(|hash| paired.token_hash_is_paired(hash)))
 }
 
 pub(crate) async fn check<'a>(
