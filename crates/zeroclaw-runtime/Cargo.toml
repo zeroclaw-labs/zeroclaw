@@ -18,6 +18,7 @@ zeroclaw-security.workspace = true
 zeroclaw-service.workspace = true
 zeroclaw-tunnel.workspace = true
 zeroclaw-config.workspace = true
+zeroclaw-goal.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true
 zeroclaw-rpc-proto.workspace = true
@@ -167,7 +168,6 @@ sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/s
 test-util = ["zeroclaw-kernel/test-util"]
 
 [dev-dependencies]
-zeroclaw-goal.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

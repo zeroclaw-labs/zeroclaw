@@ -14,7 +14,7 @@ use zeroclaw_api::attribution::ToolProvenance;
 use zeroclaw_api::local_file_diff::{
     LOCAL_FILE_DIFF_CAPTURE, LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiffCapture,
 };
-use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
+use zeroclaw_api::tool::{GoalChildOperationError, ToolExecutionCancelled, ToolExecutionContext};
 
 // Items that still live in `loop_` — import via the parent module.
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
@@ -331,6 +331,7 @@ fn unknown_tool_outcome(
         output: reason.clone(),
         success: false,
         error_reason: Some(reason),
+        terminal_error: None,
         duration,
         receipt: None,
         output_data: None,
@@ -363,6 +364,7 @@ fn unavailable_tool_outcome(
         output: reason.clone(),
         success: false,
         error_reason: Some(reason),
+        terminal_error: None,
         duration,
         receipt: None,
         output_data: None,
@@ -393,6 +395,8 @@ pub struct ToolExecutionOutcome {
     /// post-execution log line, CLI progress) and, unlike this field, on the
     /// model-visible `output`.
     pub error_reason: Option<String>,
+    /// Original Goal child boundary failure, retained only for in-process control flow.
+    pub terminal_error: Option<anyhow::Error>,
     pub duration: Duration,
     /// Cryptographic HMAC receipt proving this tool actually executed.
     /// Present only when tool receipts are enabled in config.
@@ -402,6 +406,8 @@ pub struct ToolExecutionOutcome {
 // ── Single tool execution ────────────────────────────────────────────────
 
 pub(crate) struct CompletedToolExecution {
+    /// Original result, including any native Goal terminal cause independent
+    /// from the completed call's canonical dispatch evidence.
     pub(crate) outcome: ToolExecutionOutcome,
     /// Created by the executor only after `Tool::execute` completes. An
     /// unavailable name returns an outcome without dispatch evidence.
@@ -436,6 +442,38 @@ pub(crate) async fn execute_one_tool(
     )
     .await
     .map(|completed| completed.outcome)
+}
+
+/// Exercise the real tool dispatch in cross-subsystem runtime fixtures.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub async fn test_execute_scoped_tool(
+    name: &str,
+    args: serde_json::Value,
+    registry: &crate::tools::scoped::ScopedToolRegistry,
+    meta: &TurnMeta<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<ToolExecutionOutcome> {
+    let dispatch = ToolDispatchContext {
+        tools_registry: registry,
+        activated_tools: None,
+        excluded_tools: &[],
+        approval: None,
+        model_switch_callback: None,
+        interactive_authorization: false,
+    };
+    execute_one_tool(
+        name,
+        args,
+        None,
+        dispatch,
+        meta,
+        &crate::observability::NoopObserver,
+        cancellation,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn execute_one_tool_with_provenance(
@@ -553,6 +591,7 @@ async fn execute_one_tool_with_provenance(
             .await;
     }
 
+    let participating = crate::goal_accounting::GoalForegroundContext::is_participating();
     let native_file_read = may_read_before_write(tool, dispatch);
     let local_file_diff_capture = (native_file_read
         && tool.name() == "file_write"
@@ -567,6 +606,12 @@ async fn execute_one_tool_with_provenance(
         .with_agent_alias(meta.agent_alias)
         .with_native_file_read(native_file_read)
         .with_interactive_authorization(dispatch.interactive_authorization);
+    let context = if participating {
+        context.with_goal_foreground()
+    } else {
+        context
+    };
+    let possible_child = participating && tool.may_invoke_agent_child(&call_arguments);
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
@@ -577,9 +622,22 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(crate::agent::turn::without_tool_protocol_prompts(
-            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
-        )),
+        Box::pin(async {
+            let execution = crate::agent::turn::without_tool_protocol_prompts(async {
+                let call = tool.execute_with_context(call_arguments.clone(), &context);
+                if possible_child {
+                    context.scope_only(call).await
+                } else {
+                    context.run(call).await
+                }
+            });
+            // Only Goal-owned tools require an admitted accounting collector.
+            if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                zeroclaw_providers::dispatch::scope_goal_tool_usage(execution).await
+            } else {
+                execution.await
+            }
+        }),
     )
     .instrument(tool_span.clone());
     let tool_result = LOCAL_FILE_DIFF_CAPTURE
@@ -591,10 +649,10 @@ async fn execute_one_tool_with_provenance(
             }
         })
         .await;
-    if tool_result
-        .as_ref()
-        .is_err_and(|error| error.is::<ToolExecutionCancelled>())
-    {
+    if tool_result.as_ref().is_err_and(|error| {
+        !(participating && error.is::<GoalChildOperationError>())
+            && error.is::<ToolExecutionCancelled>()
+    }) {
         return Err(ToolLoopCancelled.into());
     }
 
@@ -726,6 +784,7 @@ async fn execute_one_tool_with_provenance(
                         output_data: r.output.into_data(),
                         success: true,
                         error_reason: None,
+                        terminal_error: None,
                         duration,
                         receipt,
                     })
@@ -779,6 +838,7 @@ async fn execute_one_tool_with_provenance(
                         output,
                         success: false,
                         error_reason: Some(reason),
+                        terminal_error: None,
                         duration,
                         receipt: None,
                         attachments,
@@ -787,6 +847,7 @@ async fn execute_one_tool_with_provenance(
                 }
             }
             Err(e) => {
+                let is_goal_child_error = participating && e.is::<GoalChildOperationError>();
                 let duration = start.elapsed();
                 if !sensitive_session_prompt {
                     ::zeroclaw_log::record!(
@@ -843,6 +904,7 @@ async fn execute_one_tool_with_provenance(
                     output: model_visible,
                     success: false,
                     error_reason: Some(reason),
+                    terminal_error: if is_goal_child_error { Some(e) } else { None },
                     duration,
                     receipt: None,
                     output_data: None,
@@ -973,6 +1035,22 @@ pub(crate) async fn execute_tools_parallel(
     event_tx: Option<&Sender<TurnEvent>>,
     max_tool_result_chars: usize,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
+    if crate::goal_accounting::GoalForegroundContext::is_participating()
+        || ToolExecutionContext::current().is_some_and(|context| context.is_goal_foreground())
+    {
+        return execute_tools_sequential(
+            tool_calls,
+            dispatch,
+            meta,
+            observer,
+            cancellation_token,
+            receipt_generator,
+            event_tx,
+            max_tool_result_chars,
+            None,
+        )
+        .await;
+    }
     let futures: Vec<_> = tool_calls
         .iter()
         .map(|call| {
@@ -1061,6 +1139,7 @@ pub(crate) async fn execute_tools_sequential(
                 attachments: Vec::new(),
                 success: false,
                 error_reason: Some(message),
+                terminal_error: None,
                 duration: Duration::ZERO,
                 receipt: None,
                 output_data: None,
@@ -1093,6 +1172,7 @@ pub(crate) async fn execute_tools_sequential(
             Err(e) if is_tool_loop_cancelled(&e) => break,
             Err(e) => return Err(e),
         };
+        let fatal = outcome.outcome.terminal_error.is_some();
         if let Some(guard) = loop_guard.as_deref_mut()
             && let Some(name) = outcome.executed_tool_name.as_deref()
             && !guard.ignore_tools.iter().any(|ignored| ignored == name)
@@ -1102,6 +1182,9 @@ pub(crate) async fn execute_tools_sequential(
                 .record(name, &call.arguments, &outcome.outcome.output);
         }
         slots.push(Some(outcome));
+        if fatal {
+            break;
+        }
     }
 
     slots.resize_with(tool_calls.len(), || None);
@@ -1124,6 +1207,105 @@ mod tests {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
     use zeroclaw_api::tool::{Tool, ToolExecutionContext};
+
+    struct ScopeProbeTool;
+
+    impl zeroclaw_api::attribution::Attributable for ScopeProbeTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::System
+        }
+        fn alias(&self) -> &str {
+            "scope-probe"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for ScopeProbeTool {
+        fn name(&self) -> &str {
+            "scope_probe"
+        }
+        fn description(&self) -> &str {
+            "Reports the current accounting scope"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: zeroclaw_providers::dispatch::goal_tool_usage_required()
+                    .to_string()
+                    .into(),
+                error: None,
+            })
+        }
+    }
+
+    struct ScopeProbeAccountant;
+
+    #[async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for ScopeProbeAccountant {
+        async fn admit(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            unreachable!()
+        }
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            unreachable!()
+        }
+        async fn settle(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_tool_execution_scopes_model_usage_without_changing_ordinary_turns() {
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ScopeProbeTool)];
+        // Bind metadata for the lifetime of both async tool calls.
+        let meta = test_turn_meta();
+        let run = || {
+            execute_one_tool(
+                "scope_probe",
+                serde_json::json!({}),
+                Some("test-call"),
+                ToolDispatchContext {
+                    interactive_authorization: false,
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(run().await.unwrap().output, "false");
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(ScopeProbeAccountant);
+        let goal = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(Some(accountant), run())
+            .await
+            .unwrap();
+        assert_eq!(goal.output, "true");
+        assert_eq!(run().await.unwrap().output, "false");
+    }
 
     #[tokio::test]
     async fn local_file_diff_executor_requires_live_native_read_admission() {
@@ -3666,6 +3848,202 @@ mod tests {
             arguments: serde_json::json!({}),
             tool_call_id: None,
         }
+    }
+
+    struct GoalDispatchProbe {
+        calls: Arc<AtomicUsize>,
+    }
+    zeroclaw_api::mock_tool_attribution!(GoalDispatchProbe);
+
+    #[async_trait]
+    impl Tool for GoalDispatchProbe {
+        fn name(&self) -> &str {
+            "goal_dispatch_probe"
+        }
+        fn description(&self) -> &str {
+            "records Goal dispatch and returns a marked failure"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+            args.get("child").and_then(|v| v.as_bool()).unwrap_or(false)
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<zeroclaw_api::tool::ToolResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                ToolExecutionContext::current()
+                    .unwrap()
+                    .is_goal_foreground()
+            );
+            if args.get("fail").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(
+                    anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled)
+                        .context(zeroclaw_api::tool::GoalChildOperationError),
+                );
+            }
+            Ok(zeroclaw_api::tool::ToolResult::ok("done"))
+        }
+        async fn execute_with_context(
+            &self,
+            args: serde_json::Value,
+            context: &ToolExecutionContext,
+        ) -> Result<zeroclaw_api::tool::ToolResult> {
+            context.scope_only(self.execute(args)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_parallel_dispatch_preserves_marked_failure_and_stops_tail() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(GoalDispatchProbe {
+            calls: calls.clone(),
+        })];
+        let mut batch = vec![
+            parsed_tool_call("goal_dispatch_probe"),
+            parsed_tool_call("goal_dispatch_probe"),
+            parsed_tool_call("goal_dispatch_probe"),
+        ];
+        batch[1].arguments = serde_json::json!({"child": true, "fail": true});
+        let meta = TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "goal-dispatch",
+            channel_name: "test",
+        };
+        let dispatch = ToolDispatchContext {
+            tools_registry: &registry,
+            activated_tools: None,
+            excluded_tools: &[],
+            model_switch_callback: None,
+            approval: None,
+            interactive_authorization: false,
+        };
+        let context = ToolExecutionContext::default().with_goal_foreground();
+        let outcomes = context
+            .scope_only(super::execute_tools_parallel(
+                &batch,
+                dispatch,
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+                zeroclaw_config::schema::ResolvedRuntime::default().max_tool_result_chars,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let prefix = outcomes[0].as_ref().unwrap();
+        assert_eq!(
+            prefix.executed_tool_name.as_deref(),
+            Some("goal_dispatch_probe")
+        );
+        assert!(prefix.outcome.success);
+        let failed = outcomes[1].as_ref().unwrap();
+        assert_eq!(
+            failed.executed_tool_name.as_deref(),
+            Some("goal_dispatch_probe")
+        );
+        assert!(!failed.outcome.success);
+        let error = failed.outcome.terminal_error.as_ref().unwrap();
+        assert!(error.is::<zeroclaw_api::tool::GoalChildOperationError>());
+        assert!(error.is::<zeroclaw_api::tool::ToolExecutionCancelled>());
+        assert!(outcomes[2].is_none());
+    }
+
+    struct GoalDrainProbe {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    zeroclaw_api::mock_tool_attribution!(GoalDrainProbe);
+    #[async_trait]
+    impl Tool for GoalDrainProbe {
+        fn name(&self) -> &str {
+            "goal_drain_probe"
+        }
+        fn description(&self) -> &str {
+            "awaits cleanup after cancellation"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+            args["child"] == true
+        }
+        async fn execute(&self, _: serde_json::Value) -> Result<zeroclaw_api::tool::ToolResult> {
+            let context = ToolExecutionContext::current().unwrap();
+            self.entered.notify_one();
+            context.cancellation_token().unwrap().cancelled().await;
+            self.release.notified().await;
+            Err(
+                anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled)
+                    .context(zeroclaw_api::tool::GoalChildOperationError),
+            )
+        }
+        async fn execute_with_context(
+            &self,
+            args: serde_json::Value,
+            context: &ToolExecutionContext,
+        ) -> Result<zeroclaw_api::tool::ToolResult> {
+            context.scope_only(self.execute(args)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_dispatch_awaits_child_cleanup_before_terminal_outcome() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(GoalDrainProbe {
+            entered: entered.clone(),
+            release: release.clone(),
+        })];
+        let token = CancellationToken::new();
+        let meta = TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "goal-drain",
+            channel_name: "test",
+        };
+        let dispatch = ToolDispatchContext {
+            tools_registry: &registry,
+            activated_tools: None,
+            excluded_tools: &[],
+            model_switch_callback: None,
+            approval: None,
+            interactive_authorization: false,
+        };
+        let context = ToolExecutionContext::default().with_goal_foreground();
+        let future = context.scope_only(execute_one_tool(
+            "goal_drain_probe",
+            serde_json::json!({"child": true}),
+            None,
+            dispatch,
+            &meta,
+            &NoopObserver,
+            Some(&token),
+            None,
+            None,
+        ));
+        let mut call = Box::pin(future);
+        tokio::select! {
+            () = entered.notified() => {},
+            result = &mut call => panic!("child completed before cancellation: {}", result.is_ok()),
+        }
+        token.cancel();
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(call.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.notify_one();
+        let outcome = call.await.unwrap();
+        assert!(
+            outcome
+                .terminal_error
+                .unwrap()
+                .is::<zeroclaw_api::tool::GoalChildOperationError>()
+        );
     }
 
     fn supervised_risk_profile() -> RiskProfileConfig {

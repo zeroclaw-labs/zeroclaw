@@ -1339,6 +1339,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_search_refuses_before_profile_read_or_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = provider_in(&dir, Some("missing"));
+        let result = crate::dispatch::scope_goal_tool_usage(provider.search_web_at(
+            "http://127.0.0.1:1/responses",
+            "test-model",
+            "query",
+            1,
+            Duration::from_secs(1),
+            || panic!("refused search reached dispatch"),
+        ))
+        .await;
+        assert!(result.unwrap_err().to_string().contains("Goal"));
+        assert!(!dir.path().join("auth-profiles.json").exists());
+    }
+
+    #[tokio::test]
     async fn search_uses_tool_proxy_and_charges_dispatch_not_validation() {
         use zeroclaw_config::{
             policy::SecurityPolicy,

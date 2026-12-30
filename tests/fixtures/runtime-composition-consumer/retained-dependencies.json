@@ -5,6 +5,10 @@
       "owner": "crates/zeroclaw-kernel/src/composition.rs",
       "reason": "Composition ports, model/tool/channel/memory traits, principal identity and observer events; this is the capability contract owner."
     },
+    "zeroclaw-commands": {
+      "owner": "crates/zeroclaw-kernel/src/control_plane/task_store_sqlite/goal_control_intents.rs",
+      "reason": "The Goal intent store uses the shared typed budget selections and finite-limit validators before persisting audit parameters."
+    },
     "zeroclaw-config": {
       "owner": "crates/zeroclaw-kernel/src/live_config_authority.rs",
       "reason": "Authoritative schema3 config generation, policy resolution and admitted agent identity; the runtime keeps enforcement and resolves live state at use time."

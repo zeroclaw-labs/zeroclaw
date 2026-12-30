@@ -1,8 +1,11 @@
 //! Per-session actor queue for serializing concurrent access.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
@@ -35,6 +38,7 @@ struct SessionSlot {
     semaphore: Arc<Semaphore>,
     last_active: Mutex<Instant>,
     pending: AtomicUsize,
+    eviction_reserved: std::sync::atomic::AtomicBool,
     leases: AtomicUsize,
 }
 
@@ -46,6 +50,83 @@ pub struct SessionGuard {
     /// `SessionStore::insert_admitted_if_absent`) verify the caller holds the permit
     /// for the session it is about to mutate.
     session_id: String,
+}
+
+/// A FIFO position registered on a session without waiting for its permit.
+///
+/// The semaphore waiter is polled during reservation so later requests cannot
+/// overtake this admission while the caller performs lifecycle work. The
+/// permit may already be held if it was immediately available. The queue-lock
+/// timeout begins when [`Self::acquire`] is called, matching the existing
+/// `SessionActorQueue::acquire` contract.
+pub struct SessionQueueAdmission {
+    registration: PendingRegistration,
+    session_id: String,
+    lock_timeout: Duration,
+    permit: Option<OwnedSemaphorePermit>,
+    waiter: Option<SemaphoreAcquire>,
+}
+
+type SemaphoreAcquire =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>> + Send>>;
+
+impl SessionQueueAdmission {
+    /// Wait for this reservation's FIFO turn and acquire its session permit.
+    pub async fn acquire(self) -> Result<SessionGuard, SessionQueueError> {
+        let Self {
+            registration,
+            session_id,
+            lock_timeout,
+            permit,
+            waiter,
+        } = self;
+        let permit = match permit {
+            Some(permit) => Ok(permit),
+            None => match tokio::time::timeout(
+                lock_timeout,
+                waiter.expect("pending reservation must retain its semaphore waiter"),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(SessionQueueError::Timeout { session_id });
+                }
+            },
+        };
+        match permit {
+            Ok(permit) => {
+                *registration.slot.last_active.lock().await = Instant::now();
+                Ok(SessionGuard {
+                    _permit: permit,
+                    _registration: registration,
+                    session_id,
+                })
+            }
+            Err(_) => Err(SessionQueueError::Timeout { session_id }),
+        }
+    }
+}
+
+/// Nonblocking admission reservation used while a session is being evicted.
+pub struct SessionEvictionGuard {
+    slot: Arc<SessionSlot>,
+    _permit: OwnedSemaphorePermit,
+    _registration: PendingRegistration,
+    session_id: String,
+}
+
+impl SessionEvictionGuard {
+    /// The session id whose idle queue this eviction owns.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+impl Drop for SessionEvictionGuard {
+    fn drop(&mut self) {
+        self.slot.eviction_reserved.store(false, Ordering::Release);
+    }
 }
 
 impl SessionGuard {
@@ -88,6 +169,8 @@ impl Drop for LeaseRegistration {
 pub enum SessionQueueError {
     /// Too many requests queued for this session.
     QueueFull { session_id: String, depth: usize },
+    /// The session is at the short, atomic eviction boundary.
+    Evicting { session_id: String },
     /// Timed out waiting for the session lock.
     Timeout { session_id: String },
 }
@@ -100,6 +183,9 @@ impl std::fmt::Display for SessionQueueError {
                     f,
                     "Session {session_id} queue full ({depth} pending requests)"
                 )
+            }
+            Self::Evicting { session_id } => {
+                write!(f, "Session {session_id} is being removed")
             }
             Self::Timeout { session_id } => {
                 write!(f, "Timed out waiting for session {session_id}")
@@ -165,6 +251,7 @@ impl SessionActorQueue {
                     last_active: Mutex::new(Instant::now()),
                     pending: AtomicUsize::new(0),
                     leases: AtomicUsize::new(0),
+                    eviction_reserved: std::sync::atomic::AtomicBool::new(false),
                 })
             })
             .clone();
@@ -208,20 +295,33 @@ impl SessionActorQueue {
     /// Acquire exclusive access to a session. Blocks until the session is free
     /// or the timeout expires. Returns a guard that releases on drop.
     pub async fn acquire(&self, session_id: &str) -> Result<SessionGuard, SessionQueueError> {
-        self.acquire_with_wait(session_id, true).await
+        self.reserve(session_id).await?.acquire().await
     }
 
-    /// Acquire exclusive access without waiting for another operation to finish.
-    /// A busy session returns a queue error immediately.
-    pub async fn try_acquire(&self, session_id: &str) -> Result<SessionGuard, SessionQueueError> {
-        self.acquire_with_wait(session_id, false).await
-    }
-
-    async fn acquire_with_wait(
+    /// Try exclusive session access without waiting for the turn permit.
+    ///
+    /// Uses the same FIFO registration, depth limit and eviction checks as
+    /// [`Self::reserve`]. A busy session returns `Ok(None)` and retains no
+    /// waiter or queue capacity. Acquiring the internal bookkeeping locks may
+    /// suspend; this does not wait for the active session turn to end.
+    pub async fn try_acquire(
         &self,
         session_id: &str,
-        wait: bool,
-    ) -> Result<SessionGuard, SessionQueueError> {
+    ) -> Result<Option<SessionGuard>, SessionQueueError> {
+        let admission = self.reserve(session_id).await?;
+        if admission.permit.is_none() {
+            return Ok(None);
+        }
+        admission.acquire().await.map(Some)
+    }
+
+    /// Register a session admission in semaphore FIFO order without waiting
+    /// for the permit. This lets lifecycle callers reserve their place before
+    /// draining work that may itself need the session permit to finish.
+    pub async fn reserve(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionQueueAdmission, SessionQueueError> {
         let registration = {
             let mut slots = self.slots.lock().await;
             let slot = slots
@@ -231,10 +331,17 @@ impl SessionActorQueue {
                         semaphore: Arc::new(Semaphore::new(1)),
                         last_active: Mutex::new(Instant::now()),
                         pending: AtomicUsize::new(0),
+                        eviction_reserved: std::sync::atomic::AtomicBool::new(false),
                         leases: AtomicUsize::new(0),
                     })
                 })
                 .clone();
+
+            if slot.eviction_reserved.load(Ordering::Acquire) {
+                return Err(SessionQueueError::Evicting {
+                    session_id: session_id.to_string(),
+                });
+            }
 
             #[cfg(test)]
             let registration_hook = match self.registration_hook.lock() {
@@ -260,24 +367,80 @@ impl SessionActorQueue {
             registration
         };
 
-        let semaphore = Arc::clone(&registration.slot.semaphore);
-        let permit = if wait {
-            tokio::time::timeout(self.lock_timeout, semaphore.acquire_owned())
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            semaphore.try_acquire_owned().ok()
-        }
-        .ok_or_else(|| SessionQueueError::Timeout {
+        let mut waiter: SemaphoreAcquire =
+            Box::pin(Arc::clone(&registration.slot.semaphore).acquire_owned());
+        let first_poll =
+            std::future::poll_fn(|context| Poll::Ready(waiter.as_mut().poll(context))).await;
+        let (permit, waiter) = match first_poll {
+            Poll::Ready(Ok(permit)) => (Some(permit), None),
+            Poll::Ready(Err(_)) => {
+                return Err(SessionQueueError::Timeout {
+                    session_id: session_id.to_string(),
+                });
+            }
+            Poll::Pending => (None, Some(waiter)),
+        };
+        Ok(SessionQueueAdmission {
+            registration,
             session_id: session_id.to_string(),
-        })?;
-        *registration.slot.last_active.lock().await = Instant::now();
-        Ok(SessionGuard {
+            lock_timeout: self.lock_timeout,
+            permit,
+            waiter,
+        })
+    }
+
+    /// Reserve an idle session's live entry for eviction without waiting.
+    /// Lifecycle leases pin the slot and generation rather than the live entry;
+    /// they do not claim the actor permit. The reservation
+    /// is linearized under the slot-map lock: earlier admissions make this
+    /// return `None`, and later admissions receive `SessionQueueError::Evicting`
+    /// until the returned guard is dropped.
+    pub async fn try_begin_eviction(&self, session_id: &str) -> Option<SessionEvictionGuard> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .entry(session_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(SessionSlot {
+                    semaphore: Arc::new(Semaphore::new(1)),
+                    last_active: Mutex::new(Instant::now()),
+                    pending: AtomicUsize::new(0),
+                    eviction_reserved: std::sync::atomic::AtomicBool::new(false),
+                    leases: AtomicUsize::new(0),
+                })
+            })
+            .clone();
+
+        if self.max_queue_depth == 0
+            || slot.pending.load(Ordering::Acquire) != 0
+            || slot
+                .eviction_reserved
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return None;
+        }
+
+        slot.pending.fetch_add(1, Ordering::AcqRel);
+        let registration = PendingRegistration {
+            slot: Arc::clone(&slot),
+        };
+        let permit = match Arc::clone(&slot.semaphore).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                slot.eviction_reserved.store(false, Ordering::Release);
+                drop(registration);
+                return None;
+            }
+        };
+        let guard = SessionEvictionGuard {
+            slot,
             _permit: permit,
             _registration: registration,
             session_id: session_id.to_string(),
-        })
+        };
+        drop(slots);
+        *guard.slot.last_active.lock().await = Instant::now();
+        Some(guard)
     }
 
     /// Retain a session's lifecycle incarnation without taking its actor
@@ -295,6 +458,7 @@ impl SessionActorQueue {
                         last_active: Mutex::new(Instant::now()),
                         pending: AtomicUsize::new(0),
                         leases: AtomicUsize::new(0),
+                        eviction_reserved: std::sync::atomic::AtomicBool::new(false),
                     })
                 })
                 .clone();
@@ -380,6 +544,81 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn try_acquire_retains_the_existing_session_permit() {
+        let queue = SessionActorQueue::new(8, 5, 600);
+        let guard = queue.try_acquire("s1").await.unwrap().unwrap();
+        assert_eq!(guard.session_id(), "s1");
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        assert!(queue.try_acquire("s1").await.unwrap().is_none());
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        assert!(queue.try_begin_eviction("s1").await.is_none());
+        drop(guard);
+        assert_eq!(queue.queue_depth("s1").await, 0);
+        assert!(queue.try_acquire("s1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn try_acquire_busy_drops_its_waiter_without_waiting_for_timeout() {
+        let queue = SessionActorQueue::new(8, 30, 600);
+        let active = queue.acquire("s1").await.unwrap();
+        for _ in 0..8 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), queue.try_acquire("s1"))
+                    .await
+                    .expect("a busy try must not wait for the turn permit")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(queue.queue_depth("s1").await, 1);
+        }
+        drop(active);
+        assert!(queue.try_acquire("s1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn try_acquire_respects_depth_and_eviction_refusals() {
+        let queue = SessionActorQueue::new(1, 5, 600);
+        let active = queue.acquire("s1").await.unwrap();
+        assert!(matches!(
+            queue.try_acquire("s1").await,
+            Err(SessionQueueError::QueueFull { session_id, depth: 1 }) if session_id == "s1"
+        ));
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        drop(active);
+        let eviction = queue.try_begin_eviction("s1").await.unwrap();
+        assert!(matches!(
+            queue.try_acquire("s1").await,
+            Err(SessionQueueError::Evicting { session_id }) if session_id == "s1"
+        ));
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        drop(eviction);
+        assert_eq!(queue.queue_depth("s1").await, 0);
+        assert!(queue.try_acquire("s1").await.unwrap().is_some());
+
+        let disabled = SessionActorQueue::new(0, 5, 600);
+        assert!(matches!(
+            disabled.try_acquire("s1").await,
+            Err(SessionQueueError::QueueFull { depth: 0, .. })
+        ));
+        assert_eq!(disabled.queue_depth("s1").await, 0);
+    }
+
+    #[tokio::test]
+    async fn try_acquire_cannot_overtake_a_reserved_fifo_position() {
+        let queue = SessionActorQueue::new(8, 5, 600);
+        let active = queue.acquire("s1").await.unwrap();
+        let earlier = queue.reserve("s1").await.unwrap();
+        drop(active);
+        assert!(queue.try_acquire("s1").await.unwrap().is_none());
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        let guard = earlier.acquire().await.unwrap();
+        assert!(queue.try_acquire("s1").await.unwrap().is_none());
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        drop(guard);
+        assert!(queue.try_acquire("s1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn serializes_same_session() {
         let queue = SessionActorQueue::new(8, 5, 600);
 
@@ -446,6 +685,16 @@ mod tests {
         queue.invalidate("connected-session").await;
         drop(guard);
         let lease = queue.retain("connected-session").await;
+
+        let eviction = queue
+            .try_begin_eviction("connected-session")
+            .await
+            .expect("a lifecycle lease does not hold the live-entry eviction permit");
+        assert!(matches!(
+            queue.try_acquire("connected-session").await,
+            Err(SessionQueueError::Evicting { .. })
+        ));
+        drop(eviction);
 
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(queue.evict_idle().await, 0);
@@ -528,6 +777,87 @@ mod tests {
 
         drop(guard);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn admission_reservation_preserves_fifo_before_permit_wait() {
+        let queue = Arc::new(SessionActorQueue::new(8, 5, 600));
+        let active = queue.acquire("s1").await.unwrap();
+        let reservation = queue.reserve("s1").await.unwrap();
+
+        let later_queue = Arc::clone(&queue);
+        let mut later = zeroclaw_spawn::spawn!(async move { later_queue.acquire("s1").await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue.queue_depth("s1").await < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("later admission must register behind the reserved FIFO position");
+
+        drop(active);
+        let first = tokio::time::timeout(Duration::from_secs(1), reservation.acquire())
+            .await
+            .expect("reserved admission should receive the next permit")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut later)
+                .await
+                .is_err(),
+            "a later ordinary admission must not overtake the reservation"
+        );
+
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), later)
+            .await
+            .expect("later admission should proceed after the reservation releases")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_admission_reservation_releases_queue_capacity() {
+        let queue = SessionActorQueue::new(2, 5, 600);
+        let active = queue.acquire("s1").await.unwrap();
+        let reservation = queue.reserve("s1").await.unwrap();
+        assert_eq!(queue.queue_depth("s1").await, 2);
+        assert!(matches!(
+            queue.reserve("s1").await,
+            Err(SessionQueueError::QueueFull { depth: 2, .. })
+        ));
+
+        drop(reservation);
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        drop(active);
+        let _admission = queue.reserve("s1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_reservation_rejects_new_admissions_until_removal_finishes() {
+        let queue = SessionActorQueue::new(8, 5, 600);
+        let eviction = queue.try_begin_eviction("s1").await.unwrap();
+        assert_eq!(queue.queue_depth("s1").await, 1);
+        assert!(matches!(
+            queue.acquire("s1").await,
+            Err(SessionQueueError::Evicting { ref session_id }) if session_id == "s1"
+        ));
+
+        drop(eviction);
+        let _guard = queue.acquire("s1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_reservation_skips_active_or_queued_work() {
+        let queue = Arc::new(SessionActorQueue::new(8, 5, 600));
+        let active = queue.acquire("s1").await.unwrap();
+        assert!(queue.try_begin_eviction("s1").await.is_none());
+
+        let queue_clone = Arc::clone(&queue);
+        let waiting = zeroclaw_spawn::spawn!(async move { queue_clone.acquire("s1").await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(queue.try_begin_eviction("s1").await.is_none());
+        drop(active);
+        drop(waiting.await.unwrap().unwrap());
     }
 
     #[tokio::test]

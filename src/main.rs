@@ -11560,9 +11560,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             own_process_tree();
 
             // Reload loop. `daemon::run` returns DaemonExit::Shutdown on
-            // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload after a
-            // `POST /admin/reload` request (loop re-reads config from disk and
-            // re-runs). The PID stays the same across reloads — only the
+            // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload with the exact
+            // loaded and policy-classified config after `POST /admin/reload`.
+            // The loop adopts that config without a second read. The PID stays
+            // the same across reloads — only the
             // in-process subsystems tear down + re-instantiate.
             let mut current_config = config;
             // Nag task for the degraded-security warning, scoped to the
@@ -12411,7 +12412,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     startup_feedback_enabled,
                 ))
                 .await;
-                // Before the loop re-reads config and builds a fresh SOP
+                // Before the loop adopts the successor config and builds a fresh SOP
                 // engine: in-flight cron drivers hold this generation's config
                 // and engine, so they must not straddle the rebuild.
                 if let Some(maintenance) = sop_maintenance {
@@ -12431,19 +12432,19 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let (exit, transferred_ownership) = exit?;
                 match exit {
                     daemon::DaemonExit::Shutdown => break,
-                    daemon::DaemonExit::Reload => {
+                    daemon::DaemonExit::Reload(successor_config) => {
                         ::zeroclaw_log::record!(
                             INFO,
                             ::zeroclaw_log::Event::new(
                                 module_path!(),
                                 ::zeroclaw_log::Action::Note
                             ),
-                            "🔄 Daemon reload — re-reading config from disk"
+                            "🔄 Daemon reload — adopting policy-classified successor config"
                         );
                         // Continuous ownership: the previous generation drained
-                        // with the guard retained and returned it; the fresh
-                        // snapshot below is loaded while this process still owns
-                        // the config lifecycle.
+                        // with the guard retained and returned it. Adopt the
+                        // exact policy-validated successor snapshot without a
+                        // second disk read or an ownership gap.
                         daemon_ownership = Some((
                             expected_data_dir,
                             transferred_ownership.ok_or_else(|| {
@@ -12459,7 +12460,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 anyhow::Error::msg("daemon reload did not retain config ownership")
                             })?,
                         ));
-                        current_config = Box::pin(Config::load_or_init()).await?;
+                        current_config = *successor_config;
                         #[cfg(feature = "agent-runtime")]
                         observability::runtime_trace::init_from_config(
                             &current_config.observability,
@@ -12872,8 +12873,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     &month_by_model,
                                 );
                             if !unpriced.is_empty() {
-                                let uncosted_tokens: u64 =
-                                    unpriced.iter().map(|m| m.unpriced_tokens).sum();
+                                let uncosted_tokens: u64 = unpriced
+                                    .iter()
+                                    .map(|m| m.unpriced_tokens)
+                                    .fold(0, u64::saturating_add);
                                 let count = unpriced.len().to_string();
                                 let tokens = uncosted_tokens.to_string();
                                 let models = unpriced
@@ -17283,8 +17286,9 @@ fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapte
                 };
                 let model = entry.model.clone().unwrap_or_else(|| "default".to_string());
                 Some(std::sync::Arc::new(
-                    zeroclaw_runtime::sop::capability::ProviderLlmAdapter::new(
+                    zeroclaw_runtime::sop::capability::ProviderLlmAdapter::with_route(
                         std::sync::Arc::from(provider),
+                        format!("{provider_type}.{alias}"),
                         model,
                     ),
                 ) as _)
