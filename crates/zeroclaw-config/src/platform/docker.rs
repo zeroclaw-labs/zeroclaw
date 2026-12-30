@@ -402,6 +402,10 @@ impl RuntimeAdapter for DockerRuntime {
         }
     }
 
+    fn isolates_commands(&self) -> bool {
+        true
+    }
+
     fn supports_long_running(&self) -> bool {
         false
     }

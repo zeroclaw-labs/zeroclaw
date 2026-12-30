@@ -6,6 +6,21 @@ pub(super) fn host_broker_configured() -> bool {
     std::env::var_os("ZEROCLAW_SSH_TASK_HELPER").is_some()
 }
 
+/// The refusal for a command about to start under `sandbox` while host task
+/// SSH is in reach of it: `sandbox` is an OS sandbox, and the daemon is set up
+/// for the helper or the turn owns an SSH task. `None` when the command may
+/// start.
+pub(super) fn os_sandbox_refusal(sandbox: &dyn Sandbox) -> Option<std::io::Error> {
+    (sandbox.name() != "none"
+        && (host_broker_configured() || zeroclaw_tools::task_ssh::current().is_some()))
+    .then(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::i18n::get_required_cli_string("tool-shell-ssh-broker-sandbox-unsupported"),
+        )
+    })
+}
+
 pub(super) struct TaskSshSandbox {
     sandbox: Arc<dyn Sandbox>,
     broker_configured: fn() -> bool,

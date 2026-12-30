@@ -20,6 +20,7 @@ use zeroclaw_config::schema::{Config, ExternalRegistry, SkillsPromptInjectionMod
 use zeroclaw_infra::net_guard::Nat64Prefix;
 
 use crate::composition::BoundCapabilities;
+use crate::security::Sandbox;
 
 // ── Pure skill data contracts ──────────────────────────────────────────
 
@@ -439,6 +440,7 @@ pub trait SkillRuntimePort: Send + Sync {
         security: Arc<SecurityPolicy>,
         unfiltered_registry: &[Arc<dyn Tool>],
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Arc<dyn Sandbox>,
         nat64_prefixes: Option<&[Nat64Prefix]>,
     ) -> Vec<Box<dyn Tool>>;
 
@@ -448,6 +450,7 @@ pub trait SkillRuntimePort: Send + Sync {
         skills: &[Skill],
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Arc<dyn Sandbox>,
         nat64_prefixes: Option<&[Nat64Prefix]>,
         resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry>;
@@ -539,6 +542,7 @@ impl SkillRuntimePort for NoopSkillRuntimePort {
         _security: Arc<SecurityPolicy>,
         _unfiltered_registry: &[Arc<dyn Tool>],
         _runtime: Arc<dyn RuntimeAdapter>,
+        _sandbox: Arc<dyn Sandbox>,
         _nat64_prefixes: Option<&[Nat64Prefix]>,
     ) -> Vec<Box<dyn Tool>> {
         Vec::new()
@@ -549,6 +553,7 @@ impl SkillRuntimePort for NoopSkillRuntimePort {
         _skills: &[Skill],
         _security: Arc<SecurityPolicy>,
         _runtime: Arc<dyn RuntimeAdapter>,
+        _sandbox: Arc<dyn Sandbox>,
         _nat64_prefixes: Option<&[Nat64Prefix]>,
         _resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry> {

@@ -1068,6 +1068,7 @@ cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$activ
 cli-security-status-sandbox-description-docker-runtime = Docker runtime container isolation (runtime.kind = "docker"; no additional sandbox wrapper)
 cli-security-status-filesystem = Filesystem: application-layer enforcement active for {$covered}; backend consumes canonical policy: {$backend}; guardrails: {$guardrails} ({$exceptions} exception(s))
 cli-security-status-sandbox-description-firejail-args-rejected = Firejail selected, but firejail_args were rejected; commands are blocked ({$reason})
+cli-security-sandbox-launcher-silent = no answer within {$seconds} seconds
 cli-security-firejail-args-error-empty = firejail_args rejected: an entry is empty
 cli-security-firejail-args-error-whitespace = firejail_args rejected: {$arg} has leading or trailing whitespace
 cli-security-firejail-args-error-not-option = firejail_args rejected: {$arg} is not a Firejail option; write each option as one `--option` or `--option=value` entry
@@ -2173,6 +2174,12 @@ rpc-scoped-credentials-managed = Use the operator credential-management API to c
 
 # Task-owned SSH sandbox compatibility
 tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
+
+# Shell sandbox refusals. `built` and `configured` are `runtime.kind` values.
+tool-shell-runtime-kind-mismatch = the runtime adapter was built for runtime.kind = "{ $built }", but the configuration these tools are built from sets "{ $configured }", so their sandbox would not match the runtime that starts their commands; reload the daemon to rebuild the adapter
+tool-skill-shell-sandbox-unknown = the agent's shell sandbox is unknown to this tool registry; skill shell commands are blocked
+cron-shell-runtime-kind-mismatch = this run's runtime adapter was built for runtime.kind = "{ $built }", but the configuration admitted for the run sets "{ $configured }", so the job's sandbox would not match the runtime that starts it; reload the daemon to rebuild the agent's tools, then run the job again
+cron-shell-no-risk-profile = agent { $agent } has no resolvable risk profile to choose the job's sandbox
 
 # Codex subscription usage
 cli-auth-usage-heading = Codex subscription usage (times in UTC)

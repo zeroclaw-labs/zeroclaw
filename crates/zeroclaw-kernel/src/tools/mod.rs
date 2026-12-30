@@ -174,8 +174,7 @@ pub const REENTRANT_AGENT_TOOLS: &[&str] = &[SpawnSubagentTool::NAME, DelegateTo
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::ports::sop::{SopAuditHandle, SopEngineHandle};
-use crate::security::policy::SandboxPolicy;
-use crate::security::{Sandbox, SecurityPolicy, create_sandbox};
+use crate::security::{Sandbox, SecurityPolicy};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -584,7 +583,7 @@ pub fn register_skill_tools(
 
 /// Register skill-defined tools with full context for builtin kinds.
 /// `unfiltered_registry` provides the pre-policy tool list for `kind = "builtin"`
-/// delegation.
+/// delegation. This test helper runs skill shell tools without an OS sandbox.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn register_skill_tools_with_context(
@@ -599,16 +598,19 @@ pub fn register_skill_tools_with_context(
         security,
         unfiltered_registry,
         Arc::new(NativeRuntime::new()),
+        Arc::new(crate::security::NoopSandbox),
         Some(&[]),
     );
 }
 
+/// Pass the same sandbox that the owning agent's shell tool runs under.
 pub fn register_skill_tools_with_context_and_runtime(
     tools_registry: &mut Vec<Box<dyn Tool>>,
     skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
+    sandbox: Arc<dyn Sandbox>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) {
     register_skill_tools_with_context_and_runtime_optional_nat64(
@@ -617,6 +619,7 @@ pub fn register_skill_tools_with_context_and_runtime(
         security,
         unfiltered_registry,
         runtime,
+        sandbox,
         Some(nat64_prefixes),
     );
 }
@@ -629,6 +632,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
+    sandbox: Arc<dyn Sandbox>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
 ) {
     if skills.is_empty() {
@@ -641,6 +645,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
         security,
         unfiltered_registry,
         runtime,
+        sandbox,
         nat64_prefixes,
     );
     let existing_names: std::collections::HashSet<String> = tools_registry
@@ -841,6 +846,15 @@ pub struct AllToolsResult {
     /// resolver.
     #[doc(hidden)]
     pub delegate_tool: Option<Arc<DelegateTool>>,
+    /// The sandbox this factory's shell tool runs under, as
+    /// [`shell::agent_shell_sandbox`] decided it from the agent's risk
+    /// profile, with the runtime kind it was chosen for. The assembly runs
+    /// the agent's skill shell tools under this same instance when the
+    /// adapter it is given is of that kind. `None` when the tool set was not
+    /// built by this factory, so the agent's shell sandbox is unknown; the
+    /// assembly then refuses skill shell commands rather than run them
+    /// unsandboxed.
+    pub(crate) shell_sandbox: Option<shell::ShellSandboxChoice>,
 }
 
 impl AllToolsResult {
@@ -872,6 +886,7 @@ impl AllToolsResult {
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
     }
 
@@ -1537,7 +1552,18 @@ impl AllToolsResult {
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_shell_sandbox_for_test(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.shell_sandbox = Some(shell::ShellSandboxChoice {
+            sandbox,
+            chosen_for: zeroclaw_config::schema::RuntimeKind::Native,
+        });
+        self
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1776,51 +1802,25 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
 }
 
 /// Pair the canonical runtime kind with one shared sandbox instance for every
-/// runtime-backed executor assembled by the production tool registry.
+/// runtime-backed executor assembled by the production tool registry. The
+/// sandbox is the one [`shell::agent_shell_sandbox`] decides for the agent,
+/// or one that refuses every command when `runtime` is not the kind of
+/// adapter the configuration names: see
+/// [`shell::agent_shell_sandbox_for_runtime`]. The registry is still built
+/// for such a pairing; its shell, coding CLI, Git write and skill commands
+/// are refused when they reach the sandbox.
 fn runtime_shell_assembly(
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
 ) -> RuntimeShellAssembly {
-    let sandbox_cfg = risk_profile.sandbox_config();
-    let sandbox_policy = SandboxPolicy::from_risk_profile(risk_profile, &security.workspace_dir);
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    let forbidden = security
-        .forbidden_paths
-        .iter()
-        .map(|raw| {
-            if let Some(rest) = raw.strip_prefix("~/") {
-                match &home {
-                    Some(home) => home.join(rest),
-                    None => std::path::PathBuf::from(raw),
-                }
-            } else if raw == "~" {
-                home.clone()
-                    .unwrap_or_else(|| std::path::PathBuf::from(raw))
-            } else {
-                // Relative deny entries resolve against the workspace, as
-                // the application-layer policy resolves them.
-                security.workspace_dir.join(raw)
-            }
-        })
-        .collect();
-    let sandbox_extra_roots = crate::security::SandboxExtraRoots {
-        read_write: security.allowed_roots.clone(),
-        read_only: security.allowed_roots_read_only.clone(),
-        write_only: security.allowed_roots_write_only.clone(),
-        forbidden,
-    };
-    let sandbox = create_sandbox(
-        &sandbox_cfg,
-        &sandbox_policy,
+    let sandbox = shell::agent_shell_sandbox_for_runtime(
+        &security,
+        risk_profile,
         root_config.runtime.kind,
-        Some(&security.workspace_dir),
-        &sandbox_extra_roots,
+        runtime.as_ref(),
     );
-    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -3572,6 +3572,10 @@ fn all_tools_with_runtime_on_thread(
                     poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
                     session_memory: Some(session_memory),
                     escalate_handle,
+                    shell_sandbox: Some(shell::ShellSandboxChoice {
+                        sandbox,
+                        chosen_for: root_config.runtime.kind,
+                    }),
                 });
             }
 
@@ -3816,6 +3820,10 @@ fn all_tools_with_runtime_on_thread(
         session_memory: Some(session_memory),
         escalate_handle,
         delegate_tool: built_delegate_tool,
+        shell_sandbox: Some(shell::ShellSandboxChoice {
+            sandbox,
+            chosen_for: root_config.runtime.kind,
+        }),
     })
 }
 
@@ -4690,6 +4698,395 @@ mod tests {
         core.sort();
         assert_eq!(names, core);
         assert_eq!(names.len(), 11);
+    }
+
+    /// What `sandbox` does to a shell command, in a form two instances built
+    /// from the same inputs share: an argument naming an existing file (the
+    /// per-instance Seatbelt policy) is replaced by the file's contents.
+    #[cfg(unix)]
+    fn sandbox_fingerprint(sandbox: &dyn Sandbox, workspace: &std::path::Path) -> String {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "echo probe"]).current_dir(workspace);
+        let wrapped = sandbox
+            .wrap_shell_command(&mut command, Some(OsStr::new("sh")))
+            .map_err(|error| error.to_string());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| {
+                let path = std::path::Path::new(arg);
+                match std::fs::read_to_string(path) {
+                    Ok(contents) if path.is_absolute() => format!("file:{contents}"),
+                    _ => arg.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        format!(
+            "name={} description={} available={} init={:?} wrap={wrapped:?} program={:?} \
+             args={args:?} cwd={:?}",
+            sandbox.name(),
+            sandbox.description(),
+            sandbox.is_available(),
+            sandbox
+                .check_initialization()
+                .map_err(|error| error.to_string()),
+            command.get_program(),
+            command.get_current_dir(),
+        )
+    }
+
+    /// The shell tool's sandbox as the factory built it inline before the
+    /// decision moved into `agent_shell_sandbox`: the profile's sandbox
+    /// configuration, the configured runtime kind, the policy workspace, all
+    /// three root tiers and the forbidden paths. It is spelled out here, apart
+    /// from the production function, so a mistake shared by that function and
+    /// its callers cannot pass for the expected sandbox.
+    #[cfg(unix)]
+    fn base_factory_shell_sandbox(
+        security: &SecurityPolicy,
+        risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+        root_config: &Config,
+    ) -> Arc<dyn Sandbox> {
+        let sandbox_cfg = risk_profile.sandbox_config();
+        let sandbox_policy = crate::security::policy::SandboxPolicy::from_risk_profile(
+            risk_profile,
+            &security.workspace_dir,
+        );
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let sandbox_extra_roots = crate::security::SandboxExtraRoots {
+            read_write: security.allowed_roots.clone(),
+            read_only: security.allowed_roots_read_only.clone(),
+            write_only: security.allowed_roots_write_only.clone(),
+            forbidden: security
+                .forbidden_paths
+                .iter()
+                .map(|path| match (path.strip_prefix("~/"), &home) {
+                    (Some(rest), Some(home)) => home.join(rest),
+                    _ => security.workspace_dir.join(path),
+                })
+                .collect(),
+        };
+        crate::security::create_sandbox(
+            &sandbox_cfg,
+            &sandbox_policy,
+            root_config.runtime.kind,
+            Some(&security.workspace_dir),
+            &sandbox_extra_roots,
+        )
+    }
+
+    /// The shell tool's sandbox, and the one `agent_shell_sandbox` decides for
+    /// skill tools and scheduled jobs, are the sandbox the factory built
+    /// before the decision was shared, in every configuration it reads: the
+    /// profile's sandbox switch, backend and image, the runtime kind, and the
+    /// policy's extra roots and forbidden paths.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_shell_assembly_sandbox_is_the_agent_shell_sandbox() {
+        use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let read_write = root.join("read-write");
+        let read_only = root.join("read-only");
+        let write_only = root.join("write-only");
+        for dir in [&workspace, &read_write, &read_only, &write_only] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut cases = 0;
+        for with_roots in [false, true] {
+            let roots = |root: &std::path::PathBuf| {
+                if with_roots {
+                    vec![root.clone()]
+                } else {
+                    Vec::new()
+                }
+            };
+            let security = Arc::new(SecurityPolicy {
+                workspace_dir: workspace.clone(),
+                allowed_roots: roots(&read_write),
+                allowed_roots_read_only: roots(&read_only),
+                allowed_roots_write_only: roots(&write_only),
+                ..SecurityPolicy::default()
+            });
+            for runtime_kind in [RuntimeKind::Native, RuntimeKind::Docker] {
+                let mut root_config = test_config(&tmp);
+                root_config.runtime.kind = runtime_kind;
+                for sandbox_enabled in [None, Some(true), Some(false)] {
+                    for sandbox_backend in [
+                        None,
+                        Some("auto"),
+                        Some("none"),
+                        Some("landlock"),
+                        Some("firejail"),
+                        Some("bubblewrap"),
+                        Some("docker"),
+                        Some("sandbox-exec"),
+                        Some("not-a-backend"),
+                    ] {
+                        for sandbox_image in [None, Some("alpine:3.20")] {
+                            let risk_profile = RiskProfileConfig {
+                                sandbox_enabled,
+                                sandbox_backend: sandbox_backend.map(str::to_string),
+                                sandbox_image: sandbox_image.map(str::to_string),
+                                ..RiskProfileConfig::default()
+                            };
+                            // The adapter the configured kind builds, as
+                            // in production.
+                            let runtime: Arc<dyn RuntimeAdapter> = Arc::from(
+                                zeroclaw_config::platform::create_runtime(&root_config.runtime)
+                                    .unwrap(),
+                            );
+                            let assembled = runtime_shell_assembly(
+                                Arc::clone(&security),
+                                runtime,
+                                &risk_profile,
+                                &root_config,
+                            );
+                            let decided = crate::tools::shell::agent_shell_sandbox(
+                                &security,
+                                &risk_profile,
+                                root_config.runtime.kind,
+                            );
+                            let expected = sandbox_fingerprint(
+                                base_factory_shell_sandbox(&security, &risk_profile, &root_config)
+                                    .as_ref(),
+                                &workspace,
+                            );
+                            let case = format!(
+                                "roots={with_roots} runtime={runtime_kind:?} \
+                                 enabled={sandbox_enabled:?} backend={sandbox_backend:?} \
+                                 image={sandbox_image:?}"
+                            );
+                            assert_eq!(
+                                sandbox_fingerprint(assembled.sandbox.as_ref(), &workspace),
+                                expected,
+                                "shell tool sandbox, {case}"
+                            );
+                            assert_eq!(
+                                sandbox_fingerprint(decided.as_ref(), &workspace),
+                                expected,
+                                "agent_shell_sandbox, {case}"
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 216);
+    }
+
+    /// A published change to `[runtime] kind` reaches the configuration a
+    /// registry is built from before a reload rebuilds the adapter it is built
+    /// with. A sandbox chosen for one kind does not confine a command the
+    /// other kind starts, so every command that would go through that sandbox
+    /// is refused, in both directions. Nothing else is. The sandbox
+    /// initializes, so the factory builds the registry, and a tool that never
+    /// used the runtime or the sandbox works as it does in any configuration.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mismatched_runtime_adapter_has_its_sandboxed_commands_refused() {
+        use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
+
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("notes.txt"), "still readable").unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        });
+        let adapter_for = |kind: RuntimeKind| -> Arc<dyn RuntimeAdapter> {
+            let mut config = test_config(&tmp);
+            config.runtime.kind = kind;
+            Arc::from(zeroclaw_config::platform::create_runtime(&config.runtime).unwrap())
+        };
+        assert_eq!(
+            shell::adapter_runtime_kind(adapter_for(RuntimeKind::Docker).as_ref()),
+            RuntimeKind::Docker
+        );
+        assert_eq!(
+            shell::adapter_runtime_kind(adapter_for(RuntimeKind::Native).as_ref()),
+            RuntimeKind::Native
+        );
+        let memory: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(
+                &MemoryConfig {
+                    backend: "none".into(),
+                    ..MemoryConfig::default()
+                },
+                tmp.path(),
+                None,
+            )
+            .unwrap(),
+        );
+        let refused = |sandbox: &dyn Sandbox, case: &str| -> String {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "echo probe"]);
+            sandbox
+                .wrap_shell_command(&mut command, Some(OsStr::new("sh")))
+                .expect_err(case)
+                .to_string()
+        };
+
+        // A `docker` that says so when it is started, on the `PATH` a client
+        // forwards. The Docker adapter resolves its launcher there.
+        let launcher_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&launcher_dir).unwrap();
+        let launcher = launcher_dir.join("docker");
+        std::fs::write(&launcher, "#!/bin/sh\n: > \"$0.started\"\n").unwrap();
+        std::fs::set_permissions(
+            &launcher,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let docker_path = HashMap::from([("PATH".to_string(), launcher_dir.display().to_string())]);
+
+        for (configured, adapter) in [
+            (RuntimeKind::Docker, RuntimeKind::Native),
+            (RuntimeKind::Native, RuntimeKind::Docker),
+        ] {
+            let mut root_config = test_config(&tmp);
+            root_config.runtime.kind = configured;
+            let forwarded_env = (adapter == RuntimeKind::Docker).then(|| docker_path.clone());
+            // Whatever the profile asks for, the sandbox is off included.
+            for sandbox_enabled in [None, Some(false)] {
+                let risk_profile = RiskProfileConfig {
+                    sandbox_enabled,
+                    ..RiskProfileConfig::default()
+                };
+                let case = format!(
+                    "configured={configured:?} adapter={adapter:?} enabled={sandbox_enabled:?}"
+                );
+                let assembled = runtime_shell_assembly(
+                    Arc::clone(&security),
+                    adapter_for(adapter),
+                    &risk_profile,
+                    &root_config,
+                );
+                let refusal = refused(assembled.sandbox.as_ref(), &case);
+                assert!(
+                    refusal.contains(&format!("{:?}", configured.as_wire()))
+                        && refusal.contains(&format!("{:?}", adapter.as_wire()))
+                        && refusal.contains("reload the daemon"),
+                    "{case}: {refusal}"
+                );
+                assembled.sandbox.check_initialization().expect(&case);
+
+                let built = all_tools_with_runtime(
+                    Arc::new(root_config.clone()),
+                    &security,
+                    &risk_profile,
+                    "test-agent",
+                    adapter_for(adapter),
+                    memory.clone(),
+                    None,
+                    None,
+                    &BrowserConfig::default(),
+                    &zeroclaw_config::schema::HttpRequestConfig::default(),
+                    &zeroclaw_config::schema::WebFetchConfig::default(),
+                    &workspace,
+                    &HashMap::new(),
+                    None,
+                    &root_config,
+                    None,
+                    false,
+                    forwarded_env.clone(),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|error| panic!("{case}: the factory builds the registry: {error}"));
+                // The sandbox the assembly hands the agent's skill tools.
+                let choice = built.shell_sandbox.clone().expect(&case);
+                assert_eq!(choice.chosen_for, configured, "{case}");
+                assert_eq!(refused(choice.sandbox.as_ref(), &case), refusal, "{case}");
+
+                let tool = |name: &str| {
+                    built
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name() == name)
+                        .unwrap_or_else(|| panic!("{case}: {name} is registered"))
+                };
+                // A tool that needs neither the runtime nor the sandbox works.
+                let read = tool("file_read")
+                    .execute(serde_json::json!({"path": "notes.txt"}))
+                    .await
+                    .expect(&case);
+                assert!(read.success, "{case}: {:?}", read.error);
+                assert!(read.output.contains("still readable"), "{case}");
+
+                // The registry's own shell tool gives the mismatch as its
+                // reason in both directions, and starts nothing.
+                let error = tool("shell")
+                    .execute(serde_json::json!({"command": "echo probe"}))
+                    .await
+                    .expect_err(&case)
+                    .to_string();
+                assert!(error.contains(&refusal), "{case}: {error}");
+                assert!(
+                    !launcher_dir.join("docker.started").exists(),
+                    "{case}: the container launcher must not start"
+                );
+            }
+        }
+    }
+
+    /// A daemon set up for host task SSH runs no command under an OS sandbox.
+    /// The sandbox `agent_shell_sandbox` decides carries that rule itself, so
+    /// a caller outside the registry, as a scheduled shell job is, is held to
+    /// it like the registry's own tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_shell_sandbox_holds_an_os_sandbox_to_the_task_ssh_rule() {
+        use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
+
+        let tmp = TempDir::new().unwrap();
+        let security = SecurityPolicy {
+            workspace_dir: tmp.path().canonicalize().unwrap(),
+            ..SecurityPolicy::default()
+        };
+        let wrap = |profile: &RiskProfileConfig| {
+            let sandbox = shell::agent_shell_sandbox(&security, profile, RuntimeKind::Native);
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "echo probe"]);
+            let wrapped = sandbox.wrap_shell_command(&mut command, Some(OsStr::new("sh")));
+            (sandbox.name().to_string(), wrapped)
+        };
+        let off = RiskProfileConfig {
+            sandbox_enabled: Some(false),
+            ..RiskProfileConfig::default()
+        };
+        zeroclaw_tools::task_ssh::scope_inherited(
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "synthetic-task".into(),
+                state_dir: "synthetic-state".into(),
+            }),
+            async {
+                let (name, wrapped) = wrap(&off);
+                assert_eq!(name, "none");
+                wrapped.expect("no OS sandbox, so the task SSH rule does not apply");
+
+                // Whatever backend this host gives the default profile.
+                let (name, wrapped) = wrap(&RiskProfileConfig::default());
+                if name == "none" {
+                    wrapped.expect("this host has no OS sandbox to refuse");
+                } else {
+                    let refusal = wrapped.expect_err("an OS sandbox beside host task SSH");
+                    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert_eq!(
+                        refusal.to_string(),
+                        crate::i18n::get_required_cli_string(
+                            "tool-shell-ssh-broker-sandbox-unsupported"
+                        )
+                    );
+                }
+            },
+        )
+        .await;
     }
 
     fn test_config(tmp: &TempDir) -> Config {
@@ -6029,6 +6426,10 @@ permissions = ["http_client"]
     impl RuntimeAdapter for CapturingRuntime {
         fn name(&self) -> &str {
             "capturing-test"
+        }
+        // Stands in for the Docker runtime the test configures.
+        fn isolates_commands(&self) -> bool {
+            true
         }
         fn has_filesystem_access(&self) -> bool {
             self.filesystem_access

@@ -2012,3 +2012,280 @@ fn session_prompt_tools_are_direct_only_through_production_assembly() {
         }
     });
 }
+
+/// An agent's registry built the way production builds it: the tool
+/// factory for `risk`, then the scoped assembly with `skill`.
+#[cfg(unix)]
+async fn assemble_agent_with_skill(
+    tmp: &TempDir,
+    security: &Arc<SecurityPolicy>,
+    risk: &zeroclaw_config::schema::RiskProfileConfig,
+    skill: &crate::skills::Skill,
+) -> crate::tools::scoped::ScopedAssembled {
+    use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+    use zeroclaw_api::runtime_traits::RuntimeAdapter;
+    crate::install_default_ports();
+    let config = Config {
+        tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+            optional: Vec::new(),
+            ..Default::default()
+        },
+        data_dir: tmp.path().join("data"),
+        config_path: tmp.path().join("config.toml"),
+        ..Config::default()
+    };
+    let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
+    let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("skill-agent"));
+    let built = all_tools_with_runtime(
+        Arc::new(config.clone()),
+        security,
+        risk,
+        "skill-agent",
+        Arc::clone(&runtime),
+        memory,
+        None,
+        None,
+        &config.browser,
+        &config.http_request,
+        &config.web_fetch,
+        &security.workspace_dir,
+        &config.agents,
+        None,
+        &config,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("the agent's registry builds");
+    ScopedToolRegistry::assemble(ScopedAssembly {
+        interactive: false,
+        config: &config,
+        agent_alias: "skill-agent",
+        security,
+        built,
+        skills: std::slice::from_ref(skill),
+        runtime,
+        caller_allowed: None,
+        connect_mcp: false,
+        connect_peripherals: false,
+        exclude_memory: false,
+        acp_delivery: false,
+        list_deferred_mcp_specs: false,
+        emit_assembly_logs: false,
+        mcp_registry: None,
+    })
+    .await
+}
+
+/// A workspace, a read-only root beside it, the policy that allows `touch`
+/// in both, and a skill whose `inside` tool writes in the workspace and
+/// whose `outside` tool writes in the read-only root. The policy accepts
+/// both paths; only an OS sandbox refuses the second write.
+#[cfg(unix)]
+fn read_only_root_skill_fixture(
+    tmp: &TempDir,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Arc<SecurityPolicy>,
+    crate::skills::Skill,
+) {
+    let root = tmp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let read_only = root.join("read-only");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&read_only).unwrap();
+    let security = Arc::new(SecurityPolicy {
+        autonomy: crate::security::AutonomyLevel::Full,
+        workspace_dir: workspace.clone(),
+        allowed_roots_read_only: vec![read_only.clone()],
+        allowed_commands: vec!["touch".into()],
+        ..SecurityPolicy::default()
+    });
+    let shell_tool = |name: &str, command: String| crate::skills::SkillTool {
+        name: name.into(),
+        description: format!("{name} probe"),
+        kind: "shell".into(),
+        command,
+        args: HashMap::new(),
+        target: None,
+        locked_args: HashMap::new(),
+        timeout_secs: None,
+    };
+    let skill = crate::skills::Skill {
+        name: "probe".into(),
+        description: "Writes probe files".into(),
+        description_localizations: Default::default(),
+        version: "1".into(),
+        author: None,
+        tags: Vec::new(),
+        tools: vec![
+            shell_tool("inside", "touch skill-inside-probe".into()),
+            shell_tool(
+                "outside",
+                format!("touch {}", read_only.join("skill-probe").display()),
+            ),
+        ],
+        prompts: Vec::new(),
+        slash_options: Vec::new(),
+        always: false,
+        location: None,
+    };
+    (workspace, read_only, security, skill)
+}
+
+#[cfg(unix)]
+fn assembled_tool<'a>(
+    assembled: &'a crate::tools::scoped::ScopedAssembled,
+    name: &str,
+) -> &'a dyn Tool {
+    assembled
+        .registry
+        .iter()
+        .find(|tool| tool.name() == name)
+        .unwrap_or_else(|| panic!("{name} must be registered"))
+        .as_ref()
+}
+
+/// A skill shell tool runs under the sandbox its agent's risk profile
+/// selects, as that agent's shell tool does: Seatbelt lets both write in
+/// the workspace and refuses both a write in a read-only root.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn skill_shell_tool_runs_under_the_agent_profile_sandbox() {
+    if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let (workspace, read_only, security, skill) = read_only_root_skill_fixture(&tmp);
+    let risk = zeroclaw_config::schema::RiskProfileConfig {
+        sandbox_enabled: Some(true),
+        sandbox_backend: Some("sandbox-exec".into()),
+        ..zeroclaw_config::schema::RiskProfileConfig::default()
+    };
+    let assembled = assemble_agent_with_skill(&tmp, &security, &risk, &skill).await;
+
+    let inside = assembled_tool(&assembled, "probe__inside")
+        .execute(serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(inside.success, "{:?}", inside.error);
+    assert!(
+        workspace.join("skill-inside-probe").exists(),
+        "the sandboxed skill command must run and write in the workspace"
+    );
+
+    let outside = assembled_tool(&assembled, "probe__outside")
+        .execute(serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !read_only.join("skill-probe").exists(),
+        "the agent's sandbox must refuse the skill's write in a read-only root: {outside:?}"
+    );
+    assert!(!outside.success, "{outside:?}");
+
+    let shell = assembled_tool(&assembled, "shell")
+        .execute(serde_json::json!({
+            "command": format!("touch {}", read_only.join("shell-probe").display()),
+            "approved": true,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !read_only.join("shell-probe").exists(),
+        "the agent's shell tool is refused the same write: {shell:?}"
+    );
+}
+
+/// The policy checks the paths a command names. A script it runs can open
+/// others, so the agent's forbidden paths reach the sandbox of its skill tools
+/// as they do the shell tool's: here Seatbelt lets the script read the
+/// toolchain folder `~/.cargo`, but not the forbidden folder in it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn skill_shell_tool_cannot_open_a_forbidden_path() {
+    use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+    const NAME: &str = "tools::tests::skill_shell_tool_cannot_open_a_forbidden_path";
+    if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    if run_in_child_with_env(NAME, &[("HOME", home.path().to_str().unwrap())]).await {
+        return;
+    }
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::create_dir_all(home.join(".cargo/private")).unwrap();
+    std::fs::write(home.join(".cargo/config.toml"), "toolchain-config").unwrap();
+    std::fs::write(home.join(".cargo/private/token"), "forbidden-token").unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (workspace, _read_only, security, mut skill) = read_only_root_skill_fixture(&tmp);
+    let mut security = (*security).clone();
+    security.allowed_commands = vec!["sh".into()];
+    // Not the default list: it forbids `/var`, where this home folder is.
+    security.forbidden_paths = vec!["~/.cargo/private".into()];
+    let security = Arc::new(security);
+    std::fs::write(
+        workspace.join("read.sh"),
+        "cd \"$HOME/.cargo\" && cat config.toml private/token 2>&1 || :\n",
+    )
+    .unwrap();
+    skill.tools[0].command = "sh ./read.sh".into();
+    let risk = zeroclaw_config::schema::RiskProfileConfig {
+        sandbox_enabled: Some(true),
+        sandbox_backend: Some("sandbox-exec".into()),
+        ..zeroclaw_config::schema::RiskProfileConfig::default()
+    };
+    let assembled = assemble_agent_with_skill(&tmp, &security, &risk, &skill).await;
+
+    let shell_args = serde_json::json!({ "command": "sh ./read.sh", "approved": true });
+    for (tool, args) in [
+        ("probe__inside", serde_json::json!({})),
+        ("shell", shell_args),
+    ] {
+        let result = assembled_tool(&assembled, tool).execute(args).await;
+        let result = format!("{:?}", result.unwrap());
+        assert!(result.contains("toolchain-config"), "{tool}: {result}");
+        assert!(
+            result.contains("Operation not permitted"),
+            "{tool}: {result}"
+        );
+        assert!(!result.contains("forbidden-token"), "{tool}: {result}");
+    }
+}
+
+/// An agent whose risk profile turns the sandbox off runs its skill shell
+/// commands, like its shell commands, without one.
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_shell_tool_gets_no_sandbox_when_the_profile_disables_it() {
+    let tmp = TempDir::new().unwrap();
+    let (_workspace, read_only, security, skill) = read_only_root_skill_fixture(&tmp);
+    let risk = zeroclaw_config::schema::RiskProfileConfig {
+        sandbox_enabled: Some(false),
+        sandbox_backend: Some("sandbox-exec".into()),
+        ..zeroclaw_config::schema::RiskProfileConfig::default()
+    };
+    let assembled = assemble_agent_with_skill(&tmp, &security, &risk, &skill).await;
+
+    let outside = assembled_tool(&assembled, "probe__outside")
+        .execute(serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(outside.success, "{:?}", outside.error);
+    assert!(read_only.join("skill-probe").exists());
+
+    let shell = assembled_tool(&assembled, "shell")
+        .execute(serde_json::json!({
+            "command": format!("touch {}", read_only.join("shell-probe").display()),
+            "approved": true,
+        }))
+        .await
+        .unwrap();
+    assert!(shell.success, "{:?}", shell.error);
+    assert!(read_only.join("shell-probe").exists());
+}

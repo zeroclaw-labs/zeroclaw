@@ -2,6 +2,7 @@
 
 use crate::security::policy::SandboxPolicy;
 use crate::security::traits::Sandbox;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroclaw_config::schema::{RuntimeKind, SandboxBackend, SandboxConfig};
@@ -48,7 +49,9 @@ pub struct SandboxPosture {
 /// diagnostics for absent, unopenable, or unenforceable roots. That is
 /// deliberate. Deciding availability from a cheaper probe is what let posture
 /// report a backend as active while every subsequent spawn failed; validating
-/// through the real construction keeps the two answers in step.
+/// through the real construction keeps the two answers in step. The exception
+/// is a launcher that was not heard: its backend is reported, and commands are
+/// refused until it answers.
 ///
 /// The ruleset is dropped without `restrict_self`, so the calling process is
 /// never confined.
@@ -303,10 +306,11 @@ fn probe_requested_backend(
     any(target_os = "linux", target_os = "macos")
 ))]
 fn bubblewrap_availability() -> (bool, Option<String>) {
-    match super::bubblewrap::BubblewrapSandbox::probe() {
-        Ok(_) => (true, None),
-        Err(error) => (false, Some(error.to_string())),
-    }
+    let probe = super::bubblewrap::BubblewrapSandbox::probe();
+    (
+        can_be_selected(&probe),
+        probe.err().map(|error| error.to_string()),
+    )
 }
 
 #[cfg(not(all(
@@ -334,7 +338,7 @@ fn sandbox_backend_available(
         SelectedSandboxBackend::Firejail => {
             #[cfg(target_os = "linux")]
             {
-                super::firejail::FirejailSandbox::probe().is_ok()
+                can_be_selected(&super::firejail::FirejailSandbox::probe())
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -346,7 +350,7 @@ fn sandbox_backend_available(
             {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
-                    super::bubblewrap::BubblewrapSandbox::probe().is_ok()
+                    can_be_selected(&super::bubblewrap::BubblewrapSandbox::probe())
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
@@ -367,10 +371,18 @@ fn sandbox_backend_available(
             } else {
                 super::docker::DockerSandbox::probe()
             };
-            result.is_ok()
+            can_be_selected(&result)
         }
         SelectedSandboxBackend::SandboxExec => seatbelt_available(),
     }
+}
+
+/// Whether a backend whose launcher was asked for its version can be selected.
+/// One whose answer was not heard can: it may well work, and the fallback for a
+/// backend that is not selected is no sandbox at all. What is then built for it
+/// refuses commands, see [`SilentLauncherSandbox`].
+fn can_be_selected<S>(probe: &std::io::Result<S>) -> bool {
+    probe.as_ref().err().is_none_or(super::launcher::unheard)
 }
 
 #[cfg(target_os = "macos")]
@@ -644,15 +656,78 @@ impl Sandbox for RejectedFirejailArgsSandbox {
 
 #[cfg(target_os = "linux")]
 fn create_firejail_sandbox(firejail_args: &[String]) -> Option<Arc<dyn Sandbox>> {
-    match super::firejail::FirejailSandbox::with_args(firejail_args) {
-        Ok(sandbox) => Some(Arc::new(sandbox)),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-            Some(Arc::new(RejectedFirejailArgsSandbox {
-                description: firejail_args_rejected_description(&error),
-                error,
-            }))
+    if let Err(error) = super::firejail::FirejailSandbox::validate_extra_args(firejail_args) {
+        return Some(Arc::new(RejectedFirejailArgsSandbox {
+            description: firejail_args_rejected_description(&error),
+            error,
+        }));
+    }
+    let args = firejail_args.to_vec();
+    Some(build_selected(
+        SelectedSandboxBackend::Firejail,
+        move || super::firejail::FirejailSandbox::with_args(&args),
+    ))
+}
+
+/// A backend was selected, but its launcher did not answer, or was gone, when
+/// the sandbox was built. Running commands without the sandbox would drop it
+/// for a reason that may soon have passed. Instead, each command builds it
+/// again, and is refused for as long as that fails.
+struct SilentLauncherSandbox<B> {
+    backend: SelectedSandboxBackend,
+    build: B,
+}
+
+impl<S, B> Sandbox for SilentLauncherSandbox<B>
+where
+    S: Sandbox,
+    B: Fn() -> std::io::Result<S> + Send + Sync,
+{
+    fn wrap_command(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        (self.build)()?.wrap_command(cmd)
+    }
+
+    fn wrap_shell_command(
+        &self,
+        cmd: &mut std::process::Command,
+        shell_program: Option<&OsStr>,
+    ) -> std::io::Result<()> {
+        (self.build)()?.wrap_shell_command(cmd, shell_program)
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        self.backend.name()
+    }
+
+    fn description(&self) -> &str {
+        "The sandbox launcher did not answer; commands are blocked until it does"
+    }
+
+    fn coding_cli_unsupported_reason(&self) -> Option<&'static str> {
+        match (self.build)() {
+            Ok(sandbox) => sandbox.coding_cli_unsupported_reason(),
+            Err(_) => Some("the sandbox launcher did not answer"),
         }
-        Err(_) => None,
+    }
+}
+
+/// The sandbox of a selected backend. Building it asks the launcher again, and
+/// whatever that says, the backend is not dropped any more: there would be no
+/// sandbox at all in its place.
+fn build_selected<S: Sandbox + 'static>(
+    backend: SelectedSandboxBackend,
+    build: impl Fn() -> std::io::Result<S> + Send + Sync + 'static,
+) -> Arc<dyn Sandbox> {
+    match build() {
+        Ok(sandbox) => Arc::new(sandbox),
+        Err(error) => {
+            log_silent_launcher(backend, &error);
+            Arc::new(SilentLauncherSandbox { backend, build })
+        }
     }
 }
 
@@ -704,9 +779,10 @@ fn create_selected_sandbox(
                 any(target_os = "linux", target_os = "macos")
             ))]
             {
-                super::bubblewrap::BubblewrapSandbox::new()
-                    .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
-                    .ok()
+                Some(build_selected(
+                    selected,
+                    super::bubblewrap::BubblewrapSandbox::new,
+                ))
             }
             #[cfg(not(all(
                 feature = "sandbox-bubblewrap",
@@ -717,14 +793,11 @@ fn create_selected_sandbox(
             }
         }
         SelectedSandboxBackend::Docker => {
-            let result = if let Some(ws) = workspace_dir {
-                super::docker::DockerSandbox::with_workspace(image.to_string(), ws.to_path_buf())
-            } else {
-                super::docker::DockerSandbox::with_image(image.to_string())
-            };
-            result
-                .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
-                .ok()
+            let (image, workspace) = (image.to_string(), workspace_dir.map(Path::to_path_buf));
+            Some(build_selected(selected, move || match workspace.clone() {
+                Some(ws) => super::docker::DockerSandbox::with_workspace(image.clone(), ws),
+                None => super::docker::DockerSandbox::with_image(image.clone()),
+            }))
         }
         SelectedSandboxBackend::SandboxExec => {
             #[cfg(target_os = "macos")]
@@ -778,6 +851,19 @@ fn log_requested_backend_unavailable(label: &'static str, reason: Option<String>
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
         &detail
+    );
+}
+
+fn log_silent_launcher(backend: SelectedSandboxBackend, error: &std::io::Error) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "backend": backend.name(),
+                "error": error.to_string(),
+            })),
+        "sandbox launcher did not answer; commands are refused until it does"
     );
 }
 
@@ -1099,6 +1185,234 @@ mod tests {
         );
     }
 
+    /// Sandbox launchers of a test's own. They are resolved on this process's
+    /// `PATH`, so the test runs again in a child process that finds them there.
+    #[cfg(unix)]
+    struct TestLaunchers(PathBuf);
+
+    #[cfg(unix)]
+    impl TestLaunchers {
+        const VAR: &str = "ZEROCLAW_TEST_SANDBOX_LAUNCHERS";
+        /// How long a launcher that is meant to answer has for it. macOS checks
+        /// a new script before it first runs, and on a busy machine that has
+        /// taken longer than the limit outside of tests.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+        /// The launchers, each running `script`, in the child process. `None`
+        /// in the calling test, once the child has run the same test and
+        /// passed.
+        fn on_path(script: &str) -> Option<Self> {
+            if let Some(bin) = std::env::var_os(Self::VAR) {
+                super::super::launcher::TEST_LIMIT.set(Some(Self::PATIENCE));
+                return Some(Self(bin.into()));
+            }
+            let test_name = std::thread::current()
+                .name()
+                .expect("named lib test")
+                .to_owned();
+            let bin = tempfile::TempDir::new().expect("tempdir");
+            for launcher in ["docker", "firejail", "bwrap"] {
+                Self::install(&bin.path().join(launcher), script);
+            }
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("lib test executable"))
+                    .args(["--exact", &test_name, "--test-threads=1", "--nocapture"])
+                    .env(Self::VAR, bin.path())
+                    .env("PATH", bin.path())
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("run the test with its own launchers");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            None
+        }
+
+        fn install(launcher: &Path, script: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(launcher, script).unwrap();
+            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// The backends that have a launcher here, its name, and what it is
+        /// asked before a command runs.
+        fn backends(&self) -> &'static [(SandboxBackend, &'static str, &'static [&'static str])] {
+            &[
+                (SandboxBackend::Docker, "docker", &["--version"]),
+                #[cfg(target_os = "linux")]
+                (
+                    SandboxBackend::Firejail,
+                    "firejail",
+                    &["--version", "--help"],
+                ),
+                #[cfg(all(
+                    feature = "sandbox-bubblewrap",
+                    any(target_os = "linux", target_os = "macos")
+                ))]
+                (
+                    SandboxBackend::Bubblewrap,
+                    "bwrap",
+                    &["--version", "--help"],
+                ),
+            ]
+        }
+    }
+
+    #[cfg(unix)]
+    fn create(backend: &SandboxBackend) -> Arc<dyn Sandbox> {
+        let config = SandboxConfig {
+            enabled: Some(true),
+            backend: backend.clone(),
+            ..SandboxConfig::default()
+        };
+        create_sandbox(
+            &config,
+            &default_policy(),
+            RuntimeKind::Native,
+            None,
+            &SandboxExtraRoots::default(),
+        )
+    }
+
+    /// A selected backend whose launcher does not answer refuses commands. It
+    /// is not taken for a missing one, which would leave the commands without
+    /// any sandbox, and it works as soon as the launcher answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_launcher_has_commands_refused_until_it_answers() {
+        let Some(launchers) = TestLaunchers::on_path(
+            "#!/bin/sh\n[ -e \"${0%/*}/answers$1\" ] || exec /bin/sleep 60\n",
+        ) else {
+            return;
+        };
+        let limit = &super::super::launcher::TEST_LIMIT;
+        for (backend, launcher, questions) in launchers.backends() {
+            limit.set(Some(std::time::Duration::from_millis(200)));
+            let sandbox = create(backend);
+            assert_eq!(sandbox.name(), sandbox_backend_name(backend));
+            assert!(
+                sandbox.check_initialization().is_ok(),
+                "{launcher}: only commands are refused"
+            );
+            assert!(sandbox.coding_cli_unsupported_reason().is_some());
+            let mut command = std::process::Command::new("/bin/echo");
+            let answer = |question: &str| launchers.0.join(format!("answers{question}"));
+            for question in *questions {
+                let refusal = sandbox.wrap_command(&mut command).unwrap_err();
+                assert!(
+                    super::super::launcher::unheard(&refusal)
+                        && refusal.to_string().contains(launcher),
+                    "{launcher} {question}: {refusal}"
+                );
+                assert_eq!(command.get_program(), "/bin/echo");
+                std::fs::write(answer(question), "").unwrap();
+            }
+            limit.set(Some(TestLaunchers::PATIENCE));
+            sandbox.wrap_command(&mut command).unwrap();
+            assert_eq!(
+                Path::new(command.get_program()).file_name(),
+                Some(OsStr::new(launcher)),
+                "the command goes through the launcher once it answers"
+            );
+            for question in *questions {
+                std::fs::remove_file(answer(question)).unwrap();
+            }
+        }
+    }
+
+    /// This process can be short of file descriptors or threads when it asks a
+    /// launcher something, or get only a part of the answer, and a launcher can
+    /// be there but not start, or be gone once its backend is selected. None of
+    /// this is taken for a missing backend, and no command is wrapped with less
+    /// protection than the backend has.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_could_not_be_heard_is_not_taken_for_a_missing_one() {
+        const SCRIPT: &str = "#!/bin/sh\n[ ! -e \"${0%/*}/killed\" ] || kill -9 $$\n";
+        let Some(launchers) = TestLaunchers::on_path(SCRIPT) else {
+            return;
+        };
+        let mut open_files = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the pointer is to a local that outlives the call.
+        let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut open_files) };
+        assert_eq!(read, 0);
+        let no_files = |short: bool| {
+            let mut limit = open_files;
+            if short {
+                limit.rlim_cur = 0;
+            }
+            // SAFETY: as above. This process runs no other test.
+            let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+            assert_eq!(set, 0);
+        };
+        let no_threads = |short: bool| super::super::launcher::TEST_NO_READERS.set(short);
+        let no_end = |short: bool| super::super::launcher::TEST_CUT_SHORT.set(short);
+        let no_life = |short: bool| {
+            let killed = launchers.0.join("killed");
+            if short {
+                std::fs::write(killed, "").unwrap();
+            } else {
+                std::fs::remove_file(killed).unwrap();
+            }
+        };
+        let launchers_run = |script: &'static str| {
+            let launchers = &launchers;
+            move |short: bool| {
+                for (_, launcher, _) in launchers.backends() {
+                    let script = if short { script } else { SCRIPT };
+                    TestLaunchers::install(&launchers.0.join(launcher), script);
+                }
+            }
+        };
+        let no_interpreter = launchers_run("#!/missing/sh\n");
+        let env_finds_none = launchers_run("#!/usr/bin/env missing-sh\n");
+        let no_version = launchers_run("#!/bin/sh\nexit 126\n");
+        let gone_once_selected = launchers_run("#!/bin/sh\n/bin/rm \"$0\"\nexit 127\n");
+        let shortages: [(&str, &dyn Fn(bool)); 8] = [
+            ("files", &no_files),
+            ("threads", &no_threads),
+            ("end of the answer", &no_end),
+            ("launcher left alive", &no_life),
+            ("interpreter for the launcher", &no_interpreter),
+            ("interpreter that env can find", &env_finds_none),
+            ("version for a shim to run", &no_version),
+            ("launcher once it is selected", &gone_once_selected),
+        ];
+        let echo = || std::process::Command::new("/bin/echo");
+        for (backend, launcher, questions) in launchers.backends() {
+            let built_before = create(backend);
+            for (what, short_of) in shortages {
+                short_of(true);
+                let sandbox = create(backend);
+                let refused = sandbox.wrap_command(&mut echo()).is_err();
+                let refused_before = built_before.wrap_command(&mut echo()).is_err();
+                short_of(false);
+                assert_eq!(sandbox.name(), sandbox_backend_name(backend), "no {what}");
+                assert!(refused, "{launcher}, no {what}");
+                assert_eq!(
+                    refused_before,
+                    questions.contains(&"--help"),
+                    "{launcher}, no {what}: a command is refused if its wrap asks something"
+                );
+                let mut command = echo();
+                sandbox.wrap_command(&mut command).unwrap();
+                assert_eq!(
+                    Path::new(command.get_program()).file_name(),
+                    Some(OsStr::new(launcher)),
+                    "the command goes through the launcher once it is heard"
+                );
+            }
+            std::fs::remove_file(launchers.0.join(launcher)).unwrap();
+            assert_eq!(create(backend).name(), "none", "{launcher} is missing");
+        }
+    }
+
     #[test]
     fn detect_best_sandbox_returns_something() {
         let sandbox = detect_best_sandbox(
@@ -1243,7 +1557,7 @@ mod tests {
             &SandboxExtraRoots::default(),
         );
         // If Docker is available, it will be selected; if not, NoopSandbox fallback.
-        assert!(sandbox.is_available());
+        assert!(matches!(sandbox.name(), "docker" | "none"));
     }
 
     #[test]

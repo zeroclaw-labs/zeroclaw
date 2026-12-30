@@ -78,7 +78,10 @@ impl ShellCommandCleanup for LeaseCleanup {
             child.try_wait()?.is_none(),
             "launcher exited before cleanup"
         );
-        tokio::fs::remove_file(&self.0).await?;
+        // Not `tokio::fs`: on Windows the readers of the launcher's output each
+        // hold a blocking thread until it exits, so a test that has only one
+        // would leave this waiting behind them.
+        std::fs::remove_file(&self.0)?;
         Ok(())
     }
 }
@@ -151,6 +154,50 @@ async fn cancelling_the_caller_releases_a_non_docker_resource() {
     .await
     .expect("the owned cleanup must survive caller cancellation");
     assert!(!lease.exists());
+}
+
+/// A prepared cleanup is the caller's until the task that owns it has started.
+/// Nothing may wait in between, because a caller cancelled there would drop it.
+/// Here anything that needs a blocking thread has to wait: the only one is
+/// taken.
+#[test]
+fn a_prepared_cleanup_is_handed_over_without_waiting() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (free, taken) = std::sync::mpsc::channel::<()>();
+        let blocking = tokio::task::spawn_blocking(move || taken.recv());
+        let workspace = tempfile::tempdir().unwrap();
+        let tool = tool(workspace.path(), false);
+        let task = zeroclaw_spawn::spawn!(async move {
+            tool.execute(json!({"command": long_command(&tool)})).await
+        });
+        let lease = workspace.path().join("runtime-lease");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !lease.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the runtime must prepare the resource");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // The readers of the launcher's output may need the thread.
+        drop(free);
+        assert!(blocking.await.unwrap().is_err());
+        let released = lease.with_extension("released");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !released.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the owned cleanup must survive caller cancellation");
+        assert!(!lease.exists(), "the cleanup was dropped without running");
+    });
 }
 
 #[tokio::test]

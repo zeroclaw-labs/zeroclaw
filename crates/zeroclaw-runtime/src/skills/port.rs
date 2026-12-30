@@ -15,6 +15,7 @@ use crate::ports::skills::{
     PreparedElevatedTool, PreparedSkillEntry, Skill, SkillCreationRequest, SkillReviewRequest,
     SkillRuntimePort, SkillTool,
 };
+use crate::security::Sandbox;
 
 struct DefaultSkillRuntimePort;
 
@@ -118,6 +119,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
         security: Arc<SecurityPolicy>,
         unfiltered_registry: &[Arc<dyn Tool>],
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Arc<dyn Sandbox>,
         nat64_prefixes: Option<&[Nat64Prefix]>,
     ) -> Vec<Box<dyn Tool>> {
         super::skills_to_tools_with_context_and_runtime_optional_nat64(
@@ -125,6 +127,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
             security,
             unfiltered_registry,
             runtime,
+            sandbox,
             nat64_prefixes,
         )
     }
@@ -134,6 +137,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
         skills: &[Skill],
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Arc<dyn Sandbox>,
         nat64_prefixes: Option<&[Nat64Prefix]>,
         resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry> {
@@ -141,6 +145,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
             skills,
             security,
             runtime,
+            sandbox,
             nat64_prefixes,
             PreparedSkillEntry::Ready,
             resolve_elevation,

@@ -18,6 +18,7 @@ pub mod firejail;
 pub mod ingress;
 #[cfg(feature = "sandbox-landlock")]
 pub mod landlock;
+mod launcher;
 pub mod leak_detector;
 pub mod otp;
 pub mod pairing;

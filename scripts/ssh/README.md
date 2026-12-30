@@ -39,8 +39,9 @@ forwarding and `rsync -e ssh`; use the explicit command interface. Absolute syst
 SSH bypasses resource management and must not be advertised as the managed path.
 
 Each turn starts its helper, including turns without SSH. A readiness failure
-fails that turn. Configuring host task SSH refuses OS-sandboxed shell, coding CLI
-and Git launches daemon-wide, including unrelated turns; they never run unwrapped.
+fails that turn. Configuring host task SSH refuses OS-sandboxed shell, coding CLI,
+Git and skill launches and scheduled shell jobs daemon-wide, including unrelated
+turns; they never run unwrapped.
 Initialization emits the localized warning for an incompatible sandbox. Use
 separate isolated runtimes when OS-sandboxed execution is required.
 

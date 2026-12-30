@@ -433,7 +433,7 @@ impl Tool for CronAddTool {
                     &self.security,
                     command,
                     approved,
-                    &self.config.data_dir,
+                    &self.config.agent_workspace_dir(&self.agent_alias),
                 ) {
                     return Ok(ToolResult {
                         success: false,
