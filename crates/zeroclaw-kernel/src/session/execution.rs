@@ -701,6 +701,14 @@ impl SessionCoordinator {
             let mut last_provider_result = None;
             let mut approvals = super::approvals::UnconsumedApprovals::default();
             let mut elicitations = std::collections::BTreeMap::new();
+            // Keep a raw provider-attempt index while replaying. Settlement
+            // must still be able to close an adapter attempt when a partial
+            // projection cannot associate it with the command turn (for
+            // example after an early transport return). The event stream is
+            // the authority for which attempt actually started and whether a
+            // terminal observation already exists.
+            let mut provider_starts = std::collections::BTreeMap::new();
+            let mut provider_terminals = std::collections::BTreeSet::new();
             let cancelled = result.as_ref().err().is_some_and(zeroclaw_api::turn_stop::is_tool_loop_cancelled);
             let mut cancellation_history = Vec::new();
             loop {
@@ -728,6 +736,24 @@ impl SessionCoordinator {
                     {
                         last_provider_result = Some(event.clone());
                     }
+                    if event.turn_id.as_ref() == Some(&command.turn_id)
+                        && let Some(invocation_id) = &event.invocation_id
+                    {
+                        match event.body.kind() {
+                            EventKind::ProviderAttemptStarted => {
+                                provider_starts
+                                    .insert(invocation_id.clone(), event.event_id.clone());
+                            }
+                            EventKind::ProviderAttemptCompleted
+                            | EventKind::ProviderAttemptFailed
+                            | EventKind::InvocationCancelled
+                            | EventKind::InvocationOutcomeUnknown
+                            | EventKind::OutcomeReconciled => {
+                                provider_terminals.insert(invocation_id.clone());
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 projection.apply_page_for_turn(&page,&command.turn_id)?;
                 if cancelled {
@@ -737,7 +763,7 @@ impl SessionCoordinator {
                     break;
                 }
             }
-            let provider_unresolved: Vec<_> = projection
+            let projected_provider_unresolved: Vec<_> = projection
                 .invocations
                 .iter()
                 .filter(|(_, state)| {
@@ -755,6 +781,17 @@ impl SessionCoordinator {
                 .into_iter()
                 .flatten()
                 .collect();
+            let mut provider_unresolved = projected_provider_unresolved;
+            for (invocation_id, started_event_id) in provider_starts {
+                if provider_terminals.contains(&invocation_id)
+                    || provider_unresolved
+                        .iter()
+                        .any(|(id, _)| id == &invocation_id)
+                {
+                    continue;
+                }
+                provider_unresolved.push((invocation_id, started_event_id));
+            }
             let provider_unresolved_ids: std::collections::BTreeSet<_> = provider_unresolved
                 .iter()
                 .map(|(id, _)| id.clone())
