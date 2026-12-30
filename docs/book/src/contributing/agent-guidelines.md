@@ -49,34 +49,11 @@ Do not maintain another crate or repository inventory here. Use [Crates](../arch
 
 ## Stability And Risk
 
-The stability-tier definitions and versioning policy live in [FND-001](../foundations/fnd-001-intentional-architecture.md#stability-tiers). Component-local `AGENTS.md` files and plugin registry manifests are the target ownership model. Until every component has one, the table below is the canonical source for current assignments; do not copy it into another hand-maintained aggregate.
+[Stability tiers](../maintainers/stability-tiers.md) records the current tier of each component, what each tier promises and how a tier changes. It is the canonical source for current assignments; do not copy them into another hand-maintained list. The versioning policy lives in [FND-001](../foundations/fnd-001-intentional-architecture.md#what-breaking-means-for-the-product-version). Component-local `AGENTS.md` files and plugin registry manifests are the target ownership model.
 
 ### Current Stability Assignments
 
-| Component | Tier | Notes |
-| --- | --- | --- |
-| `zeroclaw-api` | Experimental | Stable at v1.0.0 (formal milestone) |
-| `zeroclaw-config` | Beta | Stable at v0.8.0 |
-| `zeroclaw-log` | Beta | Unified log emission, JSONL persistence, and broadcast hook |
-| `zeroclaw-providers` | Beta | |
-| `zeroclaw-memory` | Beta | |
-| `zeroclaw-infra` | Beta | |
-| `zeroclaw-buildinfo` | Experimental | Shared `build.rs` stamp: renders `git describe`, or `ZEROCLAW_BUILD_ID` when the checkout is absent, into `ZEROCLAW_VERSION` for the daemon and relay binaries; build-dependency only, no runtime API |
-| `zeroclaw-commands` | Experimental | Built-in command catalog and metadata |
-| `zeroclaw-goal` | Experimental | Transport-neutral Goal policy and execution contracts |
-| `zeroclaw-tool-call-parser` | Beta | Stable at v0.8.0 |
-| `zeroclaw-channels` | Experimental | Plugin migration at v1.0.0 |
-| `zeroclaw-tools` | Experimental | Plugin migration at v1.0.0 |
-| `zeroclaw-runtime` | Experimental | Agent runtime: agent loop, security, cron, SOP, skills, and observability |
-| `zeroclaw-gateway` | Experimental | Separate binary at v0.9.0 |
-| `zerocode` | Experimental | TUI onboarding wizard |
-| `zeroclaw-plugins` | Experimental | WASM plugin system and foundation for the v1.0.0 plugin ecosystem |
-| `zeroclaw-hardware` | Experimental | USB discovery, peripherals, and serial support |
-| `zeroclaw-macros` | Beta | Tightly coupled to the config schema |
-| `zeroclaw-eval` | Experimental | Agent evaluation harness with deterministic replay of LLM trace fixtures |
-| `zeroclaw-spawn` | Beta | Attribution-propagating `tokio::spawn` wrapper layered on `zeroclaw-log` |
-
-Stable components follow the breaking-change policy. Beta components may make breaking changes in a MINOR release with changelog notes. Experimental components carry no stability guarantee. Tiers are promoted, never demoted, through deliberate team decision.
+See [the crate tiers table](../maintainers/stability-tiers.md#crate-tiers).
 
 Change-risk routing is consequence-based, not path-based. Use the [maintainer label guide](../maintainers/labels.md#risk-labels) for the canonical definitions: `risk:low` covers documentation, fixtures, and mechanical metadata with no production, compatibility, build, release, or governance effect; `risk:medium` covers ordinary behavioral work; and `risk:high` covers concrete trust, credential, compatibility, governance, or release-authority boundaries. `domain:security` is independent from `risk:*` and identifies an effective security boundary.
 
