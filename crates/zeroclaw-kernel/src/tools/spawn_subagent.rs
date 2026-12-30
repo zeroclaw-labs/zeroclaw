@@ -622,6 +622,7 @@ impl SpawnSubagentTool {
         args: serde_json::Value,
         goal: Option<&crate::goal_accounting::GoalForegroundContext>,
     ) -> Result<ToolResult> {
+        let parent_ingress = zeroclaw_api::current_turn_ingress();
         // Depth-1 cap: a SubAgent may not spawn its own subagents.
         // The caller-side flag is set at registry construction time
         // from `AgentRunOverrides.is_subagent`, so the refusal fires
@@ -870,6 +871,7 @@ impl SpawnSubagentTool {
         let run_future = scope!(agent_alias: parent_alias, session_key: run_id => make_run());
         let scoped_turn = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, run_future);
 
+        let scoped_turn = zeroclaw_api::TOOL_LOOP_INGRESS.scope(parent_ingress, scoped_turn);
         if let Some(context) = goal {
             let deadline =
                 tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
