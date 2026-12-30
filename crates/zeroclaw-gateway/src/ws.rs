@@ -19,7 +19,7 @@ use axum::{
     http::{HeaderMap, header},
     response::IntoResponse,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FusedStream};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

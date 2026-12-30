@@ -4314,7 +4314,7 @@ mod tests {
     #[tokio::test]
     async fn native_cron_retains_provider_failure_without_scheduler_reexecution() {
         use axum::{Router, http::StatusCode, routing::post};
-        use zeroclaw_api::session_events::{EventCursor, EventKind, SessionEventStore};
+        use zeroclaw_api::session_events::{EventCursor, EventKind};
         use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
         for backend in
             zeroclaw_infra::session_events::installation::NativeBackend::supported_names()

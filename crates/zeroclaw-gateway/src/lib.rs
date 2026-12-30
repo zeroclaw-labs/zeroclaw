@@ -5481,9 +5481,14 @@ async fn run_native_gateway_turn(
         messages: agent
             .history()
             .iter()
-            .filter(|message| message.role != "system")
+            .filter(|message| {
+                !matches!(
+                    message,
+                    zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
+                        if chat.role == "system"
+                )
+            })
             .cloned()
-            .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
             .collect(),
         history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
     };
