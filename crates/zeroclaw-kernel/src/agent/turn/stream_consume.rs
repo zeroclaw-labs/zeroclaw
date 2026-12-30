@@ -1,6 +1,7 @@
 //! Streaming provider-response consumption for the turn loop.
 
 use super::events::{DraftEvent, StreamDelta};
+use super::native_replies::LiveReplySegment;
 use super::outcome::{
     StreamCancelledAfterOutput, StreamCancelledWithUsage, StreamInterruptedAfterOutput,
     StreamPreExecutedToolsWithoutFinalResponse, StreamSemanticEmptyCompletion,
@@ -129,6 +130,7 @@ pub(crate) struct StreamedChatOutcome {
     pub(crate) suppressed_protocol: bool,
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
     pub(crate) saw_pre_executed_tool_activity: bool,
+    pub(super) live_reply_occurrence: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +188,7 @@ pub(crate) async fn consume_provider_streaming_response(
         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
         guard_tools,
         known_tool_names,
+        None,
         // Test-only raw path: this wrapper exists so the protocol-buffering
         // tests can assert the unnormalized bytes. It is re-exported only
         // under `#[cfg(test)]`, and no production turn-loop path reaches it.
@@ -204,7 +207,7 @@ pub(crate) async fn consume_provider_streaming_response(
     clippy::too_many_arguments,
     reason = "Request exposure and protocol recognition need distinct tool projections"
 )]
-pub(crate) async fn consume_provider_streaming_response_with_policy(
+pub(super) async fn consume_provider_streaming_response_with_policy(
     model_provider: &dyn ModelProvider,
     request: ChatRequest<'_>,
     model: &str,
@@ -217,6 +220,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
     known_tool_names: &std::collections::HashSet<String>,
+    live_reply: Option<LiveReplySegment>,
 ) -> Result<StreamedChatOutcome> {
     consume_provider_streaming_response_inner(
         model_provider,
@@ -231,6 +235,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         policy,
         guard_tools,
         known_tool_names,
+        live_reply,
         true,
     )
     .await
@@ -253,6 +258,7 @@ async fn consume_provider_streaming_response_inner(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
     known_tool_names: &std::collections::HashSet<String>,
+    mut live_reply: Option<LiveReplySegment>,
     normalize: bool,
 ) -> Result<StreamedChatOutcome> {
     let request_tools = request.tools;
@@ -325,13 +331,11 @@ async fn consume_provider_streaming_response_inner(
                     if let Some(tx) = event_tx {
                         outcome.forwarded_live_deltas = true;
                         forward_visible!(@count $count_visible, forwarded);
-                        if tx
-                            .send(TurnEvent::Chunk {
-                                delta: forwarded.clone(),
-                            })
-                            .await
-                            .is_ok()
-                        {
+                        let event = match live_reply.as_mut() {
+                            Some(segment) => segment.forward(forwarded.clone()),
+                            None => TurnEvent::Chunk { delta: forwarded.clone() },
+                        };
+                        if tx.send(event).await.is_ok() {
                             forward_visible!(@delivered $count_visible);
                         }
                     }
@@ -503,6 +507,9 @@ async fn consume_provider_streaming_response_inner(
                 outcome.usage = Some(usage);
             }
             StreamEvent::ToolCall(tool_call) => {
+                if let Some(segment) = live_reply.as_mut() {
+                    segment.tool_boundary(!outcome.response_text.is_empty());
+                }
                 replay_blocking_activity = true;
                 outcome.tool_calls.push(tool_call);
             }
@@ -537,6 +544,9 @@ async fn consume_provider_streaming_response_inner(
             // relayed as TurnEvents but do not affect the agent's tool
             // dispatch loop.
             StreamEvent::PreExecutedToolCall { name, args } => {
+                if let Some(segment) = live_reply.as_mut() {
+                    segment.tool_boundary(!outcome.response_text.is_empty());
+                }
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = Uuid::new_v4().to_string();
@@ -556,6 +566,9 @@ async fn consume_provider_streaming_response_inner(
                 }
             }
             StreamEvent::PreExecutedToolResult { name, output } => {
+                if let Some(segment) = live_reply.as_mut() {
+                    segment.tool_boundary(!outcome.response_text.is_empty());
+                }
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = pre_executed_ids
@@ -716,6 +729,9 @@ async fn consume_provider_streaming_response_inner(
         .into());
     }
 
+    if !outcome.suppressed_protocol && outcome.tool_calls.is_empty() {
+        outcome.live_reply_occurrence = live_reply.and_then(LiveReplySegment::complete);
+    }
     Ok(outcome)
 }
 
@@ -2278,6 +2294,7 @@ mod tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
             &std::collections::HashSet::new(),
+            None,
         )
         .await
         .expect("stream must complete");
@@ -2315,6 +2332,7 @@ mod tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
             &std::collections::HashSet::new(),
+            None,
         )
         .await
         .expect("stream must complete");
@@ -2346,6 +2364,7 @@ mod tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
             &std::collections::HashSet::new(),
+            None,
         )
         .await
         .expect("stream must complete");

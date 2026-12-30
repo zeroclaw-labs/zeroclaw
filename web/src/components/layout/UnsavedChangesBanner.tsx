@@ -1,17 +1,19 @@
 // Top-of-page banner shown whenever the cross-section ConfigDraftStore
 // has pending edits. Lists the affected top-level section keys, offers
-// Save-all / Discard-all. Hides itself when there are no drafts.
+// Save-all / Discard-all. Retained save warnings remain visible after drafts clear.
 //
 // Section help and labels come from the gateway's section info; the
 // banner falls back to a humanized key if the section hasn't been
 // fetched yet.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Save, X } from 'lucide-react';
 import { Button } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { ApiError, getSections, type ValidationWarning } from '@/lib/api';
-import { validationWarningMessage } from '@/lib/validationWarnings';
+import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
+import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
+import { useConfigWarningTarget } from '@/hooks/useConfigWarningTarget';
 import {
   invalidNumberDraftMessage,
   invalidNumberDraftPath,
@@ -36,6 +38,27 @@ export default function UnsavedChangesBanner() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<ValidationWarning[]>([]);
+  const warningTarget = useConfigWarningTarget(setWarnings);
+  const [otherWarnings, setOtherWarnings] = useState<ValidationWarning[]>([]);
+  const previousDirtyCount = useRef(dirtyCount);
+
+  useEffect(() => subscribeConfigWarnings((incoming, announce) => {
+    // A local writer replaces the previous notice on its own surface.
+    setOtherWarnings(announce ? incoming : []);
+    setWarnings([]);
+  }), []);
+
+  useEffect(() => {
+    const clear = () => { setWarnings([]); setOtherWarnings([]); };
+    return subscribeConfigWarningAuthority(clear);
+  }, []);
+
+  useEffect(() => {
+    if (previousDirtyCount.current === 0 && dirtyCount > 0) {
+      setWarnings([]);
+    }
+    previousDirtyCount.current = dirtyCount;
+  }, [dirtyCount]);
 
   // Load section labels once so "channels" renders as "Channels", etc.
   useEffect(() => {
@@ -62,7 +85,23 @@ export default function UnsavedChangesBanner() {
     };
   }, []);
 
-  if (dirtyCount === 0) return null;
+  const visibleWarnings = [...warnings];
+  for (const warning of otherWarnings) {
+    if (!visibleWarnings.some((item) => item.code === warning.code && item.path === warning.path && item.message === warning.message)) {
+      visibleWarnings.push(warning);
+    }
+  }
+  const dismissWarnings = () => { setWarnings([]); setOtherWarnings([]); };
+
+  if (dirtyCount === 0 && visibleWarnings.length === 0) return null;
+
+  if (dirtyCount === 0) {
+    return (
+      <div className="border-b border-status-warning/25 bg-status-warning/[0.08] px-4 py-2">
+        <ConfigSaveWarnings warnings={visibleWarnings} onDismiss={dismissWarnings} />
+      </div>
+    );
+  }
 
   const labelFor = (key: string) => labels[key] ?? humanize(key);
   const sectionList = dirtySections.map(labelFor).join(', ');
@@ -72,8 +111,7 @@ export default function UnsavedChangesBanner() {
     setError(null);
     setWarnings([]);
     try {
-      const resp = await saveAll();
-      setWarnings(resp.warnings ?? []);
+      await saveAll(warningTarget);
     } catch (e) {
       if (e instanceof ApiError) {
         const env = e.envelope as { code?: string; message?: string; path?: string };
@@ -123,20 +161,17 @@ export default function UnsavedChangesBanner() {
           </Button>
         </div>
       </div>
-      {(invalidPath !== undefined || error) && (
-        <p className="text-xs text-status-error" role={invalidPath !== undefined ? 'alert' : undefined}>
-          {invalidPath !== undefined ? invalidNumberDraftMessage(invalidPath) : error}
+      {error && (
+        <p className="text-xs text-status-error">
+          {error}
         </p>
       )}
-      {warnings.length > 0 && (
-        <ul className="text-xs flex flex-col gap-0.5 text-pc-text-secondary">
-          {warnings.map((w, i) => (
-            <li key={`${w.path}-${i}`}>
-              ⚠ {w.path}: {validationWarningMessage(w)}
-            </li>
-          ))}
-        </ul>
+      {invalidPath !== undefined && (
+        <p className="text-xs text-status-error" role="alert">
+          {invalidNumberDraftMessage(invalidPath)}
+        </p>
       )}
+      <ConfigSaveWarnings warnings={visibleWarnings} onDismiss={dismissWarnings} />
     </div>
   );
 }

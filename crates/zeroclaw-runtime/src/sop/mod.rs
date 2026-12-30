@@ -29,6 +29,8 @@ pub mod wire;
 mod agent_integration_tests;
 
 #[cfg(test)]
+mod goal_model_call_tests;
+#[cfg(test)]
 mod loop_integration_tests;
 #[cfg(test)]
 mod session_prompt_turn_tests;
