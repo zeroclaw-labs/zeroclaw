@@ -227,3 +227,145 @@ fn cache_cap_eviction_keeps_the_breadcrumb_in_front() {
     assert_eq!(without_flag[4].content, "a5");
     assert_ne!(without_flag[0].content, crumb.content);
 }
+
+/// Runs `interfere` with a second handle right after the real backend's first
+/// read, the way a session tool in another component writes while channel
+/// startup is restoring the session.
+struct WritesAfterFirstRead {
+    inner: std::sync::Arc<dyn SessionBackend>,
+    writer: std::sync::Arc<dyn SessionBackend>,
+    interfere: fn(&dyn SessionBackend, &str),
+}
+
+impl SessionBackend for WritesAfterFirstRead {
+    fn load(&self, key: &str) -> Vec<ChatMessage> {
+        self.inner.load(key)
+    }
+    fn append(&self, key: &str, message: &ChatMessage) -> std::io::Result<()> {
+        self.inner.append(key, message)
+    }
+    fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+        self.inner.remove_last(key)
+    }
+    fn list_sessions(&self) -> Vec<String> {
+        self.inner.list_sessions()
+    }
+    fn reconcile_conversation_state(
+        &self,
+        key: &str,
+        decide: &mut zeroclaw_infra::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        let mut first = true;
+        self.inner
+            .reconcile_conversation_state(key, &mut |messages, flag| {
+                if std::mem::take(&mut first) {
+                    (self.interfere)(self.writer.as_ref(), key);
+                }
+                decide(messages, flag)
+            })
+    }
+}
+
+/// One row count over the cap that ends in an assistant row, one over it that
+/// ends in an unanswered user row, and one unanswered row under the cap.
+const CONCURRENT_APPEND_ROWS: [usize; 3] = [MAX_CHANNEL_HISTORY + 2, MAX_CHANNEL_HISTORY + 1, 3];
+
+fn seed_rows(backend: &dyn SessionBackend, key: &str, rows: usize) {
+    for i in 0..rows {
+        let message = if i % 2 == 0 {
+            ChatMessage::user(format!("turn {i}"))
+        } else {
+            ChatMessage::assistant(format!("reply {i}"))
+        };
+        backend.append(key, &message).unwrap();
+    }
+}
+
+fn role_and_content(messages: &[ChatMessage]) -> Vec<(&str, &str)> {
+    messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect()
+}
+
+fn assert_hydration_keeps_a_concurrent_append(
+    open: &dyn Fn() -> std::sync::Arc<dyn SessionBackend>,
+    rows: usize,
+) {
+    let key = "concurrent";
+    let inner = open();
+    seed_rows(inner.as_ref(), key, rows);
+    let backend = WritesAfterFirstRead {
+        inner: inner.clone(),
+        writer: open(),
+        interfere: |writer, key| {
+            writer
+                .append(key, &ChatMessage::user("appended meanwhile"))
+                .unwrap();
+        },
+    };
+
+    let hydrated = hydrate_session_transcript(&backend, key)
+        .expect("reconciliation must succeed")
+        .expect("session must hydrate");
+
+    let stored = inner.load(key);
+    assert!(
+        stored.iter().any(|m| m.content == "appended meanwhile"),
+        "the appended message was overwritten: {:?}",
+        role_and_content(&stored)
+    );
+    assert_eq!(
+        role_and_content(&hydrated.messages),
+        role_and_content(&stored),
+        "the restored conversation must match storage"
+    );
+}
+
+fn assert_hydration_restores_nothing_once_deleted(
+    open: &dyn Fn() -> std::sync::Arc<dyn SessionBackend>,
+) {
+    let key = "deleted";
+    let inner = open();
+    seed_rows(inner.as_ref(), key, MAX_CHANNEL_HISTORY + 2);
+    let backend = WritesAfterFirstRead {
+        inner: inner.clone(),
+        writer: open(),
+        interfere: |writer, key| {
+            writer.delete_session(key).unwrap();
+        },
+    };
+
+    let hydrated = hydrate_session_transcript(&backend, key).expect("nothing failed");
+
+    assert!(hydrated.is_none(), "a deleted session must not be restored");
+    assert!(inner.load(key).is_empty());
+}
+
+#[test]
+fn hydration_and_concurrent_writers_jsonl() {
+    let fresh = || tempfile::TempDir::new().unwrap();
+    let open_in = |dir: &std::path::Path| -> std::sync::Arc<dyn SessionBackend> {
+        std::sync::Arc::new(zeroclaw_infra::session_store::SessionStore::new(dir).unwrap())
+    };
+    for rows in CONCURRENT_APPEND_ROWS {
+        let tmp = fresh();
+        assert_hydration_keeps_a_concurrent_append(&|| open_in(tmp.path()), rows);
+    }
+    let tmp = fresh();
+    assert_hydration_restores_nothing_once_deleted(&|| open_in(tmp.path()));
+}
+
+#[test]
+fn hydration_and_concurrent_writers_sqlite() {
+    let fresh = || tempfile::TempDir::new().unwrap();
+    let open_in = |dir: &std::path::Path| -> std::sync::Arc<dyn SessionBackend> {
+        std::sync::Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir).unwrap())
+    };
+    for rows in CONCURRENT_APPEND_ROWS {
+        let tmp = fresh();
+        assert_hydration_keeps_a_concurrent_append(&|| open_in(tmp.path()), rows);
+    }
+    let tmp = fresh();
+    assert_hydration_restores_nothing_once_deleted(&|| open_in(tmp.path()));
+}
