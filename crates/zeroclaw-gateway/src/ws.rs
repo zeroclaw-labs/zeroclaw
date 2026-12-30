@@ -161,6 +161,7 @@ pub async fn handle_ws_chat(
     State(state): State<AppState>,
     dashboard: Option<Extension<Arc<crate::dashboard_session::DashboardAuth>>>,
     dashboard_caller: Option<Extension<crate::dashboard_session::DashboardCaller>>,
+    dashboard_session: Option<Extension<Arc<crate::dashboard_session::SessionAuth>>>,
     core: Option<Extension<crate::core_rpc::CoreRpc>>,
     Query(params): Query<WsQuery>,
     headers: HeaderMap,
@@ -171,9 +172,15 @@ pub async fn handle_ws_chat(
     // applies the account's grants and keeps the conversation as its own.
     // The socket closes when the session ends or no longer admits it. An
     // administrator session keeps the in-process chat below.
+    let dashboard_session = dashboard_session.map(|Extension(session)| session);
     let dashboard_caller = dashboard_caller
         .map(|Extension(caller)| caller)
-        .or_else(crate::dashboard_session::current_caller);
+        .or_else(crate::dashboard_session::current_caller)
+        .or_else(|| {
+            dashboard_session
+                .clone()
+                .map(crate::dashboard_session::DashboardCaller::Session)
+        });
     if state.pairing.require_pairing()
         && extract_ws_token(&headers, params.token.as_deref()).is_none()
         && let Some(caller) = crate::dashboard_core::core_caller_with_dashboard_caller(

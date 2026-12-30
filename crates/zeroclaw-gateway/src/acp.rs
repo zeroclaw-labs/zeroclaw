@@ -32,6 +32,7 @@ pub struct AcpQuery {
 pub async fn handle_ws_acp(
     State(state): State<AppState>,
     dashboard_caller: Option<Extension<crate::dashboard_session::DashboardCaller>>,
+    dashboard_session: Option<Extension<Arc<crate::dashboard_session::SessionAuth>>>,
     Query(params): Query<AcpQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -46,15 +47,15 @@ pub async fn handle_ws_acp(
     let caller = dashboard_caller
         .map(|Extension(caller)| caller)
         .or_else(crate::dashboard_session::current_caller);
-    let (dashboard_subject, dashboard_operator) = match caller.as_ref() {
-        Some(crate::dashboard_session::DashboardCaller::Session(session)) => (
-            Some(session.principal().id.0.clone()),
-            caller
-                .as_ref()
-                .is_some_and(|caller| caller.admit_operator().is_ok()),
-        ),
-        _ => (None, false),
-    };
+    let dashboard_session = dashboard_session.map(|Extension(session)| session);
+    let session = dashboard_session.clone().or_else(|| match caller.as_ref() {
+        Some(crate::dashboard_session::DashboardCaller::Session(session)) => Some(session.clone()),
+        _ => None,
+    });
+    let dashboard_subject = session
+        .as_ref()
+        .map(|session| session.principal().id.0.clone());
+    let dashboard_operator = session.as_ref().is_some_and(|session| session.is_admin());
     if state.pairing.require_pairing() {
         let token = extract_ws_token(&headers, params.token.as_deref()).unwrap_or("");
         if !state.pairing.is_authenticated(token) && dashboard_subject.is_none() {
