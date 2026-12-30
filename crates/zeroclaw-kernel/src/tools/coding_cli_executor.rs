@@ -1,8 +1,9 @@
 use crate::platform::RuntimeAdapter;
 use crate::security::traits::Sandbox;
+use crate::tools::shell_env::{command_env_snapshot, reapply_command_env};
 use crate::util::shell_escape;
 use async_trait::async_trait;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,16 +76,7 @@ impl CodingCliExecutor for RuntimeCodingCliExecutor {
 
         let runtime_sandbox_env = command_env_snapshot(&process);
         process.env_clear();
-        for (key, value) in runtime_sandbox_env {
-            match value {
-                Some(value) => {
-                    process.env(key, value);
-                }
-                None => {
-                    process.env_remove(key);
-                }
-            }
-        }
+        reapply_command_env(&mut process, runtime_sandbox_env);
         for (key, value) in command.env {
             process.env(key, value);
         }
@@ -95,14 +87,6 @@ impl CodingCliExecutor for RuntimeCodingCliExecutor {
             .map_err(|_| CodingCliExecutionError::Timeout)?
             .map_err(CodingCliExecutionError::Io)
     }
-}
-
-fn command_env_snapshot(process: &tokio::process::Command) -> Vec<(OsString, Option<OsString>)> {
-    process
-        .as_std()
-        .get_envs()
-        .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
-        .collect()
 }
 
 fn native_command(
@@ -126,6 +110,8 @@ fn shell_command(command: &CodingCliCommand) -> String {
 #[cfg(all(test, feature = "tool-codex-cli"))]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "windows"))]
+    use std::ffi::OsString;
     use std::path::PathBuf;
     #[cfg(not(target_os = "windows"))]
     use {
@@ -147,12 +133,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn native_command_uses_the_command_specific_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let launcher_dir = tempfile::tempdir().unwrap();
         let launcher = launcher_dir.path().join("codex");
-        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
         let mut command = CodingCliCommand::new("codex", PathBuf::from("."), 1);
         command.env("PATH", launcher_dir.path().as_os_str());
 

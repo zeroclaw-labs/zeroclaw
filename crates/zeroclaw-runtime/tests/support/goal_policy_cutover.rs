@@ -102,6 +102,13 @@ impl GoalSessionExecutionLease for CutoverLease {
         Ok(Vec::new())
     }
 
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _: &GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture must not checkpoint a refused parent turn")
+    }
+
     async fn run_parent_turn(
         &mut self,
         _operation: &GoalOperationScope,

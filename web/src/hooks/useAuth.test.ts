@@ -430,6 +430,8 @@ test("providers and a live cookie session: signed in", async () => {
 
 test("expiry keeps the page, and re-auth as the same account resumes it", async () => {
   await mountSignedIn();
+  const usable: boolean[] = [];
+  const unsubscribe = auth.subscribeUsableOidcSession(() => usable.push(auth.getUsableOidcSession() !== null));
   let resumed = 0;
   const onResumed = () => {
     resumed += 1;
@@ -439,6 +441,8 @@ test("expiry keeps the page, and re-auth as the same account resumes it", async 
   await fire("reauth");
   assert.equal(state().reauthRequired, true);
   assert.equal(state().isAuthenticated, true);
+  assert.equal(auth.getUsableOidcSession(), null);
+  assert.equal(auth.getOidcSession()?.principal_id, "principal-a");
 
   // Requests made after expiry are refused as unknown sessions; that is still
   // the expiry, not a sign-out.
@@ -454,6 +458,9 @@ test("expiry keeps the page, and re-auth as the same account resumes it", async 
   assert.equal(state().isAuthenticated, true);
   assert.equal(state().session?.csrf_token, "csrf-2");
   assert.equal(auth.getOidcSession()?.csrf_token, "csrf-2");
+  assert.equal(auth.getUsableOidcSession()?.csrf_token, "csrf-2");
+  assert.deepEqual(usable, [false, true]);
+  unsubscribe();
   assert.equal(resumed, 1);
   assert.equal(reloads, 0);
 });
@@ -746,6 +753,7 @@ test("a session past its deadline asks for re-auth on the server's clock", async
     });
   await mount();
   assert.equal(state().reauthRequired, true);
+  assert.equal(auth.getUsableOidcSession(), null);
 });
 
 test("re-auth opens the provider's popup; a blocked popup can continue in the tab", async () => {

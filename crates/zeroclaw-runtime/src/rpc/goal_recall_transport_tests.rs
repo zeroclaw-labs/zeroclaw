@@ -379,11 +379,12 @@ pub(super) async fn assert_recall_scenario(
         return;
     };
     let queries = memory.queries.lock().unwrap();
+    let resume_query = resume.replace('\n', " ");
     assert!(queries.iter().any(|(query, _)| query == &start));
-    assert!(queries.iter().any(|(query, _)| query == &resume));
+    assert!(queries.iter().any(|(query, _)| query == &resume_query));
     for (query, scope) in queries.iter() {
         assert!(
-            query == &start || query == &resume,
+            query == &start || query == &resume_query,
             "unexpected query: {query}"
         );
         assert_eq!(scope.as_deref(), Some(format!("rpc_{SESSION_ID}").as_str()));

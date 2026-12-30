@@ -112,6 +112,7 @@ mod tests {
                 output_tokens: Some(50),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -139,6 +140,7 @@ mod tests {
         assert!(json.contains("\"type\":\"Chat\""));
 
         let tool_result = ConversationMessage::ToolResults(vec![ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: "1".into(),
             content: "done".into(),
             tool_name: String::new(),

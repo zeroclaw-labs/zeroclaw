@@ -30,11 +30,15 @@ async fn auto_recall_off_sends_no_memory_block() {
     }
     // Seeding never contacts the provider; each run rewrites the config with
     // its own mock's address.
-    write_config(&config_dir, "http://127.0.0.1:9", true);
+    write_config(&config_dir, "http://127.0.0.1:9", true, false);
     seed_memories(&config_dir).await;
 
-    let off = first_turn_request(&config_dir, &home, false).await;
-    let on = first_turn_request(&config_dir, &home, true).await;
+    let off = first_turn_request(&config_dir, &home, false, false)
+        .await
+        .provider;
+    let on = first_turn_request(&config_dir, &home, true, false)
+        .await
+        .provider;
 
     // Control: with the default, both memories are injected, which proves
     // they reach the REPL's recall.
@@ -62,9 +66,65 @@ async fn auto_recall_off_sends_no_memory_block() {
     );
 }
 
+/// With the external rerank stage configured, a turn with `auto_recall = false`
+/// never sends memory text to the rerank endpoint; with recall on, the same
+/// install calls it once and still injects both memories.
+#[tokio::test]
+async fn auto_recall_off_never_calls_the_external_reranker() {
+    let root = tempfile::tempdir().expect("temporary test root");
+    let config_dir = root.path().join("config");
+    let home = root.path().join("home");
+    for dir in [&config_dir, &home] {
+        std::fs::create_dir(dir).expect("create a test directory");
+    }
+    write_config(&config_dir, "http://127.0.0.1:9", true, true);
+    seed_memories(&config_dir).await;
+
+    let off = first_turn_request(&config_dir, &home, false, true).await;
+    let on = first_turn_request(&config_dir, &home, true, true).await;
+
+    // Control: with recall on, the endpoint orders the two candidates and
+    // both are injected.
+    assert_eq!(
+        on.rerank_calls, 1,
+        "with auto_recall on the external reranker must be called once"
+    );
+    let on_message = last_user_message(&on.provider);
+    assert_eq!(
+        memory_entries(&on_message).len(),
+        2,
+        "with auto_recall on both seeded memories must be injected:\n{on_message}"
+    );
+
+    assert_eq!(
+        off.rerank_calls, 0,
+        "auto_recall = false must not send memory text to the rerank endpoint"
+    );
+    let off_message = last_user_message(&off.provider);
+    assert!(
+        !off_message.contains(MEMORY_CONTEXT_OPEN),
+        "auto_recall = false must not inject a memory block:\n{off_message}"
+    );
+}
+
 /// Writes the install config. `auto_recall` sets the default agent's
-/// `[agents.default.memory] auto_recall`.
-fn write_config(config_dir: &Path, provider_uri: &str, auto_recall: bool) {
+/// `[agents.default.memory] auto_recall`; `external_rerank` turns on the
+/// external rerank stage at `<provider_uri>/v1/rerank`, from two candidates.
+fn write_config(config_dir: &Path, provider_uri: &str, auto_recall: bool, external_rerank: bool) {
+    let rerank = if external_rerank {
+        format!(
+            r#"rerank_enabled = true
+rerank_strategy = "external"
+rerank_threshold = 2
+
+[memory.external_rerank]
+endpoint = "{provider_uri}/v1/rerank"
+allow_private_endpoint = true
+"#
+        )
+    } else {
+        String::new()
+    };
     std::fs::write(
         config_dir.join("config.toml"),
         format!(
@@ -81,6 +141,7 @@ provider_backoff_ms = 0
 [memory]
 auto_save = false
 min_relevance_score = 0.0
+{rerank}
 
 [risk_profiles.default]
 
@@ -135,14 +196,33 @@ async fn seed_memories(config_dir: &Path) {
     }
 }
 
+/// What one interactive turn sent out.
+struct TurnRequests {
+    /// The body of the turn's first provider request.
+    provider: serde_json::Value,
+    /// How many requests reached the rerank endpoint.
+    rerank_calls: usize,
+}
+
 /// Runs one interactive turn and `/quit` with the given `auto_recall`, and
-/// returns the body of the turn's first provider request.
+/// returns what the turn sent to the provider and the rerank endpoint.
 async fn first_turn_request(
     config_dir: &Path,
     home: &Path,
     auto_recall: bool,
-) -> serde_json::Value {
+    external_rerank: bool,
+) -> TurnRequests {
     let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/rerank"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": 0.8}
+            ]
+        })))
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(|request: &wiremock::Request| {
@@ -165,7 +245,7 @@ async fn first_turn_request(
         })
         .mount(&server)
         .await;
-    write_config(config_dir, &server.uri(), auto_recall);
+    write_config(config_dir, &server.uri(), auto_recall, external_rerank);
 
     // The child starts from an empty environment: an inherited `ZEROCLAW_*`
     // variable overrides the fixture config (`ZEROCLAW_memory__auto_save`, for
@@ -208,10 +288,18 @@ async fn first_turn_request(
     );
 
     let requests = server.received_requests().await.expect("recorded requests");
+    let rerank_calls = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/rerank")
+        .count();
     let first = requests
-        .first()
+        .iter()
+        .find(|request| request.url.path() == "/chat/completions")
         .expect("the interactive turn must reach the provider");
-    serde_json::from_slice(&first.body).expect("provider request JSON")
+    TurnRequests {
+        provider: serde_json::from_slice(&first.body).expect("provider request JSON"),
+        rerank_calls,
+    }
 }
 
 /// The newest user message in a chat-completions request body.

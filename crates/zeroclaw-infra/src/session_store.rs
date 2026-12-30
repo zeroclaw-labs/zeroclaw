@@ -2,7 +2,10 @@
 
 #[cfg(unix)]
 use crate::session_backend::SessionEffectAuthorization;
-use crate::session_backend::{SessionBackend, SessionTranscriptRow};
+use crate::session_backend::{
+    SessionBackend, SessionDeletionAdmission, SessionDeletionAuthorization,
+    SessionDeletionCandidate, SessionTranscriptRow,
+};
 use crate::session_disposition::jsonl::{self, Entry};
 #[cfg(unix)]
 use crate::session_disposition::{
@@ -13,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use zeroclaw_api::model_provider::ChatMessage;
 pub use zeroclaw_api::session_keys::sanitize_session_key;
@@ -21,6 +25,66 @@ pub use zeroclaw_api::session_keys::sanitize_session_key;
 pub(crate) struct MutationState {
     migrated: bool,
     receipt_state_uncertain: bool,
+    deletion_observations: HashMap<PathBuf, Vec<Weak<AtomicBool>>>,
+    append_observations: HashMap<PathBuf, Vec<Weak<AtomicBool>>>,
+}
+
+// Resolve aliases before unlink or rewrite changes the file identity.
+fn append_observation_paths(state: &MutationState, path: &Path) -> Vec<PathBuf> {
+    state
+        .append_observations
+        .keys()
+        .filter(|observed| *observed == path || possibly_same_transcript(observed, path))
+        .cloned()
+        .collect()
+}
+
+fn invalidate_transcript_observations(
+    state: &mut MutationState,
+    path: &Path,
+    append_paths: Vec<PathBuf>,
+) {
+    let observations = state.deletion_observations.remove(path);
+    let append_observations = append_paths
+        .iter()
+        .filter_map(|path| state.append_observations.remove(path));
+    for token in observations
+        .into_iter()
+        .chain(append_observations)
+        .flatten()
+    {
+        if let Some(token) = token.upgrade() {
+            token.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn possibly_same_transcript(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (
+        std::fs::symlink_metadata(first),
+        std::fs::symlink_metadata(second),
+    ) {
+        (Ok(first), Ok(second)) => first.dev() == second.dev() && first.ino() == second.ino(),
+        _ => true,
+    }
+}
+
+#[cfg(windows)]
+fn possibly_same_transcript(first: &Path, second: &Path) -> bool {
+    match (
+        same_file::Handle::from_path(first),
+        same_file::Handle::from_path(second),
+    ) {
+        (Ok(first), Ok(second)) => first == second,
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn possibly_same_transcript(_first: &Path, _second: &Path) -> bool {
+    true
 }
 
 pub(crate) type MutationLock = parking_lot::Mutex<MutationState>;
@@ -42,11 +106,303 @@ pub struct SessionStore {
     mutation_lock: Arc<MutationLock>,
 }
 
+struct JsonlDeletionAdmission {
+    store: Arc<SessionStore>,
+    candidates: Vec<(String, PathBuf)>,
+    selected: Option<(String, PathBuf)>,
+    current: Arc<AtomicBool>,
+}
+
+struct JsonlExistingAppend {
+    store: Arc<SessionStore>,
+    key: String,
+    current: Arc<AtomicBool>,
+}
+
+impl crate::session_backend::ExistingSessionAppend for JsonlExistingAppend {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn append(
+        &self,
+        message: &ChatMessage,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        include_count: bool,
+        committed: &mut dyn FnMut(),
+    ) -> std::io::Result<Option<usize>> {
+        let _guard = self.store.mutation_guard()?;
+        if !self.current.load(Ordering::Acquire)
+            || !validate_jsonl_session_file_path(&self.store.session_path(&self.key))?
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let _authority = authorize(None)?;
+        let count = include_count
+            .then(|| self.store.try_load(&self.key).map(|items| items.len() + 1))
+            .transpose()?;
+        self.store.append_unlocked(&self.key, message)?;
+        committed();
+        Ok(count)
+    }
+}
+
+impl Drop for JsonlExistingAppend {
+    fn drop(&mut self) {
+        let path = self.store.session_path(&self.key);
+        let mut guard = self.store.mutation_lock.lock();
+        if let Some(tokens) = guard.append_observations.get_mut(&path) {
+            tokens.retain(|token| {
+                !token.ptr_eq(&Arc::downgrade(&self.current)) && token.strong_count() > 0
+            });
+            if tokens.is_empty() {
+                guard.append_observations.remove(&path);
+            }
+        }
+    }
+}
+
+// A JSONL filename is not provenance: sanitization applies to the entire
+// historical key. Only accept a spelling where that transformation is injective
+// and the directory has a positively established bytewise lookup policy.
+#[cfg(target_os = "linux")]
+fn bytewise_directory(directory: &Path) -> std::io::Result<bool> {
+    use rustix::fs::{fstatfs, ioctl_getflags};
+    let fd = std::fs::File::open(directory)?;
+    const EXT_SUPER_MAGIC: u64 = 0xef53;
+    const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+    let fs = fstatfs(&fd).map_err(std::io::Error::other)?;
+    if fs.f_type as u64 != EXT_SUPER_MAGIC {
+        return Ok(false);
+    }
+    let flags = ioctl_getflags(&fd).map_err(std::io::Error::other)?;
+    Ok(flags.bits() & FS_CASEFOLD_FL == 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bytewise_directory(_directory: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+fn jsonl_key_has_unique_spelling(key: &str, bytewise: bool) -> bool {
+    bytewise && !key.contains('_') && sanitize_session_key(key) == key
+}
+
+fn proved_jsonl_path(directory: &Path, key: &str, path: &Path) -> std::io::Result<bool> {
+    if !jsonl_key_has_unique_spelling(key, bytewise_directory(directory)?) {
+        return Ok(false);
+    }
+    let Some(file_name) = path.file_name() else {
+        return Ok(false);
+    };
+    let mut found = false;
+    for entry in std::fs::read_dir(directory)? {
+        if entry?.file_name() == file_name {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(path)?.nlink() != 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn jsonl_deletion_observation(
+    candidates: &[(String, PathBuf)],
+) -> std::io::Result<Vec<SessionDeletionCandidate>> {
+    let mut present = Vec::new();
+    for (key, path) in candidates {
+        if validate_jsonl_session_file_path(path)? {
+            present.push(SessionDeletionCandidate {
+                key: key.clone(),
+                principal: None,
+            });
+        }
+    }
+    Ok(present)
+}
+
+fn jsonl_deletion_target(
+    directory: &Path,
+    candidates: &[(String, PathBuf)],
+    present: &[SessionDeletionCandidate],
+) -> std::io::Result<Option<(String, PathBuf)>> {
+    if present.len() > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ambiguous session keys; refusing deletion",
+        ));
+    }
+    let Some(candidate) = present.first() else {
+        return Ok(None);
+    };
+    let Some((key, path)) = candidates.iter().find(|(key, _)| key == &candidate.key) else {
+        return Err(std::io::Error::other("invalid deletion observation"));
+    };
+    if !proved_jsonl_path(directory, key, path)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "JSONL session identity cannot be established",
+        ));
+    }
+    Ok(Some((key.clone(), path.clone())))
+}
+
+impl JsonlDeletionAdmission {
+    fn observe_and_effect(
+        &self,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let present = jsonl_deletion_observation(&self.candidates)?;
+        let _authority = authorize(&present)?;
+        if !self.current.load(Ordering::Acquire)
+            || jsonl_deletion_target(&self.store.sessions_dir, &self.candidates, &present)?
+                != self.selected
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session deletion target changed",
+            ));
+        }
+        effect()
+    }
+
+    fn delete_locked(
+        &self,
+        guard: &mut MutationState,
+        authorize: &SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let present = jsonl_deletion_observation(&self.candidates)?;
+        let _authority = authorize(&present)?;
+        if !self.current.load(Ordering::Acquire)
+            || jsonl_deletion_target(&self.store.sessions_dir, &self.candidates, &present)?
+                != self.selected
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session deletion target changed",
+            ));
+        }
+        let Some((key, _)) = self.selected.as_ref() else {
+            return Ok(false);
+        };
+        self.store.delete_session_unlocked(guard, key)
+    }
+
+    fn try_mutation_guard(&self) -> io::Result<MutationGuard<'_>> {
+        let mut process = self
+            .store
+            .mutation_lock
+            .try_lock()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        if process.migrated || process.receipt_state_uncertain {
+            return Err(inactive_jsonl());
+        }
+        let directory = jsonl::try_lock_directory(&self.store.sessions_dir)?;
+        self.store.finish_mutation_guard(&directory, &mut process)?;
+        Ok((directory, process))
+    }
+}
+
+impl SessionDeletionAdmission for JsonlDeletionAdmission {
+    fn selected_key(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(key, _)| key.as_str())
+    }
+    fn principal(&self) -> Option<&str> {
+        None
+    }
+
+    fn queue_identity_is_exact(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    fn with_current(
+        &self,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let _guard = self.store.mutation_guard()?;
+        self.observe_and_effect(authorize, effect)
+    }
+
+    fn try_with_current(
+        &self,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let _guard = self.try_mutation_guard()?;
+        self.observe_and_effect(authorize, effect)
+    }
+
+    fn delete(&self, authorize: &SessionDeletionAuthorization<'_>) -> std::io::Result<bool> {
+        let mut guard = self.store.mutation_guard()?;
+        self.delete_locked(&mut guard.1, authorize)
+    }
+
+    fn try_delete(&self, authorize: &SessionDeletionAuthorization<'_>) -> std::io::Result<bool> {
+        let mut guard = self.try_mutation_guard()?;
+        self.delete_locked(&mut guard.1, authorize)
+    }
+
+    #[cfg(unix)]
+    fn try_delete_with_disposition(
+        &self,
+        witness: &SessionDispositionWitness,
+        authorize: &SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let mut guard = self.try_mutation_guard()?;
+        let mut changed = false;
+        self.observe_and_effect(authorize, &mut || {
+            if self.selected_key() != Some(witness.backend_key.as_str()) {
+                return Err(io::Error::other(
+                    "deletion witness targets a different session",
+                ));
+            }
+            changed = self.store.publish_deletion_marker(
+                &mut guard,
+                witness,
+                |staged, target| staged.replace(target),
+                jsonl::Directory::sync,
+            )?;
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+}
+
+impl Drop for JsonlDeletionAdmission {
+    fn drop(&mut self) {
+        if let Some((_, path)) = self.selected.as_ref() {
+            let mut guard = self.store.mutation_lock.lock();
+            if let Some(observers) = guard.deletion_observations.get_mut(path) {
+                observers.retain(|observer| {
+                    observer
+                        .upgrade()
+                        .is_some_and(|token| !Arc::ptr_eq(&token, &self.current))
+                });
+                if observers.is_empty() {
+                    guard.deletion_observations.remove(path);
+                }
+            }
+        }
+    }
+}
+
 impl SessionStore {
     /// Create a new session store, ensuring the sessions directory exists.
     pub fn new(workspace_dir: &Path) -> std::io::Result<Self> {
         let sessions_dir = workspace_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir)?;
+        let sessions_dir = sessions_dir.canonicalize()?;
         let mutation_lock = mutation_lock_for(&sessions_dir)?;
         {
             let mut state = mutation_lock.lock();
@@ -183,14 +539,23 @@ impl SessionStore {
             return Err(inactive_jsonl());
         }
         let directory = jsonl::lock_directory(&self.sessions_dir, false)?;
+        self.finish_mutation_guard(&directory, &mut process)?;
+        Ok((directory, process))
+    }
+
+    fn finish_mutation_guard(
+        &self,
+        _directory: &File,
+        process: &mut MutationState,
+    ) -> io::Result<()> {
         // The OS lock serializes cooperating processes as well. An inactive
         // flag cached by one process can't fence a writer in another.
         let workspace_dir = self.sessions_dir.parent().unwrap_or_else(|| Path::new(""));
-        refresh_migration_state(workspace_dir, &self.sessions_dir, &mut process)?;
+        refresh_migration_state(workspace_dir, &self.sessions_dir, process)?;
         if process.migrated {
             return Err(inactive_jsonl());
         }
-        Ok((directory, process))
+        Ok(())
     }
 
     fn append_unlocked(
@@ -353,6 +718,10 @@ impl SessionStore {
     /// a `clear_messages` call and be misread by a later restore.
     pub fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
         let _guard = self.mutation_guard()?;
+        self.clear_messages_unlocked(session_key)
+    }
+
+    fn clear_messages_unlocked(&self, session_key: &str) -> std::io::Result<usize> {
         let file = open_writable_session_legacy(&self.session_path(session_key))?;
         let _ = std::fs::remove_file(self.trim_breadcrumb_path(session_key));
         let Some(file) = file else {
@@ -371,11 +740,15 @@ impl SessionStore {
     /// file) so stale provenance cannot affect a later session that reuses
     /// the same key.
     pub fn delete_session(&self, session_key: &str) -> std::io::Result<bool> {
-        let _guard = self.mutation_guard()?;
-        self.delete_session_unlocked(session_key)
+        let mut guard = self.mutation_guard()?;
+        self.delete_session_unlocked(&mut guard.1, session_key)
     }
 
-    fn delete_session_unlocked(&self, session_key: &str) -> std::io::Result<bool> {
+    fn delete_session_unlocked(
+        &self,
+        guard: &mut MutationState,
+        session_key: &str,
+    ) -> std::io::Result<bool> {
         let path = self.session_path(session_key);
         let crumb_path = self.trim_breadcrumb_path(session_key);
         if open_writable_session_legacy(&path)?.is_none() {
@@ -383,7 +756,9 @@ impl SessionStore {
             let _ = std::fs::remove_file(&crumb_path);
             return Ok(had_crumb);
         }
+        let append_paths = append_observation_paths(guard, &path);
         std::fs::remove_file(&path)?;
+        invalidate_transcript_observations(guard, &path, append_paths);
         let _ = std::fs::remove_file(crumb_path);
         Ok(true)
     }
@@ -431,11 +806,26 @@ impl SessionStore {
         P: FnOnce(jsonl::Staged<'_>, &str) -> io::Result<()>,
         S: FnOnce(&jsonl::Directory) -> io::Result<()>,
     {
-        let guard = self.mutation_guard()?;
+        let mut guard = self.mutation_guard()?;
         let _authority = authorize(None)?;
         if expected_owner.is_some() {
             return Ok(false);
         }
+        self.publish_deletion_marker(&mut guard, witness, publish, sync_published)
+    }
+
+    #[cfg(unix)]
+    fn publish_deletion_marker<P, S>(
+        &self,
+        guard: &mut MutationGuard<'_>,
+        witness: &SessionDispositionWitness,
+        publish: P,
+        sync_published: S,
+    ) -> io::Result<bool>
+    where
+        P: FnOnce(jsonl::Staged<'_>, &str) -> io::Result<()>,
+        S: FnOnce(&jsonl::Directory) -> io::Result<()>,
+    {
         let bytes = jsonl::encode(witness)?;
         let directory = jsonl::Directory::for_lock(&self.sessions_dir, &guard.0)?;
         if directory.read_identity()?.as_ref() != Some(&witness.identity) {
@@ -455,7 +845,10 @@ impl SessionStore {
         // Once rename is attempted, an error does not prove no effect. The
         // transition owner must resolve it using the exact marker; never
         // roll back by seeding a transcript or unlinking the destination.
+        let path = self.sessions_dir.join(&name);
+        let append_paths = append_observation_paths(&guard.1, &path);
         publish(staged, &name)?;
+        invalidate_transcript_observations(&mut guard.1, &path, append_paths);
         sync_published(&directory)?;
         Ok(true)
     }
@@ -722,6 +1115,10 @@ fn classify_session(path: &Path) -> io::Result<Entry> {
     jsonl::classify(path)
 }
 
+fn validate_jsonl_session_file_path(path: &Path) -> io::Result<bool> {
+    open_writable_session(path).map(|file| file.is_some())
+}
+
 fn open_writable_session(path: &Path) -> io::Result<Option<File>> {
     match classify_session(path)? {
         Entry::Missing => Ok(None),
@@ -757,7 +1154,7 @@ pub(crate) fn mutation_lock_for(sessions_dir: &Path) -> std::io::Result<Arc<Muta
     let migrated = locks.get(&key).is_some_and(|record| record.migrated);
     let lock = Arc::new(MutationLock::new(MutationState {
         migrated,
-        receipt_state_uncertain: false,
+        ..MutationState::default()
     }));
     locks.insert(
         key,
@@ -803,6 +1200,81 @@ pub(crate) fn forget_session_directory_migration_state_for_test(
 }
 
 impl SessionBackend for SessionStore {
+    fn admit_existing_append(
+        self: Arc<Self>,
+        keys: &[&str],
+        lookup: crate::session_backend::AppendKeyLookup,
+    ) -> std::io::Result<Option<Box<dyn crate::session_backend::ExistingSessionAppend>>> {
+        let mut guard = self.mutation_guard()?;
+        let listed = matches!(lookup, crate::session_backend::AppendKeyLookup::Listed)
+            .then(|| self.list_sessions());
+        for &key in keys {
+            if listed
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|name| name == key))
+            {
+                continue;
+            }
+            let path = self.session_path(key);
+            if validate_jsonl_session_file_path(&path)? {
+                let current = Arc::new(AtomicBool::new(true));
+                guard
+                    .1
+                    .append_observations
+                    .entry(path)
+                    .or_default()
+                    .push(Arc::downgrade(&current));
+                drop(guard);
+                return Ok(Some(Box::new(JsonlExistingAppend {
+                    store: self,
+                    key: key.to_owned(),
+                    current,
+                })));
+            }
+        }
+        Ok(None)
+    }
+
+    fn admit_session_deletion(
+        self: Arc<Self>,
+        candidate_keys: &[&str],
+        authorize: &SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<Box<dyn SessionDeletionAdmission>> {
+        let mut candidates = Vec::new();
+        for key in candidate_keys {
+            if !candidates
+                .iter()
+                .any(|(existing, _): &(String, PathBuf)| existing.as_str() == *key)
+            {
+                candidates.push(((*key).to_string(), self.session_path(key)));
+            }
+        }
+        let mut guard = self.mutation_guard()?;
+        let present = jsonl_deletion_observation(&candidates)?;
+        let _authority = if present.is_empty() {
+            None
+        } else {
+            Some(authorize(&present)?)
+        };
+        let selected = jsonl_deletion_target(&self.sessions_dir, &candidates, &present)?;
+        let current = Arc::new(AtomicBool::new(true));
+        if let Some((_, path)) = selected.as_ref() {
+            guard
+                .1
+                .deletion_observations
+                .entry(path.clone())
+                .or_default()
+                .push(Arc::downgrade(&current));
+        }
+        drop(guard);
+        Ok(Box::new(JsonlDeletionAdmission {
+            store: self,
+            candidates,
+            selected,
+            current,
+        }))
+    }
+
     fn load(&self, session_key: &str) -> Vec<ChatMessage> {
         self.load(session_key)
     }
@@ -950,6 +1422,18 @@ impl SessionBackend for SessionStore {
         self.clear_messages(session_key)
     }
 
+    fn reset_session(&self, session_key: &str) -> std::io::Result<usize> {
+        let mut guard = self.mutation_guard()?;
+        let path = self.session_path(session_key);
+        if !is_regular_jsonl_session_file(&path) {
+            return self.clear_messages_unlocked(session_key);
+        }
+        let append_paths = append_observation_paths(&guard.1, &path);
+        let count = self.clear_messages_unlocked(session_key)?;
+        invalidate_transcript_observations(&mut guard.1, &path, append_paths);
+        Ok(count)
+    }
+
     fn with_session_owner(
         &self,
         _session_key: &str,
@@ -965,12 +1449,33 @@ impl SessionBackend for SessionStore {
         expected_owner: Option<&str>,
         authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
     ) -> std::io::Result<bool> {
-        let _guard = self.mutation_guard()?;
+        let mut guard = self.mutation_guard()?;
         let _authority = authorize(None)?;
         if expected_owner.is_some() {
             return Ok(false);
         }
-        self.delete_session_unlocked(session_key)
+        self.delete_session_unlocked(&mut guard.1, session_key)
+    }
+
+    fn delete_session_key_set_authorized(
+        &self,
+        session_keys: &[&str],
+        expected_owner: Option<&str>,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let mut guard = self.mutation_guard()?;
+        let _authority = authorize(None)?;
+        if expected_owner.is_some() {
+            return Ok(false);
+        }
+        // JSONL has no prompt attachments or transactional alias storage.
+        // Preserve its sequential cleanup, but keep current authority and the
+        // migration fence for the entire operation rather than per file.
+        let mut deleted = false;
+        for session_key in session_keys {
+            deleted |= self.delete_session_unlocked(&mut guard.1, session_key)?;
+        }
+        Ok(deleted)
     }
 
     #[cfg(unix)]
@@ -1024,6 +1529,340 @@ impl SessionBackend for SessionStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jsonl_identity_policy_requires_injective_names_and_proved_bytewise_lookup() {
+        for key in ["rpc_123", "rpc.123", "gw_clean", "team.alpha"] {
+            assert!(!jsonl_key_has_unique_spelling(key, true), "{key}");
+        }
+        for key in ["alpha", "Ｋ", "123-456"] {
+            assert!(jsonl_key_has_unique_spelling(key, true), "{key}");
+            assert!(!jsonl_key_has_unique_spelling(key, false), "{key}");
+        }
+        assert_eq!(
+            sanitize_session_key("rpc_123"),
+            sanitize_session_key("rpc.123")
+        );
+    }
+
+    #[test]
+    fn admitted_existing_jsonl_append_rejects_replacement_across_handles() {
+        use crate::session_backend::{AppendKeyLookup, SessionEffectGuard};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let other = SessionStore::new(tmp.path()).unwrap();
+        let key = "gw_existing";
+        store.append(key, &ChatMessage::user("original")).unwrap();
+        let admission = store
+            .clone()
+            .admit_existing_append(&[key], AppendKeyLookup::Addressed)
+            .unwrap()
+            .unwrap();
+        let authorize =
+            |_: Option<&str>| -> std::io::Result<Box<dyn SessionEffectGuard>> { Ok(Box::new(())) };
+        other
+            .append(key, &ChatMessage::user("intervening"))
+            .unwrap();
+        assert_eq!(SessionBackend::reset_session(&other, "absent").unwrap(), 0);
+        other
+            .append("unrelated", &ChatMessage::user("other"))
+            .unwrap();
+        assert_eq!(
+            SessionBackend::reset_session(&other, "unrelated").unwrap(),
+            1
+        );
+        assert_eq!(
+            admission
+                .append(&ChatMessage::user("accepted"), &authorize, true, &mut || {})
+                .unwrap(),
+            Some(3)
+        );
+        assert!(other.delete_session(key).unwrap());
+        other.append(key, &ChatMessage::user("successor")).unwrap();
+        assert_eq!(
+            admission
+                .append(
+                    &ChatMessage::user("stale"),
+                    &authorize,
+                    false,
+                    &mut || panic!("unexpected append")
+                )
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(other.load(key).len(), 1);
+        assert_eq!(other.load(key)[0].content, "successor");
+    }
+
+    #[test]
+    fn admitted_deletion_try_reservation_does_not_wait_for_jsonl_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let authorize = |_: &[SessionDeletionCandidate]| -> std::io::Result<
+            Box<dyn crate::session_backend::SessionEffectGuard>,
+        > { Ok(Box::new(())) };
+        let admission = store
+            .clone()
+            .admit_session_deletion(&["missing"], &authorize)
+            .unwrap();
+        let guard = store.mutation_lock.lock();
+        assert_eq!(
+            admission
+                .try_with_current(&authorize, &mut || panic!("effect must not run"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            admission.try_delete(&authorize).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        admission
+            .try_with_current(&authorize, &mut || Ok(()))
+            .unwrap();
+    }
+
+    #[test]
+    fn admitted_deletion_refuses_case_alias_on_non_bytewise_filesystem() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        store
+            .append("CaseName", &ChatMessage::user("preserved"))
+            .unwrap();
+        if !store.session_exists("casename") {
+            return;
+        }
+        let authorize = |_: &[SessionDeletionCandidate]| -> std::io::Result<
+            Box<dyn crate::session_backend::SessionEffectGuard>,
+        > { Ok(Box::new(())) };
+        assert!(
+            store
+                .clone()
+                .admit_session_deletion(&["CaseName"], &authorize)
+                .is_err()
+        );
+        assert!(
+            store
+                .clone()
+                .admit_session_deletion(&["casename"], &authorize)
+                .is_err()
+        );
+        assert_eq!(store.try_load("CaseName").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn admitted_deletion_hides_ambiguity_and_marks_lossy_gateway_keys() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        for key in ["alpha", "rpc_alpha", "gw_team.alpha", "gw_clean"] {
+            store.append(key, &ChatMessage::user("saved")).unwrap();
+        }
+        let deny = |_: &[SessionDeletionCandidate]| -> std::io::Result<Box<dyn crate::session_backend::SessionEffectGuard>> {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        };
+        let error = match store
+            .clone()
+            .admit_session_deletion(&["alpha", "rpc_alpha"], &deny)
+        {
+            Ok(_) => panic!("must deny"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let allow = |_: &[SessionDeletionCandidate]| -> std::io::Result<Box<dyn crate::session_backend::SessionEffectGuard>> { Ok(Box::new(())) };
+        assert!(
+            store
+                .clone()
+                .admit_session_deletion(&["gw_team.alpha", "gw_team_alpha"], &allow)
+                .is_err()
+        );
+        assert!(
+            store
+                .clone()
+                .admit_session_deletion(&["gw_clean"], &allow)
+                .is_err()
+        );
+    }
+
+    // Similar keys cannot prove that distinct files are the same session.
+    #[test]
+    fn admitted_deletion_refuses_multiple_distinct_jsonl_files() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        for key in ["alpha", "rpc_alpha"] {
+            store.append(key, &ChatMessage::user("preserved")).unwrap();
+        }
+        let authorize = |_: &[SessionDeletionCandidate]| -> std::io::Result<
+            Box<dyn crate::session_backend::SessionEffectGuard>,
+        > { Ok(Box::new(())) };
+        assert!(
+            store
+                .clone()
+                .admit_session_deletion(&["alpha", "rpc_alpha"], &authorize)
+                .is_err()
+        );
+        for key in ["alpha", "rpc_alpha"] {
+            assert_eq!(store.try_load(key).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn admitted_deletion_observes_jsonl_reset_across_store_handles() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let other = SessionStore::new(tmp.path()).unwrap();
+        store
+            .append("alpha", &ChatMessage::user("original"))
+            .unwrap();
+        let authorize = |_: &[SessionDeletionCandidate]| -> std::io::Result<
+            Box<dyn crate::session_backend::SessionEffectGuard>,
+        > { Ok(Box::new(())) };
+        if !bytewise_directory(&store.sessions_dir).unwrap_or(false) {
+            assert!(
+                store
+                    .clone()
+                    .admit_session_deletion(&["alpha"], &authorize)
+                    .is_err()
+            );
+            assert_eq!(store.try_load("alpha").unwrap().len(), 1);
+            return;
+        }
+        let admitted = store
+            .clone()
+            .admit_session_deletion(&["alpha"], &authorize)
+            .unwrap();
+        SessionBackend::reset_session(&other, "alpha").unwrap();
+        other
+            .append("alpha", &ChatMessage::user("successor"))
+            .unwrap();
+        #[cfg(unix)]
+        assert!(
+            admitted
+                .try_delete_with_disposition(&witness(&store, "alpha"), &authorize)
+                .is_err()
+        );
+        assert!(admitted.delete(&authorize).is_err());
+        assert_eq!(store.try_load("alpha").unwrap()[0].content, "successor");
+        drop(admitted);
+        let unchanged = store
+            .clone()
+            .admit_session_deletion(&["alpha"], &authorize)
+            .unwrap();
+        other
+            .append("alpha", &ChatMessage::user("ordinary append"))
+            .unwrap();
+        assert!(unchanged.delete(&authorize).unwrap());
+    }
+
+    #[test]
+    fn guarded_alias_delete_preserves_jsonl_cleanup_and_holds_one_lease() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend: &dyn SessionBackend = &store;
+        let keys = ["chat", "rpc_chat", "gw_chat"];
+        for key in keys {
+            store.append(key, &ChatMessage::user("saved")).unwrap();
+            store.set_trim_breadcrumb(key, true).unwrap();
+        }
+        struct Lease(Vec<PathBuf>);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                assert!(self.0.iter().all(|path| !path.exists()));
+            }
+        }
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            backend
+                .delete_session_key_set_authorized(&keys, None, &|owner| {
+                    assert_eq!(owner, None);
+                    calls.set(calls.get() + 1);
+                    Ok(Box::new(Lease(
+                        keys.iter()
+                            .flat_map(|key| {
+                                [store.session_path(key), store.trim_breadcrumb_path(key)]
+                            })
+                            .collect(),
+                    )))
+                })
+                .unwrap()
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(
+            keys.iter()
+                .all(|key| store.try_load(key).unwrap().is_empty())
+        );
+    }
+
+    #[test]
+    fn guarded_alias_delete_refusal_preserves_every_jsonl_alias() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend: &dyn SessionBackend = &store;
+        let keys = ["chat", "rpc_chat", "gw_chat"];
+        for key in keys {
+            store.append(key, &ChatMessage::user("saved")).unwrap();
+        }
+        let error = backend
+            .delete_session_key_set_authorized(&keys, None, &|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "revoked",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            !backend
+                .delete_session_key_set_authorized(&keys, Some("user:owner"), &|_| Ok(Box::new(())))
+                .unwrap()
+        );
+        assert!(
+            keys.iter()
+                .all(|key| store.try_load(key).unwrap().len() == 1)
+        );
+    }
+
+    #[test]
+    fn guarded_alias_delete_rechecks_authority_after_jsonl_storage_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        store.append("chat", &ChatMessage::user("saved")).unwrap();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let held = store.mutation_guard().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resolved_tx, resolved_rx) = mpsc::channel();
+        let worker_store = Arc::clone(&store);
+        let worker_allowed = Arc::clone(&allowed);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let backend: &dyn SessionBackend = worker_store.as_ref();
+            backend.delete_session_key_set_authorized(&["chat"], None, &|_| {
+                resolved_tx.send(()).unwrap();
+                if worker_allowed.load(Ordering::SeqCst) {
+                    Ok(Box::new(()))
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "revoked",
+                    ))
+                }
+            })
+        });
+        started_rx.recv().unwrap();
+        let early = resolved_rx.recv_timeout(Duration::from_millis(100));
+        allowed.store(false, Ordering::SeqCst);
+        drop(held);
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(
+            early.is_err(),
+            "authority must resolve after the storage lock"
+        );
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(store.try_load("chat").unwrap().len(), 1);
+    }
+
     #[test]
     fn guarded_jsonl_append_requires_existing_authorized_session() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1890,6 +2729,15 @@ mod tests {
         let best_effort = store.load(key);
         assert_eq!(best_effort.len(), 1);
         assert_eq!(best_effort[0].content, "valid");
+    }
+
+    /// One line per message with no transaction around them: a failure part
+    /// way can leave part of an exchange behind, so the store promises nothing.
+    #[test]
+    fn append_exchange_is_not_declared_atomic() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        assert!(!store.append_exchange_is_atomic());
     }
 
     #[test]
