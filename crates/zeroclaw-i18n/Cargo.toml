@@ -11,6 +11,7 @@ publish = true
 [dependencies]
 directories = "6.0"
 fluent = "0.16"
+num-format.workspace = true
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 sys-locale.workspace = true
 toml = "1.0"
