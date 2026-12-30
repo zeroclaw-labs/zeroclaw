@@ -338,7 +338,7 @@ mod approval {
         }
 
         #[cfg(test)]
-        fn register(
+        pub(super) fn register(
             &mut self,
             sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
             destination: String,
@@ -401,7 +401,7 @@ mod approval {
     impl State {
         // Keep the older unit-test helpers local to tests while production
         // paths use the audited async resolver above.
-        fn resolve(
+        pub(super) fn resolve(
             &mut self,
             token: &str,
             response: ChannelApprovalResponse,
@@ -436,7 +436,7 @@ mod approval {
             }
         }
 
-        fn resolve_reply(
+        pub(super) fn resolve_reply(
             &mut self,
             token: &str,
             response: ChannelApprovalResponse,
@@ -450,7 +450,7 @@ mod approval {
                 .suppresses_message()
         }
 
-        fn resolve_reaction(
+        pub(super) fn resolve_reaction(
             &mut self,
             event_id: &str,
             response: ChannelApprovalResponse,
@@ -7055,10 +7055,10 @@ impl Channel for MatrixChannel {
         );
 
         let send_msg = approval::build_prompt_message(prompt, recipient, request.thread_ts.clone());
-        let send_result = if strict_session_prompt_approval {
-            // The proposed text is approval data, not an outbound instruction:
-            // bypass marker expansion, Markdown rendering and body truncation.
-            async {
+        let send_result = async {
+            if strict_session_prompt_approval {
+                // The proposed text is approval data, not an outbound instruction:
+                // bypass marker expansion, Markdown rendering and body truncation.
                 let room =
                     outbound::resolve_joined_room(client, &self.alias_cache, recipient).await?;
                 let mut content =
@@ -7072,14 +7072,11 @@ impl Channel for MatrixChannel {
                     content.relates_to =
                         Some(Relation::Thread(Thread::plain(anchor.clone(), anchor)));
                 }
-                // An explicit empty mention set also disables legacy push rules
-                // that could interpret proposed @room text as a notification.
                 content.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
                 Ok(room.send(content).await?.response.event_id)
+            } else {
+                outbound::send(&self.outbox(client), &send_msg).await
             }
-            .await
-        } else {
-            outbound::send(&self.outbox(client), &send_msg).await
         };
         let event_id =
             match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_result, &mut rx)
@@ -10237,7 +10234,9 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), approved_rx)
                     .await
                     .expect("sync ingress should resolve the authorized approval")
-                    .expect("sync ingress should resolve the authorized approval"),
+                    .expect("sync ingress should resolve the authorized approval")
+                    .expect("approval reply should be recorded")
+                    .response,
                 ChannelApprovalResponse::Approve
             );
             assert!(
@@ -10699,6 +10698,7 @@ mod tests {
                 }
                 self.replies.lock().push(actor);
                 zeroclaw_api::session_events::EventId::parse("fixture-matrix-reply")
+                    .map_err(anyhow::Error::from)
             }
             async fn record_approval_reply_rejected(
                 &self,

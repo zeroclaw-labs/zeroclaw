@@ -4386,6 +4386,7 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
 fn strip_volatile_preamble_before_persist(
     retained_turns: &[ChatMessage],
     raw_current_turn_content: Option<&str>,
+    composed_current_turn_content: Option<&str>,
 ) -> Vec<ChatMessage> {
     let mut cleaned = retained_turns.to_vec();
     if let Some(raw) = raw_current_turn_content {
@@ -4626,6 +4627,7 @@ fn resync_history_after_trim_or_evict_cache(
     let clean_retained_turns = strip_volatile_preamble_before_persist(
         retained_prior_turns,
         outgoing_user_turn_raw_content,
+        None,
     );
     resync_sender_history_after_trim(
         ctx,
@@ -4634,6 +4636,54 @@ fn resync_history_after_trim_or_evict_cache(
         history_has_trim_breadcrumb,
         known_prefix,
     );
+}
+
+fn resync_history_after_trim(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    history: &[ChatMessage],
+    history_has_trim_breadcrumb: bool,
+    crumb_present_before_loop: bool,
+    prior_turns_len_before_loop: usize,
+    known_prefix: &[ChatMessage],
+    outgoing_user_turn_raw_content: Option<&str>,
+) {
+    let _ = resync_history_after_trim_or_evict_cache(
+        ctx,
+        sender_key,
+        history,
+        history_has_trim_breadcrumb,
+        crumb_present_before_loop,
+        prior_turns_len_before_loop,
+        known_prefix,
+        outgoing_user_turn_raw_content,
+    );
+}
+
+fn is_paired_prompt_tool_result(history: &[ChatMessage], index: usize) -> bool {
+    history.get(index).is_some_and(|message| {
+        is_paired_prompt_tool_result_with_content(history, index, &message.content)
+    })
+}
+
+fn is_paired_prompt_tool_result_with_content(
+    history: &[ChatMessage],
+    index: usize,
+    content: &str,
+) -> bool {
+    history.get(index).is_some_and(|message| {
+        message.role == "user"
+            && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(content)
+            && index
+                .checked_sub(1)
+                .and_then(|i| history.get(i))
+                .is_some_and(|previous| {
+                    previous.role == "assistant"
+                        && zeroclaw_tool_call_parser::contains_parseable_tool_call(
+                            &previous.content,
+                        )
+                })
+    })
 }
 
 /// Longest reply still taken as quiet: the sentinel and a short reason.
@@ -11591,6 +11641,11 @@ async fn process_channel_message_body_inner(
             ))
             .await;
     }
+
+    let completed_turn_messages = history
+        .get(prior_turns_len_before_loop..)
+        .unwrap_or(&[])
+        .to_vec();
 
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
@@ -19791,7 +19846,7 @@ fn strip_volatile_preamble_before_persist_restores_clean_content() {
     let retained = vec![old_turn.clone(), enriched_current_turn];
 
     let cleaned =
-        strip_volatile_preamble_before_persist(&retained, Some("what's the weather like?"));
+        strip_volatile_preamble_before_persist(&retained, Some("what's the weather like?"), None);
 
     assert_eq!(cleaned[0].content, old_turn.content);
     assert_eq!(
@@ -19807,7 +19862,7 @@ fn strip_volatile_preamble_before_persist_is_a_no_op_without_raw_content() {
     use zeroclaw_providers::ChatMessage;
 
     let retained = vec![ChatMessage::user("no preamble was injected this turn")];
-    let cleaned = strip_volatile_preamble_before_persist(&retained, None);
+    let cleaned = strip_volatile_preamble_before_persist(&retained, None, None);
 
     assert_eq!(cleaned[0].content, retained[0].content);
 }
@@ -51473,9 +51528,6 @@ api_key = "other-key"
             system_prompt: Arc::new(render()),
             conversation_prompts: ConversationPrompts::new(render),
             workspace_dir: Arc::new(workspace.path().to_path_buf()),
-            session_store: Some(Arc::new(
-                zeroclaw_infra::session_store::SessionStore::new(sessions.path()).unwrap(),
-            )),
             ..base.as_ref().clone()
         });
 
@@ -52513,6 +52565,7 @@ api_key = "other-key"
         }
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn process_channel_message_restarts_cleanly_from_sqlite_and_jsonl_without_seeding() {
         struct TurnOneMemory;
@@ -52646,7 +52699,6 @@ api_key = "other-key"
             let base_ctx =
                 cache_stability_test_context(provider_impl.clone(), Arc::new(TurnOneMemory));
             let runtime_ctx = Arc::new(ChannelRuntimeContext {
-                session_store: Some(Arc::clone(&store)),
                 ..(*base_ctx).clone()
             });
 

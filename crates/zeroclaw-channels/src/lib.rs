@@ -6,7 +6,7 @@
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
-#[cfg(feature = "channel-mattermost")]
+#[cfg(any(feature = "channel-mattermost", feature = "channel-matrix"))]
 pub(crate) mod approval;
 // Ungated: the reader-aligned paired-identity writer is now shared by every
 // writer of an `external_peers` grant, including the CLI/API bind core and the

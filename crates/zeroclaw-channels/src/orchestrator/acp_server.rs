@@ -3150,70 +3150,13 @@ impl AcpServer {
                 }
                 Err(failure) => {
                     let (error, rpc_error) = acp_turn_failure(&failure.error);
-                    // A rejected prompt (e.g. empty/whitespace) fails before
-                    // producing any transcript, leaving `new_messages` empty.
-                    // Keep the old no-write behavior there so repeating an
-                    // invalid request doesn't accrete assistant-only failure
-                    // markers into `session/load`. Only persist — with the
-                    // marker — when the turn produced visible work.
-                    let persist_error = if failure.new_messages.is_empty() {
-                        None
-                    } else {
-                        let trimmed_this_turn = session.agent.history_trim_generation()
-                            != history_trim_generation_before_turn;
-                        // The failed turn is the trailing span of the live
-                        // history (its prompt is the last user message and
-                        // nothing appends after a failure). Snapshot it, with
-                        // this turn's trim state, BEFORE degrading media: the
-                        // durable transcript keeps the original attachment for
-                        // client replay, while the LIVE agent copy below is
-                        // degraded so a vision-capable provider does not
-                        // re-attach the same rejected media to the very next
-                        // prompt of this still-active session.
-                        let full_history = session.agent.history().to_vec();
-                        let trim_breadcrumb = session.agent.history_has_trim_breadcrumb();
-                        let degraded = session.agent.degrade_trailing_turn_media();
-                        if degraded > 0 {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write).with_category(::zeroclaw_log::EventCategory::Channel)
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                                    .with_attrs(::serde_json::json!({
-                                        "session_id": persist_session_id,
-                                        "degraded_media_refs": degraded,
-                                    })),
-                                "Degraded rejected attachments in live ACP history after a failed turn"
-                            );
-                        }
-                        if trimmed_this_turn {
-                            Self::replace_transcript(
-                                persist_store,
-                                persist_session_id,
-                                Self::failed_turn_transcript(full_history),
-                                trim_breadcrumb,
-                            )
-                            .await
-                        } else {
-                            // Not the full authoritative history: the
-                            // pre-degrade delta this turn produced, so
-                            // existing durable content (which may itself hold
-                            // an earlier degraded-away attachment marker)
-                            // stays untouched.
-                            Self::append_transcript(
-                                persist_store,
-                                persist_session_id,
-                                Self::failed_turn_transcript(failure.new_messages),
-                            )
-                            .await
-                        }
-                        .err()
-                    };
+                    if !failure.new_messages.is_empty() {
+                        session.agent.degrade_trailing_turn_media();
+                    }
                     TerminalOutcome::Failed {
                         error,
                         rpc_error,
-                        persist_error,
                     }
-                    TerminalOutcome::Failed { error, rpc_error }
                 }
             }
         });
@@ -3651,6 +3594,66 @@ impl AcpServer {
         {
             gates.remove(session_id);
         }
+    }
+
+    #[cfg(test)]
+    fn failed_turn_transcript(mut messages: Vec<ConversationMessage>) -> Vec<ConversationMessage> {
+        messages.push(ConversationMessage::Chat(ChatMessage::assistant(
+            FAILURE_TURN_SENTINEL.to_owned(),
+        )));
+        messages
+    }
+
+    #[cfg(test)]
+    fn cancellation_event() -> ConversationMessage {
+        ConversationMessage::AssistantToolCalls {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: CANCELLATION_EVENT_TOOL_ID.to_owned(),
+                name: CANCELLATION_EVENT_TOOL_NAME.to_owned(),
+                arguments: CANCELLATION_EVENT_TOOL_ARGS.to_owned(),
+                extra_content: None,
+            }],
+            reasoning_content: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn cancelled_turn_transcript(
+        mut messages: Vec<ConversationMessage>,
+    ) -> Vec<ConversationMessage> {
+        let interrupted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
+        if let Some(ConversationMessage::Chat(chat)) = messages.last_mut()
+            && chat.role == "assistant"
+        {
+            if chat.content == interrupted {
+                messages.pop();
+            } else if let Some(prefix) = chat.content.strip_suffix(&format!("\n\n{interrupted}")) {
+                chat.content = prefix.to_owned();
+            }
+        }
+        messages.push(Self::cancellation_event());
+        messages
+    }
+
+    #[cfg(test)]
+    async fn replace_transcript(
+        store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
+        session_id: String,
+        full_history: Vec<ConversationMessage>,
+        trim_breadcrumb: bool,
+    ) -> Result<(), String> {
+        let Some(store) = store else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            store
+                .replace_messages_and_breadcrumb(&session_id, &full_history, trim_breadcrumb)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     /// A restored message is the durable failed-turn boundary exactly when it
