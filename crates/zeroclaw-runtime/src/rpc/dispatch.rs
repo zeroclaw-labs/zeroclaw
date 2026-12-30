@@ -8937,6 +8937,25 @@ impl RpcDispatcher {
         // measures idle time from here, not from the turn's start.
         self.ctx.sessions.touch(sid).await;
 
+        // The engine records the append-only turn facts while it runs, but the
+        // working context is a separate derived projection.  RPC is also a
+        // native session entry point, so commit the agent's current context
+        // after every joined turn (including cancelled/failed turns).  Without
+        // this, a subsequent prompt or process restart can restore only the
+        // context that existed before this turn.
+        if let Some(port) = native_session.as_ref() {
+            let context = {
+                let agent = live_agent.lock().await;
+                zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: agent.history().to_vec(),
+                    history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
+                }
+            };
+            port.replace_context(context, "rpc_turn_complete")
+                .await
+                .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
+        }
+
         // Report the same durable transcript count as the session picker and
         // pager. The live model context can omit or compact historical rows.
         let history_reader = native_session

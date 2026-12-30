@@ -2539,6 +2539,10 @@ impl Agent {
         }
         self.mcp_pinned.retain(|block| allowed.contains(&block.key));
         self.disable_principal_unaware_nested_tools();
+        // The selector also changes the deferred-tool section: removing the
+        // `tool_search` stub or a searchable MCP entry must invalidate the
+        // already-built system prompt even when no ordinary tool was removed.
+        self.refresh_system_prompt();
     }
 
     /// Apply fresh principal grants through the same monotonic tool posture
