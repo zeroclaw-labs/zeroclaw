@@ -2605,7 +2605,7 @@ async fn process_chat_message(
                                             "tool": tool_name,
                                             "arguments_summary": arguments_summary,
                                             "timeout_secs": timeout_secs,
-                                            "allow_always": allow_always(&pending_approvals, &request_id),
+                                            "allow_always": allow_always(pending_approvals, &request_id),
                                         })
                                     }
                                     TurnEvent::HistoryTrimmed {

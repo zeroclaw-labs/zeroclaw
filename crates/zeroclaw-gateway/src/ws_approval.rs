@@ -49,6 +49,15 @@ struct PendingApprovalGuard {
 }
 
 impl PendingApprovalGuard {
+    #[cfg(test)]
+    fn register(
+        pending: PendingApprovals,
+        request_id: String,
+        sender: oneshot::Sender<ApprovalReplyResult>,
+    ) -> Self {
+        Self::register_with_policy(pending, request_id, sender, false)
+    }
+
     fn register_with_policy(
         pending: PendingApprovals,
         request_id: String,
