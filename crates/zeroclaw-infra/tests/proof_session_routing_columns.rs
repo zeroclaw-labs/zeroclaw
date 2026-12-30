@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_infra::session_backend::{SessionBackend, SessionContext};
+use zeroclaw_api::session_backend::{SessionBackend, SessionContext};
 use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 
 #[test]

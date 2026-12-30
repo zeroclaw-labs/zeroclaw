@@ -266,7 +266,7 @@ mod tests {
             ChatMessage::user(format!("{preamble}current request")),
             ChatMessage::assistant("current progress"),
             ChatMessage::assistant(crate::agent::loop_::build_native_assistant_history("", &[call], Some("private reasoning"))),
-            ChatMessage { role: "tool".into(), content: serde_json::json!({"tool_call_id": "listing-call", "content": "/tmp/listed-image.png"}).to_string() },
+            ChatMessage::tool(serde_json::json!({"tool_call_id": "listing-call", "content": "/tmp/listed-image.png"}).to_string()),
             ChatMessage::user(genuine.clone()),
         ];
         let mut injected = Some(super::super::MemoryPreamble {
