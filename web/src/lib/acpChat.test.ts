@@ -135,6 +135,130 @@ test('ACP terminal metadata maps to context and usage without losing null usage'
   });
 });
 
+test('ACP prompt results carry Codex usage availability only as a boolean', () => {
+  const done = (zeroclaw: Record<string, unknown>) => acpPromptResultToWsMessage({
+    content: 'done', stopReason: 'end_turn', _meta: { zeroclaw },
+  });
+  assert.equal(done({ codexUsageAvailable: true }).codex_usage_available, true);
+  assert.equal(done({ codexUsageAvailable: false }).codex_usage_available, false);
+  assert.equal('codex_usage_available' in done({}), false);
+  assert.equal('codex_usage_available' in done({ codexUsageAvailable: 'true' }), false);
+});
+
+test('ACP prompt results carry the active route only when well formed', () => {
+  const done = (zeroclaw: Record<string, unknown>) => acpPromptResultToWsMessage({
+    content: 'done', stopReason: 'end_turn', _meta: { zeroclaw },
+  });
+  const route = {
+    primaryProviderRef: 'openai.codex', primaryModel: 'codex-test', promptRouted: false,
+  };
+  assert.deepEqual(done({ activeRoute: route }).active_route, {
+    primary_provider_ref: 'openai.codex', primary_model: 'codex-test', prompt_routed: false,
+  });
+  assert.deepEqual(
+    done({ activeRoute: { primaryProviderRef: null, primaryModel: null, promptRouted: true } })
+      .active_route,
+    { primary_provider_ref: null, primary_model: null, prompt_routed: true },
+  );
+  assert.equal('active_route' in done({}), false);
+  for (const activeRoute of [
+    null,
+    'openai.codex',
+    [],
+    {},
+    { ...route, primaryProviderRef: 7 },
+    { ...route, primaryModel: undefined },
+    { ...route, promptRouted: 'false' },
+  ]) {
+    assert.equal('active_route' in done({ activeRoute }), false, JSON.stringify(activeRoute));
+  }
+});
+
+const promptDone = (zeroclaw: Record<string, unknown>) => acpPromptResultToWsMessage({
+  content: 'done', stopReason: 'end_turn', _meta: { zeroclaw },
+});
+
+const usageEntry = {
+  providerRef: 'openai.codex', model: 'codex-test',
+  inputTokens: 120, outputTokens: 30, cachedInputTokens: 80, costUsd: 0,
+};
+
+test('ACP prompt results carry turn serving identity and per-provider usage', () => {
+  const done = promptDone({
+    provider: 'openai.codex',
+    providerRef: 'gemini.helium',
+    model: 'gemini-helium',
+    lastServingProviderRef: 'gemini.helium',
+    lastServingModel: 'gemini-helium',
+    usageByProvider: [
+      usageEntry,
+      {
+        providerRef: 'gemini.helium', model: 'gemini-helium',
+        inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, costUsd: 0.25,
+      },
+    ],
+  });
+  assert.equal(done.provider, 'openai.codex');
+  assert.equal(done.provider_ref, 'gemini.helium');
+  assert.equal(done.model, 'gemini-helium');
+  assert.equal(done.last_serving_provider_ref, 'gemini.helium');
+  assert.equal(done.last_serving_model, 'gemini-helium');
+  assert.deepEqual(done.usage_by_provider, [
+    {
+      provider_ref: 'openai.codex', model: 'codex-test',
+      input_tokens: 120, output_tokens: 30, cached_input_tokens: 80, cost_usd: 0,
+    },
+    {
+      provider_ref: 'gemini.helium', model: 'gemini-helium',
+      input_tokens: 10, output_tokens: 5, cached_input_tokens: 0, cost_usd: 0.25,
+    },
+  ]);
+});
+
+test('ACP prompt results keep a null serving route distinct from an omitted one', () => {
+  for (const value of [null, 7]) {
+    const done = promptDone({ lastServingProviderRef: value, lastServingModel: value });
+    assert.equal(done.last_serving_provider_ref, null);
+    assert.equal(done.last_serving_model, null);
+  }
+  const omitted = promptDone({});
+  assert.equal('last_serving_provider_ref' in omitted, false);
+  assert.equal('last_serving_model' in omitted, false);
+});
+
+test('ACP prompt results drop the whole usage list when any part is malformed', () => {
+  const { model: _model, ...missingModel } = usageEntry;
+  for (const usageByProvider of [
+    undefined,
+    null,
+    'openai.codex',
+    usageEntry,
+    [null],
+    [[]],
+    [missingModel],
+    [{ ...usageEntry, providerRef: 7 }],
+    [{ ...usageEntry, inputTokens: '120' }],
+    [{ ...usageEntry, outputTokens: Number.NaN }],
+    [{ ...usageEntry, cachedInputTokens: Number.POSITIVE_INFINITY }],
+    [{ ...usageEntry, costUsd: null }],
+    [usageEntry, { ...usageEntry, costUsd: Number.NEGATIVE_INFINITY }, usageEntry],
+  ]) {
+    const done = promptDone({ model: 'codex-test', inputTokens: 120, usageByProvider });
+    assert.equal('usage_by_provider' in done, false, String(JSON.stringify(usageByProvider)));
+    assert.equal(done.model, 'codex-test');
+    assert.equal(done.input_tokens, 120);
+  }
+});
+
+test('ACP prompt results omit mistyped turn identity fields', () => {
+  for (const value of [null, 7, {}, ['openai.codex']]) {
+    const done = promptDone({ provider: value, providerRef: value, model: value });
+    assert.equal('provider' in done, false);
+    assert.equal('provider_ref' in done, false);
+    assert.equal('model' in done, false);
+  }
+});
+
 test('permission requests count down to the server deadline across replay', () => {
   const issued = 1_800_000_000_000;
   const request = {
@@ -323,6 +447,161 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     socket.reply('_zeroclaw/session/reattach', { inFlight: false, replayed: 0 });
     await Promise.resolve();
     assert.deepEqual(events, ['turn_reset', 'open', 'session_start']);
+  });
+
+  await t.test('Codex usage availability reaches session_start and replayed completion', async (t) => {
+    async function open(method: 'session/new' | 'session/resume', zeroclaw?: Record<string, unknown>) {
+      const usage = new AcpChatSocket({ agentAlias: 'test', sessionId: 'flagged', autoReconnect: false });
+      t.after(() => usage.disconnect());
+      const events: WsMessage[] = [];
+      usage.onMessage = (message) => events.push(message);
+      usage.connect();
+      const socket = sockets[sockets.length - 1]!;
+      socket.open();
+      socket.reply('initialize', { protocolVersion: 1 });
+      await Promise.resolve();
+      const meta = zeroclaw ? { _meta: { zeroclaw } } : {};
+      if (method === 'session/resume') {
+        socket.reply('session/resume', { messageCount: 1, ...meta });
+        await Promise.resolve();
+        socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+      } else {
+        const resume = socket.sent.find((frame) => frame.method === 'session/resume')!;
+        socket.receive({ id: resume.id, error: { code: -32000, message: 'Session not found' } });
+        await Promise.resolve();
+        socket.reply('session/new', { sessionId: 'flagged', ...meta });
+      }
+      await Promise.resolve();
+      const start = events.find((message) => message.type === 'session_start');
+      assert.ok(start, method);
+      return { socket, events, start };
+    }
+
+    for (const method of ['session/new', 'session/resume'] as const) {
+      for (const flag of [true, false]) {
+        const { start } = await open(method, { codexUsageAvailable: flag });
+        assert.equal(start.codex_usage_available, flag, method);
+      }
+      assert.equal('codex_usage_available' in (await open(method)).start, false, method);
+    }
+
+    const { socket, events } = await open('session/resume');
+    socket.receive({
+      method: '_zeroclaw/turn_complete',
+      params: {
+        sessionId: 'flagged',
+        result: {
+          content: 'answer',
+          stopReason: 'end_turn',
+          _meta: { zeroclaw: { codexUsageAvailable: true } },
+        },
+      },
+    });
+    assert.equal(events[events.length - 1]?.type, 'done');
+    assert.equal(events[events.length - 1]?.codex_usage_available, true);
+  });
+
+  await t.test('failed turns carry only well-formed operator route fields', async (t) => {
+    const usage = new AcpChatSocket({ agentAlias: 'test', sessionId: 'failed', autoReconnect: false });
+    t.after(() => usage.disconnect());
+    const events: WsMessage[] = [];
+    usage.onMessage = (message) => events.push(message);
+    usage.connect();
+    const socket = sockets[sockets.length - 1]!;
+    socket.open();
+    socket.reply('initialize', { protocolVersion: 1 });
+    await Promise.resolve();
+    socket.reply('session/resume', { messageCount: 1 });
+    await Promise.resolve();
+    socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+    await Promise.resolve();
+
+    const activeRoute = {
+      primaryProviderRef: 'openai.codex', primaryModel: 'codex-test', promptRouted: false,
+    };
+    const mapped = {
+      primary_provider_ref: 'openai.codex', primary_model: 'codex-test', prompt_routed: false,
+    };
+    const cases = [
+      { flag: true, route: activeRoute, expectedRoute: mapped },
+      { flag: false, route: { ...activeRoute, promptRouted: 'no' }, expectedRoute: undefined },
+      { flag: 'true', route: { primaryProviderRef: 'openai.codex' }, expectedRoute: undefined },
+      { flag: undefined, route: undefined, expectedRoute: undefined },
+    ];
+
+    for (const { flag, route, expectedRoute } of cases) {
+      const zeroclaw = {
+        ...(flag === undefined ? {} : { codexUsageAvailable: flag }),
+        ...(route === undefined ? {} : { activeRoute: route }),
+      };
+      const error = {
+        code: -32603,
+        message: 'turn failed',
+        ...(Object.keys(zeroclaw).length === 0 ? {} : { data: { _meta: { zeroclaw } } }),
+      };
+      const expected = typeof flag === 'boolean' ? flag : undefined;
+      const check = (message: WsMessage) => {
+        assert.equal(message.type, 'error');
+        assert.equal(message.codex_usage_available, expected);
+        assert.equal('codex_usage_available' in message, expected !== undefined);
+        assert.deepEqual(message.active_route, expectedRoute);
+        assert.equal('active_route' in message, expectedRoute !== undefined);
+      };
+
+      usage.sendMessage('fail');
+      const prompts = socket.sent.filter((frame) => frame.method === 'session/prompt');
+      socket.receive({ id: prompts[prompts.length - 1]!.id, error });
+      await new Promise((resolve) => setImmediate(resolve));
+      check(events[events.length - 1]!);
+
+      socket.receive({ method: '_zeroclaw/turn_complete', params: { sessionId: 'failed', error } });
+      const replayed = events[events.length - 1]!;
+      assert.equal(replayed.replayed_completion, true);
+      check(replayed);
+    }
+  });
+
+  await t.test('the active route reaches session_start and replayed completion', async (t) => {
+    const activeRoute = {
+      primaryProviderRef: 'openai.codex', primaryModel: 'codex-test', promptRouted: false,
+    };
+    const mapped = {
+      primary_provider_ref: 'openai.codex', primary_model: 'codex-test', prompt_routed: false,
+    };
+    for (const method of ['session/new', 'session/resume'] as const) {
+      const route = new AcpChatSocket({ agentAlias: 'test', sessionId: 'routed', autoReconnect: false });
+      t.after(() => route.disconnect());
+      const events: WsMessage[] = [];
+      route.onMessage = (message) => events.push(message);
+      route.connect();
+      const socket = sockets[sockets.length - 1]!;
+      socket.open();
+      socket.reply('initialize', { protocolVersion: 1 });
+      await Promise.resolve();
+      const meta = { _meta: { zeroclaw: { activeRoute } } };
+      if (method === 'session/resume') {
+        socket.reply('session/resume', { messageCount: 1, ...meta });
+        await Promise.resolve();
+        socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+      } else {
+        const resume = socket.sent.find((frame) => frame.method === 'session/resume')!;
+        socket.receive({ id: resume.id, error: { code: -32000, message: 'Session not found' } });
+        await Promise.resolve();
+        socket.reply('session/new', { sessionId: 'routed', ...meta });
+      }
+      await Promise.resolve();
+      assert.deepEqual(events.find((m) => m.type === 'session_start')?.active_route, mapped, method);
+
+      socket.receive({
+        method: '_zeroclaw/turn_complete',
+        params: {
+          sessionId: 'routed',
+          result: { content: 'answer', stopReason: 'end_turn', ...meta },
+        },
+      });
+      assert.equal(events[events.length - 1]?.type, 'done');
+      assert.deepEqual(events[events.length - 1]?.active_route, mapped, method);
+    }
   });
 
   await t.test('a tombstoned session stops automatic reconnect without creating a replacement', async (t) => {

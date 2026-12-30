@@ -2110,7 +2110,8 @@ async fn run_quickstart_cli(
     // ── Load config + canonical registries ──────────────────────
     let _dirs = crate::config::schema::resolve_runtime_dirs().await?;
     let mut cfg = Box::pin(crate::config::schema::Config::load_or_init()).await?;
-    let state = snapshot_state(&cfg);
+    let available = zeroclaw_channels::listing::is_channel_type_compiled;
+    let state = snapshot_state(&cfg, available);
     let providers: &[QuickstartTypeOption] = &state.model_provider_types;
     let channel_types: &[QuickstartTypeOption] = &state.channel_types;
     if providers.is_empty() {
@@ -2601,6 +2602,7 @@ async fn run_quickstart_cli(
                     MemoryChoice::Sqlite
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
+                    | MemoryChoice::Mariadb
                     | MemoryChoice::Qdrant
                     | MemoryChoice::None => (),
                 };
@@ -3213,7 +3215,14 @@ async fn run_quickstart_cli(
         },
     };
 
-    match Box::pin(apply_with_surface(submission, &mut cfg, Surface::Cli)).await {
+    match Box::pin(apply_with_surface(
+        submission,
+        &mut cfg,
+        Surface::Cli,
+        available,
+    ))
+    .await
+    {
         Ok(zeroclaw_runtime::quickstart::QuickstartApplyOutcome::Applied(applied)) => {
             println!();
             println!(
@@ -11475,8 +11484,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                 }
             }
-            let port = port.unwrap_or(config.gateway.port);
-            let host = host.unwrap_or_else(|| config.gateway.host.clone());
+            let (port_override, host_override) = (port, host);
+            let (port, host) = resolve_gateway_addr(&config, port_override, host_override.clone());
             if port == 0 {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -11605,11 +11614,17 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
                 #[cfg(feature = "agent-runtime")]
+                registry.register_channel_availability(
+                    zeroclaw_channels::listing::is_channel_type_compiled,
+                );
+                #[cfg(feature = "agent-runtime")]
                 registry.register_channel_registry_clearer(std::sync::Arc::new(|| {
                     zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
                 }));
 
                 let mut iteration_config = current_config.clone();
+                let (port, host) =
+                    resolve_gateway_addr(&iteration_config, port_override, host_override.clone());
                 iteration_config.gateway.host = host.clone();
                 if port != 0 {
                     iteration_config.gateway.port = port;
@@ -11630,6 +11645,18 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     iteration_config,
                     ownership,
                 );
+                #[cfg(feature = "agent-runtime")]
+                if let Err(error) =
+                    observability::runtime_trace::bind_rolling_limit(authority.live_handle())
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                        "live rolling limit unavailable, keeping the installed log policy"
+                    );
+                }
                 #[cfg(feature = "gateway")]
                 let plugin_webhooks = Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new());
                 #[cfg(feature = "gateway")]
@@ -11781,6 +11808,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 authority,
                                 sop_driver_handles,
                             )
+                            .with_pinned_port(port_override.is_some())
                             .with_session_coordination(gateway_sessions);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
@@ -13953,46 +13981,62 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let offline_ownership =
-                    if zeroclaw_config::alias_refs::agent_alias_for_prop_path(&path).is_some() {
-                        match crate::alias_cli::route_agent_mutation(
-                            &mut config,
-                            "config/set",
-                            serde_json::json!({
-                                "prop": path,
-                                "value": selected_value,
-                                "comment": comment,
-                            }),
-                        )
-                        .await?
-                        {
-                            crate::alias_cli::AgentMutationRoute::Daemon(_) => {
-                                if json {
-                                    let envelope = if Config::prop_is_secret(&path) {
-                                        serde_json::json!({"path": path, "populated": true})
-                                    } else {
-                                        serde_json::json!({"path": path, "value": selected_value})
-                                    };
-                                    println!("{}", serde_json::to_string_pretty(&envelope)?);
+                let offline_ownership = if zeroclaw_config::alias_refs::agent_alias_for_prop_path(
+                    &path,
+                )
+                .is_some()
+                {
+                    match crate::alias_cli::route_agent_mutation(
+                        &mut config,
+                        "config/set",
+                        serde_json::json!({
+                            "prop": path,
+                            "value": selected_value,
+                            "comment": comment,
+                        }),
+                    )
+                    .await?
+                    {
+                        crate::alias_cli::AgentMutationRoute::Daemon(result) => {
+                            if let Some(warning) = result
+                                .get("pre_existing_validation_error")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                eprintln!(
+                                    "{}",
+                                    ta(
+                                        "cli-config-pre-existing-validation-warning",
+                                        &[("error", warning)],
+                                        "warning: config still has a pre-existing validation error: {$error}",
+                                    )
+                                );
+                            }
+                            if json {
+                                let envelope = if Config::prop_is_secret(&path) {
+                                    serde_json::json!({"path": path, "populated": true})
                                 } else {
-                                    println!(
-                                        "{}",
-                                        ta("cli-config-updated", &[("path", &path)], "updated")
-                                    );
-                                }
-                                return Ok(());
+                                    serde_json::json!({"path": path, "value": selected_value})
+                                };
+                                println!("{}", serde_json::to_string_pretty(&envelope)?);
+                            } else {
+                                println!(
+                                    "{}",
+                                    ta("cli-config-updated", &[("path", &path)], "updated")
+                                );
                             }
-                            crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
-                                // The route reloaded `config` from disk once it
-                                // held ownership, so the snapshot is retaken from
-                                // that config before the edit is staged on it again.
-                                before = config_publication::AuthSnapshot::capture(&config)?;
-                                Some(ownership)
-                            }
+                            return Ok(());
                         }
-                    } else {
-                        None
-                    };
+                        crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
+                            // The route reloaded `config` from disk once it
+                            // held ownership, so the snapshot is retaken from
+                            // that config before the edit is staged on it again.
+                            before = config_publication::AuthSnapshot::capture(&config)?;
+                            Some(ownership)
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
@@ -14000,7 +14044,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         config.prop_fields().into_iter().map(|f| f.name).collect();
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
-                config.set_prop_persistent(&path, &selected_value)?;
+                let pre_existing = config.set_prop_persistent_validated(&path, &selected_value)?;
                 // An offline agent route already holds the configuration's
                 // ownership lock, which no daemon can hold meanwhile.
                 let holds_config_ownership = offline_ownership.is_some();
@@ -14033,6 +14077,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                     .collect();
                 Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
                 publication.report(json);
+                if let Some(warning) = pre_existing {
+                    eprintln!(
+                        "{}",
+                        ta(
+                            "cli-config-pre-existing-validation-warning",
+                            &[("error", &warning.to_string())],
+                            "warning: config still has a pre-existing validation error: {$error}",
+                        )
+                    );
+                }
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
                         serde_json::json!({"path": path, "populated": true})
@@ -14240,9 +14294,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                         let strict_error = std::fs::read_to_string(&config.config_path)
                             .ok()
                             .and_then(|raw| {
-                                crate::config::migration::migrate_to_current(&raw)
-                                    .err()
-                                    .map(|e| format!("{e:#}"))
+                                crate::config::migration::validate_migrated_at_path(
+                                    &raw,
+                                    &config.config_path,
+                                )
+                                .err()
+                                .map(|e| format!("{e:#}"))
                             });
                         if json {
                             let envelope = serde_json::json!({
@@ -19925,13 +19982,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_honours_precedence_masking_and_executability() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, id: &str, exec: &Path) {
             let apps = dir.join("applications");
@@ -19976,17 +20028,12 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_skips_lookalike_ordered_before_real_app() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
         std::fs::create_dir_all(&apps).unwrap();
 
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
 
         // A lexically earlier entry (`000...`) with a ZeroClaw Name but a
@@ -20021,13 +20068,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_higher_precedence_hidden_masks_lower_valid() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, body: &str) {
             let apps = dir.join("applications");
@@ -20097,7 +20139,6 @@ mod tests {
     fn discover_desktop_app_skips_special_symlink_and_oversized_entries() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
@@ -20120,10 +20161,7 @@ mod tests {
         assert_eq!(read_desktop_entry(&oversized), None);
 
         let real = dir.path().join("zeroclaw-desktop");
-        std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = std::fs::metadata(&real).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&real, permissions).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &real).unwrap();
         std::fs::write(
             apps.join("zzz-real.desktop"),
             format!(
@@ -20203,13 +20241,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_masks_nested_desktop_file_ids() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_nested_entry(dir: &Path, rel_id: &str, exec: &Path) {
             let full = dir.join("applications").join(rel_id);

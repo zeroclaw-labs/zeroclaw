@@ -15,7 +15,7 @@ import {
 } from '@/lib/ws';
 import { AcpChatSocket } from '@/lib/acpChat';
 import { getActiveSessionId, newSessionId, setActiveSessionId } from '@/lib/chatSessions';
-import { getOidcSession } from '@/lib/auth';
+import { AUTH_EVENTS, getOidcSession, getToken, subscribeOidcSession } from '@/lib/auth';
 import { navAccessFor } from '@/lib/navAccess';
 import { generateUUID } from '@/lib/uuid';
 import { t } from '@/lib/i18n';
@@ -55,6 +55,13 @@ import {
   contextLimitsFromDoneFrame,
   contextInputFromDoneFrame,
 } from '@/contexts/contextLimits.logic';
+import {
+  EMPTY_ACTIVE_ROUTE,
+  EMPTY_LIVE_USAGE,
+  servingRouteCost,
+  type ActiveRouteState,
+  type LiveConversationUsage,
+} from '@/lib/routeUsage.logic';
 import {
   loadChatHistory,
   mapServerMessagesToPersisted,
@@ -176,6 +183,13 @@ export interface AgentContextValue {
   availableModels: string[];
   switchModel: (model: string) => Promise<void>;
   checkCodexUsage: () => Promise<unknown>;
+  codexUsageAvailable: boolean;
+  /** True once the current socket has reported its route (even on older daemons). */
+  routeReady: boolean;
+  /** The operator chat's primary route and what served its last turn. */
+  activeRoute: ActiveRouteState;
+  /** Usage this page has seen on the conversation's `done` frames. */
+  liveConversationUsage: LiveConversationUsage;
   /** An explicit model refresh can change credentials even at the same alias. */
   modelInfoVersion: number;
   modelLoading: boolean;
@@ -437,6 +451,10 @@ export function AgentProvider({
   const [streamingThinking, setStreamingThinking] = useState('');
   const [currentModel, setCurrentModel] = useState<string | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [codexUsageAvailable, setCodexUsageAvailable] = useState(false);
+  const [routeReady, setRouteReady] = useState(false);
+  const [activeRoute, setActiveRoute] = useState(EMPTY_ACTIVE_ROUTE);
+  const [liveConversationUsage, setLiveConversationUsage] = useState(EMPTY_LIVE_USAGE);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelInfoVersion, setModelInfoVersion] = useState(0);
   const [sessionListVersion, setSessionListVersion] = useState(0);
@@ -882,6 +900,46 @@ export function AgentProvider({
     setTranscriptVersion((version) => version + 1);
   }, []);
 
+  // An account change must also discard figures retained outside the popover.
+  useEffect(() => {
+    let token = getToken();
+    let account = getOidcSession();
+    const clear = () => {
+      const nextToken = getToken();
+      const next = getOidcSession();
+      if (token === nextToken && account?.principal_id === next?.principal_id
+        && account?.provider === next?.provider && account?.admin === next?.admin
+        && account?.features.operator_pages === next?.features.operator_pages) return;
+      token = nextToken;
+      account = next;
+      setLiveConversationUsage(EMPTY_LIVE_USAGE);
+      setActiveRoute((current) => ({ ...current, lastServingCostUsd: null }));
+    };
+    const unsubscribe = subscribeOidcSession(clear);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, clear);
+    window.addEventListener('storage', clear);
+    return () => {
+      unsubscribe();
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, clear);
+      window.removeEventListener('storage', clear);
+    };
+  }, []);
+
+  // A new primary makes the last turn's serving route say nothing about it.
+  const applyPrimaryRoute = useCallback((route: WsMessage['active_route']) => {
+    if (!route) return;
+    setActiveRoute((current) => {
+      const same = current.primaryProviderRef === route.primary_provider_ref
+        && current.primaryModel === route.primary_model;
+      return {
+        ...(same ? current : EMPTY_ACTIVE_ROUTE),
+        primaryProviderRef: route.primary_provider_ref,
+        primaryModel: route.primary_model,
+        promptRouted: route.prompt_routed,
+      };
+    });
+  }, []);
+
   // Centralised WebSocket message handler — reused across initial connect and reconnects.
   const handleWsMessage = useCallback((msg: WsMessage) => {
     switch (msg.type) {
@@ -906,6 +964,9 @@ export function AgentProvider({
           break;
         }
         sessionStartsRef.current += 1;
+        setCodexUsageAvailable(msg.codex_usage_available === true);
+        applyPrimaryRoute(msg.active_route);
+        setRouteReady(true);
         // The server holds nothing for this socket's conversation, yet the
         // transcript shows messages: the server started it over (it was
         // closed to make room for another, or a restart ended it). Those
@@ -935,6 +996,17 @@ export function AgentProvider({
       }
 
       case 'connected':
+        break;
+
+      case 'codex_usage_status':
+        // A config change moved this idle chat's route onto or off Codex.
+        if (!perSocket) applyPrimaryRoute(msg.active_route);
+        if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+          setCodexUsageAvailable(msg.codex_usage_available);
+        }
+        if (!perSocket && (msg.active_route || typeof msg.codex_usage_available === 'boolean')) {
+          setRouteReady(true);
+        }
         break;
 
       case 'thinking': {
@@ -1024,6 +1096,39 @@ export function AgentProvider({
         if (msg.type === 'done') {
           setContextLimits(contextLimitsFromDoneFrame(msg));
           setContextInput((current) => contextInputFromDoneFrame(current, msg));
+          if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+            setCodexUsageAvailable(msg.codex_usage_available);
+          }
+          if (!perSocket) {
+            applyPrimaryRoute(msg.active_route);
+            const servingRef = msg.last_serving_provider_ref ?? msg.provider_ref ?? null;
+            const servingModel = msg.last_serving_model ?? msg.model ?? null;
+            setActiveRoute((current) => ({
+              ...current,
+              // Without `active_route`, the turn-start ref is the primary.
+              ...(!msg.active_route && msg.provider && msg.provider !== current.primaryProviderRef
+                ? { primaryProviderRef: msg.provider, primaryModel: null, promptRouted: false }
+                : {}),
+              lastServingProviderRef: servingRef,
+              lastServingModel: servingModel,
+              lastServingCostUsd: servingRouteCost(
+                msg.usage_by_provider, msg.last_serving_provider_ref ?? null, msg.last_serving_model ?? null,
+              ),
+            }));
+            const entries = msg.usage_by_provider ?? [];
+            if (entries.length > 0) {
+              setLiveConversationUsage((current) => entries.reduce(
+                (total, entry) => ({
+                  ...total,
+                  inputTokens: total.inputTokens + entry.input_tokens,
+                  outputTokens: total.outputTokens + entry.output_tokens,
+                  cachedInputTokens: total.cachedInputTokens + entry.cached_input_tokens,
+                  costUsd: total.costUsd + entry.cost_usd,
+                }),
+                { ...current, turnCount: current.turnCount + 1 },
+              ));
+            }
+          }
         }
         setStreamingContent('');
         setStreamingThinking('');
@@ -1213,6 +1318,21 @@ export function AgentProvider({
         // any) is no longer valid because its request_id belongs to the old
         // turn. Clear so the banner does not linger across the abort.
         foldTurnStream({ type: 'aborted' });
+        if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+          setCodexUsageAvailable(msg.codex_usage_available);
+        }
+        if (!perSocket) {
+          applyPrimaryRoute(msg.active_route);
+          const servingRef = msg.last_serving_provider_ref;
+          if (servingRef) {
+            setActiveRoute((current) => ({
+              ...current,
+              lastServingProviderRef: servingRef,
+              lastServingModel: msg.last_serving_model ?? null,
+              lastServingCostUsd: null,
+            }));
+          }
+        }
         setStreamingContent('');
         setStreamingThinking('');
         setTyping(false);
@@ -1221,6 +1341,11 @@ export function AgentProvider({
       }
 
       case 'error': {
+        // Only a failed turn's frame carries the flag.
+        if (!perSocket) applyPrimaryRoute(msg.active_route);
+        if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+          setCodexUsageAvailable(msg.codex_usage_available);
+        }
         // The limit line says it, and its Retry sends the waiting message; a
         // chat bubble would say it twice.
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
@@ -1256,11 +1381,16 @@ export function AgentProvider({
         break;
       }
     }
-  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver]);
+  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver, applyPrimaryRoute]);
 
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
     const version = ++wsVersionRef.current;
+    // Clear route capability for every socket creation or direct replacement
+    // (switchModel / clearAllMessages) before the new session_start arrives.
+    setCodexUsageAvailable(false);
+    setRouteReady(false);
+    setActiveRoute(EMPTY_ACTIVE_ROUTE);
 
     ws.onOpen = () => {
       if (version !== wsVersionRef.current) return;
@@ -1310,6 +1440,8 @@ export function AgentProvider({
       }
       if (version !== wsVersionRef.current) return;
       setConnected(false);
+      setCodexUsageAvailable(false);
+      setRouteReady(false);
 
       // Closed in the middle of a turn (the session ended, the gateway
       // reloaded, the network dropped). The turn can still finish on the
@@ -1447,6 +1579,9 @@ export function AgentProvider({
   // and re-runs on a session switch so the gateway seeds a fresh Agent from the
   // selected session's persisted history.
   useEffect(() => {
+    setCodexUsageAvailable(false);
+    setRouteReady(false);
+    setActiveRoute(EMPTY_ACTIVE_ROUTE);
     // One conversation per socket: none opens until a message starts one.
     if (perSocket && scopedSessionId === null) return;
     const ws = sessionRuntime.createSocket({
@@ -1787,6 +1922,8 @@ export function AgentProvider({
     // them would show the outgoing conversation's token usage against an empty
     // one until the next `done` frame refreshes them.
     setContextInput(EMPTY_CONTEXT_INPUT);
+    setActiveRoute(EMPTY_ACTIVE_ROUTE);
+    setLiveConversationUsage(EMPTY_LIVE_USAGE);
   }, [foldTurnStream]);
 
   const addLocalMessage = useCallback((content: string) => {
@@ -2064,6 +2201,10 @@ export function AgentProvider({
     availableModels,
     switchModel,
     checkCodexUsage,
+    codexUsageAvailable,
+    routeReady,
+    activeRoute,
+    liveConversationUsage,
     modelInfoVersion,
     modelLoading,
     refreshModels: () => setModelInfoVersion((v) => v + 1),
