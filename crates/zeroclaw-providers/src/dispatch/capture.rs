@@ -11,8 +11,6 @@ use zeroclaw_api::session_events::*;
 // observations to it. Nested composite dispatches mask their parent's scope.
 tokio::task_local! {
     static ADAPTER_CAPTURE: Arc<tokio::sync::Mutex<Option<Recorder>>>;
-    static ADAPTER_CAPTURE_ACTIVE: bool;
-    static STREAM_CAPTURE_ACTIVE: bool;
 }
 
 pub(super) async fn scope_adapter_capture<F: Future>(
@@ -20,10 +18,7 @@ pub(super) async fn scope_adapter_capture<F: Future>(
     future: F,
 ) -> F::Output {
     let bound = Arc::new(tokio::sync::Mutex::new(recorder.take()));
-    let active = bound.try_lock().is_ok_and(|guard| guard.is_some());
-    let result = ADAPTER_CAPTURE_ACTIVE
-        .scope(active, ADAPTER_CAPTURE.scope(bound.clone(), future))
-        .await;
+    let result = ADAPTER_CAPTURE.scope(bound.clone(), future).await;
     *recorder = bound.lock().await.take();
     result
 }
@@ -1232,10 +1227,7 @@ pub(super) fn stream_events(
     // invocation and duplicate terminal events. Feed adapter-native events
     // into that recorder instead; the standalone path below remains for
     // callers that do not have an outer capture scope.
-    if ADAPTER_CAPTURE_ACTIVE
-        .try_with(|active| *active)
-        .unwrap_or(false)
-    {
+    if ADAPTER_CAPTURE.try_with(|_| ()).is_ok() {
         return inner
             .then(|result| async move {
                 match result {
@@ -1261,30 +1253,16 @@ pub(super) fn stream_events(
         )>,
         recorder: Option<Recorder>,
         stopped: bool,
-        initialized: bool,
-        passthrough: bool,
     }
     let state = State {
         inner,
         admission: Some((admission, intent)),
         recorder: None,
         stopped: false,
-        initialized: false,
-        passthrough: false,
     };
     stream::unfold(state, |mut state| async move {
         if state.stopped {
             return None;
-        }
-        if !state.initialized {
-            state.initialized = true;
-            state.passthrough = STREAM_CAPTURE_ACTIVE
-                .try_with(|active| *active)
-                .unwrap_or(false);
-        }
-        if state.passthrough {
-            let item = STREAM_CAPTURE_ACTIVE.scope(true, state.inner.next()).await;
-            return item.map(|item| (item, state));
         }
         if let Some((port, mut intent)) = state.admission.take() {
             if let Some((provider_ref, model)) = accounting::current_exact_route() {
@@ -1316,11 +1294,8 @@ pub(super) fn stream_events(
             }
         }
         use futures_util::FutureExt;
-        let item = match STREAM_CAPTURE_ACTIVE
-            .scope(
-                true,
-                std::panic::AssertUnwindSafe(state.inner.next()).catch_unwind(),
-            )
+        let item = match std::panic::AssertUnwindSafe(state.inner.next())
+            .catch_unwind()
             .await
         {
             Ok(item) => item,
