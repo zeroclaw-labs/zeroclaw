@@ -9,6 +9,7 @@ use zeroclaw_api::session_events::capture::{
     ContextSnapshot, EngineTurnInput, SessionExecutionPort,
 };
 use zeroclaw_api::session_events::*;
+use zeroclaw_kernel::agent::prompt::strip_user_message_timestamp;
 use zeroclaw_kernel::session::engine::EngineSessionAuthority;
 use zeroclaw_kernel::session::query::{SessionAccess, SessionAccessPolicy};
 use zeroclaw_kernel::session::{EffectIntent, PermissionResolver, SessionError};
@@ -52,6 +53,11 @@ pub(crate) async fn context_snapshot_from_agent(
         })
         .cloned()
         .map(|mut message| {
+            if let ConversationMessage::Chat(chat) = &mut message {
+                if chat.role == "user" {
+                    chat.content = strip_user_message_timestamp(&chat.content).to_owned();
+                }
+            }
             if let ConversationMessage::Chat(chat) = &mut message
                 && chat.role == "user"
                 && chat.timestamp.is_none()

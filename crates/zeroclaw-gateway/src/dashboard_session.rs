@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -1904,6 +1904,10 @@ pub async fn layer(
         request.extensions_mut().insert(Arc::clone(session));
     }
     request.extensions_mut().insert(caller.clone());
+    // Axum's `Extension<T>` extractor looks for the wrapper type, while a few
+    // internal routes still read the raw classification. Preserve both views
+    // so WebSocket upgrade closures retain the authenticated dashboard caller.
+    request.extensions_mut().insert(Extension(caller.clone()));
     // A cookie whose session ended is left in place, not cleared: it names
     // nothing and holds no token, and keeping it lets the browser's other
     // tabs and later requests hear why ("expired") instead of the answer for
