@@ -29710,7 +29710,18 @@ BTC is currently around $65,000 based on latest tool output."#
 
             // The primary (`model-a`) is down, so the turn is served by the other provider family.
             #[derive(Default)]
-            struct PrimaryDownProvider;
+            struct PrimaryDownProvider {
+                seen_models: std::sync::Mutex<Vec<String>>,
+            }
+
+            impl PrimaryDownProvider {
+                fn record_model(&self, model: &str) {
+                    self.seen_models
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(model.to_owned());
+                }
+            }
 
             #[async_trait::async_trait]
             impl ModelProvider for PrimaryDownProvider {
@@ -29721,6 +29732,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: &str,
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<String> {
+                    self.record_model(model);
                     if model == "model-a" {
                         anyhow::bail!("primary model unavailable");
                     }
@@ -29733,6 +29745,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: &str,
                     temperature: Option<f64>,
                 ) -> anyhow::Result<String> {
+                    self.record_model(model);
                     self.chat_with_system(None, "", model, temperature).await
                 }
 
@@ -29742,6 +29755,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: &str,
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    self.record_model(model);
                     if model == "model-a" {
                         anyhow::bail!("primary model unavailable");
                     }
@@ -29882,7 +29896,12 @@ BTC is currently around $65,000 based on latest tool output."#
                 // One reply per turn, whatever the mode; the notice is never a second reply.
                 assert_eq!(
                     channel.final_send_calls.load(Ordering::SeqCst) - finals_before,
-                    1
+                    1,
+                    "provider models observed: {:?}",
+                    inner
+                        .seen_models
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
                 );
                 match mode {
                     Inline => {
