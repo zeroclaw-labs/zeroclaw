@@ -1692,8 +1692,9 @@ mod tests {
         assert_eq!(messages[1].content, "hi there");
     }
 
-    /// One line per message with no transaction around them: a failure part
-    /// way can leave part of an exchange behind, so the store promises nothing.
+    /// The rows go out in one write, but a crash part way through it, or a
+    /// rollback that itself fails, can leave part of an exchange behind, so the
+    /// store promises nothing.
     #[test]
     fn append_exchange_is_not_declared_atomic() {
         let tmp = TempDir::new().unwrap();

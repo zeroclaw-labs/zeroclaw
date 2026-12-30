@@ -4199,6 +4199,8 @@ fn seed_turn_history(
         messages,
         has_trim_breadcrumb,
     } = prior_history;
+    // A marker flag with no rows has no row to be the marker of.
+    let has_trim_breadcrumb = has_trim_breadcrumb && !messages.is_empty();
     let mut history = Vec::with_capacity(messages.len() + 2);
     history.push(ChatMessage::system(system_prompt));
     history.extend(messages);

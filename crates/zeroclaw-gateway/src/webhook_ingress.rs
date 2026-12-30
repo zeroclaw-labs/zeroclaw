@@ -718,12 +718,14 @@ struct Trimmed {
     dropped: bool,
 }
 
-/// Bound `transcript` to the orchestrator's history budget, dropping whole
-/// `[user, assistant]` turns from the front (never splitting a pair) and
-/// keeping a leading trim breadcrumb the model sees. `has_marker` is the
-/// recorded state: the first row is the marker. The result is self-consistent:
-/// the leading row is a marker iff earlier turns were dropped (or the
-/// transcript already carried one).
+/// Bound `transcript` to the orchestrator's history budget, dropping turns
+/// from the front two rows at a time and keeping a leading trim breadcrumb the
+/// model sees. Two rows are one `[user, assistant]` turn only when the stored
+/// rows alternate; with an odd count (a row another writer added) a drain can
+/// remove a user row and leave its reply, which `normalize_webhook_history`
+/// then removes. `has_marker` is the recorded state: the first row is the
+/// marker. The result is self-consistent: the leading row is a marker iff
+/// earlier turns were dropped (or the transcript already carried one).
 fn trim_webhook_transcript(
     transcript: &mut Vec<zeroclaw_providers::ChatMessage>,
     has_marker: bool,
@@ -750,8 +752,8 @@ fn trim_webhook_transcript(
         turns > no_crumb_turns
     };
     if trimmed {
-        // A crumb is inserted below, so trim to the crumb-aware budget and drop
-        // whole turns so a [user, assistant] pair is never cut.
+        // A crumb is inserted below, so trim to the crumb-aware budget, two
+        // rows per turn. With an odd count that can cut a pair; see above.
         transcript.drain(..(turns - crumb_turns) * 2);
     }
     let has_marker = trimmed || had_crumb;
@@ -837,8 +839,10 @@ fn load_webhook_history(
 
 /// Turn a stored transcript into what the model is given: the leading marker
 /// agrees with the recorded state, only `user`/`assistant` rows remain, the
-/// body opens on a user turn and the history budget holds. Returns whether the
-/// result opens on the synthetic trim marker.
+/// body opens on a user turn and the history budget holds. The one exception to
+/// the body opening on a user turn is a recorded marker followed directly by a
+/// reply: nothing was dropped, so the reply is kept rather than deleted.
+/// Returns whether the result opens on the synthetic trim marker.
 ///
 /// `recorded` is the trim state the backend holds. `None` means no marker.
 fn normalize_webhook_history(
