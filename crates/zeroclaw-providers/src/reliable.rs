@@ -3364,6 +3364,10 @@ impl ReliableModelProvider {
 
 #[async_trait]
 impl ModelProvider for ReliableModelProvider {
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn supports_forced_tool_choice(&self, model: &str) -> bool {
         self.eligible_provider_count() > 0
             && self.model_chain(model).iter().all(|model| {

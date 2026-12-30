@@ -713,14 +713,9 @@ async fn accounted_chat_call<'a, F>(
 where
     F: Future<Output = anyhow::Result<ChatResponse>> + 'a,
 {
-    let nested_capture = capture::adapter_capture_active();
-    let mut recorder = if nested_capture {
-        None
-    } else {
-        capture::Recorder::begin(provider, intent)
-            .await
-            .map_err(capture::stop)?
-    };
+    let mut recorder = capture::Recorder::begin(provider, intent)
+        .await
+        .map_err(capture::stop)?;
     let provider_ref = provider_reference(provider);
     let receiver = receiver_identity(provider);
     let requested = model;
@@ -763,20 +758,13 @@ where
         }
         result
     });
-    let result = if nested_capture {
+    let result = capture::scope_adapter_capture(&mut recorder, async {
         match std::panic::AssertUnwindSafe(result).catch_unwind().await {
             Ok(result) => result,
             Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
         }
-    } else {
-        capture::scope_adapter_capture(&mut recorder, async {
-            match std::panic::AssertUnwindSafe(result).catch_unwind().await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
-            }
-        })
-        .await
-    };
+    })
+    .await;
     let mut capture_unknown = false;
     if let Some(recorder) = &mut recorder {
         match &result {
@@ -818,14 +806,9 @@ async fn accounted_string_call<'a, F>(
 where
     F: Future<Output = anyhow::Result<String>> + 'a,
 {
-    let nested_capture = capture::adapter_capture_active();
-    let mut recorder = if nested_capture {
-        None
-    } else {
-        capture::Recorder::begin(provider, intent)
-            .await
-            .map_err(capture::stop)?
-    };
+    let mut recorder = capture::Recorder::begin(provider, intent)
+        .await
+        .map_err(capture::stop)?;
     let provider_ref = provider_reference(provider);
     let model = model.to_string();
     let mut future = Box::pin(future);
@@ -847,20 +830,13 @@ where
         }
         result
     });
-    let result = if nested_capture {
+    let result = capture::scope_adapter_capture(&mut recorder, async {
         match std::panic::AssertUnwindSafe(result).catch_unwind().await {
             Ok(result) => result,
             Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
         }
-    } else {
-        capture::scope_adapter_capture(&mut recorder, async {
-            match std::panic::AssertUnwindSafe(result).catch_unwind().await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
-            }
-        })
-        .await
-    };
+    })
+    .await;
     let mut capture_unknown = false;
     if let Some(recorder) = &mut recorder {
         match &result {

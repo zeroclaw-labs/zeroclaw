@@ -15,12 +15,6 @@ tokio::task_local! {
     static STREAM_CAPTURE_ACTIVE: bool;
 }
 
-pub(super) fn adapter_capture_active() -> bool {
-    ADAPTER_CAPTURE_ACTIVE
-        .try_with(|active| *active)
-        .unwrap_or(false)
-}
-
 pub(super) async fn scope_adapter_capture<F: Future>(
     recorder: &mut Option<Recorder>,
     future: F,

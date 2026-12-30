@@ -82,6 +82,10 @@ impl ModelPinnedProvider {
 
 #[async_trait]
 impl ModelProvider for ModelPinnedProvider {
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn supports_forced_tool_choice(&self, _model: &str) -> bool {
         self.inner.supports_forced_tool_choice(&self.pinned_model)
     }
