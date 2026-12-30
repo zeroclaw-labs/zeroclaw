@@ -947,13 +947,20 @@ fn handle_ws_ask_response(
             );
             None
         }
-        AskResolution::Invalid => Some(serde_json::json!({
-            "type": "error",
-            "message": zeroclaw_runtime::i18n::get_required_cli_string(
-                "cli-ws-invalid-ask-response"
-            ),
-            "code": "INVALID_ASK_RESPONSE"
-        })),
+        AskResolution::Invalid => {
+            let mut error = serde_json::json!({
+                "type": "error",
+                "message": zeroclaw_runtime::i18n::get_required_cli_string(
+                    "cli-ws-invalid-ask-response"
+                ),
+                "code": "INVALID_ASK_RESPONSE"
+            });
+            // Concurrent questions can be answered before a refusal arrives.
+            if let Some(id) = parsed["request_id"].as_str().filter(|id| !id.is_empty()) {
+                error["request_id"] = id.into();
+            }
+            Some(error)
+        }
     }
 }
 
@@ -9718,6 +9725,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             .await;
             let error = next_frame_of(&mut client, "error").await;
             assert_eq!(error["code"], "INVALID_ASK_RESPONSE");
+            assert_eq!(error["request_id"], ask["request_id"]);
 
             send_raw(
                 &mut client,

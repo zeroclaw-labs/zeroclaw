@@ -1137,7 +1137,7 @@ export function AgentChatInner({
       )}
 
       {pendingAsk && (
-        <AskBanner pending={pendingAsk} onRespond={respondToAsk} />
+        <AskBanner key={pendingAsk.requestId} pending={pendingAsk} onRespond={respondToAsk} />
       )}
 
       <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">

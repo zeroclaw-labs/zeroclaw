@@ -8,6 +8,8 @@ export interface PendingAsk {
   timeoutSecs: number;
   /** Wall-clock millis when the request arrived; used to compute remaining time. */
   receivedAt: number;
+  /** Sent on this socket. Keep the question until expiry or turn end in case of refusal. */
+  submitted?: boolean;
 }
 
 export type AskReply =
@@ -55,12 +57,14 @@ export function enqueuePendingAsk(
   return [...queue, next];
 }
 
-/** Drop one waiting question. Later questions keep their arrival order. */
-export function removePendingAsk(
-  queue: readonly PendingAsk[],
-  requestId: string,
-): PendingAsk[] {
-  return queue.filter((item) => item.requestId !== requestId);
+/** Older gateways omit the id. Only retry if the refusal is unambiguous. */
+export function retryRefusedAsk(queue: PendingAsk[], requestId?: string): PendingAsk[] {
+  const submitted = queue.filter((ask) => ask.submitted);
+  const refused = requestId === undefined
+    ? (submitted.length === 1 ? submitted[0] : undefined)
+    : submitted.find((ask) => ask.requestId === requestId);
+  if (!refused) return queue;
+  return queue.map((ask) => ask === refused ? { ...ask, submitted: false } : ask);
 }
 
 /**

@@ -22,10 +22,6 @@ export default function AskBanner({ pending, onRespond }: AskBannerProps) {
     return () => clearInterval(id);
   }, []);
 
-  useEffect(() => {
-    setDraft('');
-  }, [pending.requestId]);
-
   const elapsedMs = now - pending.receivedAt;
   const remainingSec = Math.max(0, Math.ceil(pending.timeoutSecs - elapsedMs / 1000));
   const freeForm = pending.choices.length === 0;

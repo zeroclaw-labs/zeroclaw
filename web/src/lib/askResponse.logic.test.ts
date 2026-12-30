@@ -7,7 +7,7 @@ import {
   isAcceptableAskAnswer,
   msUntilNextPendingAskExpiry,
   pendingAskFromFrame,
-  removePendingAsk,
+  retryRefusedAsk,
   type PendingAsk,
 } from './askResponse.logic.ts';
 
@@ -69,10 +69,15 @@ test('a later ask_request stays behind the earlier waiting question', () => {
     enqueuePendingAsk(queued, first).map((item) => item.requestId),
     ['ask-1', 'ask-2'],
   );
-  assert.deepEqual(
-    removePendingAsk(queued, 'ask-1').map((item) => item.requestId),
-    ['ask-2'],
-  );
+});
+
+test('a refusal without a request id must not guess between submissions', () => {
+  const first = { ...ask('ask-1', 1_000), submitted: true };
+  const second = { ...ask('ask-2', 2_000), submitted: true };
+  const queue = [first, second];
+  assert.equal(retryRefusedAsk(queue), queue);
+  assert.equal(retryRefusedAsk(queue, 'unknown'), queue);
+  assert.equal(retryRefusedAsk([first])[0]?.submitted, false);
 });
 
 test('expired questions leave the queue without dropping a later live one', () => {

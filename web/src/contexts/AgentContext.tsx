@@ -11,7 +11,7 @@ import {
   enqueuePendingAsk,
   msUntilNextPendingAskExpiry,
   pendingAskFromFrame,
-  removePendingAsk,
+  retryRefusedAsk,
   type AskReply,
   type PendingAsk,
 } from '@/lib/askResponse.logic';
@@ -526,8 +526,15 @@ export function AgentProvider({
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   // Arrival order is the display order. The gateway can park more than one
   // `ask_request` on the same socket when tools run together.
-  const [pendingAsks, setPendingAsks] = useState<PendingAsk[]>([]);
-  const pendingAsk = pendingAsks[0] ?? null;
+  // Socket frames, timers and clicks can race before React commits. Publish
+  // the same immutable queue to React after each synchronous transition.
+  const asksRef = useRef<PendingAsk[]>([]);
+  const [pendingAsks, renderAsks] = useState<PendingAsk[]>([]);
+  const setPendingAsks = useCallback((queue: PendingAsk[]) => {
+    asksRef.current = queue;
+    renderAsks(queue);
+  }, []);
+  const pendingAsk = pendingAsks.find((ask) => !ask.submitted) ?? null;
   // Context window tracking (from "done" WS frames).
   const [contextLimits, setContextLimits] = useState(EMPTY_CONTEXT_LIMITS);
   // Count and provenance move together, including batched socket frames.
@@ -895,15 +902,11 @@ export function AgentProvider({
     if (pendingAsks.length === 0) return;
     const remainingMs = msUntilNextPendingAskExpiry(pendingAsks, Date.now());
     if (remainingMs === null) return;
-    if (remainingMs <= 0) {
-      setPendingAsks((queue) => dropExpiredPendingAsks(queue, Date.now()));
-      return;
-    }
     const id = setTimeout(() => {
-      setPendingAsks((queue) => dropExpiredPendingAsks(queue, Date.now()));
-    }, remainingMs);
+      setPendingAsks(dropExpiredPendingAsks(asksRef.current, Date.now()));
+    }, Math.max(0, remainingMs));
     return () => clearTimeout(id);
-  }, [pendingAsks]);
+  }, [pendingAsks, setPendingAsks]);
 
   const foldTurnStream = useCallback((frame: TurnStreamFrame) => {
     const result = reduceTurnFrame(turnStreamStateRef.current, frame);
@@ -1061,6 +1064,9 @@ export function AgentProvider({
             },
           ]);
         }
+        // The gateway sends no success acknowledgement for a reply. Once the
+        // turn ends there are no more questions to retry.
+        if (asksRef.current.length) setPendingAsks([]);
         // Extract context window info from "done" frame (sent by gateway).
         if (msg.type === 'done') {
           setContextLimits(contextLimitsFromDoneFrame(msg));
@@ -1248,7 +1254,7 @@ export function AgentProvider({
         // Free-form or choice question. Backend parks until `ask_response`.
         const pending = pendingAskFromFrame(msg);
         if (!pending) break;
-        setPendingAsks((queue) => enqueuePendingAsk(queue, pending));
+        setPendingAsks(enqueuePendingAsk(asksRef.current, pending));
         break;
       }
 
@@ -1315,6 +1321,10 @@ export function AgentProvider({
         } else if (msg.code === 'INVALID_JSON' || msg.code === 'UNKNOWN_MESSAGE_TYPE' || msg.code === 'EMPTY_CONTENT') {
           setError(`${t('agent.message_error')}: ${msg.message}`);
         }
+        if (msg.code === 'INVALID_ASK_RESPONSE') {
+          const live = dropExpiredPendingAsks(asksRef.current, Date.now());
+          setPendingAsks(retryRefusedAsk(live, msg.request_id));
+        }
         // The refusal is shown above; the turn itself is still running.
         if (!errorEndsTurn(msg.code)) break;
         setTyping(false);
@@ -1326,7 +1336,7 @@ export function AgentProvider({
         break;
       }
     }
-  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver]);
+  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver, setPendingAsks]);
 
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
@@ -1517,7 +1527,7 @@ export function AgentProvider({
       }
       handleWsMessage(msg);
     };
-  }, [handleWsMessage, foldTurnStream, perSocket]);
+  }, [handleWsMessage, foldTurnStream, perSocket, setPendingAsks]);
 
   // WebSocket bound to the configured agent and the active conversation.
   // Re-keys (via the outer <AgentProvider key={alias}>) when the alias changes,
@@ -1835,7 +1845,7 @@ export function AgentProvider({
       setModelLoading(false);
       setError(err instanceof Error ? err.message : t('agent.failed_switch_model'));
     }
-  }, [attachSocketCallbacks, modelLoading, typing, agentAlias, foldTurnStream, perSocket, scopedSessionId, abortLiveSession]);
+  }, [attachSocketCallbacks, modelLoading, typing, agentAlias, foldTurnStream, perSocket, scopedSessionId, abortLiveSession, setPendingAsks]);
 
   const deleteMessage = useCallback((id: string) => {
     localMessageMutationVersionRef.current += 1;
@@ -1866,7 +1876,7 @@ export function AgentProvider({
     // them would show the outgoing conversation's token usage against an empty
     // one until the next `done` frame refreshes them.
     setContextInput(EMPTY_CONTEXT_INPUT);
-  }, [foldTurnStream]);
+  }, [foldTurnStream, setPendingAsks]);
 
   const addLocalMessage = useCallback((content: string) => {
     localMessageMutationVersionRef.current += 1;
@@ -2119,17 +2129,20 @@ export function AgentProvider({
   }, []);
 
   const respondToAsk = useCallback((reply: AskReply) => {
-    setPendingAsks((queue) => {
-      const current = queue[0];
-      if (!current) return queue;
-      try {
-        wsRef.current?.sendAskResponse(current.requestId, reply);
-      } catch {
-        // Socket closed mid-question; the gateway fails the waiting tool.
-      }
-      return removePendingAsk(queue, current.requestId);
-    });
-  }, []);
+    const socket = wsRef.current;
+    if (!pendingAsk || !socket?.connected || askSocketVersionRef.current !== wsVersionRef.current) return;
+    // Bind this click to the question that rendered it. A timeout, double
+    // click or late callback must never answer the next question.
+    const live = dropExpiredPendingAsks(asksRef.current, Date.now());
+    if (live.find((ask) => !ask.submitted) !== pendingAsk) return;
+    try {
+      socket.sendAskResponse(pendingAsk.requestId, reply);
+    } catch {
+      // Leave the question available until the socket closes or it expires.
+      return;
+    }
+    setPendingAsks(live.map((ask) => ask === pendingAsk ? { ...ask, submitted: true } : ask));
+  }, [pendingAsk, setPendingAsks]);
 
   const takeUnsentMessage = useCallback(() => setUnsentMessage(null), []);
 

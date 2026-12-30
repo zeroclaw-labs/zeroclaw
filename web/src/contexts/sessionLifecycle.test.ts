@@ -334,6 +334,7 @@ async function mountChat(
   runtime: FakeSessionRuntime,
   includeChat = false,
   reservedSessionIds?: readonly string[],
+  strictMode = false,
 ): Promise<MountedChat> {
   let currentContext: AgentContextValue | null = null;
   const drafts = new Map<string, string>();
@@ -350,8 +351,9 @@ async function mountChat(
 
   let renderer!: ReactTestRenderer;
   await act(async () => {
+    const wrap = (tree: React.ReactElement) => strictMode ? createElement(React.StrictMode, null, tree) : tree;
     renderer = create(
-      createElement(
+      wrap(createElement(
         MemoryRouter,
         null,
         createElement(
@@ -374,7 +376,7 @@ async function mountChat(
             ),
           },
         ),
-      ),
+      )),
       {
         createNodeMock: (element) => element.type === 'textarea'
           ? {
@@ -1289,6 +1291,40 @@ test('a later ask_request waits behind the earlier unanswered question', async (
   await unmount(mounted.renderer);
 });
 
+test('an expired banner cannot answer its successor and StrictMode sends one reply', async (t) => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true, undefined, true);
+  t.after(() => unmount(mounted.renderer));
+  const activeSocket = runtime.sockets.length - 1;
+  await openSocket(runtime, activeSocket);
+  await settle();
+  const socket = runtime.sockets[activeSocket]!;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  await act(async () => {
+    for (const id of ['A', 'B']) {
+      socket.emitMessage({
+        type: 'ask_request', request_id: id, question: id, choices: ['Yes', 'No'],
+        timeout_secs: id === 'A' ? 1 : 30,
+      });
+    }
+  });
+  const yesButton = () => mounted.renderer.root.findAllByType('button')
+    .find((button) => nodeText(button) === 'Yes')!;
+  const lateClick = yesButton().props.onClick;
+  await act(async () => { t.mock.timers.tick(1_500); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'B');
+  await act(async () => { lateClick(); });
+  assert.deepEqual(socket.askResponses, []);
+  assert.equal(mounted.context().pendingAsk?.requestId, 'B');
+  const click = yesButton().props.onClick;
+  await act(async () => {
+    click();
+    click();
+  });
+  assert.deepEqual(socket.askResponses, [{ requestId: 'B', reply: { answer: 'Yes' } }]);
+  assert.equal(mounted.context().pendingAsk, null);
+});
+
 test('a channel_message escalation is shown in the transcript', async () => {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime);
@@ -1342,30 +1378,36 @@ test('a late close from the previous session socket cannot clear the active ques
   await unmount(mounted.renderer);
 });
 
-test('an invalid ask response leaves the question parked', async () => {
+test('a refused submission reopens only the named question for retry', async () => {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime);
   await openSocket(runtime, 0);
   await settle();
-
+  const socket = runtime.sockets[0]!;
   await act(async () => {
-    runtime.sockets[0]!.emitMessage({
-      type: 'ask_request',
-      request_id: 'ask-keep',
-      question: 'Continue?',
-      choices: ['Yes', 'No'],
-      timeout_secs: 30,
-    });
+    for (const id of ['A', 'B', 'C']) {
+      socket.emitMessage({
+        type: 'ask_request', request_id: id, question: id, choices: ['Yes', 'No'], timeout_secs: 30,
+      });
+    }
   });
+  await act(async () => { mounted.context().respondToAsk({ answer: 'Maybe' }); });
+  await act(async () => { mounted.context().respondToAsk({ answer: 'Yes' }); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'C');
   await act(async () => {
-    runtime.sockets[0]!.emitMessage({
-      type: 'error',
-      code: 'INVALID_ASK_RESPONSE',
+    socket.emitMessage({
+      type: 'error', code: 'INVALID_ASK_RESPONSE', request_id: 'A',
       message: 'ask_response requires a valid answer',
     });
   });
-  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-keep');
-  assert.equal(mounted.context().typing, false);
+  assert.equal(mounted.context().pendingAsk?.requestId, 'A');
+  await act(async () => { mounted.context().respondToAsk({ answer: 'No' }); });
+  assert.deepEqual(socket.askResponses, [
+    { requestId: 'A', reply: { answer: 'Maybe' } },
+    { requestId: 'B', reply: { answer: 'Yes' } },
+    { requestId: 'A', reply: { answer: 'No' } },
+  ]);
+  assert.equal(mounted.context().pendingAsk?.requestId, 'C');
   await unmount(mounted.renderer);
 });
 

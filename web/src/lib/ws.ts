@@ -1,4 +1,5 @@
 import type { ApprovalDecision, WsMessage } from '../types/api';
+import { askResponseFrame, type AskReply } from './askResponse.logic';
 import { AUTH_EVENTS, getOidcSession, getToken, isReauthPending } from './auth';
 import { apiOrigin, basePath } from './basePath';
 import { isTauri } from './tauri';
@@ -240,13 +241,9 @@ export class WebSocketClient {
    * the parked question. A closed socket fails the waiting tool on the
    * gateway, so a late click is a no-op.
    */
-  sendAskResponse(requestId: string, reply: { answer: string } | { dismissed: true }): void {
+  sendAskResponse(requestId: string, reply: AskReply): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify(
-      'dismissed' in reply
-        ? { type: 'ask_response', request_id: requestId, dismissed: true }
-        : { type: 'ask_response', request_id: requestId, answer: reply.answer },
-    ));
+    this.ws.send(JSON.stringify(askResponseFrame(requestId, reply)));
   }
 
   /** Close the connection without auto-reconnecting. */
