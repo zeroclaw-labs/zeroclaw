@@ -27391,7 +27391,7 @@ mod tests {
             assert_eq!(list["method"], method::SESSION_LIST);
             let a = listed_session("session-a", Some("Release audit"), None);
             let b = listed_session("session-b", Some("Second"), None);
-            let other = listed_session("session-a", Some("Unrelated"), None);
+            let other = listed_session("unrelated-session", Some("Unrelated"), None);
             respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
             let mut rebuilt = task.await.unwrap();
             assert_eq!(

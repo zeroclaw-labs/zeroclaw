@@ -4390,15 +4390,14 @@ fn strip_volatile_preamble_before_persist(
 ) -> Vec<ChatMessage> {
     let mut cleaned = retained_turns.to_vec();
     if let Some(raw) = raw_current_turn_content {
-        let target = composed_current_turn_content
-            .filter(|composed| !composed.is_empty())
-            .and_then(|composed| {
-                cleaned.iter().rposition(|m| {
-                    m.role == "user"
-                        && (m.content.starts_with(composed) || m.content.ends_with(composed))
-                })
-            })
-            .or_else(|| cleaned.len().checked_sub(1));
+        let target = match composed_current_turn_content {
+            Some(composed) if !composed.is_empty() => cleaned.iter().rposition(|m| {
+                m.role == "user"
+                    && (m.content.starts_with(composed) || m.content.ends_with(composed))
+            }),
+            Some(_) => None,
+            None => cleaned.len().checked_sub(1),
+        };
         if let Some(index) = target {
             cleaned[index].content = raw.to_string();
         }
@@ -11563,12 +11562,15 @@ async fn process_channel_message_body_inner(
                     .ok_or_else(|| anyhow::Error::msg("native context capture missing"))?;
                 transform
                     .complete_snapshot(ContextSnapshot {
-                        messages: history
-                            .iter()
-                            .filter(|message| message.role != "system")
-                            .cloned()
-                            .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
-                            .collect(),
+                        messages: strip_volatile_preamble_before_persist(
+                            &history,
+                            outgoing_user_turn_raw_content.as_deref(),
+                            outgoing_user_turn_composed_content.as_deref(),
+                        )
+                        .into_iter()
+                        .filter(|message| message.role != "system")
+                        .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
+                        .collect(),
                         history_has_trim_breadcrumb: Some(history_has_trim_breadcrumb),
                     })
                     .await
@@ -41242,8 +41244,15 @@ api_key = "other-key"
             let calls = provider.calls.lock().unwrap();
             assert_eq!(calls.len(), 2, "{backend}");
             assert!(
+                calls[0].iter().any(|(role, content)| {
+                    role == "user" && content.contains("message_id=first")
+                })
+            );
+            assert!(
                 calls[1].iter().any(|(role, content)| {
-                    role == "user" && content.contains("retain this first question")
+                    role == "user"
+                        && content.contains("retain this first question")
+                        && !content.contains("[turn-context]")
                 }),
                 "{backend}: {:?}",
                 calls[1]
