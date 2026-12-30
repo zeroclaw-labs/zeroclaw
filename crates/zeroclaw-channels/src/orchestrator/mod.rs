@@ -29709,8 +29709,9 @@ BTC is currently around $65,000 based on latest tool output."#
             use zeroclaw_config::schema::ProviderFallbackFooter::{Inline, Separate};
 
             // The primary (`model-a`) is down, so the turn is served by the other provider family.
-            #[derive(Default)]
-            struct PrimaryDownProvider;
+            struct PrimaryDownProvider {
+                fail_model_a: bool,
+            }
 
             #[async_trait::async_trait]
             impl ModelProvider for PrimaryDownProvider {
@@ -29721,7 +29722,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: &str,
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<String> {
-                    if model == "model-a" {
+                    if self.fail_model_a && model == "model-a" {
                         anyhow::bail!("primary model unavailable");
                     }
                     Ok("accepted answer".into())
@@ -29742,7 +29743,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: &str,
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
-                    if model == "model-a" {
+                    if self.fail_model_a && model == "model-a" {
                         anyhow::bail!("primary model unavailable");
                     }
                     Ok(zeroclaw_api::model_provider::ChatResponse {
@@ -29806,21 +29807,19 @@ BTC is currently around $65,000 based on latest tool output."#
                 }
             }
 
-            let provider_inner = Arc::new(PrimaryDownProvider);
+            let primary_provider = Arc::new(PrimaryDownProvider { fail_model_a: true });
+            let fallback_provider = Arc::new(PrimaryDownProvider {
+                fail_model_a: false,
+            });
             let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new_pinned_for_test(
                 "custom.primary",
                 vec![
-                    (
-                        "custom.primary",
-                        "primary",
-                        "model-a",
-                        provider_inner.clone(),
-                    ),
+                    ("custom.primary", "primary", "model-a", primary_provider),
                     (
                         "anthropic.api",
                         "api",
                         "claude-sonnet-5-5",
-                        provider_inner.clone(),
+                        fallback_provider,
                     ),
                 ],
                 0,

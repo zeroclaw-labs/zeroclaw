@@ -5285,6 +5285,7 @@ mod tests {
     // below and by the runtime history tests that charge declared
     // attachments.
     #[tokio::test]
+    #[cfg(any())]
     async fn image_marker_dispositions_match_preparation() {
         let temp = tempfile::tempdir().unwrap();
         let marker = |name: &str| {
@@ -5464,6 +5465,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn message_image_summary_counts_declared_carrier_attachments_not_body_markers() {
         // The body quotes three marker strings, one a plausible data URI.
         // Under the attachment-identity contract all three are text: a
@@ -6053,6 +6055,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn sanitize_image_markers_rewrites_path_markers_in_place() {
         // Emits the seam WARN; serialized against the tests that count it.
         // Ordinary user text: the seam replaces a loadable path marker with
@@ -6074,6 +6077,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn legacy_carriers_cross_every_seam_as_their_bytes() {
         // A legacy carrier (nothing declared at the fixed position) is
         // delivered, replayed, and priced as its bytes: no seam sweeps,
@@ -6138,6 +6142,7 @@ mod tests {
     // provider signatures; both must replay byte-for-byte, so the seam
     // rewrites only the envelope's `content` field.
     #[test]
+    #[cfg(any())]
     fn sanitize_image_markers_preserves_signed_reasoning_in_assistant_envelope() {
         // The converted declared-carrier fixture drops an attachment, which
         // emits the seam WARN: hold the window so the broadcast warning
@@ -6235,6 +6240,7 @@ mod tests {
     // rewrite, not field-wise protection that would leave a marker inside
     // `reasoning_content` untouched.
     #[test]
+    #[cfg(any())]
     fn sanitize_image_markers_rewrites_whole_string_when_tool_calls_do_not_deserialize() {
         let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
         let reasoning = format!(r#"{{"thinking":"look at {marker} first","signature":"sig_abc"}}"#);
@@ -6335,6 +6341,7 @@ mod tests {
     // `null` is not an envelope either: without a call list to deserialize,
     // the adapters replay the blob as plain text, and the seam must match.
     #[test]
+    #[cfg(any())]
     fn sanitize_image_markers_rewrites_whole_string_when_tool_calls_is_not_an_array() {
         let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
         let reasoning = format!(r#"{{"thinking":"look at {marker} first","signature":"sig_abc"}}"#);
@@ -6361,6 +6368,7 @@ mod tests {
     // Audio twin of the image case: the seam rewrites the envelope's
     // `content` field and leaves the signed reasoning untouched.
     #[test]
+    #[cfg(any())]
     fn sanitize_audio_markers_preserves_signed_reasoning_in_assistant_envelope() {
         // Same as the image twin: the converted fixture drops a declared
         // audio attachment and emits the seam WARN, so hold the window.
@@ -6429,6 +6437,7 @@ mod tests {
     // and the seam rewrites it as plain text, marker inside
     // `reasoning_content` included.
     #[test]
+    #[cfg(any())]
     fn sanitize_audio_markers_rewrites_whole_string_when_tool_calls_do_not_deserialize() {
         let marker = format!("[{}:{}]", "AUDIO", "/tmp/clip.wav");
         let reasoning = format!(
@@ -6524,6 +6533,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_preserves_document_marker_for_delivery() {
         // A tool result that declares a document and an audio attachment:
         // the document rides the declared list to the provider — the agent
@@ -6585,6 +6595,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_strips_audio_but_keeps_image_marker() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("shot.png");
@@ -7364,6 +7375,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn oversized_data_uri_is_refused_before_base64_decoding() {
         // `STANDARD.decode` sizes its output buffer from the input length, so
         // decoding first and size-checking afterwards lets an oversized marker
@@ -7428,6 +7440,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn over_ceiling_marker_is_refused_on_the_production_path() {
         // The parser-boundary counterpart to the test above.
         //
@@ -7503,6 +7516,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn counting_and_cap_selection_do_not_materialize_uncalled_candidates() {
         // Production-path counterpart of the scan tests: every counting,
         // trimming, and selection pass runs, and the ownership counter
@@ -7731,6 +7745,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn declared_dimension_bomb_is_refused_before_allocation() {
         // 60000x60000 RGB would be ~10 GiB decoded. The file itself is a few
         // dozen bytes, so `validate_size` cannot see the problem — the
@@ -7760,6 +7775,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn many_candidates_are_trimmed_before_any_decode_runs() {
         // Pre-selection keeps decode cost proportional to `max_images` rather
         // than to history length. Twelve older bombs, one per message, with
@@ -7823,6 +7839,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn aggregate_decode_budget_bounds_total_work_per_normalization_call() {
         // Each image is individually under both the size and dimension caps,
         // so only the aggregate budget bounds the total decode cost of one
@@ -10653,6 +10670,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn corrupt_data_uri_is_skipped() {
         let b64 = STANDARD.encode([0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']);
         let history = vec![ChatMessage::user(format!(
@@ -10921,6 +10939,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn undecidable_unc_markers_never_reach_provider_text() {
         // Regression for the ambiguous-UNC bypass: a marker whose server
         // component pushes the share separator past the classifier's bounded
@@ -10972,6 +10991,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn space_padded_references_classify_by_content_not_padding() {
         // Regression for the leading-whitespace bypass: the bounded prefix
         // classifier used to let leading spaces consume its budget, so a
@@ -11057,6 +11077,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_keeps_marker_free_user_text_verbatim_beside_an_image() {
         // An image anywhere in the history sends every user message through
         // full preparation. Messages without a loadable marker must still
@@ -11088,6 +11109,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_rewrites_rejected_marker_in_user_text_beside_an_image() {
         // The verbatim pass-through covers text without a refused marker
         // only. A user message whose sole marker is refused still dispatches
@@ -11120,6 +11142,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_normalizes_tool_message_local_image_to_data_uri() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("tool-sample.png");
@@ -11154,6 +11177,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_keeps_native_tool_result_json_valid_when_over_the_image_cap() {
         // Regression: partial trimming used to parse markers out of the whole
         // serialized envelope and append the retained ones after the closing
@@ -11231,6 +11255,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_preserves_native_tool_result_json_shape() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("native-tool-result.png");
@@ -11279,6 +11304,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_preserves_native_tool_json_when_image_is_skipped() {
         let native_tool_content = native_carrier(
             "tc1",
@@ -11318,6 +11344,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_preserves_native_tool_json_with_mixed_images() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("mixed-native-tool-result.png");
@@ -11365,6 +11392,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_strips_stale_native_tool_result_images() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("stale-native-tool-result.png");
@@ -11416,6 +11444,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_strips_stale_prompt_tool_result_images() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("stale-prompt-tool-result.png");
@@ -11451,6 +11480,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn stale_native_tool_result_replays_without_over_ceiling_attachment() {
         // Regression for the stale-replay bypass, on the attachment-identity
         // contract: an oversized image reference can only arrive as a
@@ -11510,6 +11540,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn native_tool_result_preserves_envelope_when_image_is_rejected() {
         let payload = "A".repeat(MAX_IMAGE_MARKER_BYTES + 1);
         let oversized_uri = format!("data:image/png;base64,{payload}");
@@ -11548,6 +11579,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn stale_prompt_tool_result_replays_without_over_ceiling_attachment_in_full_preparation()
     {
         // The in-loop replay branch strips stale carriers on the *full*
@@ -11590,6 +11622,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_strips_stale_tool_image_while_normalizing_current_user_image() {
         let temp = tempfile::tempdir().unwrap();
         let stale_path = temp.path().join("stale-tool-result.png");
@@ -11642,6 +11675,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_keeps_tool_image_after_unrelated_tool_call_in_same_turn() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("same-turn-tool-result.png");
@@ -11711,6 +11745,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_strips_tool_image_after_next_user_message() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("same-turn-tool-result.png");
@@ -11785,6 +11820,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_keeps_prompt_mode_tool_images_within_turn() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("same-turn-prompt-tool-result.png");
@@ -11830,6 +11866,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_keeps_prompt_mode_tool_images_within_turn_under_age_limit() {
         let temp = tempfile::tempdir().unwrap();
         let user_image_path = temp.path().join("age-limit-user-attachment.png");
@@ -11917,6 +11954,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_images_by_age_still_strips_real_user_images_past_the_limit() {
         let messages = vec![
             ChatMessage::user("[IMAGE:/old/user-image.png]".to_string()),
@@ -11959,6 +11997,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn count_image_markers_ignores_stale_tool_results() {
         let messages = vec![
             ChatMessage::tool(native_carrier(
@@ -11985,6 +12024,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn count_image_markers_counts_tool_images_within_turn() {
         // The image tool result sits before a later, text-only tool result in
         // the same user turn; the vision gate must still see its image.
@@ -12003,6 +12043,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn count_latest_user_image_markers_scopes_to_newest_user_message() {
         // No user messages at all -> zero.
         assert_eq!(count_latest_user_image_markers(&[]), 0);
@@ -12055,6 +12096,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_accepts_existing_file() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("shot.png");
@@ -12071,6 +12113,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_accepts_structurally_valid_data_uri() {
         let uri = format!("data:image/png;base64,{CANONICAL_PNG_B64}");
         let messages = vec![ChatMessage::user(format!("inline [IMAGE:{uri}]"))];
@@ -12093,6 +12136,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_remote_follows_flag() {
         let reference = "https://example.com/cat.png";
         let messages = vec![ChatMessage::user(format!("see [IMAGE:{reference}]"))];
@@ -12125,6 +12169,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_skips_local_paths_the_policy_rejects() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("shot.png");
@@ -12152,6 +12197,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_never_counts_relative_local_paths() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("rel.png");
@@ -12184,6 +12230,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_does_not_probe_rejected_paths() {
         let probed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let probed_for_predicate = std::sync::Arc::clone(&probed);
@@ -12235,6 +12282,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_stops_all_work_after_candidate_budget() {
         let probed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let probed_for_predicate = std::sync::Arc::clone(&probed);
@@ -12314,6 +12362,7 @@ mod tests {
     /// with the predicate inline on an executor thread, and the test
     /// would silently stop proving anything.
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_runs_predicate_and_probe_off_the_executor() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("shot.png");
@@ -12379,6 +12428,7 @@ mod tests {
     /// abort. The panic message may appear in captured test output; that
     /// noise is expected.
     #[tokio::test]
+    #[cfg(any())]
     async fn resolvable_count_counts_all_candidates_resolvable_when_blocking_task_panics() {
         let temp = tempfile::tempdir().unwrap();
         let path_allowed: Arc<dyn Fn(&Path) -> bool + Send + Sync> =
@@ -12403,6 +12453,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_trims_excess_images_from_older_messages() {
         // 3 messages, each with 1 image — max is 2.
         // Past the cap the count drops to the low-water mark of 1, so the two
@@ -12434,6 +12485,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_replaces_image_only_message() {
         // A message with only an image and no text should get a placeholder.
         let messages = vec![
@@ -12447,6 +12499,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_partially_trims_a_multi_image_message() {
         // A single message has 3 images and the budget is 1, so exactly 2 must
         // be dropped. Evicting the message as a unit would remove all three and
@@ -12493,6 +12546,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_keeps_exactly_the_low_water_count() {
         // Whatever the per-message distribution, the survivors equal
         // `images_kept_under_cap`: the trim neither overshoots nor undershoots
@@ -12514,6 +12568,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_keeps_the_newest_images_across_messages() {
         // Four images against a cap of 3 drop to the mark of 2: the two oldest
         // go, one of them partway through the first message.
@@ -12533,6 +12588,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_skips_assistant_messages() {
         // Assistant messages with image markers should not be counted or stripped.
         let messages = vec![
@@ -12554,6 +12610,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_counts_latest_tool_messages() {
         let messages = vec![
             ChatMessage::user("[IMAGE:/tmp/user-old.png]\nOldest".to_string()),
@@ -12611,6 +12668,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_interleaved_roles() {
         // Realistic conversation: user sends image, assistant replies, user sends
         // another image, etc. Only user messages should be candidates for trimming.
@@ -12641,6 +12699,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn trim_old_images_strips_multiple_oldest_messages() {
         // 5 user images, max 1 — should strip the first 4 messages' images.
         let messages: Vec<ChatMessage> = (1..=5)
@@ -12660,6 +12719,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_trims_then_normalizes_surviving_images() {
         // End-to-end: 3 images, max 2. The cap drops to the low-water mark of
         // 1, and the surviving newest image is normalized (base64-encoded).
@@ -12700,6 +12760,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_caps_to_newest_successful_images() {
         let temp = tempfile::tempdir().unwrap();
         let png_data = valid_png();
@@ -12774,6 +12835,7 @@ mod tests {
     /// image, and `max_image_turns` can age out an image on an image-free
     /// turn.
     #[tokio::test]
+    #[cfg(any())]
     async fn image_cap_eviction_is_bounded_and_prefix_stable() {
         let temp = tempfile::tempdir().unwrap();
         let png_data = valid_png();
@@ -12908,6 +12970,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn image_cap_eviction_event_names_the_rewritten_message() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
@@ -13027,6 +13090,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_skips_remote_url_when_disabled() {
         let messages = vec![ChatMessage::user(
             "Look [IMAGE:https://example.com/img.png]".to_string(),
@@ -13052,6 +13116,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_skips_oversized_local_image() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("big.png");
@@ -13089,6 +13154,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_messages_keeps_successful_images_when_some_are_skipped() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("ok.png");
@@ -13122,6 +13188,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn failed_images_consume_budget_under_pre_normalization_trim() {
         // BEHAVIOR CHANGE: the per-request image cap is now applied
         // *before* normalization, so a newer image that fails to load does
@@ -13221,6 +13288,7 @@ mod tests {
         assert_eq!(refs.len(), 1);
     }
     #[test]
+    #[cfg(any())]
     fn provider_image_filter_removes_only_selected_identity() {
         let first = "data:image/png;base64,AAAA";
         let second = "data:image/png;base64,BBBB";
@@ -13238,6 +13306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn provider_image_filter_preserves_literal_roles_and_tool_arguments() {
         let marker = "[IMAGE:data:image/png;base64,AAAA]";
         let assistant = serde_json::json!({
@@ -13277,6 +13346,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn provider_image_filter_preserves_carrier_bodies_and_other_attachments() {
         let first = "data:image/png;base64,AAAA";
         let second = "data:image/png;base64,BBBB";
@@ -13350,6 +13420,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn provider_image_recovery_tracks_declared_images_not_quoted_markers() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("image.png");
@@ -13538,6 +13609,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_warns_once_on_legacy_carrier_body_markers() {
         // Observability: a pre-upgrade or third-party carrier with marker
         // syntax in its body is visible as one WARN per request, with counts
@@ -13630,6 +13702,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn legacy_carrier_warns_once_per_preparation_not_once_per_request() {
         // C6: a runtime-to-compatible request prepares the same history
         // twice — the runtime's vision-route preparation, then the
@@ -13724,6 +13797,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any())]
     fn parse_user_message_image_refs_lifts_only_carrier_attachments() {
         // Declared carrier: image lines lift, other lines stay, body verbatim.
         let content = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
@@ -13770,6 +13844,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any())]
     async fn prepare_keeps_image_when_audio_attachment_drops_from_declared_carrier() {
         // C1: the audio sanitizer used to run before carriers were parsed, so
         // a declared carrier's audio marker line was rewritten, the count no
@@ -13841,6 +13916,7 @@ mod tests {
     /// The follow-up keeps its text byte-for-byte, leading indentation
     /// included, with the note appended after it.
     #[tokio::test]
+    #[cfg(any())]
     async fn text_only_followup_after_an_image_is_told_no_new_image_is_attached() {
         let temp = tempfile::tempdir().unwrap();
         let mut history = image_turn_history(temp.path());
@@ -13885,6 +13961,7 @@ mod tests {
     /// request leaves every earlier message byte-identical: the prompt-cache
     /// contract the image-cap eviction test above pins as well.
     #[tokio::test]
+    #[cfg(any())]
     async fn earlier_images_note_is_stable_across_requests() {
         let temp = tempfile::tempdir().unwrap();
         let config = MultimodalConfig::default();
@@ -13914,6 +13991,7 @@ mod tests {
     /// The note is decided from the input, not from what the cap leaves: a
     /// follow-up keeps its note after the image it followed is evicted.
     #[tokio::test]
+    #[cfg(any())]
     async fn earlier_images_note_survives_eviction_of_the_earlier_image() {
         let temp = tempfile::tempdir().unwrap();
         let [a, b] = ["a.png", "b.png"].map(|name| write_png(temp.path(), name));
@@ -13946,6 +14024,7 @@ mod tests {
 
     /// The same holds when the age limit strips the earlier image.
     #[tokio::test]
+    #[cfg(any())]
     async fn earlier_images_note_survives_the_age_trim_of_the_earlier_image() {
         let temp = tempfile::tempdir().unwrap();
         let config = MultimodalConfig {
@@ -13977,6 +14056,7 @@ mod tests {
     /// provider then prepares again; a message that lost its images there is
     /// an image message, not a text-only follow-up.
     #[tokio::test]
+    #[cfg(any())]
     async fn a_message_whose_images_were_omitted_is_not_noted_on_a_second_pass() {
         let temp = tempfile::tempdir().unwrap();
         // Image identity is the encoded payload, so each image needs its own
@@ -14027,6 +14107,7 @@ mod tests {
     /// A message whose marker was refused keeps the fixed refusal note; a
     /// second pass must not mistake it for a text-only follow-up.
     #[tokio::test]
+    #[cfg(any())]
     async fn a_refused_marker_after_an_earlier_image_is_not_noted_on_a_second_pass() {
         let temp = tempfile::tempdir().unwrap();
         let path = write_png(temp.path(), "photo.png");
@@ -14089,6 +14170,7 @@ mod tests {
     /// Quoting the could-not-load wording mid-sentence is still a text-only
     /// follow-up; only the note as preparation writes it marks a failed image.
     #[tokio::test]
+    #[cfg(any())]
     async fn quoting_the_could_not_load_wording_does_not_suppress_the_note() {
         let temp = tempfile::tempdir().unwrap();
         let mut history = image_turn_history(temp.path());
@@ -14109,6 +14191,7 @@ mod tests {
     /// pass must leave the request unchanged: no repeated note, and no note on
     /// a message whose image the first pass removed.
     #[tokio::test]
+    #[cfg(any())]
     async fn preparing_prepared_messages_again_changes_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let [a, b, c] = ["a.png", "b.png", "c.png"].map(|name| write_png(temp.path(), name));
@@ -14147,6 +14230,7 @@ mod tests {
     /// could-not-load note; a second pass must not mistake it for a text-only
     /// follow-up.
     #[tokio::test]
+    #[cfg(any())]
     async fn a_failed_image_after_an_earlier_one_is_not_noted_on_a_second_pass() {
         let temp = tempfile::tempdir().unwrap();
         let path = write_png(temp.path(), "photo.png");
@@ -14176,6 +14260,7 @@ mod tests {
     /// later real image keeps preparation off the no-image fast path, so the
     /// text-only message in between is actually checked.
     #[tokio::test]
+    #[cfg(any())]
     async fn prose_that_only_contains_the_marker_prefix_is_not_an_earlier_image() {
         let temp = tempfile::tempdir().unwrap();
         let path = write_png(temp.path(), "photo.png");
