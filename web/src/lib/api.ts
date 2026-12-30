@@ -39,6 +39,7 @@ import {
   type AuthFailureReason,
 } from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
+import { announceConfigWarnings, captureConfigWarningAuthority, type ConfigWarningTarget } from "./configWarningEvents";
 import { parsePeriodModelCosts } from "./routeUsage.logic";
 
 // ---------------------------------------------------------------------------
@@ -157,7 +158,7 @@ const inFlightGets = new Map<string, Promise<RawResult>>();
 function invalidateInFlightGet(path: string, includeQueries = false): void {
   const url = `${apiOrigin}${basePath}${path}`;
   for (const key of [...inFlightGets.keys()]) {
-    const requestUrl = key.slice(key.indexOf(" ") + 1);
+    const requestUrl = key.slice(key.lastIndexOf(" ") + 1);
     if (requestUrl === url || (includeQueries && requestUrl.startsWith(`${url}?`))) {
       inFlightGets.delete(key);
     }
@@ -208,6 +209,7 @@ async function apiFetchOnce<T>(
   path: string,
   options: RequestInit,
   retried: boolean,
+  onCsrfRetry?: () => void,
 ): Promise<T> {
   const mode = getAuthMode();
   const token = getToken();
@@ -281,6 +283,7 @@ async function apiFetchOnce<T>(
       throw new OperatorRequiredError(reason);
     }
     if (reason === "csrf" && !retried && (await recoverFromCsrfRefusal())) {
+      onCsrfRetry?.();
       return apiFetchOnce<T>(path, options, true);
     }
   }
@@ -652,19 +655,44 @@ export function getProp(path: string): Promise<PropResponse> {
   );
 }
 
-export function putProp(
+async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?: ValidationWarning[] }>(
+  path: string,
+  options: RequestInit,
+  warningTarget?: ConfigWarningTarget,
+): Promise<T> {
+  let authority = captureConfigWarningAuthority();
+  try {
+    const result = await apiFetchOnce<T>(path, options, false, () => {
+      // The refused write applied nothing. Use the retry's session and submission order.
+      authority.dispose();
+      authority = captureConfigWarningAuthority();
+    });
+    if (!authority.isCurrent()) return { ...result, warnings: [] };
+    if (result.saved !== false && authority.claimReport()) {
+      const warnings = result.warnings ?? [];
+      const onWarnings = warningTarget?.();
+      announceConfigWarnings(warnings, onWarnings === undefined);
+      onWarnings?.(warnings);
+    }
+    return result;
+  } finally {
+    authority.dispose();
+  }
+}
+
+export async function putProp(
   path: string,
   value: unknown,
   comment?: string,
 ): Promise<PropResponse> {
-  return apiFetch<PropResponse>("/api/config/prop", {
+  return withConfigWarningAuthority<PropResponse>("/api/config/prop", {
     method: "PUT",
     body: JSON.stringify({ path, value, comment }),
   });
 }
 
-export function deleteProp(path: string): Promise<PropResponse> {
-  return apiFetch<PropResponse>(
+export async function deleteProp(path: string): Promise<PropResponse> {
+  return withConfigWarningAuthority<PropResponse>(
     `/api/config/prop?path=${encodeURIComponent(path)}`,
     {
       method: "DELETE",
@@ -685,15 +713,17 @@ export async function patchConfig(
      *  path (otherwise that returns 409 `config_changed_externally`). Use only
      *  after the operator has chosen to overwrite a known drift. */
     overrideDrift?: boolean;
+    /** Prefer the original editor if it is still mounted when this save reports. */
+    warningTarget?: ConfigWarningTarget;
   },
 ): Promise<PatchResponse> {
-  const result = await apiFetch<PatchResponse>("/api/config", {
+  const result = await withConfigWarningAuthority<PatchResponse>("/api/config", {
     method: "PATCH",
     body: JSON.stringify(ops),
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
-  });
+  }, opts?.warningTarget);
   // A post-save property list must not join a GET that started before commit.
   if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
@@ -703,11 +733,11 @@ export async function patchConfig(
   return result;
 }
 
-export function initSection(
+export async function initSection(
   section?: string,
-): Promise<{ initialized: string[] }> {
+): Promise<{ initialized: string[]; warnings?: ValidationWarning[] }> {
   const q = section ? `?section=${encodeURIComponent(section)}` : "";
-  return apiFetch<{ initialized: string[] }>(`/api/config/init${q}`, {
+  return withConfigWarningAuthority<{ initialized: string[]; warnings?: ValidationWarning[] }>(`/api/config/init${q}`, {
     method: "POST",
   });
 }
@@ -1841,7 +1871,7 @@ export interface AppliedAgent {
 
 export type QuickstartApplyResult =
   | { kind: "applied"; agent: AppliedAgent; daemon_restarted: boolean }
-  | { kind: "errors"; errors: QuickstartError[] };
+  | { kind: "errors"; errors: QuickstartError[]; detail?: unknown };
 
 export function quickstartApply(submission: unknown): Promise<QuickstartApplyResult> {
   return apiFetch<QuickstartApplyResult>("/api/quickstart/apply", {

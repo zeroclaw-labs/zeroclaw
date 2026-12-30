@@ -14,6 +14,9 @@ const INSTRUCTIONS: &str = "Use live web search to answer the user's query conci
 /// Search failures with actionable guidance supplied by the tool boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
+    /// This Goal-owned search cannot yet settle its model usage.
+    #[error("Goal search was not sent because its usage cannot be accounted")]
+    UnaccountedGoal,
     #[error("the selected token is expired")]
     Expired,
     #[error("the selected token requires reauthentication")]
@@ -127,6 +130,12 @@ impl OpenAiCodexModelProvider {
         timeout: Duration,
         on_dispatch: impl FnOnce() -> Result<()>,
     ) -> Result<SearchAnswer> {
+        // Search bypasses provider dispatch and discards response usage, so a
+        // collector alone cannot make it safe. Remove this refusal once search
+        // records the completed response's usage as a settled Goal attempt.
+        if crate::dispatch::goal_tool_usage_required() {
+            return Err(SearchError::UnaccountedGoal.into());
+        }
         ensure!(
             !self.custom_endpoint && self.responses_url == DEFAULT_CODEX_RESPONSES_URL,
             SearchError::Endpoint
