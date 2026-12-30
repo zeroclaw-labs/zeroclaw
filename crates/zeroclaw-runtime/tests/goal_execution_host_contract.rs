@@ -5128,6 +5128,7 @@ impl ScriptedLease {
                     source_max_chars: 4000,
                     timeout_secs: 10,
                     tool_result_chars: 200,
+                    max_history_turns: 50,
                 },
             ),
             ..Default::default()
