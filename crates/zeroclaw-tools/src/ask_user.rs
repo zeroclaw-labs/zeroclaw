@@ -27,6 +27,25 @@ impl AskUserTool {
     pub fn new(security: Arc<SecurityPolicy>, channels: ChannelMapHandle) -> Self {
         Self { security, channels }
     }
+
+    /// Metadata only. A turn's presentation does not grant execution authority.
+    pub fn description_for_goal(goal: bool) -> &'static str {
+        if goal {
+            static DESCRIPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            DESCRIPTION.get_or_init(|| crate::i18n::get_required_tool_string("tool-ask-user-goal"))
+        } else {
+            "Ask the user a question and wait for their response. \
+             Sends the question to a messaging channel and blocks until the user replies \
+             or the timeout expires. Optionally provide choices for structured responses."
+        }
+    }
+
+    /// Enforce the same action policy and charge for either delivery path.
+    /// The host uses this only when replacing ordinary interactive delivery.
+    pub fn enforce_action(&self) -> Result<(), String> {
+        self.security
+            .enforce_tool_operation(ToolOperation::Act, self.name())
+    }
 }
 
 /// Format a question with optional choices for display.
@@ -94,9 +113,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user a question and wait for their response. \
-         Sends the question to a messaging channel and blocks until the user replies \
-         or the timeout expires. Optionally provide choices for structured responses."
+        Self::description_for_goal(false)
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -127,10 +144,7 @@ impl Tool for AskUserTool {
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
         // Security gate: Act operation
-        if let Err(e) = self
-            .security
-            .enforce_tool_operation(ToolOperation::Act, "ask_user")
-        {
+        if let Err(e) = self.enforce_action() {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),

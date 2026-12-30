@@ -83,6 +83,7 @@ pub struct ToolSearchTool {
     activated: Arc<Mutex<ActivatedToolSet>>,
     access_policy: Option<ToolAccessPolicy>,
     activation_hook: Option<ActivationHook>,
+    turn_name_filter: Option<fn(&str) -> bool>,
 }
 
 impl ToolSearchTool {
@@ -95,6 +96,7 @@ impl ToolSearchTool {
             activated,
             access_policy: None,
             activation_hook: None,
+            turn_name_filter: None,
         }
     }
 
@@ -105,6 +107,7 @@ impl ToolSearchTool {
             activated,
             access_policy: None,
             activation_hook: None,
+            turn_name_filter: None,
         }
     }
 
@@ -115,6 +118,13 @@ impl ToolSearchTool {
 
     pub fn with_activation_hook(mut self, hook: ActivationHook) -> Self {
         self.activation_hook = Some(hook);
+        self
+    }
+
+    /// Narrow both keyword search and exact selection using the current turn.
+    /// The predicate runs on lookup, not when this catalog is constructed.
+    pub fn with_turn_name_filter(mut self, is_allowed: fn(&str) -> bool) -> Self {
+        self.turn_name_filter = Some(is_allowed);
         self
     }
 
@@ -157,10 +167,33 @@ impl ToolSearchTool {
         section
     }
 
+    /// Render just the MCP listing with an extra request-local name filter.
+    /// The live catalog and access policy are not changed.
+    pub fn deferred_mcp_prompt_section_filtered(
+        &self,
+        is_allowed: impl Fn(&str) -> bool,
+    ) -> String {
+        let deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(deferred) = deferred.as_ref() else {
+            return String::new();
+        };
+        let mut render_policy = self.access_policy.clone().unwrap_or_default();
+        let denied = render_policy.denied.get_or_insert_with(Vec::new);
+        denied.extend(
+            deferred
+                .stubs
+                .iter()
+                .filter(|stub| !is_allowed(&stub.prefixed_name))
+                .map(|stub| stub.prefixed_name.clone()),
+        );
+        crate::mcp_deferred::build_deferred_tools_section_filtered(deferred, Some(&render_policy))
+    }
+
     fn is_allowed(&self, tool_name: &str) -> bool {
         self.access_policy
             .as_ref()
             .is_none_or(|p| p.is_tool_allowed(tool_name))
+            && self.turn_name_filter.is_none_or(|filter| filter(tool_name))
     }
 
     fn notify_activated(&self, tools: Vec<Arc<dyn Tool>>) {
@@ -302,7 +335,12 @@ impl ToolSearchTool {
             let projected = crate::send_via::contextual_discovery_spec(spec);
             let spec = projected.as_ref().unwrap_or(spec);
             let parameters = schema_parameter_names(&spec.parameters);
-            let hits = deferred_search_score(&spec.name, &spec.description, &parameters, &terms);
+            let hits = deferred_search_score(
+                &spec.name,
+                crate::mcp_deferred::discovery_description(spec),
+                &parameters,
+                &terms,
+            );
             if hits > 0 && self.is_allowed(&spec.name) {
                 results.push((spec.name.clone(), hits));
             }
@@ -438,7 +476,7 @@ fn write_schema(output: &mut String, spec: &ToolSpec) -> serde_json::Result<()> 
         output,
         "<function>{{\"name\": {}, \"description\": {}, \"parameters\": {}",
         serde_json::to_string(&spec.name)?,
-        serde_json::to_string(&spec.description)?,
+        serde_json::to_string(crate::mcp_deferred::discovery_description(spec))?,
         spec.parameters
     );
     if let Some(schema) = &spec.output {
@@ -463,6 +501,49 @@ mod tests {
         DeferredMcpToolStub, build_deferred_tools_section, build_deferred_tools_section_filtered,
     };
     use crate::mcp_protocol::McpToolDef;
+
+    #[tokio::test]
+    async fn goal_ask_user_discovery_follows_the_reader_not_the_previous_turn() {
+        use crate::ask_user::AskUserTool;
+        use zeroclaw_api::tool::ToolExecutionContext;
+
+        let state = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let ask = AskUserTool::new(Default::default(), Default::default());
+        let spec = ask.spec();
+        state
+            .lock()
+            .unwrap()
+            .set_deferred_builtin_specs(vec![spec.clone()]);
+        let search = ToolSearchTool::for_builtin_schemas(Arc::clone(&state));
+        ToolExecutionContext::default()
+            .with_goal_foreground()
+            .scope_only(async {
+                let listing = state.lock().unwrap().deferred_builtin_prompt_section();
+                assert!(listing.contains("this Goal"));
+                let result = search
+                    .execute(serde_json::json!({"query":"authorization"}))
+                    .await
+                    .unwrap();
+                let schemas = returned_schemas(&result);
+                assert_eq!(schemas[0]["name"], "ask_user");
+                assert!(
+                    schemas[0]["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("this Goal")
+                );
+                assert_eq!(schemas[0]["parameters"], *spec.parameters);
+            })
+            .await;
+        let result = search
+            .execute(serde_json::json!({"query":"select:ask_user"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&result)[0]["description"],
+            ask.description()
+        );
+    }
 
     #[tokio::test]
     async fn send_via_discovery_uses_current_turn_without_rewriting_shared_catalog() {

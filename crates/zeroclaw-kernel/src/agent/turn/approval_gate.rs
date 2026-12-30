@@ -41,6 +41,7 @@ pub(crate) async fn gate_tool_approval(
             output: crate::i18n::get_required_cli_string("session-prompt-context-unavailable"),
             success: false,
             error_reason: Some("session prompt context unavailable".into()),
+            terminal_error: None,
             duration: Duration::ZERO,
             receipt: None,
             output_data: None,
@@ -65,8 +66,9 @@ pub(crate) async fn gate_tool_approval(
         let approval_args = generic_approval_arguments(tool_name, tool_args);
         let request = ApprovalRequest {
             tool_name: tool_name.to_string(),
-            arguments: approval_args.clone(),
+            arguments: crate::tools::goal_ask_user::approval_args(tool_name, &approval_args),
         };
+        let approval_args = crate::tools::goal_ask_user::event_args(tool_name, &approval_args);
 
         // Interactive CLI: prompt the operator.
         // Non-interactive (channels): try the channel's inline
@@ -289,6 +291,7 @@ pub(crate) async fn gate_tool_approval(
                 attachments: Vec::new(),
                 success: false,
                 error_reason: Some(denied),
+                terminal_error: None,
                 duration: Duration::ZERO,
                 receipt: None,
                 output_data: None,
@@ -329,6 +332,7 @@ pub(crate) async fn gate_tool_approval(
                 attachments: Vec::new(),
                 success: true,
                 error_reason: None,
+                terminal_error: None,
                 duration: Duration::ZERO,
                 receipt: None,
                 output_data: None,
@@ -522,6 +526,7 @@ async fn gate_session_prompt_approval(
             ),
             success: false,
             error_reason: Some("session prompt mutation denied".to_string()),
+            terminal_error: None,
             duration: Duration::ZERO,
             receipt: None,
             output_data: None,
@@ -697,6 +702,7 @@ mod tests {
             channel_name: "test",
             channel_reply_target: Some("operator"),
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -1137,6 +1143,7 @@ mod tests {
             channel_name: "rpc",
             channel_reply_target: Some("operator"),
             cancellation_token: Some(&cancel),
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -1452,6 +1459,7 @@ mod tests {
             let observer = NoopObserver;
             let pacing = PacingConfig::default();
             let ctx = TurnCtx {
+                dispatch_drains_goal_root_stop: false,
                 observer: &observer,
                 provider_name: "test-provider",
                 model: "test-model",
