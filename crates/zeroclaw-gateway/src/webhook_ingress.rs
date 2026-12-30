@@ -692,23 +692,46 @@ pub(crate) async fn dispatch_verified_webhook(
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
 }
 
-/// Whether `message` is the synthetic trim breadcrumb the transcript carries
-/// after a cap dropped older turns, so the model can see truncation happened.
+/// Whether `message` reads as the synthetic trim breadcrumb. Only the text can
+/// be compared here, and a user can send that text as a real message, so this
+/// never decides whether a stored row IS the marker: the recorded trim state
+/// does. It is used once, to find where the marker belongs when that state says
+/// there is one.
 fn is_trim_breadcrumb(message: &zeroclaw_providers::ChatMessage) -> bool {
     message.role == "user"
         && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&message.content)
 }
 
+/// A restored transcript and the one fact its rows cannot carry: whether the
+/// first row is the synthetic trim marker.
+struct WebhookHistory {
+    messages: Vec<zeroclaw_providers::ChatMessage>,
+    /// The recorded trim state, after the rows were made to agree with it.
+    has_marker: bool,
+}
+
+/// How [`trim_webhook_transcript`] left the transcript.
+struct Trimmed {
+    /// The transcript now opens on the synthetic trim marker.
+    has_marker: bool,
+    /// This call dropped turns from the front.
+    dropped: bool,
+}
+
 /// Bound `transcript` to the orchestrator's history budget, dropping whole
 /// `[user, assistant]` turns from the front (never splitting a pair) and
-/// keeping a leading trim breadcrumb the model sees. The result is
-/// self-consistent: the leading message is a breadcrumb iff earlier turns were
-/// dropped (or the transcript already carried one).
-fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>) {
+/// keeping a leading trim breadcrumb the model sees. `has_marker` is the
+/// recorded state: the first row is the marker. The result is self-consistent:
+/// the leading row is a marker iff earlier turns were dropped (or the
+/// transcript already carried one).
+fn trim_webhook_transcript(
+    transcript: &mut Vec<zeroclaw_providers::ChatMessage>,
+    has_marker: bool,
+) -> Trimmed {
     // Strip a leading marker structurally so the turn body below is uniform
     // pairs; it is re-added below when the transcript is trimmed or already
     // carried one.
-    let had_crumb = transcript.first().is_some_and(is_trim_breadcrumb);
+    let had_crumb = has_marker && !transcript.is_empty();
     if had_crumb {
         transcript.remove(0);
     }
@@ -731,13 +754,18 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
         // whole turns so a [user, assistant] pair is never cut.
         transcript.drain(..(turns - crumb_turns) * 2);
     }
-    if trimmed || had_crumb {
+    let has_marker = trimmed || had_crumb;
+    if has_marker {
         transcript.insert(0, zeroclaw_runtime::agent::history_trim::breadcrumb());
+    }
+    Trimmed {
+        has_marker,
+        dropped: trimmed,
     }
 }
 
 /// Load the prior conversation transcript for a webhook session, or an empty
-/// vector when no session backend is configured or the session is new. The
+/// one when no session backend is configured or the session is new. The
 /// transcript is the source of multi-turn continuity for webhook-backed
 /// channels (Nextcloud Talk, WhatsApp Cloud, Linq).
 ///
@@ -747,7 +775,7 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
 /// same sender must not share a transcript. The load is capped to
 /// [`zeroclaw_channels::orchestrator::MAX_CHANNEL_HISTORY`] so an over-long
 /// durable transcript never exceeds the in-memory budget, and the leading trim
-/// breadcrumb is reconciled against the durable provenance flag so the returned
+/// breadcrumb is reconciled against the recorded trim state so the returned
 /// transcript is always self-consistent.
 ///
 /// A read error (transcript or provenance) is surfaced as `Err` so the caller
@@ -756,9 +784,12 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
 fn load_webhook_history(
     backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
     history_key: &str,
-) -> Result<Vec<zeroclaw_providers::ChatMessage>, std::io::Error> {
+) -> Result<WebhookHistory, std::io::Error> {
     let Some(backend) = backend else {
-        return Ok(Vec::new());
+        return Ok(WebhookHistory {
+            messages: Vec::new(),
+            has_marker: false,
+        });
     };
     let mut messages = match backend.try_load(history_key) {
         Ok(messages) => messages,
@@ -777,12 +808,12 @@ fn load_webhook_history(
         }
     };
 
-    // The durable provenance flag is authoritative; infer from text only when
-    // the backend records none (a legacy transcript written before the flag
-    // landed). Reconcile the leading message with the flag so the transcript
-    // stays self-consistent even before the cap forces a trim.
-    let flag = match backend.get_session_trim_breadcrumb(history_key) {
-        Ok(flag) => flag,
+    // The recorded trim state is authoritative and a row's text never
+    // overrides it. An unset state means there is no marker, as the
+    // `SessionBackend` contract says, so a first message equal to the notice
+    // stays what the user wrote.
+    let recorded = match backend.get_session_trim_breadcrumb(history_key) {
+        Ok(recorded) => recorded,
         Err(error) => {
             ::zeroclaw_log::record!(
                 WARN,
@@ -797,28 +828,29 @@ fn load_webhook_history(
             return Err(error);
         }
     };
-    normalize_webhook_history(&mut messages, flag);
-    Ok(messages)
+    let has_marker = normalize_webhook_history(&mut messages, recorded);
+    Ok(WebhookHistory {
+        messages,
+        has_marker,
+    })
 }
 
 /// Turn a stored transcript into what the model is given: the leading marker
-/// agrees with the recorded flag, only `user`/`assistant` rows remain, the body
-/// opens on a user turn and the history budget holds.
+/// agrees with the recorded state, only `user`/`assistant` rows remain, the
+/// body opens on a user turn and the history budget holds. Returns whether the
+/// result opens on the synthetic trim marker.
+///
+/// `recorded` is the trim state the backend holds. `None` means no marker.
 fn normalize_webhook_history(
     messages: &mut Vec<zeroclaw_providers::ChatMessage>,
-    flag: Option<bool>,
-) {
-    let leading_is_crumb = messages.first().is_some_and(is_trim_breadcrumb);
-    match flag {
-        Some(true) if !leading_is_crumb && !messages.is_empty() => {
-            messages.insert(0, zeroclaw_runtime::agent::history_trim::breadcrumb());
-        }
-        // `messages.len() > 1` keeps a genuine first user message that happens
-        // to equal the breadcrumb text from being stripped on a no-crumb flag.
-        Some(false) if leading_is_crumb && messages.len() > 1 => {
-            messages.remove(0);
-        }
-        _ => {}
+    recorded: Option<bool>,
+) -> bool {
+    let mut has_marker = recorded.unwrap_or(false) && !messages.is_empty();
+    // The record and the rows can be split (a crash between the two JSONL
+    // files). The text is read only here, to tell whether the marker the
+    // record promises is already in front.
+    if has_marker && !messages.first().is_some_and(is_trim_breadcrumb) {
+        messages.insert(0, zeroclaw_runtime::agent::history_trim::breadcrumb());
     }
 
     // Defensive role sanitization: the restored transcript must only ever feed
@@ -833,16 +865,20 @@ fn normalize_webhook_history(
         messages.remove(0);
     }
 
-    trim_webhook_transcript(messages);
-    // Another writer's row shifts the pairing the trim counts on, so a reply
-    // can end up first again.
-    let body_start = usize::from(messages.first().is_some_and(is_trim_breadcrumb));
-    while messages
-        .get(body_start)
-        .is_some_and(|message| message.role == "assistant")
-    {
-        messages.remove(body_start);
+    let trimmed = trim_webhook_transcript(messages, has_marker);
+    has_marker = trimmed.has_marker;
+    if trimmed.dropped {
+        // Dropping an odd number of rows (another writer's row shifted the
+        // pairing the trim counts on) can leave a reply first again.
+        let body_start = usize::from(has_marker);
+        while messages
+            .get(body_start)
+            .is_some_and(|message| message.role == "assistant")
+        {
+            messages.remove(body_start);
+        }
     }
+    has_marker
 }
 
 /// Persist a completed turn (inbound user message + the agent's reply): append
@@ -868,9 +904,8 @@ fn persist_webhook_turn(
         .and_then(|()| {
             backend.reconcile_conversation_state(history_key, &mut |stored, flag| {
                 let mut messages = stored.clone();
-                normalize_webhook_history(&mut messages, flag);
-                // Derived from the leading row, so flag and content agree.
-                let breadcrumb_present = messages.first().is_some_and(is_trim_breadcrumb);
+                // Returned by the same pass that trimmed, so state and rows agree.
+                let breadcrumb_present = normalize_webhook_history(&mut messages, flag);
                 let unchanged = messages.len() == stored.len()
                     && messages
                         .iter()
@@ -1001,7 +1036,13 @@ async fn process_verified_message(
     // anything is persisted, rather than overwriting durable state we could
     // not see.
     let prior_history = match load_webhook_history(state.session_backend.as_deref(), &history_key) {
-        Ok(loaded) => loaded,
+        Ok(WebhookHistory {
+            messages,
+            has_marker,
+        }) => zeroclaw_runtime::agent::loop_::PriorHistory {
+            messages,
+            has_trim_breadcrumb: has_marker,
+        },
         Err(_) => return,
     };
 
@@ -1254,8 +1295,9 @@ mod tests {
         );
 
         // Second turn reloads the first and appends its own exchange.
-        let prior =
-            load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
+        let prior = load_webhook_history(Some(backend.as_ref()), key)
+            .expect("load webhook history")
+            .messages;
         assert_eq!(prior.len(), 2, "the first turn must reload as two messages");
         assert!(
             !is_trim_breadcrumb(&prior[0]),
@@ -1268,8 +1310,9 @@ mod tests {
             "Running update-triage",
         );
 
-        let loaded =
-            load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
+        let loaded = load_webhook_history(Some(backend.as_ref()), key)
+            .expect("load webhook history")
+            .messages;
         assert_eq!(loaded.len(), 4, "the transcript must keep every turn");
         assert!(!is_trim_breadcrumb(&loaded[0]));
         assert_eq!(loaded[0].role, "user");
@@ -1390,7 +1433,9 @@ mod tests {
                 &format!("turn {i}"),
                 &format!("reply {i}"),
             );
-            let loaded = load_webhook_history(Some(&backend), key).expect("load webhook history");
+            let loaded = load_webhook_history(Some(&backend), key)
+                .expect("load webhook history")
+                .messages;
             let first = usize::from(loaded.first().is_some_and(is_trim_breadcrumb));
             assert_eq!(loaded[first].role, "user", "after turn {i}");
             assert!(loaded.len() <= cap, "after turn {i}");
@@ -1416,8 +1461,9 @@ mod tests {
             );
         }
 
-        let loaded =
-            load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
+        let loaded = load_webhook_history(Some(backend.as_ref()), key)
+            .expect("load webhook history")
+            .messages;
         assert!(
             is_trim_breadcrumb(&loaded[0]),
             "the breadcrumb must lead the trimmed transcript"
@@ -1449,8 +1495,9 @@ mod tests {
             .unwrap();
         backend.set_session_trim_breadcrumb(key, true).unwrap();
 
-        let loaded =
-            load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
+        let loaded = load_webhook_history(Some(backend.as_ref()), key)
+            .expect("load webhook history")
+            .messages;
         assert!(
             is_trim_breadcrumb(&loaded[0]),
             "the durable flag must reconcile a missing leading crumb"
@@ -1471,7 +1518,7 @@ mod tests {
                 "reply {i}"
             )));
         }
-        trim_webhook_transcript(&mut transcript);
+        trim_webhook_transcript(&mut transcript, false);
         assert_eq!(
             transcript.len(),
             cap,
@@ -1497,8 +1544,9 @@ mod tests {
         // lone synthetic breadcrumb.
         backend.set_session_trim_breadcrumb(key, true).unwrap();
 
-        let loaded =
-            load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
+        let loaded = load_webhook_history(Some(backend.as_ref()), key)
+            .expect("load webhook history")
+            .messages;
         assert!(
             loaded.is_empty(),
             "an empty session must not fabricate a crumb"
@@ -1531,8 +1579,9 @@ mod tests {
             .append(key, &zeroclaw_providers::ChatMessage::assistant("reply 1"))
             .unwrap();
 
-        let loaded =
-            load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
+        let loaded = load_webhook_history(Some(backend.as_ref()), key)
+            .expect("load webhook history")
+            .messages;
         assert_eq!(
             loaded.len(),
             2,
@@ -1576,7 +1625,9 @@ mod tests {
         backend: &dyn SessionBackend,
         key: &str,
     ) -> Vec<zeroclaw_providers::ChatMessage> {
-        load_webhook_history(Some(backend), key).expect("load webhook history")
+        load_webhook_history(Some(backend), key)
+            .expect("load webhook history")
+            .messages
     }
 
     fn loaded_texts(backend: &dyn SessionBackend, key: &str) -> Vec<String> {

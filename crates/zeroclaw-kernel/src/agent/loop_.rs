@@ -3920,7 +3920,7 @@ pub(crate) fn process_message_shared<'a>(
         session_id,
         IngressContext::ingress_for_turn(origin, internal_principal),
         None,
-        Vec::new(),
+        PriorHistory::default(),
     )
 }
 
@@ -3950,7 +3950,7 @@ pub fn process_message_with_capabilities<'a>(
         session_id,
         IngressContext::ingress_for_turn(origin, internal_principal),
         None,
-        Vec::new(),
+        PriorHistory::default(),
     )
 }
 
@@ -3979,7 +3979,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         session_id,
         IngressContext::ingress_for_turn(origin, internal_principal),
         execution_admission,
-        Vec::new(),
+        PriorHistory::default(),
     )
 }
 
@@ -4095,7 +4095,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         session_id,
         IngressContext::ingress_for_turn(origin, internal_principal),
         execution_admission,
-        Vec::new(),
+        PriorHistory::default(),
     )
     .await
 }
@@ -4141,9 +4141,20 @@ pub async fn process_message_with_live_config_and_admission(
         session_id,
         IngressContext::ingress_for_turn(origin, None),
         execution_admission,
-        Vec::new(),
+        PriorHistory::default(),
     )
     .await
+}
+
+/// A transcript restored for a turn, with the fact its rows cannot carry on
+/// their own: whether the first row is the synthetic trim marker. The caller
+/// read that from the record kept with the rows. It is never inferred from the
+/// first row's text, because a user can send that text as a real message.
+#[derive(Debug, Clone, Default)]
+pub struct PriorHistory {
+    pub messages: Vec<ChatMessage>,
+    /// The first of `messages` is the synthetic trim marker.
+    pub has_trim_breadcrumb: bool,
 }
 
 /// [`process_message_with_live_config_and_admission`] that seeds the turn with a
@@ -4158,7 +4169,7 @@ pub async fn process_message_with_live_config_and_admission_and_history(
     session_id: Option<&str>,
     ingress: IngressContext,
     execution_admission: Option<AgentExecutionAdmission>,
-    prior_history: Vec<ChatMessage>,
+    prior_history: PriorHistory,
 ) -> Result<String> {
     process_message_inner(
         Arc::new(config),
@@ -4175,6 +4186,26 @@ pub async fn process_message_with_live_config_and_admission_and_history(
     .await
 }
 
+/// The history a turn starts from: the system prompt, the restored transcript
+/// and the new user message, and whether that transcript opens on the
+/// synthetic trim marker. The marker's presence is the caller's record, so a
+/// real first message equal to the notice is not pinned as a marker.
+fn seed_turn_history(
+    system_prompt: &str,
+    prior_history: PriorHistory,
+    enriched: &str,
+) -> (Vec<ChatMessage>, bool) {
+    let PriorHistory {
+        messages,
+        has_trim_breadcrumb,
+    } = prior_history;
+    let mut history = Vec::with_capacity(messages.len() + 2);
+    history.push(ChatMessage::system(system_prompt));
+    history.extend(messages);
+    history.push(ChatMessage::user(enriched));
+    (history, has_trim_breadcrumb)
+}
+
 /// One message turn with supplied sources, lifecycle admission and sender provenance.
 #[allow(clippy::too_many_arguments)]
 async fn process_message_inner(
@@ -4187,7 +4218,7 @@ async fn process_message_inner(
     session_id: Option<&str>,
     ingress: IngressContext,
     execution_admission: Option<AgentExecutionAdmission>,
-    prior_history: Vec<ChatMessage>,
+    prior_history: PriorHistory,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
     if let Some(admission) = execution_admission.as_ref() {
@@ -4751,19 +4782,8 @@ async fn process_message_inner(
             format!("{context}[{now}] {effective_message}")
         };
 
-        let mut history = Vec::with_capacity(prior_history.len() + 2);
-        // A restored webhook/gateway transcript may already carry the synthetic
-        // trim breadcrumb as its leading message (the durable transcript has no
-        // system rows), so derive provenance from it exactly like the
-        // orchestrator's hydration does. A fresh (no-prior) turn stays one-shot
-        // with no crumb.
-        let mut history_has_trim_breadcrumb = prior_history.first().is_some_and(|first| {
-            first.role == "user"
-                && crate::agent::history::is_history_trim_breadcrumb_text(&first.content)
-        });
-        history.push(ChatMessage::system(&system_prompt));
-        history.extend(prior_history);
-        history.push(ChatMessage::user(&enriched));
+        let (mut history, mut history_has_trim_breadcrumb) =
+            seed_turn_history(&system_prompt, prior_history, &enriched);
         let mut excluded_tools = compute_excluded_mcp_tools(
             &tools_registry,
             &agent.resolved.tool_filter_groups,
@@ -4862,6 +4882,42 @@ async fn process_message_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_turn_starts_with_the_recorded_marker_state_not_the_first_rows_text() {
+        let notice = crate::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL;
+        let rows = || vec![ChatMessage::user(notice), ChatMessage::assistant("reply")];
+
+        // A real first message equal to the notice is not pinned as a marker.
+        let (history, marker) = super::seed_turn_history(
+            "system",
+            super::PriorHistory {
+                messages: rows(),
+                has_trim_breadcrumb: false,
+            },
+            "next",
+        );
+        assert!(!marker);
+        let texts: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["system", notice, "reply", "next"]);
+
+        // A recorded marker is carried as recorded.
+        let (_, marker) = super::seed_turn_history(
+            "system",
+            super::PriorHistory {
+                messages: rows(),
+                has_trim_breadcrumb: true,
+            },
+            "next",
+        );
+        assert!(marker);
+
+        // A fresh turn has none.
+        let (history, marker) =
+            super::seed_turn_history("system", super::PriorHistory::default(), "next");
+        assert!(!marker);
+        assert_eq!(history.len(), 2);
+    }
+
     #[test]
     fn admitted_subagent_uses_only_inheritable_mcp_servers() {
         use zeroclaw_config::schema::McpServerConfig;
@@ -21742,7 +21798,7 @@ This is an example, not an invocation."#;
                         Some("sender"),
                         IngressContext::interactive(),
                         None,
-                        Vec::new(),
+                        super::PriorHistory::default(),
                     ),
                 ),
             )
@@ -21809,7 +21865,7 @@ This is an example, not an invocation."#;
                     Some("session"),
                     ingress.clone(),
                     None,
-                    Vec::new(),
+                    super::PriorHistory::default(),
                 ),
             ),
         )

@@ -4068,7 +4068,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
     session_id: Option<&str>,
     agent_override: Option<&str>,
     link_conversation: Option<&str>,
-    prior_history: Vec<zeroclaw_providers::ChatMessage>,
+    prior_history: zeroclaw_runtime::agent::loop_::PriorHistory,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
         return Err(err);
@@ -4696,7 +4696,7 @@ async fn handle_webhook(
         session_id.as_deref(),
         agent_override,
         session_id.as_deref().map(gateway_session_key).as_deref(),
-        Vec::new(),
+        zeroclaw_runtime::agent::loop_::PriorHistory::default(),
     )
     .await
     {
