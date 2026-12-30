@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::Value;
-use zeroclaw_runtime::daemon::{STATUS_FLUSH_SECONDS, state_file_path};
+use zeroclaw_runtime::daemon::state_file_path;
 use zeroclaw_runtime::live_config_authority::{ConfigOwnershipError, ConfigOwnershipGuard};
 use zeroclaw_runtime::rpc::auth::{auth_inputs, validate_accepted_auth_config};
 use zeroclaw_runtime::rpc::types::{ConfigSetManyParams, ConfigSetParams};
@@ -69,6 +69,10 @@ use crate::daemon_rpc::{self, DaemonCallError};
 /// connections.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(3);
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
+
+// Keep the reader aligned with the daemon heartbeat cadence without depending
+// on the daemon module's private implementation constant.
+const STATUS_FLUSH_SECONDS: u64 = 5;
 
 /// Whether the dotted property `path` writes one of the [`auth_inputs`]: the
 /// `oidc`, `users`, `permission_profiles`, or `security.password_auth` section,

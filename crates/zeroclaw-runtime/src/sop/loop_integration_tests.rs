@@ -35,17 +35,8 @@ fn extract_sop_started_run_id(content: &str) -> Option<String> {
 
 fn sop_started_run_id_from_history(history: &[ChatMessage]) -> Option<String> {
     history.iter().find_map(|msg| {
-        if let Some(content) = msg.content.strip_prefix("[Tool results]\n")
-            && let Some(run_id) = extract_sop_started_run_id(content)
-        {
-            return Some(run_id);
-        }
-
-        if msg.role == "tool"
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&msg.content)
-            && let Some(content) = value.get("content").and_then(|content| content.as_str())
-        {
-            return extract_sop_started_run_id(content);
+        if msg.tool_result.is_some() {
+            return extract_sop_started_run_id(&msg.content);
         }
 
         extract_sop_started_run_id(&msg.content)
@@ -66,6 +57,7 @@ impl ScriptedModelProvider {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
             .collect();
         Self {
@@ -431,6 +423,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: None,
@@ -442,6 +435,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: None,
@@ -453,18 +447,21 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("step recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("outer done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         ];
         if !native {

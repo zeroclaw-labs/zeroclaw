@@ -1,6 +1,10 @@
 //! Bounded, deterministic prompt attachments owned by one durable session.
 
-use std::io::{Error, ErrorKind, Result};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    io::{Error, ErrorKind, Result},
+};
 
 use crate::session_backend::{SessionBackend, SessionPromptOwner};
 
@@ -8,6 +12,23 @@ pub const MAX_SESSION_PROMPTS: usize = 4;
 pub const MAX_SESSION_PROMPT_BYTES: usize = 2_048;
 pub const MAX_SESSION_PROMPTS_BYTES: usize = 8_192;
 pub const SESSION_PROMPTS_SECTION_PREFIX: &str = "## Session Prompts\n";
+
+pub fn prompts_from_fields(fields: &BTreeMap<String, Value>) -> Vec<SessionPrompt> {
+    let mut prompts = fields
+        .iter()
+        .filter_map(|(field, value)| {
+            let id = field.strip_prefix("session_prompt.")?;
+            let content = value.as_str()?;
+            validate_prompt_id(id).ok().map(|id| SessionPrompt {
+                id,
+                content: content.to_owned(),
+                updated_at: String::new(),
+            })
+        })
+        .collect::<Vec<_>>();
+    prompts.sort_by(|a, b| a.id.cmp(&b.id));
+    prompts
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPrompt {

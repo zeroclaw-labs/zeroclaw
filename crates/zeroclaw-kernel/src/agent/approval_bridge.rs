@@ -119,6 +119,9 @@ impl Channel for AskUserApprovalBridge {
                     return Ok(Some(attributed.with_decider(channel_name.clone())));
                 }
                 Ok(None) => continue,
+                Err(e) if zeroclaw_api::session_events::capture::is_capture_stopped(&e) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     saw_error = true;
                     ::zeroclaw_log::record!(

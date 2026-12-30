@@ -65,13 +65,23 @@ mod tests {
         let asst = ChatMessage::assistant("Hi there");
         assert_eq!(asst.role, "assistant");
 
-        let tool = ChatMessage::tool("{}");
+        let tool = ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "call_1".into(),
+            tool_name: "shell".into(),
+            success: Some(true),
+            content: "{}".into(),
+            attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
+        });
         assert_eq!(tool.role, "tool");
+        assert_eq!(tool.tool_result.as_ref().unwrap().tool_call_id, "call_1");
     }
 
     #[test]
     fn chat_response_helpers() {
         let empty = ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls: vec![],
             usage: None,
@@ -81,6 +91,7 @@ mod tests {
         assert_eq!(empty.text_or_empty(), "");
 
         let with_tools = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("Let me check".into()),
             tool_calls: vec![ToolCall {
                 id: "1".into(),
@@ -105,6 +116,7 @@ mod tests {
     #[test]
     fn chat_response_with_usage() {
         let resp = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("Hello".into()),
             tool_calls: vec![],
             usage: Some(TokenUsage {
@@ -112,7 +124,9 @@ mod tests {
                 output_tokens: Some(50),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
-                ..Default::default()
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             }),
             reasoning_content: None,
         };
@@ -140,10 +154,13 @@ mod tests {
         assert!(json.contains("\"type\":\"Chat\""));
 
         let tool_result = ConversationMessage::ToolResults(vec![ToolResultMessage {
-            session_prompt_tool_result: false,
+            success: None,
+            attachments: Vec::new(),
             tool_call_id: "1".into(),
             content: "done".into(),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         }]);
         let json = serde_json::to_string(&tool_result).unwrap();
         assert!(json.contains("\"type\":\"ToolResults\""));
@@ -330,8 +347,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[ChatMessage::user("Hello")],
             tools: Some(&tools),
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -350,8 +367,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[ChatMessage::user("Hello")],
             tools: None,
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -486,8 +503,8 @@ mod tests {
                 ChatMessage::system("BASE_SYSTEM_PROMPT"),
             ],
             tools: Some(&tools),
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -513,8 +530,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[ChatMessage::system("BASE"), ChatMessage::user("Hello")],
             tools: Some(&tools),
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -540,8 +557,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[ChatMessage::user("Hello")],
             tools: Some(&tools),
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let err = model_provider
@@ -605,8 +622,8 @@ mod tests {
             ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
-                thinking_level: None,
                 thinking: None,
+                thinking_level: None,
             },
             "model",
             Some(TEST_GREEDY_TEMPERATURE),

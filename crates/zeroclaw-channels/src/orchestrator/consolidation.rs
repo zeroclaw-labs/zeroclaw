@@ -2,7 +2,7 @@
 
 use zeroclaw_api::model_provider::ModelProvider;
 use zeroclaw_config::schema::Config;
-use zeroclaw_runtime::agent::agent::build_session_model_provider;
+use zeroclaw_providers::factory::build_session_model_provider;
 
 /// Resolve provider, model, and temperature for post-turn memory consolidation
 /// from the live provider reference the agent reports after the turn.
@@ -23,9 +23,8 @@ pub fn build_consolidation_model(
         .providers
         .models
         .find(provider_type, provider_alias)?;
-    let (provider, _, resolved_model, _) =
-        build_session_model_provider(config, provider_ref, Some(model)).ok()?;
-    Some((provider, resolved_model, entry.temperature))
+    let resolved = build_session_model_provider(config, provider_ref, Some(model)).ok()?;
+    Some((resolved.provider, resolved.model, entry.temperature))
 }
 
 #[cfg(test)]

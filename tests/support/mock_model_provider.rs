@@ -66,6 +66,7 @@ impl ModelProvider for MockModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))
@@ -103,6 +104,10 @@ impl RecordingModelProvider {
 
 #[async_trait]
 impl ModelProvider for RecordingModelProvider {
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
     async fn chat_with_system(
         &self,
         _system_prompt: Option<&str>,
@@ -131,6 +136,7 @@ impl ModelProvider for RecordingModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))
@@ -214,6 +220,7 @@ impl ModelProvider for TraceLlmModelProvider {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }),
             TraceResponse::ToolCalls {
                 tool_calls,
@@ -240,6 +247,7 @@ impl ModelProvider for TraceLlmModelProvider {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

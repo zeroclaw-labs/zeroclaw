@@ -2,7 +2,7 @@
 //!
 //! Some backends keep a prompt cache warm only for requests that say which
 //! conversation they belong to. The identity ZeroClaw has for a conversation is
-//! its session key ([`zeroclaw_api::TOOL_LOOP_SESSION_KEY`]), and session keys
+//! its session key ([`zeroclaw_api::TOOL_LOOP_SESSION_ID`]), and session keys
 //! embed channel and user identifiers — `sanitize_session_key` covers inputs
 //! shaped like `whatsapp_123@g.us_user_a`. Forwarding one verbatim would hand a
 //! third party a cross-service-linkable per-user identifier, which the privacy
@@ -23,7 +23,7 @@ pub(crate) const TOKEN_BYTES: usize = 16;
 /// read from inside a spawned task silently sees no conversation. Resolve the
 /// value before the spawn and move it in.
 pub(crate) fn scope() -> Option<String> {
-    zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten()
@@ -111,12 +111,12 @@ mod tests {
     async fn scope_is_absent_outside_a_conversation_and_when_blank() {
         assert_eq!(scope(), None);
         for blank in [None, Some("   ".to_string())] {
-            let seen = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            let seen = zeroclaw_api::TOOL_LOOP_SESSION_ID
                 .scope(blank, async { scope() })
                 .await;
             assert_eq!(seen, None);
         }
-        let seen = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let seen = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("gw_one".to_string()), async { scope() })
             .await;
         assert_eq!(seen.as_deref(), Some("gw_one"));

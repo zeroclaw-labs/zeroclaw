@@ -15,7 +15,7 @@
 //! rerank stage (`rerank_enabled`: over-fetched candidate pool, then
 //! recency/importance blend + duplicate collapse + optional MMR + trim,
 //! replacing decay on that arm) -> relevance filter -> skip set (autosave
-//! keys/content, `*_history` keys, image/video markers, `<tool_result`
+//! keys/content, `*_history` keys, `<tool_result`
 //! blocks, optional Conversation-category exclusion) -> budget caps (entry
 //! count, per-entry chars, total chars) -> `[Memory context]` wrapper.
 //! Exactly one `MemoryRecall` observer event is emitted per render,
@@ -284,17 +284,6 @@ fn should_skip_entry(key: &str, content: &str) -> bool {
     }
     // Channel history blobs are session transcripts, not knowledge.
     if key.trim().to_ascii_lowercase().ends_with("_history") {
-        return true;
-    }
-    // The renderer inserts ": " after the key, which can complete a marker
-    // prefix even when neither stored field contains the colon.
-    if key.ends_with("[IMAGE") || key.ends_with("[VIDEO") {
-        return true;
-    }
-    if [key, content]
-        .iter()
-        .any(|field| field.contains("[IMAGE:") || field.contains("[VIDEO:"))
-    {
         return true;
     }
     // Orphan tool_result blocks recalled into a fresh session present the
@@ -1800,12 +1789,6 @@ mod tests {
                 MemoryCategory::Core,
                 None,
             ),
-            entry("clip", "see [VIDEO:fixture]", MemoryCategory::Core, None),
-            entry("[VIDEO:fixture]", "clip label", MemoryCategory::Core, None),
-            entry("split [VIDEO", "fixture]", MemoryCategory::Core, None),
-            entry("[IMAGE:fixture]", "photo label", MemoryCategory::Core, None),
-            entry("split [IMAGE", "fixture]", MemoryCategory::Core, None),
-            entry("format [VIDEO]", "plain text", MemoryCategory::Core, None),
             entry("keeper", "real knowledge", MemoryCategory::Core, None),
         ]);
         let observer = RecordingObserver::default();
@@ -1827,10 +1810,8 @@ mod tests {
         .await;
 
         assert!(!context.contains("transcript blob"));
-        assert!(!context.contains("[IMAGE:"));
-        assert!(!context.contains("[VIDEO:"));
+        assert!(context.contains("photo: see [IMAGE:abc123]"));
         assert!(!context.contains("<tool_result"));
-        assert!(context.contains("format [VIDEO]: plain text"));
         assert!(context.contains("keeper: real knowledge"));
     }
 

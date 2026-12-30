@@ -14,6 +14,7 @@ use zeroclaw_api::attribution::ToolProvenance;
 use zeroclaw_api::local_file_diff::{
     LOCAL_FILE_DIFF_CAPTURE, LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiffCapture,
 };
+use zeroclaw_api::session_events::capture::{current_tool_preparation, prepared_tool_for_call};
 use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
 
 // Items that still live in `loop_` — import via the parent module.
@@ -381,7 +382,7 @@ pub struct ToolExecutionOutcome {
     /// Attachments the tool declared for this result (`ToolOutput::attachments`).
     /// They reach history through the carrier grammar and are never recovered
     /// by scanning `output`.
-    pub attachments: Vec<zeroclaw_api::media::RenderedMarker>,
+    pub attachments: Vec<zeroclaw_api::media::AttachmentReference>,
     /// Structured output when the tool declared one (`ToolOutput::data`).
     /// Feeds SOP step capture and data-flow surfaces; the LLM sees only
     /// `output`. Stored raw — consumers scrub at their own rendering boundary.
@@ -497,6 +498,20 @@ async fn execute_one_tool_with_provenance(
         }
     };
     let tool = resolved.tool();
+    // A session coordinator may have admitted this call before dispatch. The
+    // handle is selected by the stable provider/tool id, then verified against
+    // the final hook/default-mutated action before the physical future starts.
+    // The fallback keeps the existing channel/RPC approval scopes working for
+    // their single-call path.
+    let prepared = tool_call_id
+        .and_then(prepared_tool_for_call)
+        .or_else(current_tool_preparation);
+    let effect_observation = if let Some(prepared) = prepared {
+        prepared.verify_action(call_name, &call_arguments).await?;
+        Some(prepared.start().await?)
+    } else {
+        None
+    };
 
     use ::zeroclaw_log::Instrument;
     let tool_span = ::zeroclaw_log::info_span!(
@@ -582,15 +597,20 @@ async fn execute_one_tool_with_provenance(
         )),
     )
     .instrument(tool_span.clone());
-    let tool_result = LOCAL_FILE_DIFF_CAPTURE
-        .scope(local_file_diff_capture.clone(), async {
+    let physical_execution =
+        LOCAL_FILE_DIFF_CAPTURE.scope(local_file_diff_capture.clone(), async {
             if let Some(model_switch_callback) = dispatch.model_switch_callback {
                 scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
             } else {
                 execute.await
             }
-        })
-        .await;
+        });
+    let tool_result = if let Some(effect_observation) = effect_observation {
+        crate::tool_execution::observe_tool_execution(effect_observation, physical_execution)
+            .await?
+    } else {
+        physical_execution.await
+    };
     if tool_result
         .as_ref()
         .is_err_and(|error| error.is::<ToolExecutionCancelled>())
@@ -722,7 +742,12 @@ async fn execute_one_tool_with_provenance(
                     });
                     Ok(ToolExecutionOutcome {
                         output: normalized_output.to_string(),
-                        attachments: r.output.attachments().to_vec(),
+                        attachments: r
+                            .output
+                            .attachments()
+                            .iter()
+                            .map(zeroclaw_api::media::AttachmentReference::from)
+                            .collect(),
                         output_data: r.output.into_data(),
                         success: true,
                         error_reason: None,
@@ -740,7 +765,12 @@ async fn execute_one_tool_with_provenance(
                     // it. Tools that already put everything into `error` and
                     // leave `output` empty (the common case) are unaffected.
                     let output_text = r.output.as_str().to_string();
-                    let attachments = r.output.attachments().to_vec();
+                    let attachments = r
+                        .output
+                        .attachments()
+                        .iter()
+                        .map(zeroclaw_api::media::AttachmentReference::from)
+                        .collect();
                     let output_data = r.output.into_data();
                     let reason = r.error.unwrap_or_else(|| output_text.clone());
                     let full_output = if !output_text.is_empty() && output_text != reason {
@@ -3593,10 +3623,21 @@ mod tests {
         .expect("collect_tool_results must succeed");
 
         assert!(
-            !collected.tool_results.contains(secret)
-                && collected.tool_results.contains("[REDACTED]"),
+            !collected
+                .individual_results
+                .iter()
+                .any(|result| result.output.contains(secret))
+                && collected
+                    .individual_results
+                    .iter()
+                    .any(|result| result.output.contains("[REDACTED]")),
             "prompt-mode <tool_result> block must be scrubbed: {}",
-            collected.tool_results
+            collected
+                .individual_results
+                .iter()
+                .map(|result| result.output.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         for result in &collected.individual_results {
             assert!(
@@ -3610,11 +3651,9 @@ mod tests {
         let mut native_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(
             &mut native_history,
-            "assistant text".to_string(),
+            ChatMessage::assistant("assistant text"),
             &native_calls,
             &collected.individual_results,
-            &collected.tool_results,
-            true,
         );
         assert!(
             native_history.iter().all(|m| !m.content.contains(secret)),
@@ -3628,6 +3667,8 @@ mod tests {
         );
 
         let prompt_results = vec![ToolRoundResult {
+            success: false,
+            tool_name: String::new(),
             tool_call_id: None,
             output: collected.individual_results[0].output.clone(),
             attachments: Vec::new(),
@@ -3636,11 +3677,9 @@ mod tests {
         let mut prompt_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(
             &mut prompt_history,
-            "assistant text".to_string(),
+            ChatMessage::assistant("assistant text"),
             &native_calls,
             &prompt_results,
-            &collected.tool_results,
-            false,
         );
         assert!(
             prompt_history.iter().all(|m| !m.content.contains(secret)),

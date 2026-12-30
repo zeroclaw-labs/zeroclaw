@@ -3945,11 +3945,11 @@ impl RpcClient {
     pub async fn session_rename(
         &self,
         session_id: &str,
-        name: &str,
+        title: &str,
     ) -> Result<SessionRenameResult> {
         self.call(
             method::SESSION_RENAME,
-            serde_json::json!({ "session_id": session_id, "name": name }),
+            serde_json::json!({ "session_id": session_id, "title": title }),
         )
         .await
     }
@@ -5713,7 +5713,6 @@ mod dashboard_status_tests {
 #[serde(rename_all = "snake_case")]
 pub struct SessionEntry {
     pub session_id: String,
-    pub session_key: String,
     pub created_at: String,
     pub last_activity: String,
     pub message_count: usize,
@@ -5722,13 +5721,13 @@ pub struct SessionEntry {
     #[serde(default)]
     pub channel_id: Option<String>,
     #[serde(default)]
-    pub name: Option<String>,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 pub struct SessionRenameResult {
     pub session_id: String,
-    pub name: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

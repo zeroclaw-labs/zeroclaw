@@ -160,6 +160,18 @@ fn dependency_boundary() {
             "retained {kind} policy drift"
         );
     }
+    // The kernel must not regain the transitional runtime crate through a
+    // direct dependency.
+    for dependency in package("zeroclaw-kernel")["dependencies"]
+        .as_array()
+        .unwrap()
+    {
+        let name = dependency["name"].as_str().unwrap();
+        assert_ne!(
+            name, "zeroclaw-runtime",
+            "kernel imported the transitional runtime crate"
+        );
+    }
     let forbidden = [
         "tools::all_tools_",
         "zeroclaw_providers::create_",

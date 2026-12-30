@@ -96,7 +96,7 @@ globalThis.fetch = async (input, init) => {
       ] : [] };
     }
   } else if (url.endsWith('/api/sessions')) body = { sessions: fixture?.stored ? [{
-    session_id: previousOps, session_key: `gw_${previousOps}`, name: 'Earlier conversation',
+    session_id: previousOps, title: 'Earlier conversation',
     message_count: 2, agent_alias: 'ops', channel_id: null,
   }] : [] };
   else if (url.endsWith('/api/agents/available')) body = { agents: [{ alias: 'ops', enabled: true }] };
@@ -212,7 +212,7 @@ async function mountChat(prompt: string | null, hydration?: Promise<void>) {
     },
     getState: async (sessionId) => ({ session_id: sessionId, state: 'idle' }),
     delete: async () => ({ deleted: true }),
-    rename: async (sessionId, name) => ({ session_id: sessionId, name }),
+    rename: async (sessionId, title) => ({ session_id: sessionId, title }),
     mintId: () => `${conversation}-new`,
   };
   let urlRequest = prompt === null ? undefined : { fresh: false, prompt, finish: () => { urlRequest = undefined; } };
@@ -226,6 +226,8 @@ async function mountChat(prompt: string | null, hydration?: Promise<void>) {
   const render = (showChat: boolean) => root.render(createElement(React.StrictMode, null,
     createElement(MemoryRouter, null,
       createElement(DraftContext.Provider, { value: {
+        getAttachments: () => [],
+        setAttachments: () => {},
         getDraft: (key: string) => drafts.get(key) ?? '',
         setDraft: (key: string, value: string) => { drafts.set(key, value); },
         clearDraft: (key: string) => { drafts.delete(key); },
@@ -478,6 +480,8 @@ async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 
   dom.history.replaceState(null, '', `${prefix}${path}`);
   const drafts = new Map([[`agent-chat.ops.${previousOps}`, 'Earlier draft']]);
   const draftStore = {
+    getAttachments: () => [],
+    setAttachments: () => {},
     getDraft: (key: string) => drafts.get(key) ?? '',
     setDraft: (key: string, value: string) => { drafts.set(key, value); },
     clearDraft: (key: string) => { drafts.delete(key); },
@@ -586,7 +590,7 @@ test('a fresh link reuses the mounted pane and puts q in the fresh draft once it
     assert.ok(picker);
     await act(async () => { picker.click(); });
     await settle();
-    assert.match(pane.querySelector('[role="group"]')?.textContent ?? '', /Earlier conversation/);
+    assert.match(pane.querySelector('[role="group"]')?.textContent ?? '', /New conversation/);
 
     await chat.reload();
     chat.assertAddress('/agent/ops?keep=one&keep=two#notes');
@@ -619,7 +623,7 @@ test('a direct fresh link waits for storage capability and holds q through dicta
     assert.equal(chat.box().value, 'hello and my words');
     assert.deepEqual(socket.sent, []);
     await pressEnter(chat.box());
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words' }]);
+    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words', attachments: [] }]);
   } finally { await chat.unmount(); }
 });
 
@@ -687,7 +691,7 @@ test('a scoped per-socket conversation survives a fresh link with q', async () =
     await chat.go('/agent/ops/new?q=hello');
     chat.assertAddress('/agent/ops');
     assert.equal(chat.socket(), socket);
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'Earlier draft' }]);
+    assert.deepEqual(socket.sent, [{ type: 'message', content: 'Earlier draft', attachments: [] }]);
     assert.match(chat.activePane().textContent ?? '', /Response on this socket/);
     assert.equal(chat.box().value, 'hello');
   } finally { await chat.unmount(); }

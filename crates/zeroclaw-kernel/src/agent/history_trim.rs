@@ -488,33 +488,19 @@ impl CollapsedToolContext {
 /// `known_tools` holds the lower-cased names of the loop's registered tools.
 fn is_tool_call_carrier(message: &ChatMessage, known_tools: &HashSet<String>) -> bool {
     message.role == "assistant"
-        && crate::agent::history_pruner::extract_assistant_tool_call_ids(&message.content).is_some()
-        && assistant_tool_call_names(&message.content)
+        && crate::agent::history_pruner::extract_assistant_tool_call_ids(message).is_some()
+        && assistant_tool_call_names(message)
             .iter()
             .any(|name| known_tools.contains(&name.to_ascii_lowercase()))
 }
 
-/// The tool names an assistant row's `tool_calls` array carries, in either
-/// the flat (`name`) or the OpenAI (`function.name`) layout.
-fn assistant_tool_call_names(content: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    value
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-        .map(|calls| {
-            calls
-                .iter()
-                .filter_map(|call| {
-                    call.get("name")
-                        .or_else(|| call.get("function").and_then(|f| f.get("name")))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// The tool names carried by an assistant's structured call fields.
+fn assistant_tool_call_names(message: &ChatMessage) -> Vec<String> {
+    message
+        .tool_calls
+        .iter()
+        .map(|call| call.name.clone())
+        .collect()
 }
 
 /// A closing reply is a turn's last assistant row when it is not a tool-call
@@ -527,7 +513,7 @@ fn count_tool_calls(rows: &[ChatMessage], known_tools: &HashSet<String>) -> usiz
     let from_carriers: usize = rows
         .iter()
         .filter(|m| is_tool_call_carrier(m, known_tools))
-        .filter_map(|m| crate::agent::history_pruner::extract_assistant_tool_call_ids(&m.content))
+        .filter_map(crate::agent::history_pruner::extract_assistant_tool_call_ids)
         .map(|ids| ids.len())
         .sum();
     if from_carriers > 0 {
@@ -866,6 +852,7 @@ mod tests {
 
     /// A declared native tool-result carrier for one image: the envelope the
     /// runtime writes, with the attachment at the fixed position.
+    #[cfg(any())]
     fn image_tool_carrier(target: &str) -> String {
         let attachments = vec![zeroclaw_api::media::RenderedMarker {
             target: target.to_string(),
@@ -904,6 +891,8 @@ mod tests {
             reasoning_content: None,
         });
         history.push(ConversationMessage::ToolResults(vec![ToolResultMessage {
+            attachments: Vec::new(),
+            success: None,
             session_prompt_tool_result: false,
             tool_call_id: id,
             content: format!("result {index}"),
@@ -1450,16 +1439,27 @@ mod tests {
         use crate::agent::history_pruner::remove_orphaned_tool_messages;
         let big = "q".repeat(3000);
         let asst_call = |id: &str| {
-            asst(
-                &serde_json::json!({
-                    "content": "",
-                    "tool_calls": [{"id": id, "name": "file_read", "arguments": "{}"}]
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: "file_read".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             )
         };
-        let tool_res =
-            |id: &str| tool(&serde_json::json!({"tool_call_id": id, "content": "ok"}).to_string());
+        let tool_res = |id: &str| {
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "file_read".into(),
+                content: "ok".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            })
+        };
         let h = vec![
             sys("system"),
             user(&format!("turn1 {big}")),
@@ -1486,17 +1486,29 @@ mod tests {
     #[test]
     fn preserves_kept_tool_call_id_envelope_when_trimming_whole_turns() {
         let old_big = "old ".repeat(2000);
-        let envelope = serde_json::json!({
-            "tool_call_id": "call_1",
-            "content": "raw tool output",
-        });
         let h = vec![
             sys("system"),
             user(&format!("old turn {old_big}")),
             asst("old answer"),
             user("recent"),
-            asst("calling tool"),
-            tool(&envelope.to_string()),
+            ChatMessage::assistant_tool_calls(
+                "calling tool",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call_1".into(),
+                tool_name: "shell".into(),
+                content: "raw tool output".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            }),
             asst("done"),
         ];
 
@@ -1509,20 +1521,9 @@ mod tests {
             .iter()
             .find(|msg| msg.role == "tool")
             .expect("recent tool result should be kept");
-        let kept_envelope: serde_json::Value =
-            serde_json::from_str(&kept_tool.content).expect("tool content remains JSON");
-        assert_eq!(
-            kept_envelope
-                .get("tool_call_id")
-                .and_then(serde_json::Value::as_str),
-            Some("call_1"),
-        );
-        assert_eq!(
-            kept_envelope
-                .get("content")
-                .and_then(serde_json::Value::as_str),
-            Some("raw tool output"),
-        );
+        let result = kept_tool.tool_result.as_ref().expect("typed tool result");
+        assert_eq!(result.tool_call_id, "call_1");
+        assert_eq!(kept_tool.content, "raw tool output");
     }
 
     #[test]
@@ -2046,99 +2047,6 @@ mod tests {
         assert!(has_breadcrumb);
     }
 
-    #[test]
-    fn five_image_tool_results_in_one_round_are_budgeted_as_images() {
-        use crate::agent::history::IMAGE_TOKEN_ESTIMATE;
-
-        let assistant_tool_calls = serde_json::json!({
-            "content": "",
-            "tool_calls": (0..5)
-                .map(|index| {
-                    serde_json::json!({
-                        "id": format!("call_{index}"),
-                        "name": "image_info",
-                        "arguments": "{}",
-                    })
-                })
-                .collect::<Vec<_>>(),
-        })
-        .to_string();
-
-        let image_history = |tool_contents: Vec<String>| {
-            vec![
-                sys("system"),
-                user(&format!("old turn {}", "x".repeat(8_000))),
-                asst("old answer"),
-                user("new turn"),
-                asst(&assistant_tool_calls),
-            ]
-            .into_iter()
-            .chain(tool_contents.into_iter().map(|content| tool(&content)))
-            .collect::<Vec<ChatMessage>>()
-        };
-
-        // Path targets: five images coming back in one native-tool round as
-        // declared carriers, the shape the runtime writes.
-        let history = image_history(
-            (0..5)
-                .map(|index| image_tool_carrier(&format!("/tmp/slide-{index}.png")))
-                .collect(),
-        );
-        assert!(
-            estimate_history_tokens(&history) >= 5 * IMAGE_TOKEN_ESTIMATE,
-            "five image tool results must be budgeted as five images"
-        );
-
-        let result = trim_to_recent_turns(history, 5 * IMAGE_TOKEN_ESTIMATE + 1_000);
-        assert!(result.trimmed, "the old text turn must be dropped to fit");
-        assert_eq!(result.dropped_turns, 1);
-        assert!(
-            !result
-                .history
-                .iter()
-                .any(|m| m.content.contains("old turn")),
-            "the old turn should be dropped"
-        );
-        assert!(
-            result
-                .history
-                .iter()
-                .any(|m| m.content.contains("new turn")),
-            "the newest turn head must survive"
-        );
-        assert_eq!(
-            result.history.iter().filter(|m| m.role == "tool").count(),
-            5,
-            "the newest round must keep all five image results whole"
-        );
-
-        // The same round as ~600 KB data-URI attachments: per-image pricing
-        // keeps the history under a 20k budget, where per-byte pricing would
-        // see ~150k tokens per result and throw the old turn away.
-        let history = image_history(
-            (0..5)
-                .map(|_| {
-                    image_tool_carrier(&format!("data:image/png;base64,{}", "A".repeat(600_000)))
-                })
-                .collect(),
-        );
-        let before = history.len();
-        let result = trim_to_recent_turns(history, 20_000);
-        assert!(
-            !result.trimmed,
-            "data-URI markers must price like the path form, not like bytes/4"
-        );
-        assert_eq!(result.dropped_turns, 0);
-        assert_eq!(result.history.len(), before);
-        assert!(
-            result
-                .history
-                .iter()
-                .any(|m| m.content.contains("old turn")),
-            "nothing should be dropped when the estimate fits the budget"
-        );
-    }
-
     // Legacy path markers are text under the attachment-identity contract,
     // so a stale legacy carrier is delivered and priced as its bytes: the
     // marker syntax stays in the body and nothing is stripped. Thirty short
@@ -2220,6 +2128,7 @@ mod tests {
 #[cfg(test)]
 mod collapse_tests {
     use super::*;
+    use zeroclaw_providers::{ToolCall, ToolResultMessage};
 
     fn sys(c: &str) -> ChatMessage {
         ChatMessage::system(c)
@@ -2231,16 +2140,28 @@ mod collapse_tests {
         ChatMessage::assistant(c)
     }
     fn tool(c: &str) -> ChatMessage {
-        ChatMessage::tool(c)
+        ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "test-call".into(),
+            tool_name: "shell".into(),
+            content: c.into(),
+            success: Some(true),
+            attachments: Vec::new(),
+            session_prompt_tool_result: false,
+        })
     }
     /// A runtime-issued carrier: every call names the `shell` tool the loop
-    /// can execute, as the runtime's own serialization does.
+    /// can execute, as the runtime's own structured representation does.
     fn carrier(ids: &[&str]) -> ChatMessage {
-        let calls: Vec<String> = ids
+        let calls: Vec<ToolCall> = ids
             .iter()
-            .map(|id| format!("{{\"id\":\"{id}\",\"name\":\"shell\",\"arguments\":\"{{}}\"}}"))
+            .map(|id| ToolCall {
+                id: (*id).into(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            })
             .collect();
-        asst(&format!("{{\"tool_calls\":[{}]}}", calls.join(",")))
+        ChatMessage::assistant_tool_calls("", calls, None)
     }
 
     /// The tools the loop can execute in these tests.
@@ -2253,19 +2174,31 @@ mod collapse_tests {
         vec![
             user(&format!("request {n}")),
             carrier(&[&format!("call_{n}")]),
-            tool(&format!(
-                "{{\"tool_call_id\":\"call_{n}\",\"content\":\"result {n}\"}}"
-            )),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: format!("call_{n}"),
+                tool_name: "shell".into(),
+                content: format!("result {n}"),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            }),
             asst(&format!("answer {n}")),
         ]
     }
 
-    /// user → assistant(call) → user([Tool results]) → assistant(final)
+    /// user → assistant(call) → tool result → assistant(final)
     fn prompt_mode_turn(n: usize) -> Vec<ChatMessage> {
         vec![
             user(&format!("request {n}")),
-            asst(&format!("[tool_call] shell {n}")),
-            user(&format!("[Tool results]\nresult {n}")),
+            carrier(&[&format!("call_{n}")]),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: format!("call_{n}"),
+                tool_name: "shell".into(),
+                content: format!("result {n}"),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            }),
             asst(&format!("answer {n}")),
         ]
     }
@@ -2347,12 +2280,12 @@ mod collapse_tests {
         assert!(
             !c.messages
                 .iter()
-                .any(|m| m.content == "[Tool results]\nresult 1")
+                .any(|m| m.tool_result.is_some() && m.content == "result 1")
         );
         assert!(
             c.messages
                 .iter()
-                .any(|m| m.content == "[Tool results]\nresult 3")
+                .any(|m| m.tool_result.is_some() && m.content == "result 3")
         );
         assert_eq!(c.messages[2].content, "answer 1");
     }

@@ -80,15 +80,9 @@ impl A2aExecutor for GatewayA2aExecutor {
         // A supplied contextId is a continuation this stateless server cannot
         // honor; the protocol layer already rejects it before reaching here.
         let session_id = format!("a2a_{}_{}", self.alias, Uuid::new_v4());
-        let outcome = run_gateway_chat_with_tools(
-            &self.state,
-            &prompt,
-            Some(&session_id),
-            Some(&self.alias),
-            None,
-            Vec::new(),
-        )
-        .await?;
+        let outcome =
+            run_gateway_chat_with_tools(&self.state, &prompt, Some(&session_id), Some(&self.alias))
+                .await?;
 
         Ok(Task {
             id: Uuid::new_v4().to_string(),

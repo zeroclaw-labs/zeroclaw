@@ -212,6 +212,7 @@
               "provider": "custom.fixture",
               "providerRef": "custom.fixture",
               "tokensUsed": 15,
+              "transcriptPersisted": true,
               "usageByProvider": [
                 {
                   "cachedInputTokens": 0,

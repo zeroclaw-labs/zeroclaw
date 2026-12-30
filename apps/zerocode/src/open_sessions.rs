@@ -670,13 +670,12 @@ mod tests {
     fn listed(id: &str, alias: Option<&str>) -> SessionEntry {
         SessionEntry {
             session_id: id.to_string(),
-            session_key: id.to_string(),
             created_at: String::new(),
             last_activity: String::new(),
             message_count: 0,
             agent_alias: alias.map(str::to_string),
             channel_id: None,
-            name: None,
+            title: None,
         }
     }
 
@@ -751,7 +750,7 @@ mod tests {
         out.dispatch_response(
             request["id"].as_str().unwrap(),
             Some(serde_json::json!({ "sessions": [{
-                "session_id": "alive", "session_key": "alive",
+                "session_id": "alive",
                 "created_at": "", "last_activity": "", "message_count": 2,
                 "agent_alias": "fable"
             }]})),
@@ -936,7 +935,7 @@ mod tests {
             let result = match request["method"].as_str().unwrap() {
                 crate::client::method::SESSION_LIST_ACP => serde_json::json!({
                     "sessions": [{
-                        "session_id": "code-kept", "session_key": "code-kept",
+                        "session_id": "code-kept",
                         "created_at": "", "last_activity": "", "message_count": 2,
                         "agent_alias": "alpha"
                     }]
@@ -1115,7 +1114,7 @@ mod tests {
             out.dispatch_response(
                 request["id"].as_str().unwrap(),
                 Some(serde_json::json!({ "sessions": [{
-                    "session_id": "alive", "session_key": "alive",
+                    "session_id": "alive",
                     "created_at": "", "last_activity": "", "message_count": 1,
                     "agent_alias": "a"
                 }]})),
@@ -1163,7 +1162,7 @@ mod tests {
             out.dispatch_response(
                 request["id"].as_str().unwrap(),
                 Some(serde_json::json!({ "sessions": [{
-                    "session_id": "keep", "session_key": "keep",
+                    "session_id": "keep",
                     "created_at": "", "last_activity": "", "message_count": 1,
                     "agent_alias": "a"
                 }]})),

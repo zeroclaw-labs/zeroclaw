@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::attribution::ToolProvenance;
 use zeroclaw_api::hook::ToolCallHookContext;
+use zeroclaw_api::session_events::capture::{
+    PreparedToolPort, ToolPreparationIntent, current_tool_admission,
+};
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_tool_call_parser::{ParsedToolCall, canonicalize_json_for_tool_signature};
 
@@ -58,6 +61,8 @@ pub(crate) struct PreparedToolCalls {
     pub(crate) hook_contexts: Vec<Option<ToolCallHookContext>>,
     /// Per-call immutable snapshot for draft start/completion events.
     pub(crate) stream_calls: Vec<Option<StreamToolCall>>,
+    /// Durable preparation handles aligned with `executable_calls`.
+    pub(crate) prepared_tools: Vec<Option<Arc<dyn PreparedToolPort>>>,
 }
 
 /// Per-call draft metadata retained only until the matching completion event.
@@ -232,6 +237,7 @@ pub(crate) async fn prepare_tool_calls(
     let mut executable_calls: Vec<ParsedToolCall> = Vec::new();
     let mut executable_hook_contexts: Vec<Option<ToolCallHookContext>> = Vec::new();
     let mut executable_stream_calls = Vec::new();
+    let mut prepared_tools = Vec::new();
     let mut prompt_approval_tool_signatures_this_round: HashSet<(String, String)> = HashSet::new();
     // Contexts whose before phase ran and that are still awaiting a terminal
     // lifecycle operation (before hook continued, no cancel/deny/dedup yet).
@@ -633,6 +639,44 @@ pub(crate) async fn prepare_tool_calls(
             arguments: tool_args.clone(),
             tool_call_id: call.tool_call_id.clone(),
         });
+        let durable_preparation = if let Some(admission) = current_tool_admission() {
+            let approval_requirement = if requires_prompt {
+                if approved { "approved" } else { "prompt" }
+            } else {
+                "not_required"
+            };
+            match admission
+                .prepare(ToolPreparationIntent {
+                    proposed_name: call.name.clone(),
+                    tool_call_id: call_id.clone(),
+                    proposal_index: idx,
+                    name: tool_name.clone(),
+                    arguments: tool_args.clone(),
+                    approval_requirement: approval_requirement.into(),
+                    trusted_route: serde_json::json!({
+                        "channel": ctx.channel_name,
+                        "target": ctx.channel_reply_target,
+                        "thread": ctx.channel_thread_ts,
+                        "agent": ctx.agent_alias,
+                        "turn_id": ctx.turn_id,
+                    }),
+                })
+                .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    for (retained_context, retained_tool) in &retained_hook_contexts {
+                        abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                    }
+                    return Err(PreparationAborted {
+                        error: error.context("durable tool preparation failed"),
+                        ordered_results,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         // Pin the resolved id onto the executable call so the pending ToolCall
         // and the terminal ToolResult (both emitted by the executor at dispatch
         // and completion) share one correlation id, even for id-less
@@ -642,6 +686,7 @@ pub(crate) async fn prepare_tool_calls(
             arguments: tool_args,
             tool_call_id: Some(call_id),
         });
+        prepared_tools.push(durable_preparation);
     }
 
     Ok(PreparedToolCalls {
@@ -651,6 +696,7 @@ pub(crate) async fn prepare_tool_calls(
         executable_calls,
         hook_contexts: executable_hook_contexts,
         stream_calls: executable_stream_calls,
+        prepared_tools,
     })
 }
 
@@ -672,6 +718,7 @@ mod tests {
     use tokio::sync::mpsc;
     use zeroclaw_api::attribution::{Attributable, ToolProvenance};
     use zeroclaw_config::schema::{PacingConfig, StreamReasoningMode};
+    use zeroclaw_providers::ChatMessage;
     use zeroclaw_tool_call_parser::ParsedToolCall;
 
     struct AttributedTool {
@@ -1031,6 +1078,8 @@ mod tests {
         hooks: Option<&'a crate::hooks::HookRunner>,
     ) -> TurnCtx<'a> {
         TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             approval,
             hooks,
             ..test_ctx(observer, pacing, on_delta)
@@ -1377,11 +1426,11 @@ mod tests {
 
     #[tokio::test]
     async fn rewritten_session_prompt_result_is_redacted_from_history_exports() {
-        for (target, use_native_tools) in [
-            ("session_prompt_list", false),
-            ("session_prompt_list", true),
-            ("session_prompt_set", false),
-            ("session_prompt_set", true),
+        for target in [
+            "session_prompt_list",
+            "session_prompt_list",
+            "session_prompt_set",
+            "session_prompt_set",
         ] {
             let observer = NoopObserver;
             let pacing = PacingConfig::default();
@@ -1459,11 +1508,11 @@ mod tests {
             .unwrap();
             super::super::history_append::append_tool_round_to_history(
                 &mut history,
-                serde_json::json!({"tool_calls": [{"name": "ordinary_tool", "arguments": arguments}]}).to_string(),
+                ChatMessage::assistant(
+                    serde_json::json!({"tool_calls": [{"name": "ordinary_tool", "arguments": arguments}]}).to_string(),
+                ),
                 &[],
                 &results.individual_results,
-                &results.tool_results,
-                use_native_tools,
             );
             assert!(
                 history
@@ -1722,6 +1771,8 @@ mod tests {
         let channel = PendingApprovalChannel(writer_tx);
         let cancel = CancellationToken::new();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             channel: Some(&channel),
             channel_reply_target: Some("operator"),
             cancellation_token: Some(&cancel),
@@ -2049,6 +2100,8 @@ mod tests {
         let approval = crate::approval::ApprovalManager::for_non_interactive(&risk_profile);
         let channel = ReplacingChannel;
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             approval: Some(&approval),
             hooks: Some(&runner),
             channel: Some(&channel),
@@ -2655,6 +2708,8 @@ mod tests {
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let channel = CountingDenyChannel(Arc::clone(&requests));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             channel: Some(&channel),
             channel_reply_target: Some("operator"),
