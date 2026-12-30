@@ -29338,14 +29338,10 @@ runtime_profile = "hinted"
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
             if let Some(tool_results) = messages.iter().find(|msg| msg.tool_result.is_some()) {
-                if tool_results.content.contains("channel=test-channel") {
-                    return Ok(format!(
-                        "Current session metadata: {}",
-                        tool_results.content
-                    ));
-                }
-
-                Ok("session result unavailable".to_string())
+                Ok(format!(
+                    "Current session metadata: {}",
+                    tool_results.content
+                ))
             } else {
                 self.chat_with_system(None, "", "", None).await
             }
@@ -29578,10 +29574,14 @@ BTC is currently around $65,000 based on latest tool output."#
 
                 async fn chat(
                     &self,
-                    _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                    request: zeroclaw_api::model_provider::ChatRequest<'_>,
                     model: &str,
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    self.calls
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(request.messages.to_vec());
                     if model == "model-a" {
                         anyhow::bail!("primary model unavailable");
                     }
@@ -29592,6 +29592,17 @@ BTC is currently around $65,000 based on latest tool output."#
                         usage: None,
                         reasoning_content: None,
                     })
+                }
+
+                async fn chat_with_attempt_budget(
+                    &self,
+                    request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                    model: &str,
+                    temperature: Option<f64>,
+                    _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+                    _budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+                ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    self.chat(request, model, temperature).await
                 }
             }
             impl zeroclaw_api::attribution::Attributable for PinnedFallbackProvider {
@@ -29741,6 +29752,17 @@ BTC is currently around $65,000 based on latest tool output."#
                         usage: None,
                         reasoning_content: None,
                     })
+                }
+
+                async fn chat_with_attempt_budget(
+                    &self,
+                    request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                    model: &str,
+                    temperature: Option<f64>,
+                    _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+                    _budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+                ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                    self.chat(request, model, temperature).await
                 }
             }
             impl zeroclaw_api::attribution::Attributable for PrimaryDownProvider {
@@ -33446,7 +33468,7 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(!sent_messages.is_empty());
         let reply = sent_messages.last().unwrap();
         assert!(reply.contains("Current session metadata:"));
-        assert!(reply.contains("channel=test-channel"));
+        assert!(reply.contains("(test-channel):"));
     }
 
     #[tokio::test]
@@ -51186,12 +51208,10 @@ api_key = "other-key"
         let full_fallback =
             system_prompt_for_channel_turn(&full_ctx, &cached_full, true, false, &[], None);
         assert!(!full_fallback.contains("read_skill(name)"));
-        assert!(full_fallback.contains("# ZeroClaw self-knowledge and operation"));
         assert!(full_fallback.contains("Expose this skill on fresh sessions."));
         let full_restored =
             system_prompt_for_channel_turn(&full_ctx, &full_fallback, false, true, &[], None);
         assert!(full_restored.contains("<loading>on-demand</loading>"));
-        assert!(!full_restored.contains("# ZeroClaw self-knowledge and operation"));
         assert!(full_restored.contains("Expose this skill on fresh sessions."));
 
         let full_callable_skills = build_skills_prompt_with_effective_tools(

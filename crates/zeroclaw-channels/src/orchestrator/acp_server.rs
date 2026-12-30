@@ -3053,7 +3053,7 @@ impl AcpServer {
                     zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                         cost_context,
                         async {
-                            let Some(port)=native else {
+                            let Some(port)=native.clone() else {
                                 return session.agent.turn_streamed_with_chat_message_and_steering_state(
                                     prompt, event_tx, Some(cancel_token), Some(&mut steering_rx),
                                 ).instrument(span).await;
@@ -3105,6 +3105,21 @@ impl AcpServer {
                 .await
             };
             session.last_active = Instant::now();
+
+            // The engine records the assistant content as a durable event, but
+            // the context projection is intentionally host controlled. Refresh
+            // it after every ACP turn so close/resume seeds the complete typed
+            // conversation instead of only the ingress side of the turn.
+            if let Some(port) = native.as_ref() {
+                let snapshot = zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: session.agent.history().to_vec(),
+                    history_has_trim_breadcrumb: Some(session.agent.history_has_trim_breadcrumb()),
+                };
+                if let Err(error) = port.replace_context(snapshot, "acp_turn_context").await {
+                    let (error, rpc_error) = acp_turn_failure(&error);
+                    return TerminalOutcome::Failed { error, rpc_error };
+                }
+            }
 
             // Per ACP spec a cancelled turn is a terminal outcome, not an error.
             // Detect via ToolLoopCancelled propagated through anyhow.
