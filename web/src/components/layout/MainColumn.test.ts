@@ -86,8 +86,9 @@ test("chat survives fold and rotation readings without losing keyboard sizing", 
   status.setAttribute("data-chat-status", "");
   pane.appendChild(footer);
   footer.append(field, status);
+  let paneHeight = 180;
   Object.defineProperties(pane, {
-    scrollHeight: { value: 300 }, clientHeight: { value: 180 },
+    scrollHeight: { value: 300 }, clientHeight: { get: () => paneHeight },
     scrollTop: { value: 0, writable: true },
   });
   Object.defineProperty(pane, "getBoundingClientRect", { value: () => ({ bottom: 280 }) });
@@ -123,6 +124,16 @@ test("chat survives fold and rotation readings without losing keyboard sizing", 
     viewport.dispatchEvent(new Event("scroll"));
     t.mock.timers.tick(500);
     assert.equal(pane.scrollTop, 0, "scrolling up with focus does not snap back");
+    // Stacking the two panes changes their height but not the viewport height.
+    paneHeight = 170;
+    win.dispatchEvent(new Event("resize"));
+    assert.equal(pane.scrollTop, 20, "stacked pane reveals its focused field");
+    pane.scrollTop = 0;
+    t.mock.timers.tick(500);
+    assert.equal(pane.scrollTop, 0, "settling does not undo a manual scroll");
+    paneHeight = 180;
+    win.dispatchEvent(new Event("resize"));
+    assert.equal(pane.scrollTop, 0, "growing only the pane leaves it alone");
     win.scrollY = 0;
     win.innerHeight = viewport.height = 280;
     viewport.offsetTop = 0;
@@ -166,6 +177,9 @@ test("chat survives fold and rotation readings without losing keyboard sizing", 
       viewport.dispatchEvent(new Event("resize"));
       assert.equal(el.style.cssText, "", `invalid viewport ${height} at ${offsetTop}`);
     }
+    Object.assign(viewport, { height: 668.5, offsetTop: 0 });
+    viewport.dispatchEvent(new Event("resize"));
+    assert.equal(el.style.cssText, "", "fractional full height does not pin the column");
     Object.assign(viewport, { height: 587.5, offsetTop: 82 });
     viewport.dispatchEvent(new Event("scroll"));
     assert.equal(el.style.top, "81.5px", "rounding doesn't push the composer below the viewport");

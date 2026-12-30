@@ -18,6 +18,8 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
     const el = column.current;
     if (!chat || !viewport || !el) return;
     let lastHeight: number | undefined;
+    let lastPane: HTMLElement | null = null;
+    let lastPaneHeight = 0;
     const clearStyles = () => {
       for (const prop of ['max-height', 'top', 'position', 'inset-inline']) {
         el.style.removeProperty(prop);
@@ -29,12 +31,12 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
       // Ignore impossible readings during rotation, fold transitions and zoom.
       // innerHeight is integral, but the visual viewport can be fractional.
       const maxTop = full - height;
-      if (scale !== 1 || !Number.isFinite(full) || !Number.isFinite(height + offsetTop)
+      if (scale !== 1 || !Number.isFinite(full) || full <= 0 || !Number.isFinite(height + offsetTop)
         || height <= 0 || offsetTop < 0 || offsetTop > maxTop + 1) {
         clearStyles();
         return;
       }
-      if (height >= full) {
+      if (maxTop <= 1 && offsetTop <= 1) {
         clearStyles();
         return full;
       }
@@ -48,11 +50,17 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
     };
     // Reveal the focused field within its pane only. The pane may overflow
     // even when the keyboard resizes *both* viewports (no inline max-height).
-    const revealComposer = () => {
+    const revealComposer = (force: boolean) => {
       const field = document.activeElement;
       if (viewport.scale !== 1 || field?.tagName !== 'TEXTAREA' || !el.contains(field)) return;
       const pane = field.closest<HTMLElement>('[data-chat-pane]');
-      if (!pane || pane.scrollHeight <= pane.clientHeight) return;
+      if (!pane) return;
+      // A width-only resize can stack two chats at the same viewport height.
+      const height = pane.clientHeight;
+      const shrank = pane === lastPane && height < lastPaneHeight;
+      lastPane = pane;
+      lastPaneHeight = height;
+      if ((!force && !shrank) || height <= 0 || pane.scrollHeight <= height) return;
       const bottom = pane.getBoundingClientRect().bottom;
       const fieldRect = field.getBoundingClientRect();
       // Keep the status row too if the space permits; prioritize the actual
@@ -71,7 +79,7 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
         return;
       }
       // Never undo a manual scroll or re-scroll on an unchanged settle reading.
-      if (lastHeight === undefined || height < lastHeight) revealComposer();
+      revealComposer(lastHeight === undefined || height < lastHeight);
       lastHeight = height;
     };
     // The final visual viewport can settle without a second resize event.
@@ -90,7 +98,7 @@ export function MainColumn({ viaRelay, children, chat }: { viaRelay: boolean; ch
     window.addEventListener('orientationchange', update, { signal });
     window.addEventListener('pageshow', update, { signal });
     document.addEventListener('visibilitychange', update, { signal });
-    document.addEventListener('focusin', revealComposer, { signal });
+    document.addEventListener('focusin', () => revealComposer(true), { signal });
     update();
     return () => {
       listeners.abort();
