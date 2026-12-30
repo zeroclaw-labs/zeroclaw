@@ -713,9 +713,17 @@ async fn accounted_chat_call<'a, F>(
 where
     F: Future<Output = anyhow::Result<ChatResponse>> + 'a,
 {
-    let mut recorder = capture::Recorder::begin(provider, intent)
+    let mut recorder = match capture::Recorder::begin(provider, intent)
         .await
-        .map_err(capture::stop)?;
+        .map_err(capture::stop)
+    {
+        Ok(recorder) => recorder,
+        Err(error) => {
+            #[cfg(test)]
+            eprintln!("provider capture admission failed for model {model}: {error:#}");
+            return Err(error);
+        }
+    };
     let provider_ref = provider_reference(provider);
     let receiver = receiver_identity(provider);
     let requested = model;
