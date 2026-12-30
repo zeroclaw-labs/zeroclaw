@@ -32,7 +32,15 @@ pub(super) struct ActiveRouteSummary {
 
 /// Summarize a warm socket's installed route.
 pub(super) fn active_route_installed(agent: &Agent) -> ActiveRouteSummary {
-    installed_facts(agent).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
+    installed_facts(agent, false).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
+}
+
+/// Summarize the route retained by a session, including capability-backed
+/// agents whose provider/configuration was supplied by the owning ingress.
+/// This is metadata only; usage support still requires the installed native
+/// selection returned by [`active_route_installed`].
+pub(super) fn active_route_installed_for_session(agent: &Agent) -> ActiveRouteSummary {
+    installed_facts(agent, true).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
 }
 
 /// Summarize a cold socket's configured route.
@@ -43,7 +51,7 @@ pub(super) fn active_route_configured(config: &Config, alias: &str) -> ActiveRou
 
 /// A warm socket uses the installed provider and the generation it belongs to.
 pub(super) fn installed(agent: &Agent) -> Option<(&Config, &str)> {
-    let facts = installed_facts(agent)?;
+    let facts = installed_facts(agent, false)?;
     facts
         .is_fixed_primary()
         .then_some((facts.config, facts.provider_ref))
@@ -78,13 +86,16 @@ impl RouteFacts<'_> {
     }
 }
 
-fn installed_facts(agent: &Agent) -> Option<RouteFacts<'_>> {
+fn installed_facts(agent: &Agent, allow_supplied_capabilities: bool) -> Option<RouteFacts<'_>> {
     let route = agent.installed_model_route();
     // A capability-backed Agent can still carry the canonical configured
     // route. Only reject routes that have no bound config (for example a
     // standalone test/provider) or no provider identity; otherwise operator
     // metadata disappears for ACP sessions even though their route is known.
-    if route.model_provider.is_empty() || route.config.is_none() {
+    if (!allow_supplied_capabilities && route.has_supplied_capabilities)
+        || route.model_provider.is_empty()
+        || route.config.is_none()
+    {
         return None;
     }
     let config = route.config?;

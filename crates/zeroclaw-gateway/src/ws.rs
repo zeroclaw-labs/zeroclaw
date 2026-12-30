@@ -2692,35 +2692,36 @@ async fn process_chat_message(
         && let Ok(_) = &result
         && let Some(port) = &native_context
     {
-        let context = zeroclaw_api::session_events::capture::ContextSnapshot {
-            messages: agent
-                .history()
-                .iter()
-                .filter(|message| {
-                    !matches!(
-                        message,
-                        zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
-                            if chat.role == "system"
-                    )
-                })
-                .cloned()
-                .collect(),
-            history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
-        };
-        if let Err(error) = port
-            .replace_context(context, "gateway_ws_turn_complete")
-            .await
-        {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "session_id": session_id,
-                        "error": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
-                    })),
-                "websocket_context_persistence_failed"
-            );
+        match session_history::context_snapshot_from_agent(port.as_ref(), &agent).await {
+            Ok(context) => {
+                if let Err(error) = port
+                    .replace_context(context, "gateway_ws_turn_complete")
+                    .await
+                {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "session_id": session_id,
+                                "error": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
+                            })),
+                        "websocket_context_persistence_failed"
+                    );
+                }
+            }
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "session_id": session_id,
+                            "error": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error),
+                        })),
+                    "websocket_context_snapshot_failed"
+                );
+            }
         }
     }
 

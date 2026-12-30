@@ -1,7 +1,9 @@
 //! Gateway history bridge. Pairing and administrator sign-in remain live
 //! transport authority, never persisted credentials or invented user identities.
 use crate::AppState;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_api::principal::PrincipalId;
 use zeroclaw_api::session_events::capture::{
     ContextSnapshot, EngineTurnInput, SessionExecutionPort,
@@ -10,7 +12,64 @@ use zeroclaw_api::session_events::*;
 use zeroclaw_kernel::session::engine::EngineSessionAuthority;
 use zeroclaw_kernel::session::query::{SessionAccess, SessionAccessPolicy};
 use zeroclaw_kernel::session::{EffectIntent, PermissionResolver, SessionError};
+use zeroclaw_runtime::agent::Agent;
 use zeroclaw_runtime::live_config_authority::{AgentExecutionCapability, AgentHistoryAuthority};
+
+/// Build the provider-facing snapshot from the live Agent history while
+/// retaining timestamps already restored from the canonical event projection.
+/// The Agent's compatibility history does not carry event timestamps for new
+/// user messages, so fill only those missing values at the gateway boundary;
+/// the durable event stream remains the source of truth for exact occurrence
+/// times on the next restore.
+pub(crate) async fn context_snapshot_from_agent(
+    port: &dyn zeroclaw_api::session_events::capture::SessionContextPort,
+    agent: &Agent,
+) -> anyhow::Result<ContextSnapshot> {
+    let previous = port.restore_context().await?.unwrap_or(ContextSnapshot {
+        messages: Vec::new(),
+        history_has_trim_breadcrumb: None,
+    });
+    let mut timestamps: HashMap<(String, String), VecDeque<i64>> = HashMap::new();
+    for message in previous.messages {
+        if let ConversationMessage::Chat(chat) = message {
+            if let Some(timestamp) = chat.timestamp {
+                timestamps
+                    .entry((chat.role, chat.content))
+                    .or_default()
+                    .push_back(timestamp);
+            }
+        }
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let messages = agent
+        .history()
+        .iter()
+        .filter(|message| {
+            !matches!(
+                message,
+                ConversationMessage::Chat(chat) if chat.role == "system"
+            )
+        })
+        .cloned()
+        .map(|mut message| {
+            if let ConversationMessage::Chat(chat) = &mut message
+                && chat.role == "user"
+                && chat.timestamp.is_none()
+            {
+                let key = (chat.role.clone(), chat.content.clone());
+                chat.timestamp = timestamps
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front)
+                    .or(Some(now));
+            }
+            message
+        })
+        .collect();
+    Ok(ContextSnapshot {
+        messages,
+        history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
+    })
+}
 
 /// Verified transport proof stays in process memory. Neither credential nor
 /// credential digest is included in durable input or execution evidence.

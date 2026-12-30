@@ -135,7 +135,7 @@ async fn handle_socket(
                     dashboard_operator,
                 )
                 .then(|| {
-                    let route = crate::codex_usage_route::active_route_installed(agent);
+                    let route = crate::codex_usage_route::active_route_installed_for_session(agent);
                     OperatorRouteMeta {
                         codex_usage_available: crate::codex_usage_route::supports_installed(agent),
                         active_route: serde_json::json!({
