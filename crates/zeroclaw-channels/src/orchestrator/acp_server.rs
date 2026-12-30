@@ -8380,7 +8380,7 @@ mod tests {
                 }
             })
             .await
-            .expect("response deadline")
+            .unwrap_or_else(|_| panic!("response {id} deadline"))
         }
         for backend in
             zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
@@ -8571,6 +8571,7 @@ mod tests {
                             if text.contains("fixture answer")))
             );
             drop(session);
+            drop(sessions);
             server.process_line(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":sid}}).to_string()).await;
             assert!(response(&mut rx, 3).await.get("error").is_none());
             server.process_line(&serde_json::json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":sid}}).to_string()).await;
