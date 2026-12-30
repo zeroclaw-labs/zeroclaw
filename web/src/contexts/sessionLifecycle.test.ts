@@ -3801,6 +3801,22 @@ for (const type of ['chunk', 'thinking', 'tool_call', 'tool_result'] as const) {
   });
 }
 
+test('an unowned completion invalidates a pending send permit before effects run', async () => {
+  const { renderer, socket, add, context } = await queueFixture();
+  try {
+    await add('pending');
+    await act(async () => {
+      socket.emitMessage({ type: 'done', full_response: 'previous' });
+      socket.emitMessage({ type: 'done', full_response: 'unrelated' });
+    });
+    assert.deepEqual(socket.sent, ['start']);
+    assert.equal(context().followUpQueue.paused, true);
+    assert.equal(context().followUpQueue.items[0]?.text, 'pending');
+    await act(async () => { assert.equal(context().changeQueue({ type: 'resume' }), true); });
+    assert.deepEqual(socket.sent, ['start', 'pending']);
+  } finally { await unmount(renderer); }
+});
+
 test('a refusal before enqueue keeps new work paused through completion', async () => {
   const { renderer, socket, add, context, done } = await queueFixture();
   try {

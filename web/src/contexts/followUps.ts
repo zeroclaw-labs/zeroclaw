@@ -91,7 +91,11 @@ export function followUps(initial: string) {
     },
     started() { update({ ...view, owned: true, ready: false }); },
     done() {
-      if (!view.owned) return;
+      if (!view.owned) {
+        // A second terminal before dispatch invalidates the previous permit.
+        if (view.ready) interrupt();
+        return;
+      }
       update(view.items.length ? { ...view, owned: false, ready: !view.paused } : empty);
     },
     /** Consume the permit synchronously, before invoking any transport code.
