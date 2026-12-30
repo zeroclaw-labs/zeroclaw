@@ -2950,6 +2950,65 @@ pub struct StandardComputeModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── AI/ML API ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AimlapiEndpoint {
+    #[default]
+    Default,
+}
+
+impl AimlapiEndpoint {
+    /// Canonical AI/ML API endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `AimlapiModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.aimlapi.com/v1";
+}
+
+impl ModelEndpoint for AimlapiEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aimlapi"]
+pub struct AimlapiModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod aimlapi_tests {
+    use super::*;
+
+    #[test]
+    fn aimlapi_endpoint_uri() {
+        assert_eq!(AimlapiEndpoint::Default.uri(), "https://api.aimlapi.com/v1");
+    }
+
+    #[test]
+    fn aimlapi_config_deserializes_with_defaults() {
+        let cfg: AimlapiModelProviderConfig = toml::from_str(
+            r#"
+            model = "openai/gpt-5.6-luna"
+            api_key = "aimlapi-test-key"
+            "#,
+        )
+        .expect("aimlapi config should deserialize");
+        assert_eq!(cfg.base.model.as_deref(), Some("openai/gpt-5.6-luna"));
+        assert_eq!(cfg.base.api_key.as_deref(), Some("aimlapi-test-key"));
+    }
+}
+
 // ── Cheaper Inference ──
 
 #[derive(
@@ -4846,6 +4905,7 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    AimlapiModelProviderConfig,
     TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
     SidehopModelProviderConfig,
@@ -10916,7 +10976,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -11031,6 +11091,12 @@ pub struct WebSearchConfig {
     /// `subpages` and freshness parameters).
     #[serde(default)]
     pub exa_search_type: Option<String>,
+    /// AI/ML API key (required if search_provider is `"aimlapi"`): searches run through the AI/ML API Toolbox at `https://tools.aimlapi.com`, billed per run. Obtain at <https://aimlapi.com/app/keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub aimlapi_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -11086,6 +11152,7 @@ impl Default for WebSearchConfig {
             deepseek_api_key: None,
             exa_api_key: None,
             exa_search_type: None,
+            aimlapi_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),

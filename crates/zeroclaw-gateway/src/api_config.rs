@@ -4045,13 +4045,14 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            // Keep the large config preparation future off the handler's
+            // stack, as in preflight_reload.
+            let prepare = zeroclaw_config::schema::Config::prepare_from_migrated_toml(
                 &new_content,
                 &config_path,
                 &data_dir,
-            )
-            .await
-            {
+            );
+            let mut prepared = match Box::pin(prepare).await {
                 Ok(config) => config,
                 Err(e) => {
                     return error_response(ConfigApiError::new(
