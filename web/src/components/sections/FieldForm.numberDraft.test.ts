@@ -15,11 +15,17 @@ const jiti = createJiti(import.meta.url, {
 const token = "goal.default_token_limit";
 const cost = "goal.default_cost_limit_usd";
 const numberError = `${token}: Must be a number.`;
+const retainedWarning = "retained diagnostic from the saved request";
+const rejectedSave = "the earlier request was rejected";
 let tree: ReactTestRenderer | undefined;
 const testWindow = new EventTarget();
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-async function fixture(t: TestContext, firstToken: number | string | null = 500) {
+async function fixture(
+  t: TestContext,
+  firstToken: number | string | null = 500,
+  outcome: "clean" | "warn" | "reject" = "clean",
+) {
   const restores: (() => void)[] = [];
   for (const [key, value] of Object.entries({ window: testWindow, IS_REACT_ACT_ENVIRONMENT: true })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -86,6 +92,13 @@ async function fixture(t: TestContext, firstToken: number | string | null = 500)
       holdPatch = false;
       await new Promise<void>((resolve) => { finishPatch = resolve; });
     }
+    if (outcome === "reject") {
+      return Response.json({
+        code: "invalid_format",
+        message: rejectedSave,
+        path: cost,
+      }, { status: 400 });
+    }
     if (rejectPatch) {
       rejectPatch = false;
       return Response.json({ code: "validation_failed", message: "Synthetic rejection", path: token }, { status: 400 });
@@ -96,7 +109,10 @@ async function fixture(t: TestContext, firstToken: number | string | null = 500)
         values.set(op.path, typeof value === "number" || typeof value === "string" ? value : null);
       }
     }
-    return Response.json({ saved: true, results: ops, warnings: [] });
+    const warnings = outcome === "warn"
+      ? [{ code: "pre_existing_validation_error", path: "fixture.previous", message: retainedWarning }]
+      : [];
+    return Response.json({ saved: true, results: ops, warnings });
   });
 
   const { default: FieldForm } = await jiti.import<typeof import("./FieldForm.tsx")>("./FieldForm.tsx");
@@ -149,6 +165,9 @@ async function fixture(t: TestContext, firstToken: number | string | null = 500)
     control.props.onClick();
     await flush();
   });
+  const hasText = (text: string) => tree!.root.findAll((node) =>
+    node.children.some((child) => typeof child === "string" && child.includes(text)),
+  ).length > 0;
   const edit = (apply: (current: ReturnType<typeof useConfigDraftType>) => void) =>
     act(async () => apply(store));
   const staged = (path: string) => {
@@ -156,6 +175,7 @@ async function fixture(t: TestContext, firstToken: number | string | null = 500)
     return draft?.invalidNumber ? undefined : draft?.value;
   };
   return { show, input, enter, button, click, patches, ref, edit, staged, store: () => store,
+    hasText,
     listRequests: () => listRequests,
     list: () => listProps("goal"),
     hold: () => { holdPatch = true; },
@@ -241,19 +261,23 @@ for (const [control, input, exact] of [
 }
 
 for (const control of ["Save", "Save all"]) {
-  test(`an older successful ${control} does not discard a later invalid number edit`, async (t) => {
-    const f = await fixture(t);
-    await f.show();
-    await f.enter(cost, "3");
-    f.hold();
-    await f.click(control);
-    await f.enter(token, "", true);
-    await f.finish();
-    assert.equal(f.button("Save")?.props.disabled, true);
-    assert.equal(f.button("Save all")?.props.disabled, true);
-    await assert.rejects(f.store().saveAll(), { message: numberError });
-    assert.deepEqual(f.patches, [[{ op: "replace", path: cost, value: 3 }]]);
-  });
+  for (const outcome of ["warn", "reject"] as const) {
+    test(`an older ${control} keeps its ${outcome === "warn" ? "warning" : "error"} and a later invalid number draft`, async (t) => {
+      const f = await fixture(t, 500, outcome);
+      await f.show();
+      await f.enter(cost, "3");
+      f.hold();
+      await f.click(control);
+      await f.enter(token, "", true);
+      await f.finish();
+      assert.equal(f.button("Save")?.props.disabled, true);
+      assert.equal(f.button("Save all")?.props.disabled, true);
+      assert.equal(f.hasText(numberError), true);
+      assert.equal(f.hasText(outcome === "warn" ? retainedWarning : rejectedSave), true);
+      await assert.rejects(f.store().saveAll(), { message: numberError });
+      assert.deepEqual(f.patches, [[{ op: "replace", path: cost, value: 3 }]]);
+    });
+  }
 }
 
 for (const control of ["Save", "Save all"]) {
@@ -346,19 +370,21 @@ for (const control of ["Save", "Save all"]) {
   });
 
   test(`a change to the former baseline during ${control} is not treated as a no-op`, async (t) => {
-    const f = await fixture(t);
+    const f = await fixture(t, 500, "warn");
     await f.show();
     await f.enter(token, "600");
     f.hold();
     f.holdRefresh();
     await f.click(control);
     await f.finish();
+    assert.equal(f.hasText(retainedWarning), true, "the committed warning does not wait for readback");
     // The PATCH succeeded but the GET that supplies the new baseline is
     // outstanding. Returning to 500 is a newer write, not a revert to 600.
     await f.enter(token, "500");
     await f.finishRefresh();
     assert.equal(f.input(token).props.value, "500");
     assert.equal(f.staged(token), 500);
+    assert.equal(f.hasText(retainedWarning), true, "settling the older snapshot keeps its warning and newer draft");
     assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
     await f.click(control);
     assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 500 }]);

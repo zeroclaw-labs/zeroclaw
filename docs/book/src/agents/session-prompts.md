@@ -171,6 +171,9 @@ provider; the primary request retains the complete section.
 Turn-end [summary compaction](history-management.md#summary-compaction) also
 omits private prompt sections and prompt-tool payloads from its summary input.
 
+Goal Mode parent and verifier turns do not render attachments or offer
+session-prompt tools.
+
 Independent transcripts started during a turn, including delegated agents,
 subagents, inline runs, and SOP steps assigned to another agent, use their own system
 prompt, without inheriting the parent's attached prompts. A same-agent inline
