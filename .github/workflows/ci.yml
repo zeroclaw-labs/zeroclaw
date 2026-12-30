@@ -1674,8 +1674,17 @@ jobs:
         run: |
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
+      # Run the required hardware suite first so it is unconditional even
+      # while the workspace and external consumer collect failures below.
+      - name: Run hardware feature lib unit tests
+        id: hardware-tests
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-hardware --features hardware --lib
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       - name: Run tests
         id: workspace-tests
+        if: ${{ !cancelled() && (steps.hardware-tests.outcome == 'success' || steps.hardware-tests.outcome == 'failure') }}
         # Temporary diagnostic mode: collect every nextest failure in one CI
         # run while the stacked session-history changes are being integrated.
         run: cargo nextest run --locked --no-fail-fast --workspace --exclude zeroclaw-desktop
@@ -1688,15 +1697,6 @@ jobs:
       - name: Test runtime composition as an external consumer
         if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
         run: cargo test --locked --no-fail-fast -p runtime-composition-consumer
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      # The crate's default feature set excludes the host-side hardware
-      # modules. Compile-only `ci-all` coverage cannot exercise their process,
-      # timeout, cleanup, and validation regressions.
-      - name: Run hardware feature lib unit tests
-        if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
-        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-hardware --features hardware --lib
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
