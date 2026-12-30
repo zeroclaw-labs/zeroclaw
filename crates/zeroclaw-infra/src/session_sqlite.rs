@@ -826,6 +826,11 @@ impl SqliteSessionBackend {
             .map(|row| ChatMessage {
                 role: row.role,
                 content: row.content,
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             })
             .collect())
     }
