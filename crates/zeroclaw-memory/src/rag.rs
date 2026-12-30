@@ -116,7 +116,10 @@ pub struct HardwareRag {
     pin_aliases: HashMap<String, PinAliases>,
 }
 
-#[expect(deprecated, reason = "HardwareRag impl methods reference deprecated struct fields")]
+#[expect(
+    deprecated,
+    reason = "HardwareRag impl methods reference deprecated struct fields"
+)]
 impl HardwareRag {
     /// Load datasheets from a directory. Expects .md and .txt files.
     /// Filename (without extension) is used as board tag.
@@ -282,7 +285,7 @@ pub fn infer_board_from_path(path: &Path, base: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(deprecated)]
+#[expect(deprecated, reason = "tests exercise the deprecated HardwareRag API")]
 mod tests {
     use super::*;
 

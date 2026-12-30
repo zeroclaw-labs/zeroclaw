@@ -2372,9 +2372,12 @@ async fn run_inner(
                     Ok(_) => {
                         ::zeroclaw_log::record!(
                             INFO,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
-                                .with_category(::zeroclaw_log::EventCategory::Agent)
-                                .with_attrs(::serde_json::json!({"chunks": rag.len()})),
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Load
+                            )
+                            .with_category(::zeroclaw_log::EventCategory::Agent)
+                            .with_attrs(::serde_json::json!({"chunks": rag.len()})),
                             "Document RAG loaded"
                         );
                         Some(rag)
@@ -2382,9 +2385,12 @@ async fn run_inner(
                     Err(e) => {
                         ::zeroclaw_log::record!(
                             WARN,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
                             "Document RAG load failed"
                         );
                         None
@@ -25040,10 +25046,8 @@ Pin 13: LED
 "#;
         std::fs::write(base.join("test-board.md"), content).unwrap();
 
-        let rag_tmp = std::env::temp_dir().join(format!(
-            "zeroclaw-doc-rag-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let rag_tmp =
+            std::env::temp_dir().join(format!("zeroclaw-doc-rag-test-{}", uuid::Uuid::new_v4()));
         let memory = zeroclaw_memory::sqlite::SqliteMemory::new("doc-rag", &rag_tmp).unwrap();
         let mut rag = crate::document_rag::DocumentRag::new(std::sync::Arc::new(memory));
         rag.load_documents(&base).await.unwrap();

@@ -95,10 +95,7 @@ impl DocumentRag {
 
             // Chunk the content (sync, may contain Rc<str> in Chunk.heading)
             let chunks = chunker::chunk_markdown(&content, self.chunk_size);
-            let chunk_contents: Vec<String> = chunks
-                .into_iter()
-                .map(|c| c.content)
-                .collect();
+            let chunk_contents: Vec<String> = chunks.into_iter().map(|c| c.content).collect();
 
             for (idx, content) in chunk_contents.into_iter().enumerate() {
                 let key = format!("{}:{}", namespace, idx);
