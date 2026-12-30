@@ -29807,12 +29807,25 @@ BTC is currently around $65,000 based on latest tool output."#
                 }
             }
 
-            let provider = Arc::new(PrimaryDownProvider { fail_model_a: true });
+            let primary_provider = Arc::new(PrimaryDownProvider { fail_model_a: true });
+            let fallback_provider = Arc::new(PrimaryDownProvider {
+                fail_model_a: false,
+            });
             let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new_pinned_for_test(
                 "custom.primary",
                 vec![
-                    ("custom.primary", "primary", "model-a", provider.clone()),
-                    ("anthropic.api", "api", "claude-sonnet-5-5", provider),
+                    (
+                        "custom.primary",
+                        "primary",
+                        "model-a",
+                        primary_provider,
+                    ),
+                    (
+                        "anthropic.api",
+                        "api",
+                        "claude-sonnet-5-5",
+                        fallback_provider,
+                    ),
                 ],
                 0,
                 1,
