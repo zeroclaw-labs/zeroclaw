@@ -35,7 +35,7 @@ Approval and checkpoint states are durable control states only when the run stor
 
 ## Delegation and subagents
 
-Subagents inherit their parent's effective security boundary. Policy and memory overrides may narrow the parent envelope but cannot widen it, and child action accounting uses the parent's tracker so spawning children cannot bypass the parent's action budget.
+Subagents inherit their parent's effective security boundary. Policy and memory overrides may narrow the parent envelope but cannot widen it, and child action accounting uses the parent's tracker so spawning children cannot bypass the parent's action budget. Nested delegate, SOP, skill-review, and spawned sub-turns also keep the parent ingress provenance. Background and parallel delegates restore that envelope after spawn, because task-locals do not cross that boundary.
 
 The `spawn_subagent` path is synchronous: the parent waits for the child run to finish, and this path has no local timeout or background cancellation handle.
 

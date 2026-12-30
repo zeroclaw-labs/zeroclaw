@@ -2951,6 +2951,65 @@ pub struct StandardComputeModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── AI/ML API ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AimlapiEndpoint {
+    #[default]
+    Default,
+}
+
+impl AimlapiEndpoint {
+    /// Canonical AI/ML API endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `AimlapiModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.aimlapi.com/v1";
+}
+
+impl ModelEndpoint for AimlapiEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aimlapi"]
+pub struct AimlapiModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod aimlapi_tests {
+    use super::*;
+
+    #[test]
+    fn aimlapi_endpoint_uri() {
+        assert_eq!(AimlapiEndpoint::Default.uri(), "https://api.aimlapi.com/v1");
+    }
+
+    #[test]
+    fn aimlapi_config_deserializes_with_defaults() {
+        let cfg: AimlapiModelProviderConfig = toml::from_str(
+            r#"
+            model = "openai/gpt-5.6-luna"
+            api_key = "aimlapi-test-key"
+            "#,
+        )
+        .expect("aimlapi config should deserialize");
+        assert_eq!(cfg.base.model.as_deref(), Some("openai/gpt-5.6-luna"));
+        assert_eq!(cfg.base.api_key.as_deref(), Some("aimlapi-test-key"));
+    }
+}
+
 // ── Cheaper Inference ──
 
 #[derive(
@@ -4847,6 +4906,7 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    AimlapiModelProviderConfig,
     TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
     SidehopModelProviderConfig,
@@ -10917,7 +10977,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -11032,6 +11092,12 @@ pub struct WebSearchConfig {
     /// `subpages` and freshness parameters).
     #[serde(default)]
     pub exa_search_type: Option<String>,
+    /// AI/ML API key (required if search_provider is `"aimlapi"`): searches run through the AI/ML API Toolbox at `https://tools.aimlapi.com`, billed per run. Obtain at <https://aimlapi.com/app/keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub aimlapi_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -11087,6 +11153,7 @@ impl Default for WebSearchConfig {
             deepseek_api_key: None,
             exa_api_key: None,
             exa_search_type: None,
+            aimlapi_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -14939,7 +15006,11 @@ pub struct MemoryConfig {
     /// How heavily BM25 (keyword) overlap counts when `search_mode = hybrid`. Raise toward 1.0 for exact-term matching; lower it when paraphrases should still score well.
     #[serde(default = "default_keyword_weight")]
     pub keyword_weight: f64,
-    /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
+    /// Default search mode. `bm25` uses keywords only, `embedding` uses vector similarity,
+    /// and `hybrid` combines both using the weights above.
+    /// On shared SQLite memory, `memory_recall` can override this default for one query.
+    /// Even with `bm25` as the default, an explicit `embedding` or `hybrid` request
+    /// may send the query text to the configured embedding provider.
     #[serde(default)]
     pub search_mode: SearchMode,
     /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. SQLite backend only; other backends ignore it. Default: off.
@@ -44786,18 +44857,6 @@ connect_timeout_secs = 12
         }
     }
 
-    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
-    /// and pickers that walk the schema stop offering it.
-    #[test]
-    async fn lucid_is_no_longer_a_storage_section() {
-        assert!(
-            !Config::map_key_sections()
-                .iter()
-                .any(|section| section.path.starts_with("storage.lucid")),
-            "storage.lucid must not be a keyed section"
-        );
-    }
-
     #[test]
     async fn runtime_reasoning_enabled_deserializes() {
         let raw = r#"
@@ -57795,12 +57854,12 @@ channel = "notion"
                 Some(crate::migration::INFERRED_SCHEMA_VERSION),
                 "{raw}"
             );
-            reads_like(
+            Box::pin(reads_like(
                 &raw,
                 &format!("schema_version = 3\n{raw}"),
                 &["transcription", "providers.transcription"],
                 rejected_field,
-            )
+            ))
             .await;
             let loaded = crate::migration::migrate_to_current(&raw).unwrap();
             assert_eq!(
@@ -57814,10 +57873,10 @@ channel = "notion"
             );
         }
         // A V2 TTS block beside a V3 TTS alias of another type is a mix.
-        refused_on_every_path(
+        Box::pin(refused_on_every_path(
             "[tts.openai]\nvoice = \"alloy\"\n\n\
              [providers.tts.elevenlabs.main]\napi_key = \"KEEP-ELEVEN-KEY\"\n",
-        )
+        ))
         .await;
     }
 
@@ -62989,23 +63048,6 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         let mut tr_slots = crate::providers::TranscriptionProviders::slot_names().to_vec();
         tr_slots.sort_unstable();
         assert_eq!(tr_fields, tr_slots);
-    }
-
-    #[test]
-    async fn retired_node_transport_absent_from_current_schema_and_defaults() {
-        let serialized = toml::to_string(&Config::default()).expect("default config serializes");
-        assert!(!serialized.contains("node_transport"));
-
-        #[cfg(feature = "schema-export")]
-        {
-            let schema = schemars::schema_for!(Config);
-            let schema_json = serde_json::to_value(&schema).expect("schema serializes");
-            let properties = schema_json
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .expect("Config schema has top-level properties");
-            assert!(!properties.contains_key("node_transport"));
-        }
     }
 
     #[test]

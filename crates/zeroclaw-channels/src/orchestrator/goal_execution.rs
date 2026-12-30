@@ -2460,6 +2460,17 @@ fn matrix_goal_failure_key(reason: GoalFailureReason) -> &'static str {
         GoalFailureReason::Other => "goal-mode-failure-other",
     }
 }
+
+// Only for synthetic provider requests. Production cleanup uses the
+// exact injection recorded by the turn, never a marker search.
+#[cfg(test)]
+pub(super) fn before_fixture_recall(content: &str) -> Option<&str> {
+    let (original, _) = content
+        .strip_suffix(zeroclaw_memory::MEMORY_CONTEXT_CLOSE)?
+        .rsplit_once(zeroclaw_memory::MEMORY_CONTEXT_OPEN)?;
+    original.strip_suffix("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7126,15 +7137,8 @@ mod tests {
                 blocks, 1,
                 "each parent request must contain only its own recall"
             );
-            assert!(
-                request
-                    .iter()
-                    .rev()
-                    .find(|row| row.role == "user")
-                    .unwrap()
-                    .content
-                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
-            );
+            let user = request.iter().rev().find(|row| row.role == "user").unwrap();
+            assert!(before_fixture_recall(&user.content).is_some());
         }
         for history in [&first_history[..], second.working_history()] {
             assert!(
@@ -8683,11 +8687,7 @@ mod tests {
                 .iter()
                 .rposition(|row| row.role == "user")
                 .unwrap();
-            assert!(
-                requests[0][injection]
-                    .content
-                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
-            );
+            assert!(before_fixture_recall(&requests[0][injection].content).is_some());
             assert_eq!(requests[1][injection].role, requests[0][injection].role);
             assert_eq!(
                 requests[1][injection].content,
@@ -8821,7 +8821,10 @@ mod tests {
             .rev()
             .find(|row| row.role == "user")
             .unwrap();
-        assert_eq!(requested_user.content, objective);
+        assert_eq!(
+            before_fixture_recall(&requested_user.content),
+            Some(objective.as_str())
+        );
         let carried_user = result
             .working_history()
             .iter()
@@ -11672,7 +11675,7 @@ mod tests {
                 let second: serde_json::Value = serde_json::from_slice(&pair[1].body).unwrap();
                 let first_rows = first["messages"].as_array().unwrap();
                 let second_rows = second["messages"].as_array().unwrap();
-                let injection = first_rows
+                let last_user = first_rows
                     .iter()
                     .rposition(|row| row["role"] == "user")
                     .unwrap();
@@ -11681,31 +11684,31 @@ mod tests {
                     .rposition(|row| row.role == "user")
                     .unwrap();
                 let previous_content = &initial_rows[branch][previous_injection].content;
-                assert!(previous_content.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
-                if native || branch == 0 {
+                let pre_injection = before_fixture_recall(previous_content).unwrap();
+                // Ordinary Matrix retains the initial injection on reentry.
+                // Goal moves it only when XML tools added a new user row.
+                let injection = if native || branch == 0 {
                     assert_eq!(
                         first_rows[previous_injection]["content"],
                         previous_content.as_str()
                     );
+                    previous_injection
                 } else {
-                    let closing = format!("{}\n\n", zeroclaw_memory::MEMORY_CONTEXT_CLOSE);
-                    let pre_injection = previous_content.split_once(&closing).unwrap().1;
                     assert_eq!(first_rows[previous_injection]["content"], pre_injection);
-                    assert!(injection > previous_injection);
-                }
+                    assert!(last_user > previous_injection);
+                    last_user
+                };
                 let newest = second_rows
                     .iter()
                     .rposition(|row| row["role"] == "user")
                     .unwrap();
                 assert!(
-                    first_rows[injection]["content"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+                    before_fixture_recall(first_rows[injection]["content"].as_str().unwrap())
+                        .is_some()
                 );
                 assert_eq!(second_rows[injection], first_rows[injection]);
                 if !native {
-                    assert!(newest > injection);
+                    assert!(newest > last_user);
                     assert!(
                         !second_rows[newest]["content"]
                             .as_str()
@@ -11720,9 +11723,7 @@ mod tests {
                                 .as_str()
                                 .is_some_and(|text| text.contains("memory_key_1")))
                             .count(),
-                        // Ordinary Matrix does not strip the previous injection
-                        // between switch attempts. Goal carry must remain clean.
-                        if !native && branch == 0 { 2 } else { 1 }
+                        1
                     );
                     assert!(
                         rows.iter()

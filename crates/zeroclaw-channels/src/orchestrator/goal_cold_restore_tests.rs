@@ -704,7 +704,6 @@ async fn cold_scenario_inner(
                     [
                         BackendCall::TryLoad,
                         BackendCall::GetProvenance,
-                        BackendCall::Append,
                         BackendCall::Replace,
                         BackendCall::Append
                     ]
@@ -930,17 +929,19 @@ async fn cold_scenario_inner(
             backend.inner.get_session_trim_breadcrumb(&key).unwrap(),
             Some(!oversized)
         );
-        let mut calls = vec![
+        let calls = vec![
             BackendCall::TryLoad,
             BackendCall::GetProvenance,
             BackendCall::TryLoad,
             BackendCall::GetProvenance,
+            // Truncation persists the orphan closure in the replacement.
+            if oversized {
+                BackendCall::Replace
+            } else {
+                BackendCall::Append
+            },
             BackendCall::Append,
         ];
-        if oversized {
-            calls.push(BackendCall::Replace);
-        }
-        calls.push(BackendCall::Append);
         assert_eq!(*backend.calls.lock().unwrap(), calls);
     }
     assert!(
