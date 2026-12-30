@@ -254,12 +254,14 @@ pub fn redact_session_prompt_history_for_export(
             ChatMessage {
                 role: message.role.clone(),
                 content,
+                ..message.clone()
             }
         } else if message.role == "system" {
             ChatMessage {
                 role: message.role.clone(),
                 content: redact_session_prompt_attachments_for_export(&message.content)
                     .into_owned(),
+                ..message.clone()
             }
         } else {
             message.clone()
