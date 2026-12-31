@@ -171,7 +171,7 @@ struct TuiIdentity {
 /// account's share until the core's answer settles it.
 pub(crate) type Place = Arc<PlaceGuard>;
 
-struct PlaceGuard {
+pub(crate) struct PlaceGuard {
     binding: Arc<CoreBinding>,
     core_id: parking_lot::Mutex<Option<String>>,
     account: parking_lot::Mutex<Option<AccountPlace>>,

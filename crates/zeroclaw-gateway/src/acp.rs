@@ -744,9 +744,11 @@ async fn handle_socket(
         Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
             let admin = admin_check.as_ref().is_some_and(|check| check());
             crate::api_codex_usage::operator(&pairing, auth_subject.as_deref(), admin).then(|| {
-                let route = crate::codex_usage_route::active_route_installed(agent);
+                let route = crate::codex_usage_route::active_route_installed_for_session(agent);
                 OperatorRouteMeta {
-                    codex_usage_available: crate::codex_usage_route::supports_installed(agent),
+                    codex_usage_available: crate::codex_usage_route::supports_installed_for_session(
+                        agent,
+                    ),
                     active_route: serde_json::json!({
                         "primaryProviderRef": route.primary_provider_ref,
                         "primaryModel": route.primary_model,
@@ -1151,7 +1153,7 @@ async fn handle_socket(
                                         sid,
                                         |agent, alias, config_revision, alias_generation| {
                                             let (cfg, route) =
-                                                crate::codex_usage_route::installed(agent)?;
+                                                crate::codex_usage_route::installed_for_session(agent)?;
                                             Some((
                                                 sid.clone(),
                                                 alias.to_owned(),
