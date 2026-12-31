@@ -4472,7 +4472,7 @@ data: {\"type\":\"message_stop\"}\n\n",
     fn codex_usage_follows_operator_socket_admission() {
         run_ws_regression("ws-codex-usage-admission", async || {
             let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
-            let mut fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
                 config.gateway.paired_tokens = vec!["synthetic-operator-device".into()];
             })
             .await;
