@@ -2327,63 +2327,16 @@ async fn deliver_if_configured(
         channel,
         target,
         delivery.thread_id.as_deref(),
+        delivery.unfurl(),
         output,
     )
     .await
     .map(|()| DeliveryDisposition::Delivered)
 }
 
-/// Delivery function type — takes owned values so the returned future is 'static.
-/// The fourth `Option<String>` is the optional thread/conversation id propagated
-/// to channels whose outbound `thread_id` is distinct from the recipient (webhook).
-pub type DeliveryFn = Box<
-    dyn Fn(
-            Config,
-            String,
-            String,
-            Option<String>,
-            String,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-        + Send
-        + Sync,
->;
-
-/// Global delivery function, injected by the binary crate at startup.
-static DELIVERY_FN: std::sync::OnceLock<DeliveryFn> = std::sync::OnceLock::new();
-
-/// Register the channel delivery function. Called once at startup by the binary.
-pub fn register_delivery_fn(f: DeliveryFn) {
-    let _ = DELIVERY_FN.set(f);
-}
-
-pub async fn deliver_announcement(
-    config: &Config,
-    channel: &str,
-    target: &str,
-    thread_id: Option<&str>,
-    output: &str,
-) -> Result<()> {
-    if let Some(f) = DELIVERY_FN.get() {
-        f(
-            config.clone(),
-            channel.to_string(),
-            target.to_string(),
-            thread_id.map(str::to_string),
-            output.to_string(),
-        )
-        .await
-    } else {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"channel": channel, "target": target})),
-            "Cron delivery skipped: no delivery handler registered \
-             (register_delivery_fn was not called by the binary)"
-        );
-        Ok(())
-    }
-}
+// Keep the public scheduler paths for existing embedders. Cron and peer
+// announcements intentionally share one process-wide delivery registration.
+pub use crate::announcement::{DeliveryFn, deliver_announcement, register_delivery_fn};
 
 async fn run_job_command_with_runtime(
     config: &Config,
@@ -5989,28 +5942,33 @@ mod tests {
         // so repeated calls across tests are safe and the first writer wins. The
         // handler honours the `fail-delivery` failure contract used by the
         // delivery-classification tests so it composes regardless of order.
-        register_delivery_fn(Box::new(|_config, channel, _target, _thread, output| {
-            Box::pin(async move {
-                if channel == "paused-admission-delivery" {
-                    DELIVERY_ENTERED.notify_one();
-                    DELIVERY_RELEASE.notified().await;
-                }
-                if channel == "fail-delivery" {
-                    anyhow::bail!("synthetic delivery failure");
-                }
-                if channel == COUNT_CHANNEL {
-                    DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                if channel == CONTEXT_FAILURE_CHANNEL {
-                    assert_eq!(
-                        output,
-                        crate::i18n::get_required_cli_string("turn-context-window-exceeded-error")
-                    );
-                    CONTEXT_FAILURES_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(())
-            })
-        }));
+        register_delivery_fn(Box::new(
+            |_config, channel, _target, _thread, _unfurl, output| {
+                Box::pin(async move {
+                    if channel == "paused-admission-delivery" {
+                        DELIVERY_ENTERED.notify_one();
+                        DELIVERY_RELEASE.notified().await;
+                    }
+                    if channel == "fail-delivery" {
+                        anyhow::bail!("synthetic delivery failure");
+                    }
+                    if channel == COUNT_CHANNEL {
+                        DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if channel == CONTEXT_FAILURE_CHANNEL {
+                        assert_eq!(
+                            output,
+                            crate::i18n::get_required_cli_string(
+                                "turn-context-window-exceeded-error"
+                            )
+                        );
+                        CONTEXT_FAILURES_DELIVERED
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            },
+        ));
     }
 
     #[tokio::test]
@@ -6167,9 +6125,16 @@ mod tests {
         // failure. The caller (persist_job_result) should record the job
         // execution as successful; the missing handler is logged via
         // tracing::warn for operator visibility.
-        deliver_announcement(&config, "telegram", "chat-id", None, "payload")
-            .await
-            .expect("missing delivery handler should be Ok with a warn log");
+        deliver_announcement(
+            &config,
+            "telegram",
+            "chat-id",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "payload",
+        )
+        .await
+        .expect("missing delivery handler should be Ok with a warn log");
     }
 
     #[test]
