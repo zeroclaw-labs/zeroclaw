@@ -1354,13 +1354,15 @@ async fn handle_socket(
                             // The shared permit returns only after the origin commits and
                             // emits the terminal response. Keep other socket input flowing.
                             let queue = Arc::clone(&turn_hub.queue);
-                            let input = input_tx.clone();
+                            // A sender here would postpone input EOF and keep every
+                            // other session alive while this one waits for its permit.
+                            let accepted = server.accept_gateway_request(sid);
                             let wire = wire_tx.clone();
                             let sid = sid.to_owned();
                             zeroclaw_spawn::spawn!(async move {
                                 match queue.acquire(&sid).await {
                                     Ok(_permit) => {
-                                        let _ = input.send(text).await;
+                                        accepted.dispatch_queued(&text).await;
                                     }
                                     Err(_) => {
                                         if let Some(id) = parsed.get("id") {
@@ -1418,7 +1420,7 @@ async fn handle_socket(
                             .insert(req_id.to_string(),sid.to_owned());
                         let params = parsed["params"].clone();
                         let server = Arc::clone(&server);
-                        let accepted = server.accept_gateway_request();
+                        let accepted = server.accept_gateway_request(sid);
                         zeroclaw_spawn::spawn!(async move {
                             let _accepted = accepted;
                             server.gateway_prompt(req_id,&params,turn_cancel,stale).await;

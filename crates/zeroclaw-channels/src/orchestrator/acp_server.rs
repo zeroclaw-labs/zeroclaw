@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use uuid::Uuid;
 use zeroclaw_api::agent::ToolArtifact;
 use zeroclaw_api::elicitation::ElicitationCapabilities;
@@ -345,10 +345,9 @@ pub struct AcpServer {
     /// Connection identity inside [`Self::lifecycle`]. A live session may be
     /// restored on another connection only after this owner releases it.
     owner_id: u64,
-    /// In-flight JSON-RPC request tasks spawned by [`Self::process_line`] and
-    /// gateway prompts accepted before their task starts.
-    inflight_requests: Arc<AtomicUsize>,
-    requests_idle: Arc<Notify>,
+    /// Counts from admission through completion, keyed by session. Requests
+    /// without a session ID still participate in the final connection drain.
+    inflight_requests: watch::Sender<HashMap<String, usize>>,
     /// False after this connection's input loop ends. A same-principal
     /// reconnect may adopt a still-live session only after this flips.
     connection_live: AtomicBool,
@@ -532,8 +531,7 @@ impl AcpServer {
             session_gates: Arc::clone(&lifecycle.session_gates),
             lifecycle,
             owner_id,
-            inflight_requests: Arc::new(AtomicUsize::new(0)),
-            requests_idle: Arc::new(Notify::new()),
+            inflight_requests: watch::Sender::new(HashMap::new()),
             connection_live: AtomicBool::new(true),
             holder_self: OnceLock::new(),
             store,
@@ -961,10 +959,6 @@ impl AcpServer {
         // Mark the socket gone before waiting so a same-principal reconnect
         // can adopt a live session that is still answering a tool approval.
         self.mark_disconnected();
-        // Disconnect must wait out in-flight prompts so a reconnecting client
-        // cannot restore from pre-append rows, then drop this connection's
-        // live sessions and release their exclusive leases.
-        self.wait_for_inflight_requests().await;
         self.release_connection().await;
 
         Ok(())
@@ -1000,11 +994,15 @@ impl AcpServer {
                     }
                     return;
                 }
-                let server = Arc::clone(self);
-                server.begin_inflight_request();
+                let session_id = request
+                    .params
+                    .get("sessionId")
+                    .or_else(|| request.params.get("session_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let accepted = self.accept_gateway_request(session_id);
                 ::zeroclaw_spawn::spawn!(async move {
-                    server.handle_request(request).await;
-                    server.end_inflight_request();
+                    accepted.server.handle_request(request).await;
                 });
             }
             Err(e) => {
@@ -2581,12 +2579,15 @@ impl AcpServer {
         self.sessions.lock().await.contains_key(id)
     }
 
-    /// Count a gateway prompt before its task starts so disconnect cannot
-    /// release the session out from under an accepted turn.
-    pub fn accept_gateway_request(self: &Arc<Self>) -> AcceptedAcpRequest {
-        self.begin_inflight_request();
+    /// Count a request before spawning its task so disconnect cannot release
+    /// the session out from under an accepted turn.
+    pub fn accept_gateway_request(self: &Arc<Self>, session_id: &str) -> AcceptedAcpRequest {
+        self.inflight_requests.send_modify(|active| {
+            *active.entry(session_id.to_owned()).or_default() += 1;
+        });
         AcceptedAcpRequest {
             server: Arc::clone(self),
+            session_id: session_id.to_owned(),
         }
     }
 
@@ -2647,7 +2648,7 @@ impl AcpServer {
             .await
             .insert(session_id.to_string(), Arc::clone(&session_arc));
         self.remember_live_holder(session_id);
-        self.follow_adopted_inflight(&holder);
+        self.follow_adopted_inflight(&holder, session_id);
         self.bind_adopted_session_channel(session_id, session_arc)
             .await;
         Some(serde_json::json!({}))
@@ -2767,16 +2768,18 @@ impl AcpServer {
         }
     }
 
-    fn follow_adopted_inflight(self: &Arc<Self>, holder: &Arc<AcpServer>) {
-        if holder.inflight_requests.load(Ordering::SeqCst) == 0 {
+    fn follow_adopted_inflight(self: &Arc<Self>, holder: &Arc<AcpServer>, session_id: &str) {
+        let mut requests = holder.inflight_requests.subscribe();
+        if !requests.borrow().contains_key(session_id) {
             return;
         }
-        self.begin_inflight_request();
-        let adopter = Arc::clone(self);
-        let holder = Arc::clone(holder);
+        let accepted = self.accept_gateway_request(session_id);
         zeroclaw_spawn::spawn!(async move {
-            holder.wait_for_inflight_requests().await;
-            adopter.end_inflight_request();
+            // A second disconnect must keep this session available for another
+            // handoff only while its own request is still running.
+            let _ = requests
+                .wait_for(|active| !active.contains_key(&accepted.session_id))
+                .await;
         });
     }
 
@@ -3782,28 +3785,6 @@ impl AcpServer {
         }
     }
 
-    fn begin_inflight_request(&self) {
-        self.inflight_requests.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn end_inflight_request(&self) {
-        if self.inflight_requests.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.requests_idle.notify_waiters();
-        }
-    }
-
-    async fn wait_for_inflight_requests(&self) {
-        loop {
-            let notified = self.requests_idle.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.inflight_requests.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            notified.await;
-        }
-    }
-
     async fn bind_adopted_session_channel(
         self: &Arc<Self>,
         session_id: &str,
@@ -3860,44 +3841,68 @@ impl AcpServer {
         }
     }
 
-    /// Drop this connection's live sessions after in-flight work has finished
-    /// and release their exclusive leases so another connection can restore.
+    /// Release each session as its own requests drain. A pending load or new
+    /// request can still publish a session, so take a fresh snapshot on wake.
     async fn release_connection(&self) {
-        let session_ids: Vec<String> = {
-            let sessions = self.sessions.lock().await;
-            sessions.keys().cloned().collect()
-        };
-        for session_id in session_ids {
-            let finalize_gate = self.session_gate(&session_id);
-            let finalize_guard = finalize_gate.lock().await;
-            // Adoption transfers the claim before releasing this map lock.
-            // Once removed, the entry cannot be adopted from this connection.
-            let (session_arc, adopted) = {
-                let mut sessions = self.sessions.lock().await;
-                let live = sessions.remove(&session_id);
-                (live, self.session_owned_by_other(&session_id))
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        let mut requests = self.inflight_requests.subscribe();
+        let mut releasing = HashSet::new();
+        let mut cleanups = FuturesUnordered::new();
+        loop {
+            let drained = {
+                let sessions = self.sessions.lock().await;
+                let active = requests.borrow_and_update();
+                for id in sessions.keys() {
+                    if !active.contains_key(id) && releasing.insert(id.clone()) {
+                        cleanups.push(self.release_disconnected_session(id.clone()));
+                    }
+                }
+                active.is_empty()
             };
-            if let Some(session_arc) = session_arc
-                && !adopted
-            {
-                let session = session_arc.session.lock().await;
-                session.agent.channel_handles().unregister_channel("acp");
-                drop(session);
+            // An adopted session's gate may already belong to its new prompt.
+            // Keep scheduling other sessions while that cleanup is parked.
+            tokio::select! {
+                _ = requests.changed(), if !drained => {}
+                Some(id) = cleanups.next(), if !cleanups.is_empty() => {
+                    releasing.remove(&id);
+                }
+                else => break,
             }
-            self.remove_cancel_token(&session_id);
-            self.remove_steering_sender(&session_id);
-            // Same claim-release ordering as `session/close`: keep the gate
-            // until the lease is gone so a restore cannot reuse it.
-            if !adopted {
-                self.release_session_claim(&session_id);
-            }
-            drop(finalize_guard);
-            drop(finalize_gate);
-            self.reclaim_session_gate(&session_id);
         }
         for session_id in self.release_owner_claims() {
             self.reclaim_session_gate(&session_id);
         }
+    }
+
+    async fn release_disconnected_session(&self, session_id: String) -> String {
+        let finalize_gate = self.session_gate(&session_id);
+        let finalize_guard = finalize_gate.lock().await;
+        // Adoption transfers the claim before releasing this map lock.
+        // Once removed, the entry cannot be adopted from this connection.
+        let (session_arc, adopted) = {
+            let mut sessions = self.sessions.lock().await;
+            let live = sessions.remove(&session_id);
+            (live, self.session_owned_by_other(&session_id))
+        };
+        if let Some(session_arc) = session_arc
+            && !adopted
+        {
+            let session = session_arc.session.lock().await;
+            session.agent.channel_handles().unregister_channel("acp");
+            drop(session);
+        }
+        self.remove_cancel_token(&session_id);
+        self.remove_steering_sender(&session_id);
+        // Same claim-release ordering as `session/close`: keep the gate
+        // until the lease is gone so a restore cannot reuse it.
+        if !adopted {
+            self.release_session_claim(&session_id);
+        }
+        drop(finalize_guard);
+        drop(finalize_gate);
+        self.reclaim_session_gate(&session_id);
+        session_id
     }
 
     async fn release_loading_reservation(&self, session_id: &str) {
@@ -5678,16 +5683,30 @@ impl Drop for RestoreGate<'_> {
     }
 }
 
-/// In-flight count held from gateway prompt admission until the spawned task
-/// finishes. Disconnect waits on this count, so an accepted prompt cannot lose
-/// its session before `gateway_prompt` starts.
+/// Pins one session from admission until the request task finishes.
 pub struct AcceptedAcpRequest {
     server: Arc<AcpServer>,
+    session_id: String,
+}
+
+impl AcceptedAcpRequest {
+    /// Forward a queued close or stop without keeping the socket input open.
+    /// The dispatcher counts the spawned request before this reservation drops.
+    pub async fn dispatch_queued(self, frame: &str) {
+        self.server.process_line(frame.trim()).await;
+    }
 }
 
 impl Drop for AcceptedAcpRequest {
     fn drop(&mut self) {
-        self.server.end_inflight_request();
+        self.server.inflight_requests.send_modify(|active| {
+            if let Some(count) = active.get_mut(&self.session_id) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&self.session_id);
+                }
+            }
+        });
     }
 }
 
@@ -12099,6 +12118,102 @@ mod tests {
             .expect("disconnect release must let another connection restore");
     }
 
+    async fn two_session_connections(
+        cwd: &std::path::Path,
+    ) -> (Arc<AcpServer>, Arc<AcpServer>, String, String) {
+        let (owner, replacement, first) = connected_session_pair(cwd).await;
+        let second = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (owner, replacement, first, second)
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_idle_session_while_another_prompt_is_pending() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (owner, replacement, busy_id, idle_id) = two_session_connections(cwd.path()).await;
+
+        // Hold A from gateway admission through disconnect. Its turn must
+        // retain the lease even before the prompt task takes its gate.
+        let accepted = owner.accept_gateway_request(&busy_id);
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut run = std::pin::pin!(Arc::clone(&owner).run_messages(rx));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(owner.has_gateway_session(&busy_id).await);
+        replacement
+            .handle_session_resume(&serde_json::json!({ "sessionId": idle_id }))
+            .await
+            .expect("idle B must resume while A is still pending");
+        drop(accepted);
+        run.await.unwrap();
+        assert_eq!(owner.session_owner(&busy_id), None);
+        assert_eq!(owner.session_owner(&idle_id), Some(replacement.owner_id));
+    }
+
+    #[tokio::test]
+    async fn adopted_session_gate_does_not_delay_a_later_idle_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (owner, replacement, a, b) = two_session_connections(cwd.path()).await;
+        let first = owner.accept_gateway_request(&a);
+        let second = owner.accept_gateway_request(&b);
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut run = std::pin::pin!(Arc::clone(&owner).run_messages(rx));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        replacement
+            .try_adopt_disconnected_session(&owner, &a)
+            .await
+            .expect("replacement adopts A");
+
+        // A new prompt owns A's gate when the old connection starts draining A.
+        let gate = replacement.session_gate(&a);
+        let prompt = gate.lock().await;
+        drop(first);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(owner.has_gateway_session(&b).await);
+        drop(second);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        replacement
+            .handle_session_resume(&serde_json::json!({ "sessionId": b }))
+            .await
+            .expect("B must resume without waiting for the replacement's prompt on A");
+        drop(prompt);
+        run.await.unwrap();
+        assert_eq!(owner.session_owner(&a), Some(replacement.owner_id));
+    }
+
+    #[tokio::test]
+    async fn queued_close_survives_disconnect_without_pinning_other_sessions() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (owner, replacement, a, b) = two_session_connections(cwd.path()).await;
+        let queued = owner.accept_gateway_request(&a);
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut run = std::pin::pin!(Arc::clone(&owner).run_messages(rx));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        replacement
+            .handle_session_resume(&serde_json::json!({ "sessionId": b }))
+            .await
+            .expect("queued close of A must not keep B open");
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "session/close", "params": { "session_id": a }
+        });
+        queued.dispatch_queued(&frame.to_string()).await;
+        // The task has been spawned but has not run on this thread yet.
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(owner.has_gateway_session(&a).await);
+        run.await.unwrap();
+        assert_eq!(owner.session_owner(&a), None);
+    }
+
     #[tokio::test]
     async fn disconnect_waits_for_accepted_gateway_prompt() {
         let cwd = tempfile::tempdir().unwrap();
@@ -12134,7 +12249,7 @@ mod tests {
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<String>(4);
         let runner = Arc::clone(&owner);
         let run = zeroclaw_spawn::spawn!(async move { runner.run_messages(input_rx).await });
-        let accepted = owner.accept_gateway_request();
+        let accepted = owner.accept_gateway_request(&session_id);
         drop(input_tx);
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -12172,7 +12287,7 @@ mod tests {
         );
     }
 
-    async fn disconnected_session_pair(
+    async fn connected_session_pair(
         cwd: &std::path::Path,
     ) -> (Arc<AcpServer>, Arc<AcpServer>, String) {
         let store = Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd).unwrap());
@@ -12193,14 +12308,13 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        owner.mark_disconnected();
-
         (owner, replacement, session_id)
     }
 
     async fn assert_queued_cleanup_keeps_replacement_channel(stop: bool) {
         let cwd = tempfile::tempdir().unwrap();
-        let (owner, replacement, session_id) = disconnected_session_pair(cwd.path()).await;
+        let (owner, replacement, session_id) = connected_session_pair(cwd.path()).await;
+        owner.mark_disconnected();
 
         // A request on the old socket waits behind a prompt while the new
         // connection adopts the session without waiting for that prompt.
@@ -12257,7 +12371,8 @@ mod tests {
     #[tokio::test]
     async fn reconnect_keeps_replacement_channel_during_disconnect() {
         let cwd = tempfile::tempdir().unwrap();
-        let (owner, replacement, session_id) = disconnected_session_pair(cwd.path()).await;
+        let (owner, replacement, session_id) = connected_session_pair(cwd.path()).await;
+        owner.mark_disconnected();
 
         // Let cleanup snapshot its sessions, then park it behind the prompt gate.
         let gate = owner.session_gate(&session_id);
