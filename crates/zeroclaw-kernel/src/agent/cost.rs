@@ -451,21 +451,16 @@ fn lower_bound_usage_event(
     let cached = observed.cached_input_tokens.unwrap_or(0);
     let cache_write = observed.cache_creation_input_tokens.unwrap_or(0);
     let cache_lower_bound = cached.checked_add(cache_write);
-    let reported_input = observed.input_tokens;
-    let input = observed
-        .input_tokens
-        .unwrap_or(0)
-        .max(cache_lower_bound.unwrap_or(0));
+    let reported_input = observed.input_tokens.unwrap_or(0);
+    let input = reported_input.max(cache_lower_bound.unwrap_or(0));
     let output = observed.output_tokens.unwrap_or(0);
     let total = input.checked_add(output)?;
     if total == 0 {
         return None;
     }
 
-    let cache_partition_is_valid = cache_lower_bound.is_some()
-        && reported_input.is_some_and(|reported_input| {
-            cached <= reported_input && cache_write <= reported_input.saturating_sub(cached)
-        });
+    // Missing input still permits output pricing when the cache sum is zero.
+    let cache_partition_is_valid = cache_lower_bound.is_some_and(|sum| sum <= reported_input);
     let (cached_input_tokens, cache_creation_input_tokens) = if cache_partition_is_valid {
         (observed.cached_input_tokens, Some(cache_write))
     } else {
@@ -656,12 +651,9 @@ pub fn record_tool_loop_cost_usage(
     record_tool_loop_cost_usage_inner(model_provider_name, model, usage, true)
 }
 
-/// Compute cost_usd for a provider/model/usage triple using the task-local
-/// pricing context but WITHOUT updating any accumulators. For emitting
-/// Usage events for rejected attempts where the cost is already accounted
-/// via settle_provider_attempts. Prices the usage exactly like the
-/// settlement path, including the cache-write band, so the projected
-/// rejected cost and the settled record agree.
+/// Project the rate-sheet cost for provider/model/usage without recording it.
+/// When attempt evidence is available, use the attempt-aware projection to
+/// preserve its attribution and chargeability.
 pub fn compute_cost_usd(
     model_provider_name: &str,
     model: &str,
@@ -741,12 +733,9 @@ pub(crate) fn record_accepted_attempt_cost_usage(
     )
 }
 
-/// Resolve the effective rate sheet for one attempt from the task-local
-/// pricing context and price its usage, without touching any accumulator or
-/// tracker. Shared by the settlement path and the rejected-attempt projection
-/// so both derive the same cost from the same usage. Returns `None` when no
-/// cost-tracking context is scoped or the usage carries no input/output
-/// tokens.
+/// Project usage against the task-local rate sheet without recording it.
+/// Returns `None` when no cost-tracking context is scoped or the usage carries
+/// no input/output tokens.
 fn price_usage(
     model_provider_name: &str,
     model: &str,
@@ -2931,6 +2920,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_direct_missing_input_preserves_priced_billable_lower_bound() {
+        for (cached_input_tokens, cache_creation_input_tokens) in [
+            (None, None),
+            (Some(0), None),
+            (None, Some(0)),
+            (Some(0), Some(0)),
+        ] {
+            let provider = PricedLeaf {
+                alias: "direct",
+                usage: zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: None,
+                    output_tokens: Some(3),
+                    cached_input_tokens,
+                    cache_creation_input_tokens,
+                    ..Default::default()
+                },
+            };
+            check_goal_single_leaf_usage(
+                &provider,
+                crate::control_plane::GoalAccountingState::Invalid,
+                Some((3, 0.000006, true)),
+                cached_input_tokens.is_some(),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn goal_direct_missing_usage_stays_terminal_without_an_invented_row() {
         let provider = NoUsageLeaf { alias: "direct" };
         check_goal_single_leaf_usage(
@@ -2963,6 +2980,22 @@ mod tests {
             )
             .await;
         }
+        let provider = PricedLeaf {
+            alias: "direct",
+            usage: zeroclaw_providers::traits::TokenUsage {
+                input_tokens: None,
+                output_tokens: Some(2),
+                cached_input_tokens: Some(3),
+                ..Default::default()
+            },
+        };
+        check_goal_single_leaf_usage(
+            &provider,
+            crate::control_plane::GoalAccountingState::Invalid,
+            Some((5, 0.0, false)),
+            true,
+        )
+        .await;
     }
 
     #[test]
@@ -2989,6 +3022,35 @@ mod tests {
             attributed.expect("known usage").pricing,
             zeroclaw_goal::accounting::GoalUsagePricing::RateSheet
         );
+        let output_only = AttemptUsageOutcome::Invalid {
+            observed: zeroclaw_providers::traits::TokenUsage {
+                output_tokens: Some(3),
+                ..Default::default()
+            },
+            reason: InvalidUsageReason::MissingInput,
+        };
+        for (disposition, expected) in [
+            (
+                AttemptPricing::Unattributed,
+                zeroclaw_goal::accounting::GoalUsagePricing::Untrusted,
+            ),
+            (
+                AttemptPricing::ChargeUnknown,
+                zeroclaw_goal::accounting::GoalUsagePricing::ChargeUnknown,
+            ),
+            (
+                AttemptPricing::NotBilled,
+                zeroclaw_goal::accounting::GoalUsagePricing::NotBilled,
+            ),
+        ] {
+            let (event, _) = goal_usage_event_for_attempt(
+                "provider.primary",
+                "model",
+                disposition,
+                &output_only,
+            );
+            assert_eq!(event.unwrap().pricing, expected);
+        }
     }
 
     #[test]
@@ -3071,6 +3133,29 @@ mod tests {
         assert_eq!(event.usage.output_tokens, Some(2));
         assert_eq!(event.usage.cached_input_tokens, Some(0));
         assert_eq!(event.usage.cache_creation_input_tokens, Some(0));
+        assert_eq!(
+            event.pricing,
+            zeroclaw_goal::accounting::GoalUsagePricing::Untrusted
+        );
+        let (event, state) = goal_usage_event_for_attempt(
+            "provider.primary",
+            "model-a",
+            AttemptPricing::RateSheet,
+            &AttemptUsageOutcome::Invalid {
+                observed: zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: None,
+                    output_tokens: Some(2),
+                    cached_input_tokens: Some(u64::MAX),
+                    cache_creation_input_tokens: Some(1),
+                    ..Default::default()
+                },
+                reason: InvalidUsageReason::MissingInput,
+            },
+        );
+        assert_eq!(state, crate::control_plane::GoalAccountingState::Invalid);
+        let event = event.expect("known output remains a safe lower bound");
+        assert_eq!(event.usage.input_tokens, Some(0));
+        assert_eq!(event.usage.output_tokens, Some(2));
         assert_eq!(
             event.pricing,
             zeroclaw_goal::accounting::GoalUsagePricing::Untrusted
