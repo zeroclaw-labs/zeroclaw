@@ -606,6 +606,7 @@ zc-chat-provider-saving = Saving default…
 zc-chat-provider-pending = Pending · { $profile }
 zc-chat-provider-applied = Applied live · { $profile }
 zc-chat-provider-saved = Default saved · { $profile }
+zc-chat-provider-with-warning = { $status } · Warning · { $err }
 zc-chat-provider-reload = Saved · Reload required
 zc-chat-provider-rejected = Saved · Session rejected change
 zc-chat-provider-stale = Settings changed. Reopen the picker to try again.

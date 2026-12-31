@@ -503,6 +503,7 @@ zc-chat-provider-saving = 正在保存默认值…
 zc-chat-provider-pending = 待生效 · { $profile }
 zc-chat-provider-applied = 已实时生效 · { $profile }
 zc-chat-provider-saved = 默认值已保存 · { $profile }
+zc-chat-provider-with-warning = { $status } · 警告 · { $err }
 zc-chat-provider-reload = 已保存 · 需重新加载
 zc-chat-provider-rejected = 已保存 · 会话拒绝了更改
 zc-chat-provider-stale = 配置已更改。请重新打开选择器后再试。

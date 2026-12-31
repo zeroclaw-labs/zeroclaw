@@ -21905,6 +21905,8 @@ mod tests {
         value: String,
         from_environment: bool,
         refuse_writes: bool,
+        omit_revision: bool,
+        validation_warning: Option<String>,
         records: serde_json::Value,
         writes: Vec<serde_json::Value>,
     }
@@ -21921,6 +21923,8 @@ mod tests {
                 value: "custom.first".into(),
                 from_environment: false,
                 refuse_writes: false,
+                omit_revision: false,
+                validation_warning: None,
                 records: serde_json::json!([]),
                 writes: Vec::new(),
             }));
@@ -21971,7 +21975,12 @@ mod tests {
                     }
                     self.sequence += 1;
                     self.value = params["value"].as_str().unwrap().into();
-                    json!({"revision": {"epoch": "test", "sequence": self.sequence}})
+                    let mut result =
+                        json!({"pre_existing_validation_error": self.validation_warning});
+                    if !self.omit_revision {
+                        result["revision"] = json!({"epoch": "test", "sequence": self.sequence});
+                    }
+                    result
                 }
                 other => panic!("unexpected request {other}"),
             })
@@ -22136,6 +22145,63 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_shows_validation_warning_with_and_without_revision() {
+        for omit_revision in [false, true] {
+            let (client, daemon) = DefaultDaemon::start();
+            let warning = "agents.other.model_provider";
+            {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.omit_revision = omit_revision;
+                daemon.validation_warning = Some(warning.to_owned());
+                daemon.records = serde_json::json!([{
+                    "revision": {"epoch":"test","sequence":2},
+                    "path": ["agents","myagent","model_provider"],
+                    "target": {"kind":"session","id":"sess-1","generation":1},
+                    "outcome": "applied_live"
+                }]);
+            }
+            let mut s = state();
+            s.set_model_identity(Some("custom.current"), Some("current"));
+            s.model_picker = provider_default_dialog();
+            s.save_provider_default(&client);
+            let notice = finish_default_change(&mut s).await;
+            let key = if omit_revision {
+                "zc-chat-provider-saved"
+            } else {
+                "zc-chat-provider-applied"
+            };
+            assert!(
+                notice.contains(&crate::i18n::t_args(key, &[("profile", "custom.chosen")])),
+                "{notice}"
+            );
+            assert!(notice.contains(warning), "{notice}");
+            // The single-line status must show the affected field at 80 columns.
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 1)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let bar = crate::widgets::InfoBar::new(s.info_message.as_ref());
+                    frame.render_widget(bar.widget(80).unwrap(), frame.area());
+                })
+                .unwrap();
+            let line = (0..80)
+                .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+                .collect::<String>();
+            assert!(
+                line.contains(warning) && line.contains("custom.chosen"),
+                "{line}"
+            );
+            let expected = if omit_revision {
+                "custom.current"
+            } else {
+                "custom.chosen"
+            };
+            assert_eq!(s.model_provider_ref.as_deref(), Some(expected));
+            assert_eq!(daemon.lock().unwrap().writes.len(), 1);
+        }
+    }
+
     /// A daemon can refuse the save, for example while the agent is replying.
     /// Report it, keep the current selection, and leave the retry to the user.
     #[tokio::test(start_paused = true)]
@@ -22155,7 +22221,7 @@ mod tests {
             &updates,
         )
         .await;
-        assert_eq!(result, provider_default::Feedback::Failed);
+        assert_eq!(result, (provider_default::Feedback::Failed, None));
         assert_eq!(daemon.lock().unwrap().writes.len(), 1);
 
         let mut s = state();

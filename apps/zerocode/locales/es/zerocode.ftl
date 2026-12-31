@@ -503,6 +503,7 @@ zc-chat-provider-saving = Guardando valor predeterminado…
 zc-chat-provider-pending = Pendiente · { $profile }
 zc-chat-provider-applied = Aplicado en caliente · { $profile }
 zc-chat-provider-saved = Predeterminado guardado · { $profile }
+zc-chat-provider-with-warning = { $status } · Aviso · { $err }
 zc-chat-provider-reload = Guardado · Recarga necesaria
 zc-chat-provider-rejected = Guardado · La sesión rechazó el cambio
 zc-chat-provider-stale = La configuración cambió. Vuelve a abrir el selector.

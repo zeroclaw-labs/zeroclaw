@@ -503,6 +503,7 @@ zc-chat-provider-saving = 既定の設定を保存中…
 zc-chat-provider-pending = 適用待ち · { $profile }
 zc-chat-provider-applied = 即時適用済み · { $profile }
 zc-chat-provider-saved = 既定として保存済み · { $profile }
+zc-chat-provider-with-warning = { $status } · 警告 · { $err }
 zc-chat-provider-reload = 保存済み · 要再読み込み
 zc-chat-provider-rejected = 保存済み · セッションが変更を拒否
 zc-chat-provider-stale = 設定が変わりました。選択画面を開き直してください。

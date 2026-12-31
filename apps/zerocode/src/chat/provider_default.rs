@@ -15,8 +15,12 @@ pub(super) struct Change {
     profile: String,
     /// This session chose its own provider after the save began.
     overridden: bool,
-    updates: mpsc::Receiver<Feedback>,
+    updates: mpsc::Receiver<Update>,
 }
+
+// A saved value can have a validation warning independent of whether the
+// focused session has installed it yet.
+type Update = (Feedback, Option<String>);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Feedback {
@@ -96,45 +100,55 @@ pub(super) async fn publish(
     session: &str,
     profile: &str,
     confirmed: Revision,
-    updates: &mpsc::Sender<Feedback>,
-) -> Feedback {
+    updates: &mpsc::Sender<Update>,
+) -> Update {
     // config/set has no compare-and-swap parameter. Recheck the version the
     // picker listed and never retry a write with an unknown result.
     if current_revision(rpc).await != Some(confirmed) || updates.is_closed() {
-        return Feedback::Stale;
+        return (Feedback::Stale, None);
     }
     let path = format!("agents.{agent}.model_provider");
-    let revision = match rpc.config_set(&path, serde_json::json!(profile)).await {
-        Ok(Some(revision)) => revision,
-        Ok(None) => return Feedback::Saved,
-        Err(_) => return Feedback::Failed,
+    let Ok(saved) = rpc.config_set(&path, serde_json::json!(profile)).await else {
+        return (Feedback::Failed, None);
+    };
+    let warning = saved.pre_existing_validation_error;
+    let Some(revision) = saved.revision else {
+        return (Feedback::Saved, warning);
     };
     let mut generation = None;
     for poll in 0..=60 {
         if poll > 0 {
             tokio::select! {
-                () = updates.closed() => return Feedback::Saved,
+                () = updates.closed() => return (Feedback::Saved, warning),
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
         let Ok(Some(status)) = rpc.config_status().await.map(|s| s.application) else {
-            return Feedback::Saved;
+            return (Feedback::Saved, warning);
         };
         match outcome(&status, &revision, agent, session, &mut generation) {
             Some(Outcome::AppliedLive) => {
-                return Feedback::Applied(Chat::configured_model(rpc, profile).await);
+                return (
+                    Feedback::Applied(Chat::configured_model(rpc, profile).await),
+                    warning,
+                );
             }
             Some(Outcome::Pending) => {
-                if poll == 0 && updates.send(Feedback::Pending).await.is_err() {
-                    return Feedback::Saved;
+                if poll == 0
+                    && updates
+                        .send((Feedback::Pending, warning.clone()))
+                        .await
+                        .is_err()
+                {
+                    return (Feedback::Saved, warning);
                 }
             }
-            Some(Outcome::QueuedForReload) => return Feedback::Reload,
-            Some(Outcome::Rejected) => return Feedback::Rejected,
-            Some(Outcome::Unknown) | None => return Feedback::Saved,
+            Some(Outcome::QueuedForReload) => return (Feedback::Reload, warning),
+            Some(Outcome::Rejected) => return (Feedback::Rejected, warning),
+            Some(Outcome::Unknown) | None => return (Feedback::Saved, warning),
         }
     }
-    Feedback::Saved
+    (Feedback::Saved, warning)
 }
 
 impl Chat {
@@ -279,10 +293,10 @@ impl ChatState {
         let Some(change) = self.default_change.as_mut() else {
             return;
         };
-        let update = match change.updates.try_recv() {
+        let (update, warning) = match change.updates.try_recv() {
             Ok(update) => update,
             Err(mpsc::error::TryRecvError::Empty) => return,
-            Err(mpsc::error::TryRecvError::Disconnected) => Feedback::Failed,
+            Err(mpsc::error::TryRecvError::Disconnected) => (Feedback::Failed, None),
         };
         let profile = change.profile.clone();
         let overridden = change.overridden;
@@ -314,7 +328,14 @@ impl ChatState {
                 t_args("zc-chat-provider-applied", &[("profile", &profile)])
             }
         };
-        self.set_info_notice(label);
+        let notice = match warning {
+            Some(error) => t_args(
+                "zc-chat-provider-with-warning",
+                &[("status", &label), ("err", &error)],
+            ),
+            None => label,
+        };
+        self.set_info_notice(notice);
         self.mark_dirty_full();
     }
 }

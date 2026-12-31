@@ -503,6 +503,7 @@ zc-chat-provider-saving = Enregistrement du profil par défaut…
 zc-chat-provider-pending = En attente · { $profile }
 zc-chat-provider-applied = Appliqué à chaud · { $profile }
 zc-chat-provider-saved = Profil par défaut enregistré · { $profile }
+zc-chat-provider-with-warning = { $status } · Attention · { $err }
 zc-chat-provider-reload = Enregistré · Rechargement requis
 zc-chat-provider-rejected = Enregistré · Modification refusée par la session
 zc-chat-provider-stale = La configuration a changé. Rouvrez le sélecteur.
