@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { MessageCircleQuestion, Send, X } from 'lucide-react';
 import type { PendingAsk, AskReply } from '@/lib/askResponse.logic';
 import { isAcceptableAskAnswer } from '@/lib/askResponse.logic';
@@ -11,6 +11,8 @@ interface AskBannerProps {
 }
 
 export default function AskBanner({ pending, onRespond }: AskBannerProps) {
+  const titleId = useId();
+  const questionId = useId();
   const [now, setNow] = useState(() => Date.now());
   const [draft, setDraft] = useState('');
   // Enter confirms an IME candidate. The same guard as the main chat input
@@ -36,8 +38,8 @@ export default function AskBanner({ pending, onRespond }: AskBannerProps) {
     <div
       role="alertdialog"
       aria-live="assertive"
-      aria-labelledby="ask-banner-title"
-      aria-describedby="ask-banner-question"
+      aria-labelledby={titleId}
+      aria-describedby={questionId}
       className="border-b border-pc-accent/20 bg-pc-accent/[0.08] px-4 py-3 animate-fade-in"
     >
       <div className="max-w-4xl mx-auto flex flex-col gap-2">
@@ -46,7 +48,7 @@ export default function AskBanner({ pending, onRespond }: AskBannerProps) {
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <p
-                id="ask-banner-title"
+                id={titleId}
                 className="text-sm font-semibold text-pc-text"
               >
                 {t('agent.ask_title')}
@@ -59,7 +61,7 @@ export default function AskBanner({ pending, onRespond }: AskBannerProps) {
               </span>
             </div>
             <pre
-              id="ask-banner-question"
+              id={questionId}
               className="text-sm mt-1 whitespace-pre-wrap break-words leading-relaxed text-pc-text"
             >
               {pending.question}

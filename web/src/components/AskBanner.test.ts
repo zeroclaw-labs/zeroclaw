@@ -11,7 +11,7 @@ Object.assign(globalThis, { React });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
   .IS_REACT_ACT_ENVIRONMENT = true;
 
-test('ask banner renders the question literally and offers choices or a free-form reply', async () => {
+test('split chat banners label and describe their own choice and free-form questions', async () => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
@@ -32,18 +32,6 @@ test('ask banner renders the question literally and offers choices or a free-for
       timeoutSecs: 30,
       receivedAt: Date.now(),
     };
-    dom.document.body.innerHTML = renderToStaticMarkup(createElement(AskBanner, {
-      pending: choiceAsk, onRespond: () => {},
-    }));
-    const rendered = dom.document.querySelector('#ask-banner-question');
-    assert.equal(rendered?.textContent, question);
-    assert.equal(rendered?.children.length, 0);
-    assert.equal(dom.document.querySelectorAll('img, script, a').length, 0);
-    const choiceButtons = [...dom.document.querySelectorAll('button')].map((button) => button.textContent);
-    assert.ok(choiceButtons.some((label) => label?.includes('Yes')));
-    assert.ok(choiceButtons.some((label) => label?.includes('No')));
-    assert.equal(dom.document.querySelector('textarea'), null);
-
     const freeAsk: PendingAsk = {
       requestId: 'ask-free',
       question: 'What should I call this?',
@@ -51,11 +39,26 @@ test('ask banner renders the question literally and offers choices or a free-for
       timeoutSecs: 60,
       receivedAt: Date.now(),
     };
-    dom.document.body.innerHTML = renderToStaticMarkup(createElement(AskBanner, {
-      pending: freeAsk, onRespond: () => {},
-    }));
-    assert.ok(dom.document.querySelector('textarea'));
-    assert.equal(dom.document.querySelector('#ask-banner-question')?.textContent, freeAsk.question);
+    dom.document.body.innerHTML = renderToStaticMarkup(createElement(React.Fragment, null,
+      createElement(AskBanner, { pending: choiceAsk, onRespond: () => {} }),
+      createElement(AskBanner, { pending: freeAsk, onRespond: () => {} }),
+    ));
+    const [choiceBanner, freeBanner] = dom.document.querySelectorAll('[role="alertdialog"]');
+    assert.ok(choiceBanner && freeBanner);
+    for (const [banner, ask] of [[choiceBanner, choiceAsk], [freeBanner, freeAsk]] as const) {
+      const title = dom.document.getElementById(banner.getAttribute('aria-labelledby')!);
+      const description = dom.document.getElementById(banner.getAttribute('aria-describedby')!);
+      assert.ok(title && banner.contains(title) && title.textContent);
+      assert.ok(description && banner.contains(description));
+      assert.equal(description.textContent, ask.question);
+      assert.equal(description.children.length, 0);
+    }
+    assert.equal(dom.document.querySelectorAll('img, script, a').length, 0);
+    const choiceButtons = [...choiceBanner.querySelectorAll('button')].map((button) => button.textContent);
+    assert.ok(choiceButtons.some((label) => label?.includes('Yes')));
+    assert.ok(choiceButtons.some((label) => label?.includes('No')));
+    assert.equal(choiceBanner.querySelector('textarea'), null);
+    assert.ok(freeBanner.querySelector('textarea'));
   } finally {
     await dom.happyDOM.close();
     if (previousWindow) {
