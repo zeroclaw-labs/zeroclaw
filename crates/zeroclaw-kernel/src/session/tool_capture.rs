@@ -88,13 +88,11 @@ impl ToolScope {
                 .store
                 .read_page(&self.stream, &after, Some(&through), 256)?;
             if let Some(event) = page.events.into_iter().rev().find(|event| {
-                event.branch_id.as_ref() == Some(&self.branch)
-                    && event.turn_id.as_ref() == Some(&self.turn)
-                    && matches!(
-                        &event.body.data,
-                        EventData::ApprovalResolved { request_id, .. }
-                            if request_id == expected_request_id
-                    )
+                matches!(
+                    &event.body.data,
+                    EventData::ApprovalResolved { request_id, .. }
+                        if request_id == expected_request_id
+                )
             }) {
                 return Ok(Some(event));
             }

@@ -1384,12 +1384,16 @@ impl CoreCaller {
         }
         match outcome {
             Ok(client) => Ok(client),
-            Err(ClientError::Rpc(error))
-                if error.code == AUTH_REQUIRED || error.code == FORBIDDEN =>
-            {
+            Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED => {
                 // The core no longer takes the token this session holds.
                 self.end_session();
                 Err(CoreFailure::SessionEnded)
+            }
+            Err(ClientError::Rpc(error)) if error.code == FORBIDDEN => {
+                // A still-valid bearer can lose a live grant. Keep the
+                // session alive so the dashboard can report access-lost
+                // (4403) instead of treating it as an expired session.
+                Err(CoreFailure::Forbidden(error.message))
             }
             Err(error) => Err(CoreFailure::Lost(error.to_string())),
         }
