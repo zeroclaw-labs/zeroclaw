@@ -960,6 +960,9 @@ empty until you paste a credential. It lists every model the key can use,
 including image, video, audio and embedding models, so pick a text model. Browse
 the [models](https://aiapi.network/models) for model IDs, or see the
 [quickstart](https://docs.aiapi.network/quickstart) to create a key.
+Native tool calling is on by default and vision is off, the reverse of a
+`custom` alias. Set `vision = true` on aliases using a model that accepts
+images, and `native_tools = false` for a model without tool support.
 
 ```toml
 [providers.models.aiapi_network.default]
