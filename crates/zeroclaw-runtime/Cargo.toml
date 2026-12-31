@@ -126,7 +126,7 @@ schema-export = [
 ]
 
 
-browser-native = ["zeroclaw-kernel/browser-native"]
+browser-native = ["zeroclaw-kernel/browser-native", "tools-external", "zeroclaw-tools/browser-native"]
 plugins-wasm = [
     "dep:zeroclaw-plugins",
     "zeroclaw-kernel/plugins-wasm",

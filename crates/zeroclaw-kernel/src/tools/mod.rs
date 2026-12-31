@@ -1775,6 +1775,26 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
     }
 }
 
+/// Per-session resources that must survive native tool list reconstruction.
+/// The factory still selects tools and the scoped registry still filters them
+/// on each build. Only sessions eligible for live refresh supply this handle.
+#[doc(hidden)]
+pub struct SessionToolResources {
+    sandbox: Arc<dyn Sandbox>,
+    #[cfg(feature = "tools-external")]
+    browser: std::sync::OnceLock<Option<Arc<dyn Tool>>>,
+}
+
+impl SessionToolResources {
+    pub(crate) fn new(sandbox: Arc<dyn Sandbox>) -> Self {
+        Self {
+            sandbox,
+            #[cfg(feature = "tools-external")]
+            browser: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 /// Pair the canonical runtime kind with one shared sandbox instance for every
 /// runtime-backed executor assembled by the production tool registry.
 fn runtime_shell_assembly(
@@ -1782,7 +1802,24 @@ fn runtime_shell_assembly(
     runtime: Arc<dyn RuntimeAdapter>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
+    held_sandbox: Option<Arc<dyn Sandbox>>,
 ) -> RuntimeShellAssembly {
+    let sandbox =
+        held_sandbox.unwrap_or_else(|| agent_sandbox(&security, risk_profile, root_config));
+    let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
+    RuntimeShellAssembly {
+        shell_tool,
+        sandbox,
+    }
+}
+
+/// Look for the sandbox an agent's commands run in. The answer depends on the
+/// host at this moment: a launcher can be missing, and paths are resolved.
+pub(crate) fn agent_sandbox(
+    security: &SecurityPolicy,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    root_config: &Config,
+) -> Arc<dyn Sandbox> {
     let sandbox_cfg = risk_profile.sandbox_config();
     let sandbox_policy = SandboxPolicy::from_risk_profile(risk_profile, &security.workspace_dir);
     let home = std::env::var_os("HOME")
@@ -1820,12 +1857,7 @@ fn runtime_shell_assembly(
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
     );
-    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
-    let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
-    RuntimeShellAssembly {
-        shell_tool,
-        sandbox,
-    }
+    Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox))
 }
 
 /// Assemble a shell tool through the same runtime/sandbox ownership seam used
@@ -1837,7 +1869,7 @@ pub fn shell_tool_for_runtime(
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
 ) -> ShellTool {
-    runtime_shell_assembly(security, runtime, risk_profile, root_config).shell_tool
+    runtime_shell_assembly(security, runtime, risk_profile, root_config, None).shell_tool
 }
 
 #[cfg(feature = "plugins-wasm")]
@@ -2013,6 +2045,7 @@ pub fn all_tools_with_runtime_context(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    session_tools: Option<Arc<SessionToolResources>>,
 ) -> anyhow::Result<AllToolsResult> {
     let owner = memory.principal_scope();
     #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -2052,6 +2085,7 @@ pub fn all_tools_with_runtime_context(
             live_config,
             execution_capability,
             acp_sessions,
+            session_tools,
         )
     };
     std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
@@ -2138,6 +2172,7 @@ pub fn all_tools_with_runtime_and_acp_sessions(
         live_config,
         None,
         acp_sessions,
+        None,
     )
 }
 
@@ -2196,6 +2231,7 @@ pub fn all_tools_with_runtime_and_execution_capability(
         live_config,
         execution_capability,
         None,
+        None,
     )
 }
 
@@ -2229,6 +2265,7 @@ fn all_tools_with_runtime_on_thread(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    session_tools: Option<Arc<SessionToolResources>>,
 ) -> anyhow::Result<AllToolsResult> {
     #[cfg(feature = "tools-external")]
     let browser_config = _browser_config;
@@ -2237,7 +2274,13 @@ fn all_tools_with_runtime_on_thread(
     let RuntimeShellAssembly {
         shell_tool,
         sandbox,
-    } = runtime_shell_assembly(security.clone(), runtime.clone(), risk_profile, root_config);
+    } = runtime_shell_assembly(
+        security.clone(),
+        runtime.clone(),
+        risk_profile,
+        root_config,
+        session_tools.as_ref().map(|held| held.sandbox.clone()),
+    );
     sandbox.check_initialization().map_err(|error| {
         let context = format!("agents.{agent_alias}: {error}");
         anyhow::Error::new(error).context(context)
@@ -2618,7 +2661,9 @@ fn all_tools_with_runtime_on_thread(
     // already be logged in, so `[browser] enabled` alone must not grant it.
     #[cfg(feature = "tools-external")]
     if browser_config.automation_enabled && select_tool!("browser") {
-        match BrowserTool::new_with_backend(
+        // Reuse the actual browser before assembling delegates, pipelines
+        // and skills so every path retains the same open WebDriver session.
+        let build_browser = || match BrowserTool::new_with_backend(
             security.clone(),
             browser_config.allowed_domains.clone(),
             browser_config.session_name.clone(),
@@ -2640,7 +2685,7 @@ fn all_tools_with_runtime_on_thread(
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
+                Some(Arc::new(RateLimitedTool::new(tool, security.clone())) as Arc<dyn Tool>)
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -2650,8 +2695,14 @@ fn all_tools_with_runtime_on_thread(
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                     "browser: failed to construct tool, skipping registration"
                 );
+                None
             }
-        }
+        };
+        let browser = match &session_tools {
+            Some(held) => held.browser.get_or_init(build_browser).clone(),
+            None => build_browser(),
+        };
+        tool_arcs.extend(browser);
     }
 
     // Browser delegation tool (conditionally registered; requires shell access)

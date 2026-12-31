@@ -3612,6 +3612,22 @@ impl RpcDispatcher {
                 refresh.application_paths.clone(),
             );
         }
+        if snapshot.knowledge.enabled != self.ctx.config.read().knowledge.enabled {
+            self.ctx
+                .sessions
+                .with_current_sessions(|sessions| {
+                    for (id, session) in sessions {
+                        commit.register_application(
+                            crate::config_application::ConfigApplicationTarget::Session {
+                                id: id.clone(),
+                                generation: session.generation,
+                            },
+                            vec![vec!["knowledge".into(), "enabled".into()]],
+                        );
+                    }
+                })
+                .await;
+        }
         let ctx = Arc::clone(&self.ctx);
         let sessions = Arc::clone(&ctx.sessions);
         let reload_tx = self.ctx.reload_tx.clone();
@@ -8479,10 +8495,55 @@ impl RpcDispatcher {
                 .sessions
                 .wait_test_effect_pause("prompt-task")
                 .await;
+            // The previous turn (including pending approvals) no longer
+            // owns this Agent. Build before the last authority check, then
+            // install synchronously only for the same revision and session.
+            let mut prepared_registry = None;
+            let needs_registry = guard.registry_matches(&current.ctx.config.read()) == Some(false);
+            if needs_registry {
+                // Assembly can open the knowledge database. Require the
+                // current caller, incarnation and installed owner before it.
+                // The final effect below repeats admission after the await.
+                let input = current
+                    .ctx
+                    .sessions
+                    .with_session_effect(&preparation_sid, |session| {
+                        let session =
+                            session.filter(|s| Arc::ptr_eq(&s.agent, &preparation_agent))?;
+                        if session.owner_principal_id.is_some() {
+                            return None;
+                        }
+                        if current.access_policy == RpcAccessPolicy::RemoteSessionOwner {
+                            current.ensure_session_agent_channel_access(&guard).ok()?;
+                        }
+                        let lease = current
+                            .live_effect_lease(Method::SessionPrompt, session)
+                            .ok()?;
+                        if lease
+                            .grants
+                            .as_ref()
+                            .is_some_and(|g| !g.admin || principal_tool_ceiling(g).is_some())
+                        {
+                            return None;
+                        }
+                        Some((Arc::new((*lease._config).clone()), lease._config.revision()))
+                    })
+                    .await;
+                if let Some((config, revision)) = input {
+                    prepared_registry =
+                        Box::pin(guard.prepare_registry_refresh(config, revision)).await;
+                }
+            }
+            current
+                .ctx
+                .sessions
+                .wait_test_effect_pause("registry-built")
+                .await;
             let checked = current.ctx.sessions.with_session_effect(&preparation_sid, |session| {
                 let session = session.filter(|s| Arc::ptr_eq(&s.agent, &preparation_agent))
                     .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session was replaced"))?;
                 let expected_owner = session.owner_principal_id.clone();
+                let mut registry_result = None;
                 let mut admit = |actual_owner: Option<&str>| -> anyhow::Result<LiveSessionEffect<'_>> {
                     if actual_owner != session.owner_principal_id.as_deref() {
                         return Err(SessionEffectDenied(rpc_err(FORBIDDEN, "Session not found or not owned by this principal")).into());
@@ -8493,6 +8554,44 @@ impl RpcDispatcher {
                     let authority = current.live_effect_lease(Method::SessionPrompt, session).map_err(SessionEffectDenied)?;
                     if let Some(grants) = authority.grants.as_ref() {
                         current.apply_principal_grants_to_agent(grants, &mut guard);
+                    }
+                    let revision = authority._config.revision();
+                    if registry_result.is_none() {
+                        if session.owner_principal_id.is_some() || authority.grants.as_ref()
+                            .is_some_and(|grants| !grants.admin || principal_tool_ceiling(grants).is_some()) {
+                            guard.defer_registry_refresh();
+                        }
+                        let mut refreshed = false;
+                        let installed = match guard.registry_matches(&authority._config) {
+                            None => false,
+                            Some(true) => true,
+                            Some(false) => {
+                                // A stale candidate cannot acknowledge a new
+                                // toggle or allow a now-disabled tool to run.
+                                let Some(candidate) = prepared_registry.take()
+                                    .filter(|candidate| candidate.revision == revision) else {
+                                    return Err(SessionEffectDenied(rpc_err(SESSION_BUSY,
+                                        "Tool registry changed during admission, retry this turn")).into());
+                                };
+                                refreshed = guard.install_registry_refresh(candidate, revision);
+                                if refreshed {
+                                    session.refresh_reaction_channels(&guard);
+                                    if let Some(grants) = authority.grants.as_ref() {
+                                        current.apply_principal_grants_to_agent(grants, &mut guard);
+                                    }
+                                } else {
+                                    guard.defer_registry_refresh();
+                                }
+                                refreshed
+                            }
+                        };
+                        registry_result = Some((revision, refreshed, installed));
+                    }
+                    // The backend may call admission more than once. An
+                    // earlier refusal must never become a later success.
+                    if guard.has_disabled_native_knowledge(&authority._config) {
+                        return Err(SessionEffectDenied(rpc_err(INVALID_PARAMS,
+                            "Tool registry requires reload before this session can continue")).into());
                     }
                     session.last_active = std::time::Instant::now();
                     Ok(authority)
@@ -8520,6 +8619,18 @@ impl RpcDispatcher {
                 let result = if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                     tokio::task::block_in_place(work)
                 } else { work() };
+                // The final-effect lease is gone. Avoid taking the status
+                // ledger while a publication waits for the config read lock.
+                if let Some((revision, refreshed, installed)) = registry_result {
+                    current.ctx.config_authority.record_registry_admission(
+                        revision,
+                        crate::config_application::ConfigApplicationTarget::Session {
+                            id: preparation_sid.clone(), generation: session.generation,
+                        },
+                        refreshed,
+                        installed,
+                    );
+                }
                 result.map_err(|error| session_effect_error(error, "Failed to prepare RPC turn"))
             }).await;
             if let Err(error) = checked {
@@ -49602,6 +49713,1203 @@ mod tests {
             .and_then(|v| v.as_str())
             .expect("session/new result includes session_id")
             .to_string()
+    }
+
+    fn knowledge_fixture(tmp: &tempfile::TempDir, url: &str) -> Config {
+        let mut config = make_model_refresh_test_config(tmp);
+        config.knowledge.db_path = tmp.path().join("graph.db").display().to_string();
+        config.tools.optional = vec!["knowledge".into()];
+        config.reliability.provider_retries = 0;
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .uri = Some(url.to_owned());
+        config
+    }
+
+    async fn set_knowledge(dispatcher: &RpcDispatcher, enabled: bool) -> Value {
+        dispatcher
+            .handle_config_set(&json!({"prop":"knowledge.enabled", "value":enabled}))
+            .await
+            .unwrap()["revision"]
+            .clone()
+    }
+
+    async fn knowledge_prompt(dispatcher: &RpcDispatcher, sid: &str) {
+        // A deliberately failing fixture captures the final request including
+        // tool schemas, without executing any external service or tool.
+        let _ = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"hello"}))
+            .await;
+    }
+
+    #[cfg(feature = "browser-native")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_knowledge_registry_preserves_an_open_browser_session() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let driver = MockServer::start().await;
+        let page = "https://example.com/";
+        for (verb, route, value) in [
+            (
+                "POST",
+                "/session",
+                json!({"sessionId":"kept", "capabilities":{"browserName":"chrome"}}),
+            ),
+            ("POST", "/session/kept/url", Value::Null),
+            ("GET", "/session/kept/url", json!(page)),
+            ("POST", "/session/kept/execute/sync", json!("kept page")),
+            ("DELETE", "/session/kept", Value::Null),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value":value})))
+                .mount(&driver)
+                .await;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), false);
+        config.tools.optional.push("browser".into());
+        config.browser.automation_enabled = true;
+        config.browser.allowed_domains = vec!["example.com".into()];
+        config.browser.backend = "rust_native".into();
+        config.browser.native_webdriver_url = driver.uri();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let result = handle
+            .lock()
+            .await
+            .execute_tool_for_test("browser", json!({"action":"open","url":page}))
+            .await
+            .expect("browser registered")
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        for enabled in [true, false] {
+            set_knowledge(&dispatcher, enabled).await;
+            answer(&dispatcher, &sid).await.unwrap();
+            let agent = handle.lock().await;
+            assert_eq!(agent.tool_names().contains(&"knowledge"), enabled);
+            let result = agent
+                .execute_tool_for_test("browser", json!({"action":"snapshot"}))
+                .await
+                .expect("browser still registered")
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+        }
+        let requests = driver.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/session")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/session/kept/execute/sync")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_rebuilds_on_the_same_session() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let (dispatcher, _rx, sessions) =
+            make_dispatcher_with_capture(knowledge_fixture(&tmp, &server.uri()));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        assert!(!handle.lock().await.tool_names().contains(&"knowledge"));
+        let channel = handle
+            .lock()
+            .await
+            .channel_handles()
+            .get_channel("rpc")
+            .unwrap();
+        handle
+            .lock()
+            .await
+            .channel_handles()
+            .register_channel("fixture", channel.clone());
+        for enabled in [true, false] {
+            let revision = set_knowledge(&dispatcher, enabled).await;
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            knowledge_prompt(&dispatcher, &sid).await;
+            assert!(Arc::ptr_eq(
+                &handle,
+                &sessions.get_agent(&sid).await.unwrap()
+            ));
+            assert_eq!(
+                handle.lock().await.tool_names().contains(&"knowledge"),
+                enabled
+            );
+            for name in ["rpc", "fixture"] {
+                let retained = handle
+                    .lock()
+                    .await
+                    .channel_handles()
+                    .get_channel(name)
+                    .unwrap();
+                assert!(Arc::ptr_eq(&retained, &channel), "{name}");
+            }
+            let fresh = dispatcher
+                .handle_session_new_for_test(&json!({
+                    "agent_alias":"test-agent","keep_siblings":true,
+                    "cwd":tmp.path().join("workspace")
+                }))
+                .await
+                .unwrap();
+            let fresh_id = fresh["session_id"].as_str().unwrap();
+            assert_ne!(sid, fresh_id);
+            let new_session = sessions.get_agent(fresh_id).await.unwrap();
+            assert_eq!(
+                new_session.lock().await.tool_names().contains(&"knowledge"),
+                enabled
+            );
+            sessions.remove(fresh_id).await;
+            let calls = server.received_requests().await.unwrap();
+            assert!(!calls.is_empty());
+            for call in calls {
+                let request: Value = call.body_json().unwrap();
+                let exposed = request["tools"].as_array().unwrap().iter().any(|tool| {
+                    tool["function"]["name"] == "knowledge" || tool["name"] == "knowledge"
+                });
+                assert_eq!(exposed, enabled);
+            }
+            let status = dispatcher.handle_config_status().await.unwrap();
+            assert!(
+                status["application"]["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["target"]["id"] == sid
+                        && entry["revision"] == revision
+                        && entry["path"] == json!(["knowledge", "enabled"])
+                        && entry["outcome"] == "applied_live")
+            );
+        }
+    }
+
+    async fn registry_state(dispatcher: &RpcDispatcher, sid: &str) -> Value {
+        dispatcher.handle_config_status().await.unwrap()["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["target"]["id"] == sid && e["path"] == json!(["knowledge", "enabled"]))
+            .cloned()
+            .expect("session-specific registry receipt")
+    }
+
+    /// The web dashboard and Quickstart commit through the same authority but
+    /// cannot name the live sessions. The session that adopts the edit still
+    /// has to show its own outcome.
+    #[tokio::test]
+    async fn live_knowledge_registry_records_an_edit_saved_outside_rpc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let (dispatcher, _rx, sessions) =
+            make_dispatcher_with_capture(knowledge_fixture(&tmp, &server.uri()));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        for enabled in [true, false] {
+            let commit = dispatcher
+                .ctx
+                .config_authority
+                .begin_config_commit()
+                .await
+                .unwrap();
+            let revision = commit.next_revision().unwrap();
+            let mut edited = commit.current_config();
+            edited.knowledge.enabled = enabled;
+            commit.publish(revision, edited).unwrap();
+            drop(commit);
+            knowledge_prompt(&dispatcher, &sid).await;
+            assert_eq!(
+                handle.lock().await.tool_names().contains(&"knowledge"),
+                enabled
+            );
+            let record = registry_state(&dispatcher, &sid).await;
+            assert_eq!(record["outcome"], "applied_live");
+            assert_eq!(
+                record["revision"],
+                json!(crate::config_application::PublishedConfigRevision::from(
+                    revision
+                ))
+            );
+        }
+    }
+
+    /// A session built after the edit has nothing to adopt. When its agent may
+    /// not use the tool either, the daemon's record is the whole story.
+    #[tokio::test]
+    async fn live_knowledge_registry_opens_no_receipt_without_a_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut config = knowledge_fixture(&tmp, &server.uri());
+        config.tools.optional.clear();
+        let (dispatcher, _rx, _sessions) = make_dispatcher_with_capture(config);
+        set_knowledge(&dispatcher, true).await;
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        knowledge_prompt(&dispatcher, &sid).await;
+        let status = dispatcher.handle_config_status().await.unwrap();
+        let targets: Vec<_> = status["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["path"] == json!(["knowledge", "enabled"]))
+            .map(|record| record["target"].clone())
+            .collect();
+        assert_eq!(targets, [json!({"kind": "daemon"})]);
+    }
+
+    /// A rebuild swaps in a new delegate. It must keep asking whether the
+    /// operator that admitted the session still holds its authority.
+    #[tokio::test]
+    async fn live_knowledge_registry_keeps_the_delegate_bound_to_its_operator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut config = knowledge_fixture(&tmp, &server.uri());
+        config.tools.optional.push("delegate".into());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let delegate = || async {
+            let agent = handle.lock().await;
+            agent.delegate_tool.clone().expect("a delegate was built")
+        };
+        let before = delegate().await;
+        set_knowledge(&dispatcher, true).await;
+        knowledge_prompt(&dispatcher, &sid).await;
+        let rebuilt = delegate().await;
+        assert!(!Arc::ptr_eq(&before, &rebuilt));
+        assert!(!rebuilt.withholds_unrestricted_tools());
+        // The first configured user ends the shared operator's access.
+        dispatcher
+            .ctx
+            .auth
+            .refresh_from_config(&roster_config(4242))
+            .unwrap();
+        assert!(rebuilt.withholds_unrestricted_tools());
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_waits_for_the_turn_and_ignores_superseded_edits() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let start = entered.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &Request| {
+                start.notify_one();
+                ResponseTemplate::new(500).set_delay(std::time::Duration::from_secs(2))
+            })
+            .mount(&server)
+            .await;
+        let mut cfg = knowledge_fixture(&tmp, &server.uri());
+        cfg.knowledge.enabled = true;
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let live = dispatcher.spawn_handle();
+        let busy = sid.clone();
+        let prompt = zeroclaw_spawn::spawn!(async move { knowledge_prompt(&live, &busy).await });
+        tokio::time::timeout(std::time::Duration::from_secs(8), entered.notified())
+            .await
+            .unwrap();
+        let first = set_knowledge(&dispatcher, false).await;
+        assert!(
+            handle.try_lock().is_err(),
+            "save must finish before the tool owner releases the Agent"
+        );
+        assert_eq!(
+            registry_state(&dispatcher, &sid).await["outcome"],
+            "pending"
+        );
+        set_knowledge(&dispatcher, true).await;
+        let last = set_knowledge(&dispatcher, false).await;
+        assert_ne!(first, last);
+        prompt.await.unwrap();
+        assert!(handle.lock().await.tool_names().contains(&"knowledge"));
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        knowledge_prompt(&dispatcher, &sid).await;
+        assert!(!handle.lock().await.tool_names().contains(&"knowledge"));
+        let record = registry_state(&dispatcher, &sid).await;
+        assert_eq!(record["outcome"], "applied_live");
+        assert_eq!(record["revision"], last);
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_retries_a_stale_admission_before_dispatch() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut config = knowledge_fixture(&tmp, &server.uri());
+        config.knowledge.enabled = true;
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let revision = set_knowledge(&dispatcher, false).await;
+        let (entered, release) = sessions.set_test_effect_pause("registry-built");
+        let live = dispatcher.spawn_handle();
+        let captured = sid.clone();
+        let turn = zeroclaw_spawn::spawn!(async move {
+            live.handle_session_prompt(&json!({"session_id":captured,"prompt":"stale"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), entered.notified())
+            .await
+            .unwrap();
+        dispatcher
+            .handle_config_set(&json!({"prop":"pacing.step_timeout_secs","value":90}))
+            .await
+            .unwrap();
+        release.notify_one();
+        assert_eq!(turn.await.unwrap().unwrap_err().code, SESSION_BUSY);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            registry_state(&dispatcher, &sid).await["outcome"],
+            "pending"
+        );
+        knowledge_prompt(&dispatcher, &sid).await;
+        let record = registry_state(&dispatcher, &sid).await;
+        assert_eq!(record["outcome"], "applied_live");
+        assert_eq!(record["revision"], revision);
+        assert!(
+            !sessions
+                .get_agent(&sid)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .tool_names()
+                .contains(&"knowledge")
+        );
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_disable_preserves_a_deferred_session_without_executing_stale_tools()
+     {
+        use wiremock::MockServer;
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let mut cfg = knowledge_fixture(&tmp, &server.uri());
+        cfg.knowledge.enabled = true;
+        cfg.runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .deferred_builtin_tools = true;
+        cfg.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        assert!(handle.lock().await.tool_names().contains(&"knowledge"));
+        set_knowledge(&dispatcher, false).await;
+        for _ in 0..2 {
+            let outcome = dispatcher
+                .handle_session_prompt(&json!({
+                    "session_id":sid, "prompt":"hello"
+                }))
+                .await
+                .unwrap_err();
+            assert_ne!(outcome.code, SESSION_BUSY);
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+        assert_eq!(
+            registry_state(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+        assert!(Arc::ptr_eq(
+            &handle,
+            &sessions.get_agent(&sid).await.unwrap()
+        ));
+        set_knowledge(&dispatcher, true).await;
+        knowledge_prompt(&dispatcher, &sid).await;
+        assert!(!server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_never_restores_a_withheld_or_filtered_tool() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        for mode in [
+            "excluded",
+            "minimal",
+            "narrowed",
+            "rebound",
+            "unavailable",
+            "withheld",
+            "deferred",
+            "without-memory",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut cfg = knowledge_fixture(&tmp, &server.uri());
+            if mode == "excluded" {
+                cfg.risk_profiles
+                    .get_mut("test-profile")
+                    .unwrap()
+                    .excluded_tools
+                    .push("knowledge".into());
+            } else if mode == "minimal" {
+                cfg.tools.optional.clear();
+            } else if mode == "deferred" {
+                cfg.runtime_profiles
+                    .get_mut("default")
+                    .unwrap()
+                    .deferred_builtin_tools = true;
+                cfg.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+            } else if mode == "unavailable" {
+                cfg.knowledge.db_path = tmp.path().display().to_string();
+            }
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+            let sid = dispatcher
+                .handle_session_new_for_test(&json!({
+                    "agent_alias":"test-agent", "exclude_memory":mode == "without-memory",
+                    "cwd":tmp.path().join("workspace")
+                }))
+                .await
+                .unwrap()["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            if mode == "narrowed" {
+                agent
+                    .lock()
+                    .await
+                    .narrow_to_principal_tools(Some(&["file_read".into()]));
+            } else if mode == "withheld" {
+                agent
+                    .lock()
+                    .await
+                    .apply_principal_tool_posture(crate::agent::SteeringPosture {
+                        withhold_unrestricted_tools: true,
+                        ..Default::default()
+                    });
+            } else if mode == "rebound" {
+                let mut changed = dispatcher.ctx.config.snapshot();
+                changed.memory.auto_save = !changed.memory.auto_save;
+                dispatcher.ctx.config_authority.publish_for_test(changed);
+            }
+            if !matches!(mode, "rebound" | "unavailable") {
+                assert!(
+                    agent
+                        .lock()
+                        .await
+                        .registry_matches(&dispatcher.ctx.config.read())
+                        .is_none(),
+                    "{mode}"
+                );
+            }
+            set_knowledge(&dispatcher, true).await;
+            knowledge_prompt(&dispatcher, &sid).await;
+            assert!(
+                !agent.lock().await.tool_names().contains(&"knowledge"),
+                "{mode}"
+            );
+            let record = registry_state(&dispatcher, &sid).await;
+            assert_eq!(record["outcome"], "queued_for_reload", "{mode}");
+            assert_eq!(record["reason"], "daemon_reload_required", "{mode}");
+        }
+    }
+
+    /// Opens a session whose commands run in a sandbox, then turns `prop` off
+    /// and on while a search for that sandbox finds none, or another one. Each
+    /// rebuild has to keep the sandbox that the session holds.
+    #[cfg(unix)]
+    async fn rebuilds_in_its_own_sandbox(
+        tmp: &tempfile::TempDir,
+        mut config: Config,
+        prop: &str,
+        [off, on]: [Value; 2],
+        holds: impl Fn(&crate::agent::agent::Agent) -> bool,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        const CHILD: &str = "ZEROCLAW_TEST_SANDBOX_REBUILD_CHILD";
+        let Some(bin) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+            // Launchers are found through PATH. Give this test alone two
+            // folders for stand-ins, by running it again in a child process.
+            let mut path = vec![tmp.path().join("first"), tmp.path().join("second")];
+            for dir in &path {
+                std::fs::create_dir(dir).unwrap();
+            }
+            path.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .args(["--test-threads=1", "--nocapture"])
+                .env(CHILD, tmp.path())
+                .env("PATH", std::env::join_paths(path).unwrap())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{log}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let install = |dir: &str, says: &str| {
+            let launcher = bin.join(dir).join("docker");
+            let script = format!("#!/bin/sh\n[ \"$1\" = run ] && echo {says}\nexit 0\n");
+            std::fs::write(&launcher, script).unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            launcher
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let model = config.providers.models.ensure("openai", "test-provider");
+        model.unwrap().uri = Some(server.uri());
+        let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+        risk.level = zeroclaw_config::autonomy::AutonomyLevel::Full;
+        risk.allowed_commands = vec!["echo".into()];
+        risk.sandbox_enabled = Some(true);
+        risk.sandbox_backend = Some("docker".into());
+        let own = install("second", "contained");
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let echo = async || match agent
+            .lock()
+            .await
+            .execute_tool_for_test("shell", json!({"command":"echo on the host"}))
+            .await
+        {
+            Some(Ok(result)) if result.success => result.output.into_string(),
+            _ => String::new(),
+        };
+        assert!(echo().await.contains("contained"));
+
+        std::fs::remove_file(own).unwrap();
+        for (value, held) in [(off, false), (on, true)] {
+            dispatcher
+                .handle_config_set(&json!({"prop":prop, "value":value}))
+                .await
+                .unwrap();
+            knowledge_prompt(&dispatcher, &sid).await;
+            assert_eq!(echo().await, "", "the session left its sandbox");
+            assert_eq!(holds(&*agent.lock().await), held, "{prop}: {value}");
+            install("first", "in another sandbox");
+        }
+        install("second", "contained");
+        assert!(echo().await.contains("contained"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_knowledge_registry_keeps_its_sandbox_across_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = knowledge_fixture(&tmp, "");
+        config.knowledge.enabled = true;
+        rebuilds_in_its_own_sandbox(
+            &tmp,
+            config,
+            "knowledge.enabled",
+            [json!(false), json!(true)],
+            |agent| agent.tool_names().contains(&"knowledge"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_stops_a_skill_that_still_holds_disabled_knowledge() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+        let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+        risk.allowed_tools = vec!["ops__lookup".into()];
+        let bundle = tmp.path().join("skills");
+        std::fs::create_dir_all(bundle.join("ops")).unwrap();
+        std::fs::write(
+            bundle.join("ops/SKILL.toml"),
+            r#"
+[skill]
+name = "ops"
+description = "Knowledge lookup"
+[[tools]]
+name = "lookup"
+description = "Look up a graph node"
+kind = "builtin"
+command = ""
+target = "knowledge"
+"#,
+        )
+        .unwrap();
+        config.skill_bundles.insert(
+            "fixture".into(),
+            zeroclaw_config::schema::SkillBundleConfig {
+                directory: Some(bundle.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("test-agent").unwrap().skill_bundles = vec!["fixture".into()];
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        {
+            let agent = handle.lock().await;
+            assert!(agent.tool_names().contains(&"ops__lookup"));
+            assert!(!agent.tool_names().contains(&"knowledge"));
+        }
+        set_knowledge(&dispatcher, false).await;
+        let result = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"hello"}))
+            .await;
+        assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        set_knowledge(&dispatcher, true).await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(!server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_refuses_a_disabled_tool_without_a_safe_recipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = knowledge_fixture(&tmp, "http://127.0.0.1:1");
+        cfg.knowledge.enabled = true;
+        let (dispatcher, _rx, store) = make_dispatcher_with_capture(cfg);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = store.get_agent(&sid).await.unwrap();
+        agent.lock().await.defer_registry_refresh();
+        set_knowledge(&dispatcher, false).await;
+        let err = dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt":"old"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(err.message.contains("requires reload"));
+        assert_eq!(
+            registry_state(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+    }
+
+    /// A model that answers every turn, so that a turn which ran can be told
+    /// from one that was refused.
+    async fn answering_model() -> wiremock::MockServer {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("document"))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn answered_knowledge_fixture(tmp: &tempfile::TempDir, url: &str, enabled: bool) -> Config {
+        let mut config = knowledge_fixture(tmp, url);
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        config.knowledge.enabled = enabled;
+        config
+    }
+
+    fn edit_after_opening(dispatcher: &RpcDispatcher, edit: impl FnOnce(&mut Config)) {
+        let mut changed = dispatcher.ctx.config.snapshot();
+        edit(&mut changed);
+        dispatcher.ctx.config_authority.publish_for_test(changed);
+    }
+
+    async fn answer(dispatcher: &RpcDispatcher, sid: &str) -> RpcResult {
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"hello"}))
+            .await
+    }
+
+    /// Any other edit waits for the reload. It must not keep a session from
+    /// giving the tool up once its operator turns the tool off.
+    #[tokio::test]
+    async fn live_knowledge_registry_gives_the_tool_up_after_another_edit() {
+        for (prop, value) in [
+            ("gateway.port", json!(42_700)),
+            ("web_search.enabled", json!(false)),
+            ("memory.auto_save", json!(false)),
+            (
+                "risk_profiles.test-profile.excluded_tools",
+                json!(["knowledge"]),
+            ),
+            ("tools.optional", json!([])),
+        ] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+            config.web_search.enabled = true;
+            config.tools.optional.push("delegate".into());
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let handle = sessions.get_agent(&sid).await.unwrap();
+            assert!(handle.lock().await.tool_names().contains(&"knowledge"));
+            dispatcher
+                .handle_config_set(&json!({"prop":prop,"value":value}))
+                .await
+                .unwrap();
+            let revision = set_knowledge(&dispatcher, false).await;
+
+            let result = answer(&dispatcher, &sid).await;
+            assert!(result.is_ok(), "{prop}: {result:?}");
+            let delegate = {
+                let agent = handle.lock().await;
+                assert!(!agent.tool_names().contains(&"knowledge"), "{prop}");
+                agent.delegate_tool.clone().expect("a delegate was built")
+            };
+            assert!(
+                !delegate
+                    .parent_tools_handle()
+                    .read()
+                    .iter()
+                    .any(|tool| tool.name() == "knowledge"),
+                "{prop}"
+            );
+            for call in server.received_requests().await.unwrap() {
+                assert!(
+                    !String::from_utf8_lossy(&call.body).contains("\"name\":\"knowledge\""),
+                    "{prop}"
+                );
+            }
+            let record = registry_state(&dispatcher, &sid).await;
+            assert_eq!(record["outcome"], "applied_live", "{prop}");
+            assert_eq!(record["revision"], revision, "{prop}");
+
+            // The new delegate still asks whether its operator has access.
+            assert!(!delegate.withholds_unrestricted_tools(), "{prop}");
+            dispatcher
+                .ctx
+                .auth
+                .refresh_from_config(&roster_config(4242))
+                .unwrap();
+            assert!(delegate.withholds_unrestricted_tools(), "{prop}");
+        }
+    }
+
+    /// Everything but knowledge that a session can do right now, tried through
+    /// its own tools.
+    async fn held_rights(
+        agent: &tokio::sync::Mutex<crate::agent::agent::Agent>,
+        url: &str,
+    ) -> (Vec<String>, [bool; 3]) {
+        let agent = agent.lock().await;
+        let names = agent
+            .tool_names()
+            .into_iter()
+            .filter(|name| *name != "knowledge")
+            .map(str::to_owned)
+            .collect();
+        let mut worked = [false; 3];
+        for (index, (tool, args)) in [
+            ("http_request", json!({"url":url})),
+            (
+                "file_download",
+                json!({"document_id":"doc", "dest_path":format!("{}.txt", uuid::Uuid::new_v4())}),
+            ),
+            (
+                "file_write",
+                json!({"path":format!("{}.txt", uuid::Uuid::new_v4()), "content":"text"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            worked[index] = matches!(
+                agent.execute_tool_for_test(tool, args).await,
+                Some(Ok(result)) if result.success
+            );
+        }
+        (names, worked)
+    }
+
+    /// The rebuild starts from older settings. Afterwards the session has to
+    /// hold what it held just before: nothing a later edit grants, and nothing
+    /// it has lost since it opened.
+    #[tokio::test]
+    async fn live_knowledge_registry_rebuild_changes_no_other_right() {
+        type Edit = fn(&mut Config);
+        let local = || vec!["127.0.0.1".to_owned()];
+        let cases: [(&str, Edit, Edit, u32, [bool; 3]); 5] = [
+            (
+                "widened",
+                |config| {
+                    config.http_request.allowed_private_hosts.clear();
+                    config
+                        .risk_profiles
+                        .get_mut("test-profile")
+                        .unwrap()
+                        .excluded_tools = vec!["file_write".into()];
+                },
+                |config| {
+                    config.http_request.allowed_private_hosts = vec!["127.0.0.1".into()];
+                    config
+                        .risk_profiles
+                        .get_mut("test-profile")
+                        .unwrap()
+                        .excluded_tools
+                        .clear();
+                },
+                0,
+                [false, true, false],
+            ),
+            (
+                "more tools",
+                |_| {},
+                |config| config.tools.optional = vec!["*".into()],
+                0,
+                [true; 3],
+            ),
+            (
+                // Only the download tool reads its list for each call.
+                "narrowed",
+                |_| {},
+                |config| {
+                    config.http_request.allowed_private_hosts.clear();
+                    config.file_download.allowed_private_hosts.clear();
+                    let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                    risk.level = zeroclaw_config::autonomy::AutonomyLevel::ReadOnly;
+                    risk.excluded_tools = vec!["http_request".into(), "file_write".into()];
+                },
+                0,
+                [true, false, true],
+            ),
+            (
+                "read-only",
+                |config| {
+                    config.risk_profiles.get_mut("test-profile").unwrap().level =
+                        zeroclaw_config::autonomy::AutonomyLevel::ReadOnly;
+                },
+                |config| {
+                    config.risk_profiles.get_mut("test-profile").unwrap().level =
+                        zeroclaw_config::autonomy::AutonomyLevel::Full;
+                },
+                0,
+                [false; 3],
+            ),
+            (
+                "used up",
+                |config| {
+                    let runtime = config.runtime_profiles.get_mut("default").unwrap();
+                    runtime.max_actions_per_hour = 1;
+                    config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+                },
+                |config| {
+                    let runtime = config.runtime_profiles.get_mut("default").unwrap();
+                    runtime.max_actions_per_hour = 1000;
+                },
+                1,
+                [false; 3],
+            ),
+        ];
+        for (name, opening, later, spend, expected) in cases {
+            let server = answering_model().await;
+            let url = format!("{}/doc", server.uri());
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+            config
+                .tools
+                .optional
+                .extend(["http_request", "file_download"].map(String::from));
+            config.http_request.allowed_private_hosts = local();
+            config.file_download.allowed_private_hosts = local();
+            config.file_download.url = Some(url.clone());
+            opening(&mut config);
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let handle = sessions.get_agent(&sid).await.unwrap();
+            for _ in 0..spend {
+                held_rights(&handle, &url).await;
+            }
+            edit_after_opening(&dispatcher, later);
+            let before = held_rights(&handle, &url).await;
+            assert_eq!(before.1, expected, "{name}");
+
+            set_knowledge(&dispatcher, false).await;
+            let result = answer(&dispatcher, &sid).await;
+            assert!(result.is_ok(), "{name}: {result:?}");
+            assert!(!handle.lock().await.tool_names().contains(&"knowledge"));
+            assert_eq!(held_rights(&handle, &url).await, before, "{name}");
+        }
+    }
+
+    /// The toggle alone cannot show whether some other edit denies the tool,
+    /// so after any other edit the session waits for the reload. It keeps
+    /// running meanwhile, and nothing opens the database.
+    #[tokio::test]
+    async fn live_knowledge_registry_never_adds_the_tool_after_another_edit() {
+        type Edit = fn(&mut Config);
+        let edits: [(&str, Edit); 8] = [
+            ("excluded", |config| {
+                let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                risk.excluded_tools.push("knowledge".into());
+            }),
+            ("not allowed", |config| {
+                let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                risk.allowed_tools = vec!["file_read".into()];
+            }),
+            ("all denied", |config| {
+                let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                risk.deny_all_tools = true;
+            }),
+            ("asks first", |config| {
+                let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                risk.always_ask.push("knowledge".into());
+            }),
+            ("another profile", |config| {
+                let mut strict = config.risk_profiles["test-profile"].clone();
+                strict.excluded_tools.push("knowledge".into());
+                config.risk_profiles.insert("strict".into(), strict);
+                config.agents.get_mut("test-agent").unwrap().risk_profile = "strict".into();
+            }),
+            ("not selected", |config| config.tools.optional.clear()),
+            ("moved", |config| config.knowledge.db_path.push_str(".new")),
+            ("unrelated", |config| config.gateway.port += 1),
+        ];
+        for opened_with_it in [false, true] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let config = answered_knowledge_fixture(&tmp, &server.uri(), opened_with_it);
+            let mut off = config.clone();
+            off.knowledge.enabled = false;
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let handle = sessions.get_agent(&sid).await.unwrap();
+            if opened_with_it {
+                set_knowledge(&dispatcher, false).await;
+                answer(&dispatcher, &sid).await.unwrap();
+            }
+            for (name, edit) in edits {
+                dispatcher
+                    .ctx
+                    .config_authority
+                    .publish_for_test(off.clone());
+                edit_after_opening(&dispatcher, edit);
+                set_knowledge(&dispatcher, true).await;
+                let result = answer(&dispatcher, &sid).await;
+                assert!(result.is_ok(), "{name}: {result:?}");
+                assert!(
+                    !handle.lock().await.tool_names().contains(&"knowledge"),
+                    "{name}"
+                );
+                assert_eq!(
+                    registry_state(&dispatcher, &sid).await["outcome"],
+                    "queued_for_reload",
+                    "{name}"
+                );
+            }
+            assert_eq!(tmp.path().join("graph.db").exists(), opened_with_it);
+            assert!(!tmp.path().join("graph.db.new").exists());
+
+            // Once the other edit is undone, nothing can deny the tool.
+            dispatcher.ctx.config_authority.publish_for_test(off);
+            set_knowledge(&dispatcher, true).await;
+            answer(&dispatcher, &sid).await.unwrap();
+            assert!(handle.lock().await.tool_names().contains(&"knowledge"));
+            assert_eq!(
+                registry_state(&dispatcher, &sid).await["outcome"],
+                "applied_live"
+            );
+        }
+    }
+
+    /// An edit can land after the turn saw only the toggle. The rebuild judges
+    /// the settings it was handed, before it opens anything.
+    #[tokio::test]
+    async fn live_knowledge_registry_judges_the_settings_it_rebuilds_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = answered_knowledge_fixture(&tmp, "http://127.0.0.1:1", false);
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let mut changed = dispatcher.ctx.config.snapshot();
+        changed.knowledge.enabled = true;
+        changed.gateway.port += 1;
+        let revision = dispatcher.ctx.config.read().revision();
+        let mut agent = handle.lock().await;
+        let prepared = agent
+            .prepare_registry_refresh(Arc::new(changed), revision)
+            .await
+            .unwrap();
+        assert!(!tmp.path().join("graph.db").exists());
+        assert!(!agent.install_registry_refresh(prepared, revision));
+        assert!(!agent.tool_names().contains(&"knowledge"));
+    }
+
+    /// The settings a session opened with still name the tools it has since
+    /// lost, so a session that lost any is not rebuilt.
+    #[tokio::test]
+    async fn live_knowledge_registry_never_restores_tools_lost_since_the_session_opened() {
+        for loss in ["ceiling", "nested", "withheld"] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+            config
+                .tools
+                .optional
+                .extend(["delegate", "spawn_subagent"].map(String::from));
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let handle = sessions.get_agent(&sid).await.unwrap();
+            edit_after_opening(&dispatcher, |config| config.gateway.port += 1);
+            let left: Vec<String> = {
+                let mut agent = handle.lock().await;
+                let opened = agent.tool_names().len();
+                agent.apply_principal_tool_posture(crate::agent::SteeringPosture {
+                    tool_ceiling: (loss == "ceiling")
+                        .then(|| vec!["knowledge".into(), "file_read".into()]),
+                    disable_principal_unaware_nested_tools: loss == "nested",
+                    withhold_unrestricted_tools: loss == "withheld",
+                });
+                let names: Vec<String> =
+                    agent.tool_names().into_iter().map(str::to_owned).collect();
+                assert!(names.len() < opened, "{loss}");
+                assert!(names.iter().any(|name| name == "knowledge"), "{loss}");
+                names
+            };
+            set_knowledge(&dispatcher, false).await;
+            for _ in 0..2 {
+                let error = answer(&dispatcher, &sid).await.unwrap_err();
+                assert_eq!(error.code, INVALID_PARAMS, "{loss}");
+                assert_eq!(handle.lock().await.tool_names(), left, "{loss}");
+            }
+            assert!(server.received_requests().await.unwrap().is_empty());
+            assert_eq!(
+                registry_state(&dispatcher, &sid).await["outcome"],
+                "queued_for_reload",
+                "{loss}"
+            );
+        }
+    }
+
+    /// The operator can lose access before the prompt, or while the rebuild is
+    /// under way. A finished rebuild is then dropped with that prompt.
+    #[tokio::test]
+    async fn live_knowledge_registry_drops_a_rebuild_whose_operator_lost_access() {
+        for during_the_rebuild in [false, true] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let handle = sessions.get_agent(&sid).await.unwrap();
+            edit_after_opening(&dispatcher, |config| config.gateway.port += 1);
+            set_knowledge(&dispatcher, false).await;
+            let end_access = || {
+                dispatcher
+                    .ctx
+                    .auth
+                    .refresh_from_config(&roster_config(4242))
+                    .unwrap();
+            };
+            let error = if during_the_rebuild {
+                let (built, release) = sessions.set_test_effect_pause("registry-built");
+                let (current, prompted) = (dispatcher.spawn_handle(), sid.clone());
+                let turn = zeroclaw_spawn::spawn!(async move { answer(&current, &prompted).await });
+                tokio::time::timeout(std::time::Duration::from_secs(30), built.notified())
+                    .await
+                    .unwrap();
+                end_access();
+                release.notify_one();
+                turn.await.unwrap()
+            } else {
+                end_access();
+                answer(&dispatcher, &sid).await
+            }
+            .unwrap_err();
+            assert!(
+                [AUTH_REQUIRED, FORBIDDEN].contains(&error.code),
+                "{error:?}"
+            );
+            assert!(handle.lock().await.tool_names().contains(&"knowledge"));
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    /// A named user's session is never rebuilt, so turning the tool off stops
+    /// it. What the user has lost since it opened stays lost.
+    #[tokio::test]
+    async fn live_knowledge_registry_never_returns_what_a_user_was_no_longer_granted() {
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+        let principals = principal_test_config(&tmp, &["*"], &["*"]);
+        config.users = principals.users;
+        config.permission_profiles = principals.permission_profiles;
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let dispatcher = bind_test_principal(dispatcher).await;
+        let sid = "granted".to_owned();
+        dispatcher
+            .handle_session_new_for_test(&json!({"agent_alias":"test-agent", "session_id":sid}))
+            .await
+            .unwrap();
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        for tool in ["knowledge", "file_read", "file_write"] {
+            assert!(handle.lock().await.tool_names().contains(&tool), "{tool}");
+        }
+
+        refresh_test_principal(&dispatcher, &["knowledge", "file_read"], &["*"]);
+        edit_after_opening(&dispatcher, |config| config.knowledge.enabled = false);
+        for _ in 0..2 {
+            let error = answer(&dispatcher, &sid).await.unwrap_err();
+            assert_eq!(error.code, INVALID_PARAMS, "{error:?}");
+            let agent = handle.lock().await;
+            let mut held = agent.tool_names();
+            held.sort_unstable();
+            assert_eq!(held, ["file_read", "knowledge"]);
+        }
+
+        let mut removed = dispatcher.ctx.config.snapshot();
+        removed.users.clear();
+        dispatcher.ctx.auth.refresh_from_config(&removed).unwrap();
+        dispatcher.ctx.config_authority.publish_for_test(removed);
+        let error = answer(&dispatcher, &sid).await.unwrap_err();
+        assert!(
+            [AUTH_REQUIRED, FORBIDDEN].contains(&error.code),
+            "{error:?}"
+        );
+        assert!(handle.lock().await.tool_names().len() <= 2);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     async fn model_name_for_session(dispatcher: &RpcDispatcher, session_id: &str) -> String {
