@@ -27,7 +27,6 @@ pub mod shell_env;
 #[doc(hidden)]
 pub use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
-#[cfg(test)]
 mod subprocess_memory;
 mod task_ssh_sandbox;
 pub mod todo_write;
