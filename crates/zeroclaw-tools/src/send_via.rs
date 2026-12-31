@@ -160,10 +160,6 @@ pub struct ImmediateSendRecord {
     pub subject: Option<String>,
     /// References chain carried by the immediate send.
     pub references: Vec<String>,
-    /// Whether the immediate send allowed the channel to derive uploads
-    /// from `body`. Immediate `send_via` turns this off, so a body that
-    /// contains file markers is not equivalent to the ordinary reply.
-    pub inline_attachments: bool,
 }
 
 /// One turn's routing state: routing instructions written in no-body mode and
@@ -939,7 +935,6 @@ impl Tool for SendViaTool {
                                         in_reply_to: message.in_reply_to.clone(),
                                         subject: message.subject.clone(),
                                         references: message.references.clone(),
-                                        inline_attachments: message.inline_attachments,
                                     });
                             }
                         });
@@ -1755,7 +1750,7 @@ mod tests {
             state.immediate_sends[0].references,
             ["parent-1".to_string(), "msg-1".to_string()]
         );
-        assert!(!state.immediate_sends[0].inline_attachments);
+        assert!(!sent.read()[0].inline_attachments);
     }
 
     /// Reply identity belongs to the originating channel. A second account

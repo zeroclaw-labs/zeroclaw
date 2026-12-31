@@ -11924,11 +11924,21 @@ impl Channel for TelegramChannel {
         if self.voice_only(message) {
             return delivery == SendDelivery::Voice;
         }
-        // A voice chat can receive both text and speech. A confirmed text
-        // alone does not cover the additional, asynchronously queued note.
-        delivery == SendDelivery::Text
-            && (message.suppress_voice
-                || !self.voice_reply_would_queue(&message.recipient, &message.content, false))
+        // A text receipt cannot cover an additional, asynchronously queued note.
+        if delivery != SendDelivery::Text
+            || (!message.suppress_voice
+                && self.voice_reply_would_queue(&message.recipient, &message.content, false))
+        {
+            return false;
+        }
+        // Immediate send_via sends literal text. Use the same parsers as send()
+        // so a plain link is deduplicated but an actual upload is preserved.
+        if !message.inline_attachments {
+            return true;
+        }
+        let content = strip_tool_call_tags(&message.content);
+        parse_attachment_markers(&content).1.is_empty()
+            && parse_path_only_attachment(&content).is_none()
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
