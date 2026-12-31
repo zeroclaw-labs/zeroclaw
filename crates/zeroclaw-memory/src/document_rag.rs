@@ -115,11 +115,14 @@ impl DocumentRag {
         let Some(index) = &self.index else {
             return Ok(Vec::new());
         };
-        if limit == 0 || !query.chars().any(char::is_alphanumeric) {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query = datasheet_match_query(query);
+        if query.is_empty() {
             return Ok(Vec::new());
         }
 
-        let query = crate::sqlite::fts5_query(query);
         let scope = (!boards.is_empty())
             .then(|| serde_json::to_string(boards))
             .transpose()?;
@@ -150,6 +153,22 @@ impl DocumentRag {
             crate::rag::pin_alias_context(&index.pin_aliases, query, boards)
         })
     }
+}
+
+fn datasheet_match_query(query: &str) -> String {
+    // Bound the number of distinct terms sent to FTS5, and treat input as
+    // literal text, not MATCH syntax. Datasheet search does not use recall's
+    // wildcard syntax or time-only semantics.
+    const MAX_TERMS: usize = 64;
+    let mut seen = std::collections::HashSet::new();
+    query
+        .split_whitespace()
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .filter(|term| seen.insert(term.to_ascii_lowercase()))
+        .take(MAX_TERMS)
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 fn collect_md_txt_paths(entries: std::fs::ReadDir, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -346,6 +365,9 @@ mod tests {
         assert_eq!(rag.retrieve("(\"debug\") (", &[], 1).unwrap().len(), 1);
         assert!(rag.retrieve("*", &[], 10).unwrap().is_empty());
         assert!(rag.retrieve("debug", &[], 0).unwrap().is_empty());
+
+        let long_query = (0..2_000).map(|n| format!("term{n} ")).collect::<String>();
+        assert!(rag.retrieve(&long_query, &[], 1).unwrap().is_empty());
     }
 
     #[cfg(unix)]
