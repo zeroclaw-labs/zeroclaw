@@ -966,6 +966,7 @@ impl HailoOllamaModelProvider {
 
         if let Some(mut http_failure) = http_failure {
             let raw = String::from_utf8_lossy(&body);
+            http_failure = http_failure.with_body_code(&raw);
             let sanitized = self.sanitize_response_body(&raw);
             ::zeroclaw_log::record!(
                 ERROR,

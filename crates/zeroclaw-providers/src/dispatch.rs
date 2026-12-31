@@ -85,6 +85,15 @@ impl ProviderHttpFailure {
         }
     }
 
+    /// Complete the typed protocol evidence after an adapter has consumed the
+    /// response body.  Headers are available at `from_response`; the provider
+    /// error code lives in the body and must be attached before capture turns
+    /// the failure into a durable diagnostic.
+    pub(crate) fn with_body_code(mut self, body: &str) -> Self {
+        self.provider_error_code = http_error_code(body);
+        self
+    }
+
     /// Numeric status observed at the HTTP response boundary.
     #[must_use]
     pub fn status(&self) -> u16 {
