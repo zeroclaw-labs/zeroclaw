@@ -34511,10 +34511,7 @@ runtime_profile = "hinted"
         // below the request size forces the pre-dispatch gate to drop it
         // before the (erroring) provider call, giving the resync below
         // something real to detect. The old user message is padded so the
-        // request still exceeds the budget; the budget itself (1_000) stays
-        // above the non-droppable channel system-prompt floor, because the
-        // fail-closed floor gate would otherwise refuse the turn before any
-        // trim and this failed-resync path would never run.
+        // request still exceeds the budget.
         let old_user_turn = ChatMessage::user(format!(
             "pre-existing turn that must survive a failed resync {}",
             "x".repeat(50_000)
