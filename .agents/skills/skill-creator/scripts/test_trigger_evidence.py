@@ -16,8 +16,12 @@ class TriggerEvidenceTests(unittest.TestCase):
     def test_cli_distinguishes_completed_negative_and_execution_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / ".agents" / "skills").mkdir(parents=True)
+            nested = root / "nested"
+            nested.mkdir()
             cli = root / "claude"
             cli.write_text("""#!/bin/sh
+[ -d .agents/skills ] || exit 9
 case "$2" in
   healthy) echo '{"type":"result","subtype":"success","is_error":false}' ;;
   stream_positive)
@@ -47,7 +51,7 @@ esac
                 [sys.executable, "-m", "scripts.run_eval", "--skill-path", str(SCRIPTS_ROOT),
                  "--eval-set", str(cases), "--runs-per-query", "1", "--num-workers", "1",
                  "--timeout", "1"],
-                cwd=root, env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"],
+                cwd=nested, env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"],
                                "PYTHONPATH": str(SCRIPTS_ROOT)},
                 capture_output=True, text=True, timeout=20,
             )
