@@ -11119,10 +11119,18 @@ data: {\"type\":\"message_stop\"}\n\n";
         body: serde_json::Value,
         fallbacks: bool,
     ) -> crate::dispatch::AccountedChatOutcome {
-        let (addr, server) = spawn_messages_server(body).await;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
         let provider = AnthropicModelProvider::builder("test")
             .credential(Some("test-key"))
-            .base_url(&format!("http://{addr}"))
+            .base_url(&server.uri())
             .server_fallback_models(if fallbacks {
                 vec!["model-b".to_string()]
             } else {
@@ -11142,8 +11150,32 @@ data: {\"type\":\"message_stop\"}\n\n";
                 None,
             )
             .await;
-        server.abort();
         outcome
+    }
+
+    async fn abandoned_message_attempts(
+        provider: &AnthropicModelProvider,
+    ) -> Vec<crate::dispatch::AccountedAttempt> {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        let result = scope
+            .scope(ProviderDispatch::from_ref(provider).chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        assert!(result.is_err());
+        let attempts = scope.take_abandoned_anthropic_incomplete();
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        attempts
     }
 
     #[test]
@@ -11924,32 +11956,15 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn abandoned_fallback_chargeability_is_drained_once() {
-        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
         let mut body =
             refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
         body["stop_reason"] = serde_json::json!("max_tokens");
         let (addr, server) = spawn_messages_server(body).await;
         let provider = refusal_test_provider(addr);
-        let scope = AccountedChatScope::new();
-        let messages = [ChatMessage::user("hello")];
-        let result = scope
-            .scope(ProviderDispatch::from_ref(&provider).chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "model-a",
-                None,
-            ))
-            .await;
-        assert!(result.is_err());
-        let attempts = scope.take_abandoned_anthropic_incomplete();
+        let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].chargeability(), AttemptChargeability::NotBilled);
         assert_eq!(attempts[1].chargeability(), AttemptChargeability::Billable);
-        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
         server.abort();
     }
 
@@ -12110,9 +12125,6 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn accounted_incomplete_fallback_keeps_both_attempts_as_lower_bounds() {
-        use crate::dispatch::ProviderDispatch;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-
         let mut body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
@@ -12121,31 +12133,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         body["content"] = serde_json::json!([
             {"type": "fallback"}, {"type": "text", "text": "partial"}
         ]);
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".to_string()])
-            .build();
-        let messages = [ChatMessage::user("hello")];
-        let outcome = ProviderDispatch::from_ref(&provider)
-            .chat_accounted_outcome(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking_level: None,
-                    thinking: None,
-                },
-                "model-a",
-                None,
-            )
-            .await;
+        let outcome = accounted_messages_response(body, true).await;
         let Err(error) = outcome.result else {
             panic!("expected an incomplete response");
         };
@@ -12162,8 +12150,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn accounted_incomplete_fallback_keeps_invalid_prior_observation() {
-        use crate::dispatch::{AttemptUsageOutcome, ProviderDispatch};
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use crate::dispatch::AttemptUsageOutcome;
 
         for prior in [
             serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 7}),
@@ -12182,31 +12169,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             body["content"] = serde_json::json!([
                 {"type": "fallback"}, {"type": "text", "text": "partial"}
             ]);
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".to_string()])
-                .build();
-            let messages = [ChatMessage::user("hello")];
-            let outcome = ProviderDispatch::from_ref(&provider)
-                .chat_accounted_outcome(
-                    ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking_level: None,
-                        thinking: None,
-                    },
-                    "model-a",
-                    None,
-                )
-                .await;
+            let outcome = accounted_messages_response(body, true).await;
             let Err(error) = outcome.result else {
                 panic!("expected incomplete response");
             };
@@ -12241,8 +12204,6 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn abandoned_incomplete_fallback_keeps_invalid_prior_once() {
-        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
-
         let mut body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
@@ -12257,26 +12218,10 @@ data: {\"type\":\"message_stop\"}\n\n";
             .base_url(&format!("http://{addr}"))
             .server_fallback_models(vec!["model-b".to_string()])
             .build();
-        let scope = AccountedChatScope::new();
-        let messages = [ChatMessage::user("hello")];
-        let result = scope
-            .scope(ProviderDispatch::from_ref(&provider).chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "model-a",
-                None,
-            ))
-            .await;
-        assert!(result.is_err());
-        let attempts = scope.take_abandoned_anthropic_incomplete();
+        let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_accounted_attempt(&attempts[0], "model-a", true, "invalid", Some(7), None);
         assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
-        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
         server.abort();
     }
 
@@ -12329,8 +12274,6 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn abandoned_incomplete_fallback_drains_expanded_attempts_once() {
-        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
-
         let mut body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
@@ -12339,26 +12282,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         body["content"] = serde_json::json!([{"type": "text", "text": "partial"}]);
         let (addr, server) = spawn_messages_server(body).await;
         let provider = refusal_test_provider(addr);
-        let scope = AccountedChatScope::new();
-        let messages = [ChatMessage::user("hello")];
-        let result = scope
-            .scope(ProviderDispatch::from_ref(&provider).chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "model-a",
-                None,
-            ))
-            .await;
-        assert!(result.is_err());
-        let attempts = scope.take_abandoned_anthropic_incomplete();
+        let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_accounted_attempt(&attempts[0], "model-a", true, "unknown", Some(7), Some(2));
         assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
-        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
         server.abort();
     }
 

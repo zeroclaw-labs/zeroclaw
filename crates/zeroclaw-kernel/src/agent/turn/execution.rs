@@ -1542,43 +1542,27 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn dropped_fallback_handoff_settles_each_attempt_once() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
         use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "model": "model-b", "stop_reason": "max_tokens",
-                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}}, {"type": "text", "text": "partial"}],
-                "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
-                    {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
-                    {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
-                ]}
-            })))
-            .expect(1)
-            .mount(&server).await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let tracker =
-            Arc::new(crate::cost::CostTracker::new(Default::default(), workspace.path()).unwrap());
-        let ctx = ToolLoopCostTrackingContext::new(
-            tracker,
-            Arc::new(HashMap::from([(
-                "anthropic.test".to_string(),
-                HashMap::from([
-                    ("model-a.input".to_string(), 1.0),
-                    ("model-a.output".to_string(), 2.0),
-                    ("model-b.input".to_string(), 3.0),
-                    ("model-b.output".to_string(), 4.0),
-                ]),
-            )])),
-        );
+        let body = serde_json::json!({
+            "model": "model-b", "stop_reason": "max_tokens",
+            "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}}, {"type": "text", "text": "partial"}],
+            "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+            ]}
+        });
+        let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+            body,
+            Default::default(),
+            HashMap::from([
+                ("model-a.input".to_string(), 1.0),
+                ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
+            ]),
+        )
+        .await;
         let messages = [ChatMessage::user("hello")];
         TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(Some(ctx), async {
