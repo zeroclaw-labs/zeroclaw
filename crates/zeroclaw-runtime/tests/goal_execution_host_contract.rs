@@ -2084,6 +2084,7 @@ impl GoalSessionDriver for WrongExecutionLeaseDriver {
 
 struct WrongBindingDriver {
     advertised: GoalSessionKey,
+    advertised_after_binding: Option<GoalSessionKey>,
     returned_binding: GoalSessionBinding,
     binds: AtomicUsize,
 }
@@ -2091,7 +2092,13 @@ struct WrongBindingDriver {
 #[async_trait]
 impl GoalSessionDriver for WrongBindingDriver {
     fn session_key(&self) -> &GoalSessionKey {
-        &self.advertised
+        if self.binds.load(Ordering::SeqCst) > 0 {
+            self.advertised_after_binding
+                .as_ref()
+                .unwrap_or(&self.advertised)
+        } else {
+            &self.advertised
+        }
     }
 
     async fn bind(&self, _ingress: &GoalIngressContext) -> anyhow::Result<GoalSessionLease> {
@@ -3548,25 +3555,38 @@ async fn mismatched_driver_key_is_rejected_before_binding() {
 async fn driver_returning_a_different_binding_is_rejected_after_binding() {
     let config = valid_goal_config(true);
     let ingress = matrix_ingress();
-    let returned_key = GoalSessionKey::matrix("matrix_other_room").unwrap();
-    let driver = Arc::new(WrongBindingDriver {
-        advertised: ingress.session_key().clone(),
-        returned_binding: GoalSessionBinding::new(returned_key),
-        binds: AtomicUsize::new(0),
-    });
+    for changed_driver in [false, true] {
+        let other_key = GoalSessionKey::matrix("matrix_other_room").unwrap();
+        let returned_key = if changed_driver {
+            ingress.session_key().clone()
+        } else {
+            other_key.clone()
+        };
+        let driver = Arc::new(WrongBindingDriver {
+            advertised: ingress.session_key().clone(),
+            advertised_after_binding: changed_driver.then_some(other_key),
+            returned_binding: GoalSessionBinding::new(returned_key),
+            binds: AtomicUsize::new(0),
+        });
 
-    let error = GoalExecutionHost::new()
-        .submit(
-            &host_settings(&config),
-            ingress,
-            driver.clone(),
-            GoalCommand::Status,
-        )
-        .await
-        .unwrap_err();
+        let error = GoalExecutionHost::new()
+            .submit(
+                &host_settings(&config),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::Status,
+            )
+            .await
+            .unwrap_err();
 
-    assert!(error.to_string().contains("binding does not match"));
-    assert_eq!(driver.binds.load(Ordering::SeqCst), 1);
+        let expected = if changed_driver {
+            "driver does not match"
+        } else {
+            "binding does not match"
+        };
+        assert!(error.to_string().contains(expected));
+        assert_eq!(driver.binds.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

@@ -2959,7 +2959,7 @@ mod tests {
                 request,
                 &tx,
                 false,
-                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
             ),
         )
         .await
@@ -4819,11 +4819,11 @@ mod tests {
     fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
         assert_eq!(
             crate::stream_idle_timeout(120),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
         assert_eq!(
             crate::stream_idle_timeout(300),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
     }
 
@@ -4831,11 +4831,11 @@ mod tests {
     fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
         assert_eq!(
             crate::stream_idle_timeout(301),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(301))
+            crate::StreamIdleBound(std::time::Duration::from_secs(301))
         );
         assert_eq!(
             crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(3600))
+            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 
@@ -4872,7 +4872,7 @@ mod tests {
                 request,
                 &tx,
                 false,
-                crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT),
+                crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
             ),
         )
         .await
