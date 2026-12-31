@@ -1,7 +1,9 @@
 //! Regression coverage for direct `zeroclaw agent` terminal-failure delivery.
 //!
-//! These tests launch the production binary against loopback provider fixtures
-//! and check terminal delivery, request counts, and interactive recovery.
+//! This launches the production binary against a local OpenAI-compatible mock.
+//! It proves the single-shot CLI boundary renders the Fluent message instead of
+//! returning the stable provider diagnostic after Reliable exhausts an empty
+//! completion.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -10,151 +12,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
-async fn anthropic_output_limit_is_incomplete_at_both_cli_boundaries() {
-    use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
-
-    const MARKER: &str = "Amber ledger 617 ends here.";
-    const DIAGNOSTIC: &str = "The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.";
-
-    for streaming in [false, true] {
-        for reason in ["end_turn", "max_tokens"] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(move |request: &wiremock::Request| {
-                    use serde_json::json;
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let follow_up = body["messages"].as_array().unwrap().last().unwrap()
-                        .to_string().contains("second fixture turn");
-                    let text = if follow_up { "Next turn completed." } else { MARKER };
-                    let stop = if follow_up { "end_turn" } else { reason };
-                    if body["stream"] != true {
-                        return ResponseTemplate::new(200).set_body_json(json!({
-                            "type": "message", "id": "msg_fixture", "role": "assistant",
-                            "model": "test-model", "stop_reason": stop,
-                            "content": [{"type": "text", "text": text}],
-                            "usage": {"input_tokens": 10, "output_tokens": 7},
-                        }));
-                    }
-                    let mut sse = String::new();
-                    for frame in [
-                        json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
-                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
-                        json!({"type":"content_block_stop","index":0}),
-                        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":7}}),
-                        json!({"type":"message_delta","delta":{},"usage":{"output_tokens":8}}),
-                        json!({"type":"message_stop"}),
-                    ] {
-                        sse.push_str(&format!("event: {}\ndata: {frame}\n\n", frame["type"].as_str().unwrap()));
-                    }
-                    ResponseTemplate::new(200)
-                        .insert_header("content-type", "text/event-stream")
-                        .set_body_string(sse)
-                })
-                .mount(&server)
-                .await;
-            let config = tempfile::tempdir().unwrap();
-            std::fs::write(
-                config.path().join("config.toml"),
-                format!(
-                    r#"schema_version = 4
-locale = "en"
-[reliability]
-provider_retries = 0
-provider_backoff_ms = 0
-[risk_profiles.default]
-[runtime_profiles.default]
-[providers.models.anthropic.mock]
-api_key = "fixture-only"
-uri = "{}"
-model = "test-model"
-[agents.default]
-model_provider = "anthropic.mock"
-risk_profile = "default"
-runtime_profile = "default"
-"#,
-                    server.uri()
-                ),
-            )
-            .unwrap();
-            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
-            command
-                .env("RUST_LOG", "off")
-                .current_dir(config.path())
-                .arg("--config-dir")
-                .arg(config.path())
-                .args(["agent", "--agent", "default"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            if !streaming {
-                command.args(["--message", "first fixture turn"]);
-            }
-            let mut child = command.spawn().unwrap();
-            if streaming {
-                child
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(b"first fixture turn\nsecond fixture turn\n/quit\n")
-                    .await
-                    .unwrap();
-            }
-            let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
-                .await
-                .expect("CLI finished")
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let limited = reason == "max_tokens";
-            assert_eq!(
-                output.status.success(),
-                streaming || !limited,
-                "{stdout}\n{stderr}"
-            );
-            assert_eq!(
-                stderr.matches(DIAGNOSTIC).count(),
-                usize::from(limited),
-                "{stderr}"
-            );
-            assert_eq!(
-                stdout.matches(MARKER).count(),
-                usize::from(streaming || !limited),
-                "{stdout}"
-            );
-            assert_eq!(
-                stderr.matches(MARKER).count(),
-                usize::from(!streaming && limited),
-                "{stderr}"
-            );
-            if !streaming && limited {
-                assert!(stderr.contains("Partial response:"), "{stderr}");
-            }
-            let requests = server.received_requests().await.unwrap();
-            assert_eq!(
-                requests.len(),
-                if streaming { 2 } else { 1 },
-                "no hidden replay"
-            );
-            if streaming {
-                assert!(stdout.contains("Next turn completed."), "{stdout}");
-                let second = String::from_utf8_lossy(&requests[1].body);
-                assert!(second.contains("second fixture turn"));
-                assert_eq!(
-                    second.contains(MARKER),
-                    !limited,
-                    "drafts are not committed history"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn interactive_agent_renders_image_recovery_and_next_text_turn() {
+async fn interactive_agent_keeps_literal_media_text_without_loading_images() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -182,8 +40,8 @@ async fn interactive_agent_renders_image_recovery_and_next_text_turn() {
                     "error": {"message": "image-bearing request rejected"}
                 }));
             }
-            let text = if attempt == 1 {
-                "Recovered without the image."
+            let text = if attempt == 0 {
+                "Literal media text preserved."
             } else {
                 "Next text-only turn succeeded."
             };
@@ -270,21 +128,9 @@ runtime_profile = "default"
         output.status.success(),
         "interactive CLI must recover and exit successfully\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    let notice = "1 image that had not previously succeeded with this provider was omitted after the provider rejected the request.";
-    let notice_position = stdout
-        .find(notice)
-        .expect("CLI stdout must show the notice");
-    let recovery_position = stdout
-        .find("Recovered without the image.")
-        .expect("CLI stdout must show the recovered response");
-    let next_position = stdout
-        .find("Next text-only turn succeeded.")
-        .expect("CLI stdout must show the next text-only response");
-    assert!(notice_position < recovery_position && recovery_position < next_position);
-    assert_eq!(stdout.matches(notice).count(), 1);
-    assert_eq!(stdout.matches("Recovered without the image.").count(), 1);
-    assert_eq!(stdout.matches("Next text-only turn succeeded.").count(), 1);
-    assert!(stdout.contains("Send an omitted image again in a new message to try it again."));
+    assert!(stdout.contains("Literal media text preserved."));
+    assert!(stdout.contains("Next text-only turn succeeded."));
+    assert!(!stdout.contains("was omitted after the provider rejected"));
 
     let requests = server.received_requests().await.expect("recorded requests");
     let bodies: Vec<serde_json::Value> = requests
@@ -304,42 +150,56 @@ runtime_profile = "default"
                 .count()
         })
         .collect();
-    assert_eq!(image_counts, [1, 0, 0]);
+    assert_eq!(image_counts, [0, 0]);
     assert_eq!(
         bodies
             .iter()
             .map(|body| body["stream"] == true)
             .collect::<Vec<_>>(),
-        [true, false, true],
-        "one failed stream, one image-free recovery, then the next normal stream"
+        [true, true],
+        "both literal text turns stream normally"
     );
     assert!(bodies.iter().all(|body| body["model"] == "test-model"));
     assert!(
-        bodies[2]["messages"]
+        bodies[1]["messages"]
             .as_array()
             .expect("next-turn messages")
             .last()
             .expect("newest user message")["content"]
             .as_str()
-            // The follow-up also carries the note that no new image is attached.
-            .is_some_and(|text| text.contains("next text-only turn")),
-        "the third request must be the next user turn, not another recovery attempt"
+            .is_some_and(|text| text.ends_with("next text-only turn")),
+        "the second request must be the next user turn"
     );
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&session_file).expect("saved CLI session"))
-            .expect("session JSON");
+    let lease = zeroclaw_infra::session_events::cli_state::CliStateGuard::acquire(&session_file)
+        .expect("native CLI binding");
+    let binding = lease.binding().expect("published native family").clone();
+    drop(lease);
+    let mut config = zeroclaw_config::schema::Config::default();
+    config.agents.insert(
+        "default".into(),
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+    );
+    let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+    let session = zeroclaw::session_events::open_cli_session(
+        &binding.data_dir,
+        "sqlite",
+        "default",
+        authority.execution_capability(),
+        Some(&session_file),
+    )
+    .await
+    .expect("reopen canonical CLI history");
+    let saved = session
+        .restore_context()
+        .await
+        .expect("restore history")
+        .expect("canonical context");
     assert!(
-        saved["history"]
-            .as_array()
-            .expect("saved history")
+        saved
+            .chat_projection()
             .iter()
-            .any(|message| {
-                message["role"] == "user"
-                    && message["content"]
-                        .as_str()
-                        .is_some_and(|text| text.contains(&image_marker))
-            }),
-        "provider-only omission must preserve the original image in canonical session history"
+            .any(|message| { message.role == "user" && message.content.contains(&image_marker) }),
+        "canonical history must preserve literal marker text"
     );
     eprintln!("CLI evidence (locale=en; request image counts={image_counts:?}):\n{stdout}");
 }

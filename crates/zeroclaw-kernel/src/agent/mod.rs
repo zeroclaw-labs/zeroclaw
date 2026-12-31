@@ -1,6 +1,7 @@
 #[allow(clippy::module_inception)]
 pub mod agent;
 pub(crate) mod approval_bridge;
+mod capabilities;
 pub mod classifier;
 pub mod context_analyzer;
 pub mod cost;
@@ -80,8 +81,6 @@ pub use loop_::{
 mod tests;
 
 #[cfg(test)]
-mod qwen_video_tests;
-
 #[cfg(test)]
 mod turn_characterization;
 

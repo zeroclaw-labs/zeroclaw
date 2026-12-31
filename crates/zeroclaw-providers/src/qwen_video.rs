@@ -20,9 +20,8 @@ pub async fn with_video_read_policy<F: std::future::Future>(
 pub(crate) fn current_read_policy() -> Option<Arc<SecurityPolicy>> {
     VIDEO_READ_POLICY.try_with(Clone::clone).ok().flatten()
 }
-use zeroclaw_api::media::MarkerKind;
+use zeroclaw_api::media::AttachmentKind;
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 
 // Qwen's compatible API documents raw Base64 video files strictly below 7 MB.
 const MAX_VIDEO_BYTES: usize = 7_000_000 - 1;
@@ -82,7 +81,7 @@ pub(crate) fn supports_model(model: &str) -> bool {
 /// retained text is never scanned again by the wire serializer.
 pub(crate) struct PreparedVideoMessage {
     pub text: String,
-    pub videos: Vec<String>,
+    pub attachments: Vec<zeroclaw_api::media::AttachmentReference>,
 }
 
 pub(crate) async fn prepare_messages(
@@ -95,25 +94,17 @@ pub(crate) async fn prepare_messages(
     for (index, message) in messages.iter().enumerate().rev() {
         let mut result = PreparedVideoMessage {
             text: message.content.clone(),
-            videos: Vec::new(),
+            attachments: message.attachments.clone(),
         };
-        if let Some(mut carrier) = classify(&message.role, &message.content) {
-            if !carrier.declared
-                || !carrier
-                    .attachments
-                    .iter()
-                    .any(|a| a.kind == MarkerKind::Video)
-            {
-                prepared.push(result);
-                continue;
-            }
-            let mut attachments = Vec::with_capacity(carrier.attachments.len());
-            for mut attachment in std::mem::take(&mut carrier.attachments) {
-                if attachment.kind != MarkerKind::Video {
-                    attachments.push(attachment);
+        let tool_result = message.tool_result.is_some();
+        if tool_result || message.role == "user" && !message.attachments.is_empty() {
+            let mut retained = Vec::with_capacity(message.attachments.len());
+            for mut attachment in std::mem::take(&mut result.attachments) {
+                if attachment.kind != AttachmentKind::Video {
+                    retained.push(attachment);
                     continue;
                 }
-                let unavailable = if !current_tools.contains(&index) {
+                let unavailable = if tool_result && !current_tools.contains(&index) {
                     Some("video omitted from an earlier user turn".to_string())
                 } else if !supports_model(model) {
                     Some("Qwen model does not support video-file input".to_string())
@@ -122,45 +113,20 @@ pub(crate) async fn prepare_messages(
                         Ok(bytes) => {
                             remaining_bytes -= bytes.len();
                             attachment.target = format!("{DATA_PREFIX}{}", STANDARD.encode(bytes));
-                            attachments.push(attachment);
+                            retained.push(attachment);
                             None
                         }
                         Err(error) => Some(format!("video unavailable: {error:#}")),
                     }
                 };
                 if let Some(notice) = unavailable {
-                    carrier.text.push_str(&format!("\n[tool {notice}]"));
+                    let source = if tool_result { "tool " } else { "" };
+                    result.text.push_str(&format!("\n[{source}{notice}]"));
                 }
             }
-            result.text = rebuild_carrier(&message.role, &message.content, &carrier, &attachments);
+            result.attachments = retained;
             prepared.push(result);
             continue;
-        }
-        if message.role == "user"
-            && !is_tool_result_carrier(&message.role, &message.content)
-            && supports_model(model)
-        {
-            let mut remaining = message.content.as_str();
-            let mut text = String::new();
-            while let Some((before, source, rest)) = next_video_marker(remaining) {
-                text.push_str(before);
-                match load_video(source.trim(), remaining_bytes).await {
-                    Ok(bytes) => {
-                        remaining_bytes -= bytes.len();
-                        result
-                            .videos
-                            .push(format!("{DATA_PREFIX}{}", STANDARD.encode(bytes)));
-                    }
-                    Err(_) => {
-                        text.push_str(PREFIX);
-                        text.push_str(source);
-                        text.push(']');
-                    }
-                }
-                remaining = rest;
-            }
-            text.push_str(remaining);
-            result.text = text;
         }
         prepared.push(result);
     }
@@ -330,21 +296,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn video_input_preserves_unsupported_and_over_budget_markers() {
+    async fn video_input_uses_only_declared_attachments_and_respects_byte_budget() {
+        use zeroclaw_api::media::AttachmentReference;
+
         let inline = format!("{DATA_PREFIX}{}", STANDARD.encode(MP4));
         let input = ChatMessage::user(format!("[VIDEO:{inline}]"));
         let expected = input.content.clone();
-        let prepared = prepare_messages(&[input], "qwen-turbo").await;
+        let prepared = prepare_messages(&[input], "qwen3.8-flash").await;
         assert_eq!(prepared[0].text, expected);
-        assert!(prepared[0].videos.is_empty());
+        assert!(prepared[0].attachments.is_empty());
         assert!(supports_model("qwen3.8-flash-0902"));
         assert!(!supports_model("qwen3.8-flash-invented"));
         let bytes = [MP4, &vec![0; MAX_VIDEO_BYTES / 2]].concat();
-        let inline = format!("{DATA_PREFIX}{}", STANDARD.encode(bytes));
-        let input = ChatMessage::user(format!("[VIDEO:{inline}] [VIDEO:{inline}]"));
+        let video = AttachmentReference {
+            kind: AttachmentKind::Video,
+            target: format!("{DATA_PREFIX}{}", STANDARD.encode(bytes)),
+        };
+        let input = ChatMessage::user("Describe the clips")
+            .with_attachments(vec![video.clone(), video.clone()]);
+        let unsupported = prepare_messages(std::slice::from_ref(&input), "qwen-turbo").await;
+        assert!(unsupported[0].attachments.is_empty());
         let prepared = prepare_messages(&[input], "qwen3.8-flash").await;
-        assert_eq!(prepared[0].videos.len(), 1);
-        assert!(prepared[0].text.contains(&format!("[VIDEO:{inline}]")));
+        assert_eq!(prepared[0].attachments, vec![video]);
+        assert!(prepared[0].text.contains("byte budget"));
     }
     #[tokio::test]
     async fn video_paths_obey_current_agent_policy() {

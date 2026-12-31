@@ -517,7 +517,7 @@ pub async fn handle_sop_decide(
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
-        session_key = %run_id,
+        session_id = %run_id,
         agent_alias = %agent_alias,
         channel = "gateway",
     );

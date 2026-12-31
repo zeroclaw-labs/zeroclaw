@@ -7,6 +7,11 @@
 //! Core ZeroClaw kernel: agent loop, runtime composition, control plane,
 //! live config authority, hooks, identity, peers, subagent orchestration,
 //! narrow subsystem ports, and core agent-callable tools.
+// The session cutover keeps a few internal compatibility paths spelling the
+// package name explicitly. Alias the crate once so those paths remain local
+// to kernel and cannot become a dependency cycle.
+extern crate self as zeroclaw_kernel;
+pub mod session;
 
 pub use zeroclaw_i18n as i18n;
 pub use zeroclaw_infra::cli_input;
@@ -38,3 +43,5 @@ pub mod subagent;
 pub mod tools;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
+pub mod approval_gate;
+pub mod tool_execution;

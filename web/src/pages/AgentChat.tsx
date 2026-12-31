@@ -2,15 +2,16 @@ import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
-import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
+import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/pages/chatUrlPrompt.logic';
+import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
 import { ApiError, uploadChatImage } from '@/lib/api';
+import type { AttachmentReference } from '@/types/api';
 import { useDraft } from '@/hooks/useDraft';
 import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
-import { visibleStreamText } from '@/contexts/turnStream.logic';
 import {
   commandsFor,
   helpText,
@@ -22,7 +23,6 @@ import {
 import { Button, Card } from '@/components/ui';
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import ChatWorkspace from '@/pages/ChatWorkspace';
-import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/pages/chatUrlPrompt.logic';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
@@ -31,7 +31,7 @@ import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
 import RouteUsage from '@/components/RouteUsage';
-import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
+import { visibleStreamText } from '@/contexts/turnStream.logic';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -46,13 +46,13 @@ const markdownComponents: Components = {
     ),
 };
 
+/** Format token count with commas (e.g., 12345 -> "12,345"). */
 /** Grow the message box to fit its text, up to the height at which it scrolls. */
 function fitComposerHeight(field: HTMLTextAreaElement): void {
   field.style.height = 'auto';
   field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
 }
 
-/** Format token count with commas (e.g., 12345 -> "12,345"). */
 function fmtTokens(n: number): string {
   return n.toLocaleString();
 }
@@ -108,8 +108,12 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, 
 }
 
 /**
- * Passes the route's alias to ChatWorkspace. The unkeyed workspace keeps its
- * open panes and their WebSockets across chat routes and tab switches.
+ * Route entry point for `/agent/:alias`. Reads the alias from the URL and
+ * hands it to the multi-agent ChatWorkspace as the initial chat to open and
+ * activate. The workspace itself owns the set of open chats and never
+ * remounts on tab/layout switches, so the alias is passed as a prop (not used
+ * as a React `key`) — that keeps every chat's AgentProvider WebSocket alive
+ * across tab switches. Missing alias → redirect to the agents list.
  */
 export default function AgentChat() {
   const { alias } = useParams<{ alias: string }>();
@@ -225,6 +229,7 @@ export function AgentChatInner({
     takeUnsentMessage,
     error,
     typing,
+    detachedTurn,
     streamingContent,
     streamingThinking,
     currentModel,
@@ -255,31 +260,30 @@ export function AgentChatInner({
   // agent's model (that rewrites its config for everyone), upload, or open the
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
-  const avatar = useAgentAvatar(agentAlias);
   const commands = useMemo(() => commandsFor(operator), [operator]);
-  // The command popover shows while the box holds only a command token (a
-  // single leading '/' with no space yet) that matches at least one command.
-  const commandHintFor = useCallback((value: string): boolean => (
-    /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0
-  ), [commands]);
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
   const canSend = connected || startsConversationOnSend;
   // Nothing can be typed while the conversation is connecting, still loading,
   // or mid-turn.
   const composerDisabled = !canSend || typing || !hydrated;
-  // The live bubble shows only visible prose. A model can stream blank lines
-  // (or nothing but blank lines) around a tool call.
   const liveContent = visibleStreamText(streamingContent);
 
   // Keyed by conversation, not just alias: with the same agent open in two
   // panes an alias-only key would make both share one draft, so typing in one
   // would overwrite the other's unsent message.
   const draftKey = `${DRAFT_KEY_PREFIX}.${agentAlias}.${sessionId}`;
-  const { draft, saveDraft, clearDraft } = useDraft(draftKey);
+  const { draft, saveDraft, clearDraft, attachments: savedAttachments, updateAttachments } = useDraft(draftKey);
+  const [attachmentDraft, setAttachmentDraft] = useState<{ key: string; items: AttachmentReference[] }>({ key: draftKey, items: savedAttachments });
+  const pendingAttachments = attachmentDraft.key === draftKey ? attachmentDraft.items : savedAttachments;
+  const writeAttachments = useCallback((update: (previous: AttachmentReference[]) => AttachmentReference[]) => {
+    setAttachmentDraft({ key: draftKey, items: updateAttachments(update) });
+  }, [draftKey, updateAttachments]);
+  const conversationKeyRef = useRef(draftKey);
+  conversationKeyRef.current = draftKey;
   const [input, setInput] = useState(draft);
   // Mirror of `input` for writers that run after an await (an attachment
-  // marker landing once the operator has typed more). A functional update
+  // upload landing once the operator has typed more). A functional update
   // against React state alone could not also hand the final value to the draft
   // store, so the updater form of applyInput resolves against this instead.
   const inputValueRef = useRef(input);
@@ -300,7 +304,7 @@ export function AgentChatInner({
 
   /**
    * Single writer for the live composer text. Every change to what the
-   * operator has typed (keystrokes, slash-command completion, a marker
+   * operator has typed (keystrokes, slash-command completion, an attachment
    * appended by a later feature) goes through here so the per-conversation
    * draft store stays in step with the textarea. A bare `setInput` would leave
    * the stored draft behind and lose the change on the next conversation
@@ -316,6 +320,9 @@ export function AgentChatInner({
   const [showModelDropdown, setShowModelDropdown] = useState(false);
   // Slash-command autocomplete popover. Shown while the input begins
   // with a single '/' and the token still matches at least one command.
+  const commandHintFor = useCallback((value: string): boolean => (
+    /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0
+  ), [commands]);
   const [showCommandHint, setShowCommandHint] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [compact, setCompact] = useState(() => {
@@ -370,11 +377,6 @@ export function AgentChatInner({
     takeUnsentMessage();
   }, [unsentMessage, prependToComposer, takeUnsentMessage]);
 
-  // A prompt the page URL carried (`?q=`) is put in the composer and left
-  // there: a link can fill the box, and only the operator's Enter or Send
-  // sends it. Until then the prompt is held, and dictation's silence timeout
-  // does not send a box that contains it (see below).
-  // The conversation whose composer gets the caret once it can be typed in.
   const [caretPendingFor, setCaretPendingFor] = useState<string | null>(null);
   const urlProgress = useRef<{ request: ChatUrlRequest; outgoingSession: string | null } | null>(null);
   useEffect(() => {
@@ -445,7 +447,7 @@ export function AgentChatInner({
       typing,
       // Same readiness as the textarea's `disabled` prop: with one conversation
       // per socket, a close mid-turn leaves the box usable while disconnected.
-      inputEnabled: canSend && hydrated,
+      inputEnabled: canSend && hydrated && !detachedTurn,
       inputVisible: el !== null && el.getClientRects().length > 0,
       focusOwner: chatInputFocusOwner(
         document.activeElement,
@@ -457,7 +459,7 @@ export function AgentChatInner({
     if (action === 'arm') refocusArmedRef.current = true;
     if (action === 'focus' || action === 'skip') refocusArmedRef.current = false;
     if (action === 'focus') el?.focus();
-  }, [typing, canSend, hydrated]);
+  }, [typing, canSend, hydrated, detachedTurn]);
 
   const scrollToTail = useCallback(() => {
     const pane = messagesContainerRef.current;
@@ -621,8 +623,9 @@ export function AgentChatInner({
   const cancelVoiceCapture = useRef<(() => void) | null>(null);
   const cancelVoiceAutoSend = useRef<(() => void) | null>(null);
   const handleSend = () => {
+    if (uploading) return;
     const trimmed = input.trim();
-    if (!trimmed) return;
+    if (!trimmed && pendingAttachments.length === 0) return;
     const command = isSlashCommand(trimmed);
     if (!command && !canSend) return;
     cancelVoiceCapture.current?.();
@@ -636,16 +639,18 @@ export function AgentChatInner({
     // reconnect paths inside the context.
     if (command) {
       runCommand(trimmed);
+      saveDraft('');
     } else {
       if (!canSend) return;
       // `//` is the documented escape for a literal leading slash;
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
-      sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed);
+      sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed, pendingAttachments);
+      writeAttachments(() => []);
+      releaseExplicitSend(draftKey, input);
+      clearDraft();
     }
     setShowCommandHint(false);
     writeInput('');
-    clearDraft();
-    releaseExplicitSend(draftKey, input);
     if (inputRef.current) {
       inputRef.current.style.height = 'auto';
       inputRef.current.focus();
@@ -655,9 +660,7 @@ export function AgentChatInner({
   useEffect(() => {
     if (!voiceSubmitRequested) return;
     setVoiceSubmitRequested(null);
-    // A voice timeout submits a normal ready draft, never a local slash command,
-    // and never a box that still holds a prompt a link put there: that waits
-    // for the operator's own Enter or Send, with the dictated text after it.
+    // A voice timeout submits a normal ready draft, never a local slash command.
     if (voiceSubmitRequested === draftKey && !awaitsExplicitSend(draftKey, input) && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
   });
 
@@ -677,8 +680,8 @@ export function AgentChatInner({
   };
 
   // ── Image upload (picker + drag-and-drop) ──────────────────────────────
-  // Both gestures funnel into one helper: upload each file, then append the
-  // returned [IMAGE:<path>] marker to the draft so the user can add context
+  // Both gestures upload files and retain their typed references alongside the draft.
+  // The user can add context
   // before sending. The gateway sniffs the payload by magic bytes; the
   // client-side type filter only spares an obviously wrong file the round
   // trip. Failures surface as chat-local messages (same channel as unknown
@@ -693,6 +696,7 @@ export function AgentChatInner({
   const uploadImages = useCallback(async (files: Iterable<File>) => {
     const list = Array.from(files);
     if (list.length === 0) return;
+    const uploadConversation = draftKey;
     setUploading(true);
     try {
       for (const file of list) {
@@ -702,8 +706,9 @@ export function AgentChatInner({
         }
         try {
           const res = await uploadChatImage(agentAlias, file);
-          applyInput((prev) => `${prev && !prev.endsWith(' ') ? `${prev} ` : prev}${res.marker} `);
+          writeAttachments((previous) => [...previous, res.attachment]);
         } catch (err) {
+          if (conversationKeyRef.current !== uploadConversation) return;
           const message = err instanceof ApiError
             ? err.envelope.message
             : err instanceof Error ? err.message : String(err);
@@ -714,7 +719,7 @@ export function AgentChatInner({
       setUploading(false);
       inputRef.current?.focus();
     }
-  }, [agentAlias, addLocalMessage, applyInput]);
+  }, [agentAlias, addLocalMessage, draftKey, writeAttachments]);
 
   const dragHasFiles = (e: React.DragEvent) => e.dataTransfer.types.includes('Files');
 
@@ -749,8 +754,9 @@ export function AgentChatInner({
     // Typing takes the draft back from dictation; it must not be sent without a click.
     cancelVoiceAutoSend.current?.();
     applyInput(value);
-    // Hide the command popover once the user moves to arguments or the token
-    // no longer matches any command.
+    // Show the command popover while typing the command token (a single
+    // leading '/' with no space yet). Hide once the user moves to arguments or
+    // the token no longer matches any command.
     setShowCommandHint(commandHintFor(value));
     fitComposerHeight(e.target);
   };
@@ -909,7 +915,7 @@ export function AgentChatInner({
           pane's header. */}
       <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex items-center gap-2 min-w-0">
-          <AvatarIcon src={avatar} className="h-4 w-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
+          <Bot className="h-4 w-4 shrink-0 text-pc-accent" />
           <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
           {operator && (
             <Link
@@ -923,7 +929,7 @@ export function AgentChatInner({
           )}
         </div>
 
-        <div className="relative flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
+        <div className="flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
           {/* Nothing to list or reopen when each socket is its own conversation. */}
           {!conversationPerSocket && <SessionPicker agentAlias={agentAlias} />}
 
@@ -1071,12 +1077,12 @@ export function AgentChatInner({
       <div
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
-        className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
+        className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
             <div className="h-14 w-14 rounded-[var(--radius-lg)] flex items-center justify-center mb-4 bg-pc-accent/10">
-              <AvatarIcon src={avatar} className="h-7 w-7 text-pc-accent" imageClassName="h-full w-full" />
+              <Bot className="h-7 w-7 text-pc-accent" />
             </div>
             {/* Until the transcript lands, an empty list means "still loading",
                 not "empty conversation" — saying the latter misreports a
@@ -1104,7 +1110,6 @@ export function AgentChatInner({
             <MessageItem
               key={msg.id}
               msg={msg}
-              avatar={avatar}
               idx={idx}
               compact={compact}
               isCopied={copiedId === msg.id}
@@ -1116,7 +1121,7 @@ export function AgentChatInner({
         {typing && (
           <div className="flex items-start gap-3 animate-fade-in">
             <div className="flex-shrink-0 w-8 h-8 rounded-[var(--radius-md)] flex items-center justify-center border border-pc-border bg-pc-elevated">
-              <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
+              <Bot className="h-4 w-4 text-pc-accent" />
             </div>
             {liveContent || streamingThinking ? (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
@@ -1144,7 +1149,7 @@ export function AgentChatInner({
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
+      <div className="border-t border-pc-border bg-pc-surface p-4">
         {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
@@ -1173,6 +1178,18 @@ export function AgentChatInner({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+        {pendingAttachments.length > 0 && (
+          <div className="flex flex-wrap gap-2 max-w-4xl mx-auto mb-2">
+            {pendingAttachments.map((attachment, index) => (
+              <button key={`${attachment.target}-${index}`} type="button"
+                className="text-xs border rounded px-2 py-1"
+                aria-label={t('common.delete')}
+                onClick={() => writeAttachments((previous) => previous.filter((_, i) => i !== index))}>
+                {attachment.target.split(/[\\/]/).pop()} ×
+              </button>
+            ))}
           </div>
         )}
         <div className="flex items-end gap-3 max-w-4xl mx-auto">
@@ -1244,7 +1261,7 @@ export function AgentChatInner({
               variant="primary"
               size="md"
               onClick={handleSend}
-              disabled={!canSend || !hydrated || !input.trim()}
+              disabled={!canSend || !hydrated || uploading || (!input.trim() && pendingAttachments.length === 0)}
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.send')}
             >
@@ -1290,7 +1307,6 @@ export function AgentChatInner({
 // row re-renders when the copy indicator flips.
 interface MessageItemProps {
   msg: ChatMessage;
-  avatar: string | null;
   idx: number;
   compact: boolean;
   isCopied: boolean;
@@ -1300,7 +1316,6 @@ interface MessageItemProps {
 
 const MessageItem = memo(function MessageItem({
   msg,
-  avatar,
   idx,
   compact,
   isCopied,
@@ -1335,7 +1350,7 @@ const MessageItem = memo(function MessageItem({
           ) : msg.role === 'user' ? (
             <User className="h-4 w-4 text-pc-accent" />
           ) : (
-            <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
+            <Bot className="h-4 w-4 text-pc-accent" />
           )}
         </div>
       )}
@@ -1362,6 +1377,14 @@ const MessageItem = memo(function MessageItem({
           ) : (
             <p className={`${compact ? 'text-xs' : 'text-sm'} whitespace-pre-wrap break-words leading-relaxed`}>{cleanContent}</p>
           )}
+          {msg.attachments?.map((attachment, index) => (
+            <p key={index} className="text-xs mt-1 break-all text-pc-text-muted">
+              {attachment.kind}: {attachment.target.startsWith('data:') ? attachment.target.slice(5, attachment.target.indexOf(';')) : attachment.target.split(/[\\/]/).pop()}
+            </p>
+          ))}
+          {msg.fileIds?.map((fileId) => (
+            <p key={fileId} className="text-xs mt-1 break-all text-pc-text-muted">{fileId}</p>
+          ))}
           {!compact && (
             <p className="text-[10px] mt-1.5 text-pc-text-faint">
               {msg.timestamp.toLocaleTimeString()}

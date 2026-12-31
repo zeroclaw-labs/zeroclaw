@@ -111,6 +111,7 @@ impl ModelProvider for ShellCallingProvider {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -184,6 +185,7 @@ impl ModelProvider for TextProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -257,6 +259,7 @@ impl ModelProvider for CaptureProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -1519,8 +1522,8 @@ fn start_single_same_agent_step(
 #[tokio::test]
 async fn a_same_agent_step_in_a_bound_loop_routes_vision_through_the_binding() {
     use crate::composition::test_support::{
-        IMAGE_TURN, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
-        capabilities_with_providers, counting_endpoint,
+        VISION_REFUSAL, VISION_REPLY, VisionRouteProviders, capabilities_with_providers,
+        counting_endpoint, image_turn_message,
     };
 
     let principal =
@@ -1554,9 +1557,12 @@ async fn a_same_agent_step_in_a_bound_loop_routes_vision_through_the_binding() {
             capabilities: capabilities_with_providers(Arc::clone(&providers) as _),
             principal: Some(principal.clone()),
         };
-        let (engine, run_id, action) = start_single_same_agent_step(IMAGE_TURN);
+        let (engine, run_id, action) = start_single_same_agent_step("describe this image");
         let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
-        let mut history = vec![ChatMessage::system("helper system prompt")];
+        let mut history = vec![
+            ChatMessage::system("helper system prompt"),
+            image_turn_message(),
+        ];
         let mut exec_cache = std::collections::HashMap::new();
 
         drive_step_full(
@@ -2121,6 +2127,7 @@ impl ModelProvider for CronAddProvider {
     ) -> Result<ChatResponse> {
         let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(ChatResponse {
+            output_blocks: vec![],
             text: Some(if first { "" } else { "done" }.to_string()),
             tool_calls: first
                 .then(|| ToolCall {
@@ -2594,6 +2601,7 @@ impl ModelProvider for ChildSwitchProvider {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -3141,6 +3149,7 @@ impl ModelProvider for TrimmingProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

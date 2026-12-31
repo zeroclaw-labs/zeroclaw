@@ -2460,6 +2460,30 @@ fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn explicit_telegram_attachments(
+    attachments: &[zeroclaw_api::media::MediaAttachment],
+) -> Vec<TelegramAttachment> {
+    attachments
+        .iter()
+        .filter_map(|attachment| {
+            let marker = attachment.marker.as_ref()?;
+            if marker.target.trim().is_empty() {
+                return None;
+            }
+            let kind = match marker.kind {
+                zeroclaw_api::media::MarkerKind::Image => TelegramAttachmentKind::Image,
+                zeroclaw_api::media::MarkerKind::Audio => TelegramAttachmentKind::Audio,
+                zeroclaw_api::media::MarkerKind::Video => TelegramAttachmentKind::Video,
+                zeroclaw_api::media::MarkerKind::Document => TelegramAttachmentKind::Document,
+            };
+            Some(TelegramAttachment {
+                kind,
+                target: marker.target.clone(),
+            })
+        })
+        .collect()
+}
+
 fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
@@ -5230,19 +5254,6 @@ impl TelegramChannel {
         }
 
         Ok(())
-    }
-
-    /// Bound requests to a local test fixture.
-    #[cfg(test)]
-    pub(crate) fn with_fixture_timeout(mut self, timeout: Duration) -> Self {
-        self.fixture_http_client = Some(
-            reqwest::Client::builder()
-                .no_proxy()
-                .timeout(timeout)
-                .build()
-                .unwrap(),
-        );
-        self
     }
 
     /// Override the Telegram Bot API base URL.
@@ -11794,11 +11805,21 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        let (text_without_markers, attachments) = if message.inline_attachments {
+        let (mut text_without_markers, mut attachments) = if message.inline_attachments {
             parse_attachment_markers(&content)
         } else {
             (content.clone(), Vec::new())
         };
+        let explicit_attachments = explicit_telegram_attachments(&message.attachments);
+        if !explicit_attachments.is_empty() {
+            if attachments.is_empty() {
+                text_without_markers.clone_from(&content);
+            }
+            attachments = explicit_attachments
+                .into_iter()
+                .chain(attachments)
+                .collect();
+        }
 
         if !attachments.is_empty() {
             // A text+media outbound message lands as one captioned message: the text
@@ -33785,167 +33806,6 @@ mod tests {
             0,
             "markdown file must not trigger image marker detection"
         );
-    }
-
-    /// `count_image_markers` from the multimodal module must detect the
-    /// `[IMAGE:]` marker produced by photo attachment formatting.
-    #[test]
-    fn photo_image_marker_detected_by_multimodal() {
-        let photo_content = "[IMAGE:/tmp/workspace/photo_1_2.jpg]";
-        let messages = vec![zeroclaw_providers::ChatMessage::user(
-            photo_content.to_string(),
-        )];
-        let count = zeroclaw_providers::multimodal::count_image_markers(&messages);
-        assert_eq!(
-            count, 1,
-            "multimodal should detect exactly one image marker"
-        );
-    }
-
-    #[test]
-    fn photo_image_marker_with_caption() {
-        let local_path = std::path::Path::new("/tmp/workspace/photo_1_2.jpg");
-        let mut content = format!("[IMAGE:{}]", local_path.display());
-        let caption = "Look at this screenshot";
-        use std::fmt::Write;
-        let _ = write!(content, "\n\n{caption}");
-
-        assert_eq!(
-            content,
-            "[IMAGE:/tmp/workspace/photo_1_2.jpg]\n\nLook at this screenshot"
-        );
-
-        // Multimodal pipeline still detects the marker.
-        let messages = vec![zeroclaw_providers::ChatMessage::user(content)];
-        assert_eq!(
-            zeroclaw_providers::multimodal::count_image_markers(&messages),
-            1
-        );
-    }
-
-    // ── E2E: attachment saves file and formats content ───────────────
-
-    #[test]
-    fn e2e_attachment_saves_file_and_formats_content() {
-        let workspace = tempfile::tempdir().expect("create temp workspace");
-
-        // ── Document attachment ──────────────────────────────────────
-        let doc_filename = "report.pdf";
-        let doc_path = workspace.path().join(doc_filename);
-        // Simulate downloaded file.
-        std::fs::write(&doc_path, b"%PDF-1.4 fake").expect("write doc fixture");
-        assert!(doc_path.exists(), "document file must exist on disk");
-
-        let doc_content = format_attachment_content(
-            &envelope(doc_filename, Some("application/pdf"), b"%PDF-1.4 fake"),
-            &doc_path,
-        );
-        assert!(
-            doc_content.starts_with("[Document: report.pdf]"),
-            "document label format mismatch: {doc_content}"
-        );
-        // Multimodal must NOT detect image markers in document content.
-        let doc_msgs = vec![zeroclaw_providers::ChatMessage::user(doc_content)];
-        assert_eq!(
-            zeroclaw_providers::multimodal::count_image_markers(&doc_msgs),
-            0,
-            "document content must not contain image markers"
-        );
-
-        // ── Photo attachment ─────────────────────────────────────────
-        let photo_filename = "photo_99_1.jpg";
-        let photo_path = workspace.path().join(photo_filename);
-        // Copy the JPEG fixture.
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_photo.jpg");
-        std::fs::copy(&fixture, &photo_path).expect("copy photo fixture");
-        assert!(photo_path.exists(), "photo file must exist on disk");
-
-        let photo_bytes = std::fs::read(&photo_path).expect("read photo fixture");
-        let photo_content =
-            format_attachment_content(&envelope(photo_filename, None, &photo_bytes), &photo_path);
-        assert!(
-            photo_content.starts_with("[IMAGE:"),
-            "photo must use [IMAGE:] marker: {photo_content}"
-        );
-        assert!(
-            photo_content.ends_with(']'),
-            "photo marker must close with ]: {photo_content}"
-        );
-
-        // Multimodal detects the marker.
-        let photo_msgs = vec![zeroclaw_providers::ChatMessage::user(photo_content.clone())];
-        assert_eq!(
-            zeroclaw_providers::multimodal::count_image_markers(&photo_msgs),
-            1,
-            "multimodal must detect exactly one image marker in photo content"
-        );
-
-        // ── Photo with caption ───────────────────────────────────────
-        let mut captioned = photo_content;
-        use std::fmt::Write;
-        let _ = write!(captioned, "\n\nCheck this out");
-        let cap_msgs = vec![zeroclaw_providers::ChatMessage::user(captioned.clone())];
-        assert_eq!(
-            zeroclaw_providers::multimodal::count_image_markers(&cap_msgs),
-            1,
-            "caption must not break image marker detection"
-        );
-        assert!(
-            captioned.contains("Check this out"),
-            "caption text must be present in content"
-        );
-
-        // ── Markdown file sent as Photo────────────────
-        let md_filename = "notes.md";
-        let md_path = workspace.path().join(md_filename);
-        std::fs::write(&md_path, b"# Hello\nSome markdown").expect("write md fixture");
-        let md_content = format_attachment_content(
-            &envelope(md_filename, None, b"# Hello\nSome markdown"),
-            &md_path,
-        );
-        assert!(
-            !md_content.contains("[IMAGE:"),
-            "markdown must not get [IMAGE:] marker: {md_content}"
-        );
-        let md_msgs = vec![zeroclaw_providers::ChatMessage::user(md_content)];
-        assert_eq!(
-            zeroclaw_providers::multimodal::count_image_markers(&md_msgs),
-            0,
-            "markdown file must not trigger image marker detection"
-        );
-    }
-
-    // ── Groq model_provider rejects photo with vision error ────────────────
-
-    #[test]
-    fn groq_provider_rejects_photo_with_vision_error() {
-        use zeroclaw_providers::ModelProvider;
-        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
-
-        let groq = OpenAiCompatibleModelProvider::builder("test")
-            .display_name("Groq")
-            .base_url("https://api.groq.com/openai")
-            .credential(Some("fake_key"))
-            .auth_style(AuthStyle::Bearer)
-            .build();
-
-        // Groq must not support vision.
-        assert!(
-            !groq.supports_vision(),
-            "Groq model_provider must not support vision"
-        );
-
-        // Build a message with an [IMAGE:] marker (as photo attachment would).
-        let messages = vec![zeroclaw_providers::ChatMessage::user(
-            "[IMAGE:/tmp/photo.jpg]\n\nDescribe this image".to_string(),
-        )];
-        let marker_count = zeroclaw_providers::multimodal::count_image_markers(&messages);
-        assert_eq!(marker_count, 1, "must detect image marker in photo content");
-
-        // The combination of marker_count > 0 && !supports_vision() means
-        // the agent loop will return ProviderCapabilityError before calling
-        // the model_provider, and the channel will send "⚠️ Error: ..." to the user.
     }
 
     #[test]

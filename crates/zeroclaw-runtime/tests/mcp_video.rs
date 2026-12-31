@@ -160,7 +160,7 @@ fn check_tool_result(
             user["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("[Tool results]")
+                .starts_with("<tool_result ")
         );
         assert!(messages.iter().all(|m| m["role"] != "tool"));
         user

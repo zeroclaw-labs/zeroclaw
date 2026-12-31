@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -38,6 +38,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::grants::ResolvedGrants;
+use zeroclaw_api::jsonrpc::error_codes::FORBIDDEN;
 use zeroclaw_api::principal::{ActorKind, Principal};
 use zeroclaw_runtime::rpc::auth::{ConnectionAuth, RpcInboundAuth};
 use zeroize::Zeroizing;
@@ -567,15 +568,113 @@ pub enum DashboardCaller {
 
 tokio::task_local! {
     /// The classification of the request being served, for checks that
-    /// see only the request headers (`require_auth`). Set by [`layer`]
-    /// alone, around the rest of the request.
-    static DASHBOARD_CALLER: DashboardCaller;
+    /// see only the request headers (`require_auth`). Authenticated by [`layer`];
+    /// upgrades and spawned turns carry a non-owning policy reference instead.
+    static DASHBOARD_CALLER: (DashboardCaller, Arc<DashboardAuth>);
+    static HISTORY_ADMISSION: HistoryAdmission;
 }
 
 /// The current request's classification, when it carried a session cookie
 /// and sign-in is on.
 pub(crate) fn current_caller() -> Option<DashboardCaller> {
-    DASHBOARD_CALLER.try_with(Clone::clone).ok()
+    DASHBOARD_CALLER.try_with(|(caller, _)| caller.clone()).ok()
+}
+
+/// An in-process key into the existing browser-session authority. It retains
+/// neither credentials, request-time grants nor the session watch's lifetime.
+#[derive(Clone)]
+pub(crate) struct HistoryAdmission {
+    key: [u8; 32],
+    auth: Weak<DashboardAuth>,
+}
+
+impl HistoryAdmission {
+    pub(crate) fn authentication_observation(
+        &self,
+    ) -> anyhow::Result<zeroclaw_api::session_events::AuthenticationObservation> {
+        let auth = self
+            .auth
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("dashboard authentication unavailable"))?;
+        let sessions = auth.sessions.sessions.lock();
+        let session = sessions
+            .get(&self.key)
+            .ok_or_else(|| anyhow::Error::msg("dashboard session ended"))?;
+        Ok((&session.auth.principal).into())
+    }
+    /// The verified caller bound to this dashboard connection. Resolve the
+    /// cookie to the principal already held by the gateway; operating on an
+    /// existing session does not change that session's owner.
+    pub(crate) fn principal_id(&self) -> anyhow::Result<String> {
+        let auth = self
+            .auth
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("dashboard authentication unavailable"))?;
+        let sessions = auth.sessions.sessions.lock();
+        let session = sessions
+            .get(&self.key)
+            .ok_or_else(|| anyhow::Error::msg("dashboard session ended"))?;
+        Ok(session.auth.principal.id.as_str().to_owned())
+    }
+
+    pub(crate) fn current(&self, config: &zeroclaw_config::schema::Config) -> anyhow::Result<()> {
+        let auth = self
+            .auth
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("dashboard authentication unavailable"))?;
+        anyhow::ensure!(!auth.is_retired(), "dashboard session ended");
+        let connection = {
+            let sessions = auth.sessions.sessions.lock();
+            let session = sessions
+                .get(&self.key)
+                .ok_or_else(|| anyhow::Error::msg("dashboard session ended"))?;
+            anyhow::ensure!(
+                !session.ended.is_cancelled() && session.expires_at() > now_unix(),
+                "dashboard session ended"
+            );
+            anyhow::ensure!(
+                config.gateway.dashboard_sign_in.offers(&session.alias)
+                    && config
+                        .oidc
+                        .get(&session.alias)
+                        .is_some_and(|entry| ProviderPin::of(entry) == session.provider),
+                "dashboard sign-in provider removed or replaced"
+            );
+            session.auth.clone()
+        };
+        let grants = auth
+            .inbound
+            .current_grants(&connection)
+            .map_err(|denied| anyhow::Error::msg(denied.message))?;
+        anyhow::ensure!(grants.admin, "dashboard administrator access revoked");
+        Ok(())
+    }
+}
+
+pub(crate) fn history_admission() -> Option<HistoryAdmission> {
+    if let Ok(admission) = HISTORY_ADMISSION.try_with(Clone::clone) {
+        return Some(admission);
+    }
+    DASHBOARD_CALLER
+        .try_with(|(caller, auth)| match caller {
+            DashboardCaller::Session(session) => Some(HistoryAdmission {
+                key: session.key,
+                auth: Arc::downgrade(auth),
+            }),
+            DashboardCaller::Rejected(_) => None,
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) async fn scope_history<F: std::future::Future>(
+    admission: Option<HistoryAdmission>,
+    future: F,
+) -> F::Output {
+    match admission {
+        Some(admission) => HISTORY_ADMISSION.scope(admission, future).await,
+        None => future.await,
+    }
 }
 
 /// The 403 for a signed-in account that is not an administrator, on a
@@ -841,16 +940,6 @@ impl DashboardAuth {
         })
     }
 
-    pub(crate) fn chat_grants(&self, session: &SessionAuth) -> Option<ResolvedGrants> {
-        if session.ended_now().is_some() {
-            return None;
-        }
-        self.inbound
-            .current_grants(&session.connection)
-            .ok()
-            .filter(crate::dashboard_core::may_chat)
-    }
-
     /// Check again, from a long-lived socket, the session a request admitted
     /// earlier: the same checks as for a request.
     pub(crate) async fn recheck(&self, state: &AppState, session: &SessionAuth) -> DashboardCaller {
@@ -920,12 +1009,21 @@ impl DashboardAuth {
         };
         let grants = match self.inbound.current_grants(&auth) {
             Ok(grants) => grants,
+            Err(denied) if denied.code == FORBIDDEN => {
+                // The credential is still valid, but the live policy no
+                // longer grants this principal anything. Keep the session
+                // identity so long-lived sockets can report access-lost
+                // (4403); expiring it would misclassify a policy change as
+                // an authentication failure (4401).
+                ResolvedGrants::none()
+            }
             // The accepted policy can move between a resolution and its
             // check; that is no reason to sign somebody out. Verify once
             // more with the token held, then fail closed.
             Err(_) => match self.reverify(&key, &alias, &pinned, &bearer, &auth).await {
                 Some(fresh) => match self.inbound.current_grants(&fresh) {
                     Ok(grants) => grants,
+                    Err(denied) if denied.code == FORBIDDEN => ResolvedGrants::none(),
                     Err(denied) => {
                         ::zeroclaw_log::record!(
                             WARN,
@@ -1427,6 +1525,18 @@ pub(crate) struct SessionWatch {
 }
 
 impl SessionWatch {
+    pub(crate) fn is_operator(&self) -> bool {
+        self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
+    }
+
+    /// Snapshot the live operator check for callbacks that outlive this
+    /// borrowed watch, such as ACP response metadata stamping.
+    pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let require_admin = self.require_admin;
+        let session = Arc::clone(&self.session);
+        move || require_admin && session.is_admin() && session.ended_now().is_none()
+    }
+
     pub(crate) fn new(
         auth: Arc<DashboardAuth>,
         session: Arc<SessionAuth>,
@@ -1487,17 +1597,11 @@ impl SessionWatch {
         self.session.principal().id.as_str()
     }
 
-    /// Whether this watch belongs to an admitted in-process operator socket.
-    pub(crate) fn is_operator(&self) -> bool {
-        self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
-    }
-
-    /// Snapshot handle that evaluates the same live operator check as
-    /// [`Self::is_operator`] for callbacks that outlive the borrow.
-    pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let require_admin = self.require_admin;
-        let session = Arc::clone(&self.session);
-        move || require_admin && session.is_admin() && session.ended_now().is_none()
+    pub(crate) fn history_admission(&self) -> HistoryAdmission {
+        HistoryAdmission {
+            key: self.session.key,
+            auth: Arc::downgrade(&self.auth),
+        }
     }
 
     /// The ends a stream can see by itself, without waiting for the task
@@ -1829,11 +1933,17 @@ pub async fn layer(
         request.extensions_mut().insert(Arc::clone(session));
     }
     request.extensions_mut().insert(caller.clone());
+    // Axum's `Extension<T>` extractor looks for the wrapper type, while a few
+    // internal routes still read the raw classification. Preserve both views
+    // so WebSocket upgrade closures retain the authenticated dashboard caller.
+    request.extensions_mut().insert(Extension(caller.clone()));
     // A cookie whose session ended is left in place, not cleared: it names
     // nothing and holds no token, and keeping it lets the browser's other
     // tabs and later requests hear why ("expired") instead of the answer for
     // no credential at all. Sign-out clears it; a new sign-in replaces it.
-    DASHBOARD_CALLER.scope(caller, next.run(request)).await
+    DASHBOARD_CALLER
+        .scope((caller, Arc::clone(&layer.auth)), next.run(request))
+        .await
 }
 
 /// A rejected session's answer as a full response, for routes that answer
@@ -2008,18 +2118,6 @@ pub(crate) mod test_support {
         (addr, server)
     }
 
-    pub(crate) fn loopback_ws_request(
-        addr: SocketAddr,
-        path: &str,
-    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-        assert!(addr.ip().is_loopback());
-        // This URL connects only to the test's loopback listener.
-        format!("ws://{addr}{path}") // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
-            .into_client_request()
-            .expect("WebSocket request")
-    }
-
     /// Open a WebSocket on `path` presenting the session `cookie` from the
     /// gateway's own origin, as the dashboard does. `Err` carries the HTTP
     /// status when the upgrade is refused.
@@ -2028,7 +2126,11 @@ pub(crate) mod test_support {
         path: &str,
         cookie: &str,
     ) -> Result<WsClient, u16> {
-        let mut request = loopback_ws_request(addr, path);
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        // This URL connects only to the test's loopback listener.
+        let mut request = format!("ws://{addr}{path}") // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            .into_client_request()
+            .expect("WebSocket request");
         let headers = request.headers_mut();
         headers.insert("cookie", cookie.parse().expect("cookie header"));
         headers.insert(
@@ -2042,6 +2144,17 @@ pub(crate) mod test_support {
             }
             Err(other) => panic!("WebSocket transport failed: {other}"),
         }
+    }
+
+    pub(crate) fn loopback_ws_request(
+        addr: SocketAddr,
+        path: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        assert!(addr.ip().is_loopback(), "test gateway must use loopback");
+        format!("ws://{addr}{path}")
+            .into_client_request()
+            .expect("valid loopback WebSocket request")
     }
 
     /// Read frames until the server closes; the close code, or `None` when
@@ -3784,6 +3897,143 @@ mod tests {
             .is_err(),
             "a socket without a session is never closed by it"
         );
+    }
+
+    #[tokio::test]
+    async fn native_history_admission_tracks_sign_out_and_current_admin_grants() {
+        for backend in
+            zeroclaw_infra::session_events::installation::NativeBackend::supported_names()
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let server = idp(&["admins"], "gw").await;
+            let mut config = sign_in_config(&server.uri());
+            config.data_dir = directory.path().to_owned();
+            config.channels.session_backend = backend.into();
+            config
+                .risk_profiles
+                .insert("fixture".into(), Default::default());
+            config.agents.insert(
+                "web".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    risk_profile: "fixture".into(),
+                    ..Default::default()
+                },
+            );
+            let pairing = Arc::new(PairingGuard::new(
+                true,
+                &config.gateway.paired_tokens,
+                PairingCodePolicy::default(),
+            ));
+            let rpc = Arc::new(RpcInboundAuth::from_config(&config, pairing.clone()).unwrap());
+            let fixture = fixture_with(
+                config.clone(),
+                pairing,
+                Arc::new(GatewayInboundAuth::from_shared(rpc.clone())),
+                Arc::new(DashboardSessions::default()),
+            );
+            let signed_in = sign_in(&fixture, &server).await;
+            let session = session_for(&fixture, &signed_in.cookie).await;
+            let admission = HistoryAdmission {
+                key: session.key,
+                auth: Arc::downgrade(&fixture.auth),
+            };
+            assert_eq!(admission.principal_id().unwrap(), session.principal().id.0);
+            let observation = admission.authentication_observation().unwrap();
+            assert_eq!(
+                observation,
+                zeroclaw_api::session_events::AuthenticationObservation::from(session.principal())
+            );
+            let mut state = fixture.state.clone();
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
+            let port = scope_history(Some(admission.clone()), async {
+                assert_eq!(
+                    crate::session_history::header_subject(&state, &HeaderMap::new()).unwrap(),
+                    None
+                );
+                let authority =
+                    crate::session_history::authority(&state, "signed-history".into(), "web", None)
+                        .unwrap();
+                let binding: serde_json::Value =
+                    serde_json::from_slice(&authority.maintenance_binding().unwrap().body).unwrap();
+                assert_eq!(
+                    binding["authentication"],
+                    serde_json::to_value(&observation).unwrap()
+                );
+                crate::session_history::open(&state, "signed-history", "web", None).await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            port.append_assistant("OIDC history observation")
+                .await
+                .unwrap();
+            port.restore_context().await.unwrap();
+
+            // Reopen the physical backend: identity and authentication are
+            // durable facts, not values supplied by the test-only source.
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
+            scope_history(Some(admission.clone()), async {
+                use zeroclaw_api::session_events::{EventActor, EventCursor, EventData, PayloadRead};
+                let read = crate::session_history::query(&state, "signed-history", None)
+                    .await.unwrap().unwrap();
+                let page = read.query.read_page(
+                    read.stream, EventCursor::beginning(read.stream), None, 100,
+                ).await.unwrap();
+                let root = &page.events[0];
+                assert!(matches!(&root.body.data, EventData::SessionStarted { owner_principal_id: Some(owner), .. }
+                    if owner == &session.principal().id));
+                let binding = page.events.iter().find(|event| matches!(event.body.data,
+                    EventData::AuthorityRevisionObserved { .. })).expect("durable auth binding");
+                assert_eq!(binding.actor, EventActor::Principal {
+                    principal_id: session.principal().id.0.clone(),
+                });
+                let PayloadRead::Present(payload) = read.query.read_payload(
+                    read.stream, zeroclaw_kernel::session::query::PayloadSelector {
+                        event_sequence: binding.sequence, reference_path: vec![0],
+                    },
+                ).await.unwrap() else { panic!("binding present") };
+                let value: serde_json::Value = serde_json::from_slice(&payload.body).unwrap();
+                assert_eq!(value["authentication"], serde_json::to_value(&observation).unwrap());
+                assert_eq!(value["authentication"]["auth_method"], "oidc");
+                for excluded in ["claims", "token", "access_token", "refresh_token", "expires_at", "revalidate_by"] {
+                    assert!(value["authentication"].get(excluded).is_none());
+                }
+            }).await;
+
+            admission.current(&config).unwrap();
+            let mut removed = config.clone();
+            removed.gateway.dashboard_sign_in.oidc.clear();
+            assert!(admission.current(&removed).is_err());
+            let mut repointed = config.clone();
+            repointed.oidc.get_mut("corp").unwrap().issuer = "https://other.invalid".into();
+            assert!(admission.current(&repointed).is_err());
+            let mut revoked = config.clone();
+            revoked
+                .oidc
+                .get_mut("corp")
+                .unwrap()
+                .profile_map
+                .remove("admins");
+            rpc.publish_accepted(&revoked, rpc.accepted_revision() + 1)
+                .unwrap();
+            assert!(port.restore_context().await.is_err());
+            rpc.publish_accepted(&config, rpc.accepted_revision() + 1)
+                .unwrap();
+            assert!(matches!(
+                fixture.auth.recheck(&state, &session).await,
+                DashboardCaller::Session(ref refreshed) if refreshed.is_admin()
+            ));
+            port.restore_context().await.unwrap();
+            fixture.auth.end(&session);
+            assert!(
+                port.restore_context().await.is_err(),
+                "{backend}: ended session must lose history access"
+            );
+        }
     }
 
     // ── Signing in again ─────────────────────────────────────────────

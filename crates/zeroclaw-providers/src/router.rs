@@ -351,6 +351,10 @@ impl CostOptimizedStrategy {
 
 #[async_trait]
 impl ModelProvider for RouterModelProvider {
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
         let (provider_idx, resolved_model) = self.resolve(model);
         self.model_providers
@@ -1344,10 +1348,7 @@ mod tests {
             "model".into(),
         );
 
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "use tools".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("use tools".to_string())];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -1375,10 +1376,7 @@ mod tests {
             vec![("reasoning", "smart", "claude-opus")],
         );
 
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "reason about this".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("reason about this".to_string())];
         let tools = vec![serde_json::json!({"type": "function", "function": {"name": "test"}})];
 
         let result = router
@@ -1751,6 +1749,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.chat_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -1833,6 +1832,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.chat_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: vec![ToolCall {
                     id: "call_1".to_string(),

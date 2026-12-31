@@ -11,6 +11,15 @@ pub(super) fn supports_installed(agent: &Agent) -> bool {
     installed(agent).is_some_and(|(config, route)| is_native_codex_usage_route(config, route))
 }
 
+/// Same route check for sessions whose provider was admitted through the
+/// owning ingress capability graph. ACP sessions retain the canonical route
+/// even when the provider was not constructed by the gateway's default
+/// runtime factory.
+pub(super) fn supports_installed_for_session(agent: &Agent) -> bool {
+    installed_for_session(agent)
+        .is_some_and(|(config, route)| is_native_codex_usage_route(config, route))
+}
+
 /// Return whether a cold socket's configured route supports Codex usage checks.
 pub(super) fn supports_configured(config: &Config, alias: &str) -> bool {
     configured(config, alias).is_some_and(|route| is_native_codex_usage_route(config, route))
@@ -32,7 +41,15 @@ pub(super) struct ActiveRouteSummary {
 
 /// Summarize a warm socket's installed route.
 pub(super) fn active_route_installed(agent: &Agent) -> ActiveRouteSummary {
-    installed_facts(agent).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
+    installed_facts(agent, false).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
+}
+
+/// Summarize the route retained by a session, including capability-backed
+/// agents whose provider/configuration was supplied by the owning ingress.
+/// This is metadata only; usage support still requires the installed native
+/// selection returned by [`active_route_installed`].
+pub(super) fn active_route_installed_for_session(agent: &Agent) -> ActiveRouteSummary {
+    installed_facts(agent, true).map_or_else(ActiveRouteSummary::default, |facts| facts.summary())
 }
 
 /// Summarize a cold socket's configured route.
@@ -43,7 +60,15 @@ pub(super) fn active_route_configured(config: &Config, alias: &str) -> ActiveRou
 
 /// A warm socket uses the installed provider and the generation it belongs to.
 pub(super) fn installed(agent: &Agent) -> Option<(&Config, &str)> {
-    let facts = installed_facts(agent)?;
+    let facts = installed_facts(agent, false)?;
+    facts
+        .is_fixed_primary()
+        .then_some((facts.config, facts.provider_ref))
+}
+
+/// Return a fixed installed route while allowing capability-backed sessions.
+pub(super) fn installed_for_session(agent: &Agent) -> Option<(&Config, &str)> {
+    let facts = installed_facts(agent, true)?;
     facts
         .is_fixed_primary()
         .then_some((facts.config, facts.provider_ref))
@@ -78,9 +103,16 @@ impl RouteFacts<'_> {
     }
 }
 
-fn installed_facts(agent: &Agent) -> Option<RouteFacts<'_>> {
+fn installed_facts(agent: &Agent, allow_supplied_capabilities: bool) -> Option<RouteFacts<'_>> {
     let route = agent.installed_model_route();
-    if route.has_supplied_capabilities || route.model_provider.is_empty() {
+    // A capability-backed Agent can still carry the canonical configured
+    // route. Only reject routes that have no bound config (for example a
+    // standalone test/provider) or no provider identity; otherwise operator
+    // metadata disappears for ACP sessions even though their route is known.
+    if (!allow_supplied_capabilities && route.has_supplied_capabilities)
+        || route.model_provider.is_empty()
+        || route.config.is_none()
+    {
         return None;
     }
     let config = route.config?;

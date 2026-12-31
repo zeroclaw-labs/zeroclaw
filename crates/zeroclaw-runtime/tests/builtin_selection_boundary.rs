@@ -213,7 +213,8 @@ async fn named_prompt_tools_do_not_bypass_prerequisites() {
     for (enabled, persistence, backend) in [
         (false, true, "sqlite"),
         (true, false, "sqlite"),
-        (true, true, "jsonl"),
+        (false, true, "jsonl"),
+        (true, false, "jsonl"),
     ] {
         let tmp = TempDir::new().unwrap();
         let mut config = fixture(&tmp);
@@ -222,10 +223,23 @@ async fn named_prompt_tools_do_not_bypass_prerequisites() {
         config.channels.session_backend = backend.into();
         config.tools.optional = zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
             .iter()
+            .chain(&["sessions_current", "sessions_list", "sessions_history"])
             .map(|name| (*name).into())
             .collect();
         let assembled = assemble(&tmp, &config, None, None, None).await;
-        assert_eq!(names(&assembled).len(), CORE_TOOL_NAMES.len());
+        // Session inspection tools are ordinary built-ins and remain visible;
+        // only the three prompt mutation tools must stay gated by both
+        // persistence and the prompt feature.
+        let available = names(&assembled);
+        assert!(available.contains("sessions_current"));
+        assert!(available.contains("sessions_list"));
+        assert!(available.contains("sessions_history"));
+        for name in zeroclaw_api::SESSION_PROMPT_TOOL_NAMES {
+            assert!(
+                !available.contains(name),
+                "{name} bypassed its prerequisites"
+            );
+        }
         assert!(!config.data_dir.exists());
     }
 }
@@ -320,8 +334,10 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "send_message_to_peer",
         "send_via",
         "sessions_current",
+        "sessions_delete",
         "sessions_history",
         "sessions_list",
+        "sessions_reset",
         "sessions_search",
         "sessions_send",
         "shell",

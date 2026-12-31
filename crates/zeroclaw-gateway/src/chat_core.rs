@@ -211,7 +211,7 @@ pub(crate) async fn ws_chat_through_core(
         let _ = core
             .call::<Value>(
                 Method::SessionRename,
-                json!({ "session_id": session_id, "name": name }),
+                json!({ "session_id": session_id, "title": name }),
             )
             .await;
     }
@@ -566,6 +566,14 @@ impl Chat {
                 TurnEnd::AuthRequired if !renewed => {
                     renewed = true;
                     if let Err(failure) = self.core.renew().await {
+                        if let Err(code) = crate::dashboard_session::session_admits_now(
+                            &mut self.watch,
+                            &self.state,
+                        )
+                        .await
+                        {
+                            return Some(Stop::Close(code));
+                        }
                         return turn_failed(sender, failure).await;
                     }
                 }
@@ -911,6 +919,7 @@ impl Chat {
                 Ok(result)
             }
             Err(failure) => {
+                crate::dashboard_session::session_admits_now(&mut self.watch, &self.state).await?;
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)

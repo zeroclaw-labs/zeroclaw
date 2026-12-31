@@ -38,11 +38,7 @@ pub async fn handle_static(State(state): State<AppState>, uri: Uri) -> Response 
 
 /// SPA fallback: serve index.html for any non-API, non-static GET request.
 /// Injects `window.__ZEROCLAW_BASE__` so the frontend knows the path prefix.
-pub(crate) async fn handle_spa_fallback(
-    State(state): State<AppState>,
-    cutover: crate::dashboard_core::Cutover,
-    uri: Uri,
-) -> Response {
+pub(crate) async fn handle_spa_fallback(State(state): State<AppState>, uri: Uri) -> Response {
     if let Some(path) = api_fallback_path(uri.path(), &state.path_prefix) {
         let body = serde_json::json!({
             "error": "not_found",
@@ -79,7 +75,7 @@ pub(crate) async fn handle_spa_fallback(
             .replace("<head>", &format!("<head>{script}"))
     };
 
-    let html = if cutover.is_some() {
+    let html = if state.native_sessions.is_some() {
         html.replacen(
             "<head>",
             r#"<head><meta name="zeroclaw-chat-transport" content="acp">"#,

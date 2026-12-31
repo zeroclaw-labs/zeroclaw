@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import type {
   ApprovalDecision,
+  AttachmentReference,
   PendingApproval,
   SessionMessagesResponse,
   SessionStateResponse,
@@ -77,6 +78,8 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'agent';
   content: string;
+  attachments?: AttachmentReference[];
+  fileIds?: string[];
   thinking?: string;
   markdown?: boolean;
   toolCall?: ToolCallInfo;
@@ -159,7 +162,7 @@ function preserveAcpChatDetails(
 
 export interface AgentContextValue {
   messages: ChatMessage[];
-  sendMessage: (content: string) => void;
+  sendMessage: (content: string, attachments?: AttachmentReference[]) => void;
   /** Ready to send; a per-socket conversation first waits for `session_start`. */
   connected: boolean;
   /** The gateway refused this conversation at the account's conversation limit;
@@ -177,6 +180,8 @@ export interface AgentContextValue {
   takeUnsentMessage: () => void;
   error: string | null;
   typing: boolean;
+  /** A turn is still running remotely while this socket is detached. */
+  detachedTurn: boolean;
   streamingContent: string;
   streamingThinking: string;
   currentModel: string | null;
@@ -213,7 +218,7 @@ export interface AgentContextValue {
   sessionPersistence: boolean | null;
   /** Conversations another pane is showing; not selectable or deletable here. */
   reservedSessionIds: readonly string[];
-  /** Begin an additional conversation, optionally detaching from an active turn. */
+  /** Begin an additional conversation without discarding the current one. */
   startNewSession: (options?: { keepRunningTurn?: boolean }) => boolean;
   /** Resume a stored conversation; its transcript is rehydrated. */
   goToSession: (sessionId: string) => boolean;
@@ -221,10 +226,7 @@ export interface AgentContextValue {
   removeSession: (sessionId: string) => Promise<void>;
   /** Persist the operator's explicit conversation name. */
   renameConversation: (sessionId: string, name: string) => Promise<void>;
-  /**
-   * Bumped when the gateway reports that the active conversation's stored
-   * metadata changed (a generated title), so session lists read it again.
-   */
+  /** Reload session metadata after the gateway records a generated title. */
   sessionListVersion: number;
   /**
    * Append a locally-generated info/system message to the transcript without
@@ -328,7 +330,7 @@ export interface SessionSocket {
   connect(): void;
   disconnect(): void;
   readonly connected: boolean;
-  sendMessage(content: string): void;
+  sendMessage(content: string, attachments?: AttachmentReference[]): void;
   checkCodexUsage?(expectedSessionId: string): Promise<unknown>;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
   abortSession?(): Promise<void>;
@@ -345,7 +347,7 @@ export interface AgentSessionRuntime {
   /** Poll detached turns for transports that cannot reattach and replay. */
   getState?(sessionId: string, signal?: AbortSignal): Promise<SessionStateResponse>;
   delete(sessionId: string): Promise<{ deleted: boolean }>;
-  rename(sessionId: string, name: string): Promise<{ session_id: string; name: string }>;
+  rename(sessionId: string, name: string): Promise<{ session_id: string; title: string }>;
   mintId(): string;
 }
 
@@ -420,10 +422,11 @@ export function AgentProvider({
     const persisted = loadChatHistory(sessionId);
     return persisted.length > 0 ? persistedToUiMessages(persisted) : [];
   });
-  const [hydratedTranscript, setHydratedTranscript] = useState<{
-    sessionId: string;
-    version: number;
-  } | null>(null);
+  // Session whose transcript has finished hydrating into `messages`. Null until
+  // the first hydration lands, and never equal to `sessionId` while a switch is
+  // in flight — which is what stops the mirror effect below from writing one
+  // conversation's transcript under another conversation's key.
+  const [hydratedSessionId, setHydratedSessionId] = useState<string | null>(null);
   // Whether the gateway stores transcripts, as reported by the hydration fetch.
   // Null until the first answer. When false there is no server-side record of a
   // conversation, so switching away from one strands it — the picker uses this
@@ -447,6 +450,7 @@ export function AgentProvider({
   const [unsentMessage, setUnsentMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [typing, setTyping] = useState(false);
+  const [detachedTurn, setDetachedTurn] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
   const [currentModel, setCurrentModel] = useState<string | null>(null);
@@ -457,14 +461,12 @@ export function AgentProvider({
   const [liveConversationUsage, setLiveConversationUsage] = useState(EMPTY_LIVE_USAGE);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelInfoVersion, setModelInfoVersion] = useState(0);
+  // The title is owned by the gateway session index; this is only an
+  // invalidation signal so consumers re-read that canonical value.
   const [sessionListVersion, setSessionListVersion] = useState(0);
   // Bumped to reload the transcript after a socket that closed mid-turn opens
   // again: the turn may have finished on the server while no socket listened.
   const [transcriptVersion, setTranscriptVersion] = useState(0);
-  // A switch or reload makes the old transcript unavailable in the same
-  // render. The composer and storage mirror must wait for the new load.
-  const hydrated = hydratedTranscript?.sessionId === sessionId
-    && hydratedTranscript.version === transcriptVersion;
   const resyncOnOpenRef = useRef(false);
   const replayedCompletionRef = useRef<ReplayedCompletion | null>(null);
   // Set while the page shows a turn that runs on the gateway but streams to
@@ -653,15 +655,15 @@ export function AgentProvider({
     const sessionStartsAtRequest = sessionStartsRef.current;
     let cancelled = false;
     // This conversation's browser copy, read before the mirror effect can
-    // overwrite it: the mirror stays idle until this load finishes. Unlike
-    // `messages`, which a session switch has just emptied, it still holds a
-    // prompt the gateway has not committed yet.
+    // overwrite it: the mirror stays idle until `hydratedSessionId` matches
+    // `sid`. Unlike `messages`, which a session switch has just emptied, it
+    // still holds a prompt the gateway has not committed yet.
     const browserCopy = persistedToUiMessages(loadChatHistory(sid));
 
     // Nothing to load: the conversation lives only as long as its socket.
     if (perSocket) {
       setSessionPersistence(false);
-      setHydratedTranscript({ sessionId: sid, version: transcriptVersion });
+      setHydratedSessionId(sid);
       return;
     }
 
@@ -669,7 +671,7 @@ export function AgentProvider({
     // hydration starts unknown and only an affirmative gateway response opens
     // the transition actions.
     setSessionPersistence(null);
-    setHydratedTranscript(null);
+    setHydratedSessionId(null);
     hydrationFailedRef.current = null;
     if (pendingStartedOverRef.current !== sid) pendingStartedOverRef.current = null;
     const watch = new AbortController();
@@ -775,8 +777,11 @@ export function AgentProvider({
             watching = true;
             detachedTurnWatchRef.current = watch;
             watchedTurnRef.current = { watch, sid, turnId: runningTurnId };
+            setDetachedTurn(true);
             typingRef.current = true;
             setTyping(true);
+          } else if (!runningBeforeLoad) {
+            setDetachedTurn(false);
           }
         } else if (!res.session_persistence) {
           setMessages((prev) => {
@@ -820,7 +825,7 @@ export function AgentProvider({
       } finally {
         if (pendingTurnCheckRef.current === watch) pendingTurnCheckRef.current = null;
         if (reloadTurnCheckRef.current?.watch === watch) reloadTurnCheckRef.current = null;
-        if (!cancelled) setHydratedTranscript({ sessionId: sid, version: transcriptVersion });
+        if (!cancelled) setHydratedSessionId(sid);
       }
 
       if (!watching) return;
@@ -858,9 +863,9 @@ export function AgentProvider({
 
   // Mirror transcript to localStorage (bounded); server remains source of truth when persistence is on
   useEffect(() => {
-    if (!hydrated || !keepsLocalTranscripts()) return;
+    if (hydratedSessionId !== sessionId || !keepsLocalTranscripts()) return;
     saveChatHistory(sessionId, uiMessagesToPersisted(messages));
-  }, [messages, hydrated, sessionId]);
+  }, [messages, hydratedSessionId, sessionId]);
 
   // Auto-clear a pending approval when its timeout elapses on the backend.
   // The gateway auto-denies after `timeout_secs`; without this effect the
@@ -1309,8 +1314,9 @@ export function AgentProvider({
       }
 
       case 'session_title':
-        // The title itself is read from the session list, its one source.
-        setSessionListVersion((v) => v + 1);
+        // Do not copy the title into context. SessionPicker re-reads the
+        // canonical session index on this invalidation signal.
+        setSessionListVersion((version) => version + 1);
         break;
 
       case 'aborted': {
@@ -1351,9 +1357,9 @@ export function AgentProvider({
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
         const friendlyMessage = msg.code === 'TURN_RESULT_LOST'
           ? t('agent.turn_result_lost')
-          : msg.code === 'APPROVAL_ACTION_UNAVAILABLE'
-            ? t('agent.approval_action_unavailable')
-          : friendlyAgentError(msg.message);
+            : msg.code === 'APPROVAL_ACTION_UNAVAILABLE'
+              ? t('agent.approval_action_unavailable')
+              : friendlyAgentError(msg.message);
         localMessageMutationVersionRef.current += 1;
         const failure: ChatMessage = {
           id: generateUUID(),
@@ -1450,6 +1456,7 @@ export function AgentProvider({
       // ACP resumes after the last delivered frame. Keep its partial output
       // until reattach completes or tells us the original turn is gone.
       if (typingRef.current && (!(ws instanceof AcpChatSocket) || perSocket)) {
+        setDetachedTurn(true);
         setTyping(false);
         setStreamingContent('');
         setStreamingThinking('');
@@ -1695,7 +1702,7 @@ export function AgentProvider({
     };
   }, [modelInfoVersion, agentAlias]);
 
-  const sendMessage = useCallback((content: string) => {
+  const sendMessage = useCallback((content: string, attachments: AttachmentReference[] = []) => {
     if (perSocket && (pendingSendRef.current !== null || closingScopedSocketRef.current !== null)) return;
     if (perSocket && !wsRef.current?.connected) {
       // No conversation is open: this message starts one on a new socket.
@@ -1719,7 +1726,7 @@ export function AgentProvider({
     }
     if (!wsRef.current?.connected) return;
     try {
-      wsRef.current.sendMessage(content);
+      wsRef.current.sendMessage(content, attachments);
 
       setTyping(true);
       foldTurnStream({ type: 'turn_start' });
@@ -1730,6 +1737,7 @@ export function AgentProvider({
           id: generateUUID(),
           role: 'user',
           content,
+          attachments,
           timestamp: new Date(),
           local: true,
         },
@@ -1973,7 +1981,7 @@ export function AgentProvider({
     // A -> B -> A before B's fetch lands would leave the marker on A while
     // `messages` is empty, and the mirror effect would write that empty
     // transcript over A's cache — the only copy when persistence is off.
-    setHydratedTranscript(null);
+    setHydratedSessionId(null);
     setSessionPersistence(null);
     setConnected(false);
     // Async delete/model operations consult these refs before React commits
@@ -2103,7 +2111,7 @@ export function AgentProvider({
         ws.connect();
       }
     })();
-  }, [agentAlias, attachSocketCallbacks, perSocket, resetTranscriptState, transitionToSession]);
+  }, [agentAlias, attachSocketCallbacks, foldTurnStream, perSocket]);
 
   const goToSession = useCallback((nextSessionId: string): boolean => (
     transitionToSession(nextSessionId)
@@ -2117,7 +2125,7 @@ export function AgentProvider({
       return true;
     }
     // Do not even mint an unreachable id until the shared transition gate is
-    // open. The transition rechecks the capability before mutating state.
+    // open. goToSession rechecks the capability before mutating state.
     if (sessionPersistenceRef.current !== true) return false;
     return transitionToSession(sessionRuntimeRef.current.mintId(), options);
   }, [transitionToSession, perSocket, clearAllMessages]);
@@ -2195,6 +2203,7 @@ export function AgentProvider({
     takeUnsentMessage,
     error,
     typing,
+    detachedTurn,
     streamingContent,
     streamingThinking,
     currentModel,
@@ -2211,7 +2220,7 @@ export function AgentProvider({
     deleteMessage,
     clearAllMessages,
     sessionId,
-    hydrated,
+    hydrated: hydratedSessionId === sessionId,
     sessionPersistence,
     reservedSessionIds: reservedSessionIds ?? NO_RESERVED_SESSIONS,
     startNewSession,

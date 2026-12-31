@@ -18,7 +18,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::{broadcast, mpsc};
@@ -31,7 +31,6 @@ use zeroclaw_api::jsonrpc::error_codes::{
 use zeroclaw_channels::orchestrator::acp_server::{
     AcpServer, AcpServerConfig, OperatorRouteMeta, OperatorRouteProbe,
 };
-use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::session_queue::{SessionActorQueue, SessionGuard, SessionQueueError};
 use zeroclaw_rpc_proto::MAX_FRAME_BYTES;
 
@@ -161,8 +160,6 @@ pub(crate) struct AcpTurnHub {
     queue: Arc<SessionActorQueue>,
     turns: StdMutex<HashMap<String, ActiveAcpTurn>>,
     turn_started: tokio::sync::Notify,
-    /// Only in-flight model requests. The stored title lives in the ACP row.
-    pending_titles: StdMutex<HashSet<String>>,
 }
 
 impl AcpTurnHub {
@@ -171,7 +168,6 @@ impl AcpTurnHub {
             queue,
             turns: StdMutex::new(HashMap::new()),
             turn_started: tokio::sync::Notify::new(),
-            pending_titles: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -281,63 +277,6 @@ impl AcpTurnHub {
                 {
                     turns.remove(&sid);
                 }
-            }
-        });
-    }
-
-    /// A fast follow-up or a replacement socket can finish a second turn
-    /// before the first title request completes. Share that request.
-    fn request_title(
-        self: &Arc<Self>,
-        sid: &str,
-        result: &serde_json::Value,
-        store: &Arc<AcpSessionStore>,
-        config: &zeroclaw_config::live::LiveConfigHandle,
-        events: &broadcast::Sender<serde_json::Value>,
-    ) {
-        let meta = &result["_meta"]["zeroclaw"];
-        if result["stopReason"] != "end_turn"
-            || meta["transcriptPersisted"] != true
-            || !config.read().gateway.session_titles
-        {
-            return;
-        }
-        let (Some(provider), Some(model)) = (meta["providerRef"].as_str(), meta["model"].as_str())
-        else {
-            return;
-        };
-        if !self
-            .pending_titles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(sid.to_owned())
-        {
-            return;
-        }
-        let hub = Arc::clone(self);
-        let store = Arc::clone(store);
-        let sid = sid.to_owned();
-        let config = config.clone();
-        let events = events.clone();
-        let provider = provider.to_owned();
-        let model = model.to_owned();
-        zeroclaw_spawn::spawn!(async move {
-            let result = crate::session_title::request_acp_title(
-                store, &sid, &config, &events, &provider, &model,
-            )
-            .await;
-            hub.pending_titles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&sid);
-            if let Err(error) = result {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(serde_json::json!({"error": error.to_string()})),
-                    "Could not read the ACP conversation for a title"
-                );
             }
         });
     }
@@ -475,31 +414,6 @@ impl AcpTurnHub {
         (!turn.completed && turn.principal_id.is_none()).then_some((turn.identity, turn.started_at))
     }
 
-    /// Cancel matching turns while waiting for the operator's delete permit.
-    /// Queued prompts ahead of the delete can acquire the permit after the
-    /// first turn exits. Cancel those too as soon as they register.
-    pub(crate) async fn acquire_for_webchat_delete(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionGuard, SessionQueueError> {
-        let acquire = self.queue.acquire(session_id);
-        tokio::pin!(acquire);
-        loop {
-            let started = self.turn_started.notified();
-            let _ = self.cancel_turn(session_id, None);
-            tokio::select! {
-                permit = &mut acquire => return permit,
-                () = started => {}
-            }
-        }
-    }
-
-    /// Forget the replay buffer after deleting the conversation under its queue permit.
-    pub(crate) fn forget_deleted_webchat(&self, permit: &SessionGuard) {
-        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        turns.remove(permit.session_id());
-    }
-
     /// Cancel an active turn if owned by `principal_id`.
     pub(crate) fn cancel_turn(
         &self,
@@ -568,6 +482,8 @@ pub(crate) async fn handle_ws_acp(
     Extension(turn_hub): Extension<Arc<AcpTurnHub>>,
     State(state): State<AppState>,
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
+    dashboard_caller: Option<Extension<DashboardCaller>>,
+    dashboard_session: Option<Extension<Arc<crate::dashboard_session::SessionAuth>>>,
     core: Option<Extension<CoreRpc>>,
     #[cfg(test)] extensions: axum::http::Extensions,
     Query(params): Query<AcpQuery>,
@@ -584,113 +500,118 @@ pub(crate) async fn handle_ws_acp(
         ws
     };
 
-    let mut auth_subject = None;
+    // The dashboard middleware installs the admitted caller as an extension
+    // across the upgrade boundary. Keep the task-local fallback for direct
+    // in-process callers and older non-dashboard routes.
+    let caller = dashboard_caller
+        .map(|Extension(caller)| caller)
+        .or_else(crate::dashboard_session::current_caller);
+    let dashboard_session = dashboard_session.map(|Extension(session)| session);
+    let session = dashboard_session.clone().or_else(|| match caller.as_ref() {
+        Some(DashboardCaller::Session(session)) => Some(session.clone()),
+        _ => None,
+    });
+    let caller = match (dashboard.as_ref(), session.as_ref()) {
+        (Some(Extension(auth)), Some(session)) => Some(auth.recheck(&state, session).await),
+        _ => caller,
+    };
+    let session = match caller.as_ref() {
+        Some(DashboardCaller::Session(session)) => Some(session.clone()),
+        _ => None,
+    };
+
+    let pairing_token = extract_ws_token(&headers, params.token.as_deref());
+    let auth_subject = pairing_token.and_then(|token| state.pairing.authenticate_and_hash(token));
+    let dashboard_subject = session
+        .as_ref()
+        .map(|session| session.principal().id.0.clone());
+
     let mut session_watch = None;
     let mut scoped = None;
-
-    if state.pairing.require_pairing() {
-        if let Some(token) = extract_ws_token(&headers, params.token.as_deref()) {
-            let Some(hash) = state.pairing.authenticate_and_hash(token) else {
+    if let Some(hash) = auth_subject.clone() {
+        // Pairing credentials are already authenticated by the front door.
+        // They do not need a dashboard conversation budget.
+        let _ = hash;
+    } else if let Some(session) = session {
+        let Some(Extension(auth)) = dashboard else {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "Unauthorized - dashboard session authority is unavailable",
+            )
+                .into_response();
+        };
+        if session.is_admin() {
+            session_watch = Some(SessionWatch::new(auth, session, true, &state));
+        } else {
+            let Some(agent) = params.agent.as_deref() else {
                 return (
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    "Unauthorized - provide Authorization header, Sec-WebSocket-Protocol bearer, or ?token= query param",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "Scoped chat requires an agent",
                 )
                     .into_response();
             };
-            auth_subject = Some(hash);
-        } else if let Some(caller) = crate::dashboard_session::current_caller() {
-            match (caller, dashboard) {
-                (DashboardCaller::Session(session), Some(Extension(auth))) => {
-                    let is_admin = session.is_admin();
-                    if is_admin {
-                        session_watch = Some(SessionWatch::new(auth, session, true, &state));
-                    } else {
-                        let Some(agent) = params.agent.as_deref() else {
-                            return (
-                                axum::http::StatusCode::BAD_REQUEST,
-                                "Scoped chat requires an agent",
-                            )
-                                .into_response();
-                        };
-                        if !crate::dashboard_core::may_chat(&session.grants)
-                            || !session.grants.may_use_agent(agent)
-                        {
-                            return (axum::http::StatusCode::FORBIDDEN, "Chat access denied")
-                                .into_response();
-                        }
-                        let Some(Extension(core)) = core else {
-                            return CoreFailure::Unavailable.into_response();
-                        };
-                        let Some(binding) = auth.core_binding(&session) else {
-                            return CoreFailure::SessionEnded.into_response();
-                        };
-                        let principal_id = session.principal().id.as_str().to_string();
-                        let recovered = params.resume_session.as_ref().and_then(|sid| {
-                            turn_hub.recover_scoped_place(sid, &principal_id, &binding)
-                        });
-                        let (socket, recovery_session) = if let Some(socket) = recovered {
-                            (socket, params.resume_session.clone())
-                        } else {
-                            let budget = match take_conversation_place(
-                                &core,
-                                &binding,
-                                &principal_id,
-                            ) {
-                                Ok(place) => place,
-                                Err(CoreFailure::ConversationLimit) => {
-                                    return ws.on_upgrade(|mut socket| async move {
-                                        let _ = socket.send(Message::Close(Some(CloseFrame {
-                                            code: WS_CLOSE_CONVERSATION_LIMIT,
-                                            reason: crate::dashboard_core::conversation_limit_message().into(),
-                                        }))).await;
-                                    }).into_response();
-                                }
-                                Err(error) => return error.into_response(),
-                            };
-                            (
-                                ScopedChatSocket(Arc::new(ScopedChatPlace {
-                                    budget,
-                                    attached: AtomicBool::new(true),
-                                })),
-                                None,
-                            )
-                        };
-                        let auth_for_grants = Arc::clone(&auth);
-                        let session_for_grants = Arc::clone(&session);
-                        scoped = Some(ScopedAcpChat {
-                            principal_id,
-                            grants: Arc::new(move || {
-                                auth_for_grants.chat_grants(&session_for_grants)
-                            }),
-                            socket,
-                            recovery_session,
-                        });
-                        session_watch =
-                            Some(SessionWatch::for_acp_chat(auth, session, agent, &state));
-                    }
-                }
-                (DashboardCaller::Rejected(_), _) => {
-                    return (
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        "Unauthorized - dashboard session is no longer valid",
-                    )
-                        .into_response();
-                }
-                _ => {
-                    return (
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        "Unauthorized - provide Authorization header, Sec-WebSocket-Protocol bearer, or ?token= query param",
-                    )
-                        .into_response();
-                }
+            if !crate::dashboard_core::may_chat(&session.grants)
+                || !session.grants.may_use_agent(agent)
+            {
+                return (axum::http::StatusCode::FORBIDDEN, "Chat access denied").into_response();
             }
-        } else {
-            return (
-                axum::http::StatusCode::UNAUTHORIZED,
-                "Unauthorized - provide Authorization header, Sec-WebSocket-Protocol bearer, or ?token= query param",
-            )
-                .into_response();
+            let Some(Extension(core)) = core else {
+                return CoreFailure::Unavailable.into_response();
+            };
+            let Some(binding) = auth.core_binding(&session) else {
+                return CoreFailure::SessionEnded.into_response();
+            };
+            let principal_id = session.principal().id.as_str().to_string();
+            let recovered = params
+                .resume_session
+                .as_ref()
+                .and_then(|sid| turn_hub.recover_scoped_place(sid, &principal_id, &binding));
+            let (socket, recovery_session) = if let Some(socket) = recovered {
+                (socket, params.resume_session.clone())
+            } else {
+                let budget = match take_conversation_place(&core, &binding, &principal_id) {
+                    Ok(place) => place,
+                    Err(CoreFailure::ConversationLimit) => {
+                        return ws
+                            .on_upgrade(|mut socket| async move {
+                                let _ = socket
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: WS_CLOSE_CONVERSATION_LIMIT,
+                                        reason: crate::dashboard_core::conversation_limit_message()
+                                            .into(),
+                                    })))
+                                    .await;
+                            })
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
+                (
+                    ScopedChatSocket(Arc::new(ScopedChatPlace {
+                        budget,
+                        attached: AtomicBool::new(true),
+                    })),
+                    None,
+                )
+            };
+            let session_for_grants = Arc::clone(&session);
+            scoped = Some(ScopedAcpChat {
+                principal_id,
+                grants: Arc::new(move || {
+                    (session_for_grants.ended_now().is_none())
+                        .then(|| session_for_grants.grants.clone())
+                }),
+                socket,
+                recovery_session,
+            });
+            session_watch = Some(SessionWatch::for_acp_chat(auth, session, agent, &state));
         }
+    } else if state.pairing.require_pairing() {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "Unauthorized - provide Authorization header, Sec-WebSocket-Protocol bearer, or ?token= query param",
+        )
+            .into_response();
     }
 
     let ws = if scoped.is_some() {
@@ -706,13 +627,12 @@ pub(crate) async fn handle_ws_acp(
         .cloned();
 
     let caller = AcpSocketCaller {
-        auth_subject,
+        auth_subject: auth_subject.or(dashboard_subject),
         session_watch,
         scoped,
         #[cfg(test)]
         codex_usage_lookup,
     };
-
     let mut response = ws
         .on_upgrade(move |socket| handle_socket(socket, state, params.agent, caller, turn_hub))
         .into_response();
@@ -776,7 +696,7 @@ async fn handle_socket(
         },
         session_timeout_secs: config.acp.session_timeout_secs,
     };
-    let store = AcpSessionStore::new(&config.data_dir)
+    let store = zeroclaw_session_host::open_repository(&config)
         .map(Arc::new)
         .inspect_err(|e| {
             ::zeroclaw_log::record!(
@@ -799,9 +719,11 @@ async fn handle_socket(
         Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
             let admin = admin_check.as_ref().is_some_and(|check| check());
             crate::api_codex_usage::operator(&pairing, auth_subject.as_deref(), admin).then(|| {
-                let route = crate::codex_usage_route::active_route_installed(agent);
+                let route = crate::codex_usage_route::active_route_installed_for_session(agent);
                 OperatorRouteMeta {
-                    codex_usage_available: crate::codex_usage_route::supports_installed(agent),
+                    codex_usage_available: crate::codex_usage_route::supports_installed_for_session(
+                        agent,
+                    ),
                     active_route: serde_json::json!({
                         "primaryProviderRef": route.primary_provider_ref,
                         "primaryModel": route.primary_model,
@@ -811,46 +733,58 @@ async fn handle_socket(
             })
         }) as OperatorRouteProbe
     });
-    let title_store = store.clone().filter(|_| operator_cutover);
-    let title_config = state.config.clone();
-    let title_events = state.event_tx.clone();
     let canvas_store = state.canvas_store.clone();
     let server = if let Some(store) = store {
-        Arc::new(
-            AcpServer::new_with_live_config_and_writer_and_store(
-                state.config.clone(),
-                state.agent_lifecycle.clone(),
-                acp_config,
-                output_tx,
-                store,
-            )
-            .with_canvas_store(canvas_store)
-            .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
-            .with_cost_tracker(state.cost_tracker.clone())
-            .with_allow_webchat_policy(true)
-            .with_principal_id(principal_id.clone())
-            .with_scoped_grants(scoped_grants)
-            .with_operator_route_probe(operator_route_probe.clone())
-            .with_connection_default_agent(default_agent),
+        AcpServer::new_with_live_config_and_writer_and_store(
+            state.config.clone(),
+            state.agent_lifecycle.clone(),
+            acp_config,
+            output_tx,
+            store,
+        )
+        .with_canvas_store(canvas_store)
+        .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
+        .with_cost_tracker(state.cost_tracker.clone())
+        .with_allow_webchat_policy(true)
+        .with_principal_id(principal_id.clone())
+        .with_scoped_grants(scoped_grants)
+        .with_operator_route_probe(operator_route_probe.clone())
+        .with_connection_default_agent(default_agent)
+    } else {
+        AcpServer::new_with_live_config_and_writer(
+            state.config.clone(),
+            state.agent_lifecycle.clone(),
+            acp_config,
+            output_tx,
+        )
+        .with_canvas_store(canvas_store)
+        .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
+        .with_cost_tracker(state.cost_tracker.clone())
+        .with_allow_webchat_policy(true)
+        .with_principal_id(principal_id.clone())
+        .with_scoped_grants(scoped_grants)
+        .with_operator_route_probe(operator_route_probe)
+        .with_connection_default_agent(default_agent)
+    };
+
+    let subject_for_history = auth_subject.clone();
+    let server = if let Some(source) = state.native_sessions.clone() {
+        let authorized_state = state.clone();
+        server.with_session_history(
+            source,
+            Arc::new(move |alias, stream| {
+                crate::session_history::authority(
+                    &authorized_state,
+                    stream,
+                    alias,
+                    subject_for_history.as_deref(),
+                )
+            }),
         )
     } else {
-        Arc::new(
-            AcpServer::new_with_live_config_and_writer(
-                state.config.clone(),
-                state.agent_lifecycle.clone(),
-                acp_config,
-                output_tx,
-            )
-            .with_canvas_store(canvas_store)
-            .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
-            .with_cost_tracker(state.cost_tracker.clone())
-            .with_allow_webchat_policy(true)
-            .with_principal_id(principal_id.clone())
-            .with_scoped_grants(scoped_grants)
-            .with_operator_route_probe(operator_route_probe)
-            .with_connection_default_agent(default_agent),
-        )
+        server
     };
+    let server = Arc::new(server);
 
     let server_for_run = Arc::clone(&server);
     let server_task = zeroclaw_spawn::spawn!(server_for_run.run_messages(input_rx));
@@ -906,15 +840,6 @@ async fn handle_socket(
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(sid.clone(), generation);
                         hub_for_output.finish_turn(&sid);
-                        if let Some(store) = &title_store {
-                            hub_for_output.request_title(
-                                &sid,
-                                &parsed["result"],
-                                store,
-                                &title_config,
-                                &title_events,
-                            );
-                        }
                     }
                 }
             }
@@ -1203,7 +1128,7 @@ async fn handle_socket(
                                         sid,
                                         |agent, alias, config_revision, alias_generation| {
                                             let (cfg, route) =
-                                                crate::codex_usage_route::installed(agent)?;
+                                                crate::codex_usage_route::installed_for_session(agent)?;
                                             Some((
                                                 sid.clone(),
                                                 alias.to_owned(),
@@ -1562,7 +1487,6 @@ mod tests {
     //! daemon process CWD.
 
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::Arc;
     use tokio_tungstenite::tungstenite::Message;
 
     /// On-disk-equivalent of the channels-crate `make_test_config`: a fake
@@ -1610,92 +1534,12 @@ mod tests {
 
     #[tokio::test]
     async fn acp_ws_front_door_omitted_cwd_uses_agent_workspace() {
-        check_acp_front_door(false).await;
-    }
-
-    #[tokio::test]
-    async fn acp_ws_cutover_restores_legacy_dashboard_session() {
-        check_acp_front_door(true).await;
-    }
-
-    async fn check_acp_front_door(cutover: bool) {
         // `run_gateway` binds the process-global pricing config handle.
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let install_root = tmp.path();
-        let mut cfg = front_door_config(install_root);
+        let cfg = front_door_config(install_root);
         std::fs::create_dir_all(&cfg.data_dir).unwrap();
-        cfg.gateway.acp_webchat_cutover = cutover;
-        let web_dist = tmp.path().join("web-dist");
-        std::fs::create_dir_all(&web_dist).unwrap();
-        std::fs::write(
-            web_dist.join("index.html"),
-            "<!doctype html><html><head></head><body>dashboard</body></html>",
-        )
-        .unwrap();
-        cfg.gateway.web_dist_dir = Some(web_dist.display().to_string());
-        let provider = if cutover {
-            use wiremock::matchers::{body_string_contains, method};
-            use wiremock::{Mock, MockServer, ResponseTemplate};
-            use zeroclaw_config::schema::{CustomModelProviderConfig, ModelProviderConfig};
-            let provider = MockServer::start().await;
-            cfg.gateway.session_titles = true;
-            for (pattern, answer, priority) in [
-                ("You label conversations", "Postgres migration", 1),
-                ("Plan a Postgres migration", "Start with a backup.", 2),
-            ] {
-                Mock::given(method("POST"))
-                    .and(body_string_contains(pattern))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                        "choices": [{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]
-                    })))
-                    .with_priority(priority)
-                    .mount(&provider)
-                    .await;
-            }
-            Mock::given(method("POST"))
-                .and(body_string_contains("Wait for cancellation"))
-                .respond_with(
-                    ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(45)),
-                )
-                .mount(&provider)
-                .await;
-            cfg.providers.models.custom.insert(
-                "cutover-test".into(),
-                CustomModelProviderConfig {
-                    base: ModelProviderConfig {
-                        uri: Some(format!("{}/v1", provider.uri())),
-                        api_key: Some("fixture-key".into()),
-                        model: Some("fixture-model".into()),
-                        ..Default::default()
-                    },
-                },
-            );
-            cfg.agents.get_mut("test-agent").unwrap().model_provider = "custom.cutover-test".into();
-            cfg.memory.backend = "none".into();
-            cfg.memory.auto_save = false;
-            use zeroclaw_api::model_provider::ChatMessage;
-            cfg.channels.session_backend = "sqlite".into();
-            let legacy = zeroclaw_infra::make_session_backend(&cfg.data_dir, "sqlite").unwrap();
-            legacy
-                .append("gw_team_alpha", &ChatMessage::user("legacy question"))
-                .unwrap();
-            legacy
-                .append("gw_team_alpha", &ChatMessage::assistant("legacy answer"))
-                .unwrap();
-            legacy
-                .set_session_agent_alias("gw_team_alpha", "test-agent")
-                .unwrap();
-            legacy
-                .append("telegram_bot_42", &ChatMessage::user("channel question"))
-                .unwrap();
-            legacy
-                .set_session_agent_alias("telegram_bot_42", "test-agent")
-                .unwrap();
-            Some(provider)
-        } else {
-            None
-        };
         let expected_ws = cfg
             .agent_workspace_dir("test-agent")
             .to_string_lossy()
@@ -1741,72 +1585,29 @@ mod tests {
         .await
         .expect("gateway should accept connections");
 
-        let dashboard = reqwest::get(format!("http://{addr}/chat"))
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert_eq!(
-            dashboard.contains(r#"<meta name="zeroclaw-chat-transport" content="acp">"#),
-            cutover,
-            "served dashboard must select the transport mounted by the gateway",
-        );
-        let health: serde_json::Value = reqwest::get(format!("http://{addr}/health"))
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            health["chat_transport"],
-            if cutover { "acp" } else { "legacy" }
-        );
-
         let url = format!("ws://127.0.0.1:{port}/acp");
-        if cutover {
-            let legacy =
-                tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/chat")).await;
-            assert!(
-                matches!(
-                    legacy,
-                    Err(tokio_tungstenite::tungstenite::Error::Http(ref resp))
-                        if resp.status() == axum::http::StatusCode::GONE
-                ),
-                "legacy /ws/chat must return 410 Gone when acp_webchat_cutover is enabled"
-            );
-        }
         let (mut ws, _resp) = tokio_tungstenite::connect_async(&url)
             .await
             .expect("WebSocket upgrade on /acp should succeed");
 
         ws.send(Message::Text(
-            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
                 .to_string()
                 .into(),
         ))
         .await
         .unwrap();
-        let req = if cutover {
-            serde_json::json!({
-                "jsonrpc":"2.0","id":2,"method":"session/load",
-                "params":{"sessionId":"team_alpha"}
-            })
-        } else {
+        ws.send(Message::Text(
             serde_json::json!({
                 "jsonrpc":"2.0","id":2,"method":"session/new",
                 "params":{"agentAlias":"test-agent"}
             })
-        };
-        ws.send(Message::Text(req.to_string().into()))
-            .await
-            .unwrap();
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
 
-        let mut replay = Vec::new();
         let workspace_dir = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(msg) = ws.next().await {
                 let text = match msg {
@@ -1820,7 +1621,7 @@ mod tests {
                 };
                 if value.get("id").and_then(|i| i.as_i64()) == Some(2) {
                     if let Some(err) = value.get("error") {
-                        panic!("session request returned an error: {err}");
+                        panic!("session/new returned an error: {err}");
                     }
                     assert!(value.get("result").is_some());
                     // Without pairing no caller is the operator.
@@ -1832,791 +1633,20 @@ mod tests {
                     }
                     return value["result"]["workspaceDir"].as_str().map(String::from);
                 }
-                if value["method"] == "session/update"
-                    && value["params"]["sessionId"] == "team_alpha"
-                    && let Some(text) = value["params"]["update"]["content"]["text"].as_str()
-                {
-                    replay.push(text.to_owned());
-                }
             }
-            panic!("ACP socket closed before the session response");
+            None
         })
         .await
-        .expect("session response should arrive before timeout");
+        .expect("session/new response should arrive before timeout");
 
-        if cutover {
-            let client = reqwest::Client::new();
-            let sessions_url = format!("http://127.0.0.1:{port}/api/sessions");
-            let session_url = format!("{sessions_url}/team_alpha");
-            let legacy_url = format!("{sessions_url}/gw_team_alpha");
-            let channel_history = format!("{sessions_url}/telegram_bot_42/messages");
-            let history: serde_json::Value = client
-                .get(format!("{session_url}/messages"))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(history["messages"][1]["content"], "legacy answer");
-            assert_eq!(
-                get_json(&client, &format!("{legacy_url}/messages")).await["messages"],
-                history["messages"]
-            );
-            client
-                .put(&legacy_url)
-                .json(&serde_json::json!({"name":"Restored chat"}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
-            let list: serde_json::Value = client
-                .get(&sessions_url)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            let sessions = list["sessions"].as_array().unwrap();
-            assert_eq!(sessions.len(), 2);
-            let imported = sessions
-                .iter()
-                .find(|s| s["session_id"] == "team_alpha")
-                .unwrap();
-            assert_eq!(imported["session_key"], "gw_team_alpha");
-            assert_eq!(imported.get("channel_id"), Some(&serde_json::Value::Null));
-            assert_eq!(imported["name"], "Restored chat");
-            assert!(
-                sessions
-                    .iter()
-                    .any(|s| s["session_key"] == "telegram_bot_42")
-            );
-            assert_eq!(
-                get_json(&client, &channel_history).await["messages"][0]["content"],
-                "channel question"
-            );
-            client
-                .post(&channel_history)
-                .json(&serde_json::json!({"content":"channel notification"}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
-            assert_eq!(
-                get_json(&client, &channel_history).await["messages"][1]["content"],
-                "channel notification"
-            );
-
-            let appended = client
-                .post(format!("{sessions_url}/gw_team_alpha/messages"))
-                .json(&serde_json::json!({"content":"REST notification"}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json::<serde_json::Value>()
-                .await
-                .unwrap();
-            assert_eq!(appended["session_id"], "team_alpha");
-            assert_eq!(appended["message"]["content"], "REST notification");
-            let pushed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                loop {
-                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                    if frame["method"] == "_zeroclaw/session/message" {
-                        break frame;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(pushed["params"]["content"], "REST notification");
-            let history = get_json(&client, &format!("{session_url}/messages")).await;
-            assert_eq!(history["messages"][2]["content"], "REST notification");
-            let state_url = format!("{sessions_url}/gw_team_alpha/state");
-            assert_eq!(get_json(&client, &state_url).await["state"], "idle");
-
-            let provider = provider.as_ref().unwrap();
-            for (request_id, delete) in [(3, false), (4, true)] {
-                let prior = provider.received_requests().await.unwrap().len();
-                ws.send(Message::Text(serde_json::json!({
-                    "jsonrpc":"2.0", "id": request_id, "method":"session/prompt",
-                    "params": {"sessionId":"team_alpha", "prompt":[{"type":"text", "text":"Wait for cancellation"}]},
-                }).to_string().into())).await.unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while provider.received_requests().await.unwrap().len() <= prior {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                })
-                .await
-                .expect("turn should reach the stalled provider");
-                let status = get_json(&client, &state_url).await;
-                assert_eq!(status["state"], "running");
-                assert!(status["turn_id"].is_string());
-                assert!(status["turn_started_at"].is_string());
-                let running = get_json(&client, &format!("{sessions_url}/running")).await;
-                assert_eq!(running["busy"], true);
-                assert_eq!(running["sessions"][0]["session_id"], "team_alpha");
-                assert_eq!(
-                    get_json(
-                        &client,
-                        &format!("{sessions_url}/running?activity_only=true")
-                    )
-                    .await["busy"],
-                    true
-                );
-
-                if delete {
-                    let deleted = client
-                        .delete(format!("{sessions_url}/gw_team_alpha"))
-                        .timeout(std::time::Duration::from_secs(3))
-                        .send()
-                        .await
-                        .unwrap()
-                        .error_for_status()
-                        .unwrap()
-                        .json::<serde_json::Value>()
-                        .await
-                        .unwrap();
-                    assert_eq!(deleted["deleted"], true);
-                } else {
-                    let aborted = client
-                        .post(format!("{session_url}/abort"))
-                        .send()
-                        .await
-                        .unwrap()
-                        .error_for_status()
-                        .unwrap()
-                        .json::<serde_json::Value>()
-                        .await
-                        .unwrap();
-                    assert_eq!(aborted["status"], "aborted");
-                }
-                let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    loop {
-                        let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
-                            continue;
-                        };
-                        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                        if frame["id"] == request_id {
-                            break frame;
-                        }
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
-                let running = get_json(&client, &format!("{sessions_url}/running")).await;
-                assert_eq!(running["busy"], false);
-                assert_eq!(running["sessions"], serde_json::json!([]));
-                assert_eq!(
-                    get_json(
-                        &client,
-                        &format!("{sessions_url}/running?activity_only=true")
-                    )
-                    .await["busy"],
-                    false
-                );
-            }
-            let response = client.get(&state_url).send().await.unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-            let list: serde_json::Value = client
-                .get(&sessions_url)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            let sessions = list["sessions"].as_array().unwrap();
-            assert_eq!(sessions.len(), 1);
-            assert_eq!(sessions[0]["session_key"], "telegram_bot_42");
-            let legacy =
-                zeroclaw_infra::make_session_backend(&install_root.join("data"), "sqlite").unwrap();
-            assert!(!legacy.session_exists("gw_team_alpha"));
-
-            // A new conversation uses the same post-turn titler as legacy WebChat.
-            ws.send(Message::Text(
-                serde_json::json!({
-                    "jsonrpc":"2.0", "id":5, "method":"session/new",
-                    "params":{"interactionSurface":"webchat", "agentAlias":"test-agent"},
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-            let sid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                    if frame["id"] == 5 {
-                        assert!(frame.get("error").is_none(), "{frame}");
-                        break frame["result"]["sessionId"].as_str().unwrap().to_owned();
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            ws.send(Message::Text(serde_json::json!({
-                "jsonrpc":"2.0", "id":6, "method":"session/prompt",
-                "params":{"sessionId":sid, "prompt":[{"type":"text","text":"Plan a Postgres migration for billing"}]},
-            }).to_string().into())).await.unwrap();
-            let mut completed = false;
-            let mut titled = false;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                while !completed || !titled {
-                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                    if frame["id"] == 6 {
-                        assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
-                        completed = true;
-                    } else if frame["method"] == "_zeroclaw/session/title" {
-                        assert_eq!(frame["params"], serde_json::json!({"sessionId":sid}));
-                        titled = true;
-                    }
-                }
-            })
-            .await;
-            assert!(completed, "new WebChat turn never completed");
-            let list = get_json(&client, &sessions_url).await;
-            let chat = list["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["session_id"] == sid)
-                .unwrap();
-            assert_eq!(chat["title"], "Postgres migration", "{chat}");
-            assert!(chat["name"].is_null());
-            assert!(
-                titled,
-                "the connected picker should receive a title refresh"
-            );
-        }
         shutdown_tx.send(true).ok();
         server.abort();
 
-        if cutover {
-            assert_eq!(replay, ["legacy question", "legacy answer"]);
-            return;
-        }
         assert_eq!(
             workspace_dir.as_deref(),
             Some(expected_ws.as_str()),
             "omitted-cwd session/new over the real /acp WebSocket route must \
              return the per-agent workspace, not the daemon CWD"
         );
-    }
-
-    async fn get_json(client: &reqwest::Client, url: &str) -> serde_json::Value {
-        client
-            .get(url)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn acp_turn_hub_replays_missed_tool_calls_and_final_response_without_duplicates() {
-        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-            4, 10, 60,
-        ));
-        let hub = Arc::new(super::AcpTurnHub::new(queue.clone()));
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        hub.start_turn(
-            "sess-reload",
-            Some("alice".into()),
-            cancel,
-            std::sync::Weak::new(),
-            None,
-        )
-        .await
-        .expect("first turn must acquire permit");
-
-        // Emit 3 tool calls + partial output before the client reloads.
-        assert_eq!(
-            hub.record_frame(
-                "sess-reload",
-                serde_json::json!({"data":"tool_call:1"}).to_string(),
-                false
-            )
-            .map(|f| f.seq),
-            Some(1)
-        );
-        assert_eq!(
-            hub.record_frame(
-                "sess-reload",
-                serde_json::json!({"data":"tool_result:1"}).to_string(),
-                false
-            )
-            .map(|f| f.seq),
-            Some(2)
-        );
-        assert_eq!(
-            hub.record_frame(
-                "sess-reload",
-                serde_json::json!({"data":"tool_call:2"}).to_string(),
-                false
-            )
-            .map(|f| f.seq),
-            Some(3)
-        );
-
-        // Client reloads and reattaches after seq=1 (saw tool_call:1 before reload).
-        let turn_id = hub
-            .reattach("sess-reload", Some("alice"), None, false, false)
-            .unwrap()
-            .unwrap()
-            .turn_id;
-        let mut attached = hub
-            .reattach(
-                "sess-reload",
-                Some("alice"),
-                Some((turn_id, 1)),
-                false,
-                false,
-            )
-            .expect("owner reattach must succeed")
-            .expect("turn is still active");
-        assert!(!attached.completed);
-        let mut observed: Vec<String> = attached
-            .replay
-            .iter()
-            .map(|e| {
-                serde_json::from_str::<serde_json::Value>(&e.payload).unwrap()["data"]
-                    .as_str()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        let mut last_seq = attached.replay.last().map_or(1, |e| e.seq);
-
-        // Turn continues live after reload with another tool call and terminal response.
-        assert_eq!(
-            hub.record_frame(
-                "sess-reload",
-                serde_json::json!({"data":"tool_result:2"}).to_string(),
-                false
-            )
-            .map(|f| f.seq),
-            Some(4)
-        );
-        assert_eq!(
-            hub.record_frame(
-                "sess-reload",
-                serde_json::json!({"data":"final_response"}).to_string(),
-                true
-            )
-            .map(|f| f.seq),
-            Some(5)
-        );
-        hub.finish_turn("sess-reload");
-
-        while let Ok(ev) = attached.live.recv().await {
-            if ev.seq <= last_seq {
-                continue;
-            }
-            last_seq = ev.seq;
-            observed.push(
-                serde_json::from_str::<serde_json::Value>(&ev.payload).unwrap()["data"]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            );
-            if ev.is_terminal {
-                break;
-            }
-        }
-
-        assert_eq!(
-            observed,
-            [
-                "tool_result:1",
-                "tool_call:2",
-                "tool_result:2",
-                "final_response"
-            ],
-            "reattach must replay missed frames in exact order with zero duplicates"
-        );
-        assert!(
-            hub.reattach("sess-reload", Some("alice"), None, false, false)
-                .unwrap()
-                .is_some_and(|a| a.completed),
-            "terminal replay must survive completion"
-        );
-    }
-
-    #[tokio::test]
-    async fn reattach_retry_delivers_live_frames_once_only_to_non_origin_reader() {
-        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-            4, 10, 60,
-        ));
-        let hub = super::AcpTurnHub::new(queue);
-        let origin = Arc::new(super::AcpServer::new(
-            Default::default(),
-            Default::default(),
-        ));
-        let observer = Arc::new(super::AcpServer::new(
-            Default::default(),
-            Default::default(),
-        ));
-        let sid = "reattach-retry";
-        hub.start_turn(sid, None, Default::default(), Arc::downgrade(&origin), None)
-            .await
-            .unwrap();
-        hub.record_frame(sid, serde_json::json!({"data": "first"}).to_string(), false)
-            .unwrap();
-
-        let turn_id = hub
-            .reattach(sid, None, None, false, false)
-            .unwrap()
-            .unwrap()
-            .turn_id;
-        let attach_twice = async |server: &Arc<super::AcpServer>| {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-            let mut reader = None;
-            for cursor in [0, 1] {
-                let attachment = hub
-                    .reattach(sid, None, Some((turn_id, cursor)), false, false)
-                    .unwrap()
-                    .unwrap();
-                attachment
-                    .send_to_socket(sid, cursor.into(), &mut reader, &tx, server)
-                    .await;
-                let ack: serde_json::Value =
-                    serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-                assert_eq!(ack["result"]["replayed"], 1 - cursor);
-                if cursor == 0 {
-                    let replay: serde_json::Value =
-                        serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-                    assert_eq!(replay["data"], "first");
-                }
-            }
-            rx
-        };
-        let mut origin_wire = attach_twice(&origin).await;
-        let mut observer_wire = attach_twice(&observer).await;
-
-        hub.record_frame(
-            sid,
-            serde_json::json!({"data": "second"}).to_string(),
-            false,
-        )
-        .unwrap();
-        hub.record_frame(
-            sid,
-            serde_json::json!({"id": 42, "result": {}}).to_string(),
-            true,
-        )
-        .unwrap();
-        assert!(
-            origin_wire.recv().await.is_none(),
-            "origin already has the direct output bridge"
-        );
-        let update: serde_json::Value =
-            serde_json::from_str(&observer_wire.recv().await.unwrap()).unwrap();
-        assert_eq!(update["data"], "second");
-        let terminal: serde_json::Value =
-            serde_json::from_str(&observer_wire.recv().await.unwrap()).unwrap();
-        assert_eq!(terminal["method"], "_zeroclaw/turn_complete");
-        assert!(
-            observer_wire.recv().await.is_none(),
-            "old reader must not send duplicates"
-        );
-    }
-
-    #[tokio::test]
-    async fn reattach_replays_and_streams_a_new_turn_with_an_old_cursor() {
-        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-            4, 5, 60,
-        ));
-        let hub = Arc::new(super::AcpTurnHub::new(queue));
-        let observer = Arc::new(super::AcpServer::new(
-            Default::default(),
-            Default::default(),
-        ));
-        let sid = "next-turn";
-        hub.start_turn(sid, None, Default::default(), std::sync::Weak::new(), None)
-            .await
-            .unwrap();
-        let previous_id = hub
-            .reattach(sid, None, None, false, false)
-            .unwrap()
-            .unwrap()
-            .turn_id;
-        hub.finish_turn(sid);
-        hub.start_turn(sid, None, Default::default(), std::sync::Weak::new(), None)
-            .await
-            .unwrap();
-        hub.record_frame(
-            sid,
-            serde_json::json!({"data": "first chunk"}).to_string(),
-            false,
-        )
-        .unwrap();
-
-        let attachment = hub
-            .reattach(sid, None, Some((previous_id, 99)), false, false)
-            .unwrap()
-            .unwrap();
-        assert_ne!(attachment.turn_id, previous_id);
-        let (wire, mut rx) = tokio::sync::mpsc::channel(8);
-        let mut reader = None;
-        attachment
-            .send_to_socket(sid, 1.into(), &mut reader, &wire, &observer)
-            .await;
-        hub.record_frame(
-            sid,
-            serde_json::json!({"result": {"stopReason": "end_turn"}}).to_string(),
-            true,
-        )
-        .unwrap();
-        let frames = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let mut frames = Vec::new();
-            for _ in 0..3 {
-                let value =
-                    serde_json::from_str::<serde_json::Value>(&rx.recv().await.unwrap()).unwrap();
-                frames.push(value);
-            }
-            frames
-        })
-        .await
-        .unwrap();
-        assert_eq!(frames[0]["result"]["replayed"], 1);
-        assert_eq!(frames[1]["data"], "first chunk");
-        assert_eq!(frames[2]["params"]["result"]["stopReason"], "end_turn");
-        reader.unwrap().await.unwrap();
-        hub.finish_turn(sid);
-    }
-
-    #[tokio::test]
-    async fn acp_turn_hub_enforces_principal_isolation_and_allows_owner_cancel() {
-        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-            4, 10, 60,
-        ));
-        let hub = Arc::new(super::AcpTurnHub::new(queue.clone()));
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        hub.start_turn(
-            "sess-scoped",
-            Some("alice".into()),
-            cancel.clone(),
-            std::sync::Weak::new(),
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            hub.reattach("sess-scoped", Some("bob"), None, false, false)
-                .err(),
-            Some(zeroclaw_api::jsonrpc::error_codes::FORBIDDEN)
-        );
-        assert_eq!(
-            hub.reattach("sess-scoped", None, None, false, false).err(),
-            Some(zeroclaw_api::jsonrpc::error_codes::FORBIDDEN)
-        );
-        assert_eq!(
-            hub.cancel_turn("sess-scoped", Some("bob")).err(),
-            Some(zeroclaw_api::jsonrpc::error_codes::FORBIDDEN)
-        );
-        assert!(!cancel.is_cancelled());
-
-        assert_eq!(hub.cancel_turn("sess-scoped", Some("alice")), Ok(true));
-        assert!(cancel.is_cancelled());
-        hub.finish_turn("sess-scoped");
-    }
-
-    #[tokio::test]
-    async fn acp_turn_hub_uses_session_actor_queue_serialization() {
-        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
-            4, 10, 60,
-        ));
-        let hub = Arc::new(super::AcpTurnHub::new(queue.clone()));
-
-        hub.start_turn(
-            "sess-serial",
-            None,
-            tokio_util::sync::CancellationToken::new(),
-            std::sync::Weak::new(),
-            None,
-        )
-        .await
-        .unwrap();
-
-        let err = hub
-            .start_turn(
-                "sess-serial",
-                None,
-                tokio_util::sync::CancellationToken::new(),
-                std::sync::Weak::new(),
-                None,
-            )
-            .await
-            .expect_err("second concurrent turn on same session must be rejected without waiting");
-        assert!(matches!(
-            err,
-            zeroclaw_infra::session_queue::SessionQueueError::Timeout { .. }
-        ));
-
-        hub.finish_turn("sess-serial");
-
-        hub.start_turn(
-            "sess-serial",
-            None,
-            tokio_util::sync::CancellationToken::new(),
-            std::sync::Weak::new(),
-            None,
-        )
-        .await
-        .expect("after finish_turn releases permit, next turn must succeed");
-        hub.finish_turn("sess-serial");
-    }
-
-    #[tokio::test]
-    async fn acp_ws_rejects_unauthenticated_when_pairing_required() {
-        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = front_door_config(tmp.path());
-        cfg.gateway.require_pairing = true;
-        std::fs::create_dir_all(&cfg.data_dir).unwrap();
-
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let (reload_tx, _reload_rx) = tokio::sync::watch::channel(false);
-        let reload_controls = zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
-            shutdown_tx.clone(),
-            reload_tx,
-        );
-
-        let server = zeroclaw_spawn::spawn!(crate::run_gateway(
-            "127.0.0.1",
-            port,
-            cfg,
-            None,
-            Some(reload_controls),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ));
-
-        let addr = format!("127.0.0.1:{port}");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("gateway should accept connections");
-
-        let resp = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/acp")).await;
-        assert!(
-            matches!(
-                resp,
-                Err(tokio_tungstenite::tungstenite::Error::Http(ref http))
-                    if http.status() == axum::http::StatusCode::UNAUTHORIZED
-            ),
-            "unauthenticated /acp upgrade must return 401 when pairing is required"
-        );
-
-        shutdown_tx.send(true).ok();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn acp_ws_graceful_shutdown_closes_idle_socket() {
-        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = front_door_config(tmp.path());
-        std::fs::create_dir_all(&cfg.data_dir).unwrap();
-
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let (reload_tx, _reload_rx) = tokio::sync::watch::channel(false);
-        let reload_controls = zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
-            shutdown_tx.clone(),
-            reload_tx,
-        );
-
-        let server = zeroclaw_spawn::spawn!(crate::run_gateway(
-            "127.0.0.1",
-            port,
-            cfg,
-            None,
-            Some(reload_controls),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ));
-
-        let addr = format!("127.0.0.1:{port}");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("gateway should accept connections");
-
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/acp"))
-            .await
-            .expect("WS upgrade should succeed");
-
-        shutdown_tx.send(true).ok();
-
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while let Some(frame) = ws.next().await {
-                if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
-                    return true;
-                }
-            }
-            true
-        })
-        .await
-        .expect("idle /acp socket should close promptly on graceful shutdown");
-        assert!(closed);
-        server.abort();
     }
 }

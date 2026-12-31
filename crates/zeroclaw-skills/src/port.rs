@@ -175,10 +175,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
     }
 
     async fn maybe_create_skill_from_turn(&self, request: SkillCreationRequest<'_>) {
-        let tool_calls = super::creator::extract_tool_calls_from_history(
-            request.history,
-            request.known_tool_names,
-        );
+        let tool_calls = super::creator::extract_tool_calls_from_history(request.history);
         if tool_calls.len() < 2 {
             return;
         }
@@ -244,7 +241,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
                 .into_iter()
                 .filter_map(|(slug, ok)| if ok { None } else { Some(slug) })
                 .collect();
-        super::review::maybe_run_skill_review(
+        if let Err(error) = super::review::maybe_run_skill_review(
             Some(request.config),
             review_workspace,
             review_config,
@@ -264,7 +261,17 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
             Some(request.agent_alias),
             request.bound_capabilities,
         )
-        .await;
+        .await
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "Skill review after turn failed"
+            );
+        }
     }
 }
 

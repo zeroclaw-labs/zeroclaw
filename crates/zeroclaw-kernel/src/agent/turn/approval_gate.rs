@@ -17,6 +17,109 @@ pub(crate) enum ApprovalGateOutcome {
     Cancelled,
 }
 
+async fn persist_approval_request() -> anyhow::Result<()> {
+    let Some(prepared) = zeroclaw_api::session_events::capture::current_tool_preparation() else {
+        return Ok(());
+    };
+    prepared
+        .request_approval(zeroclaw_api::session_events::capture::ApprovalRequestIntent::default())
+        .await
+}
+
+fn approval_channel_response(
+    decision: &ApprovalResponse,
+) -> zeroclaw_api::channel::ChannelApprovalResponse {
+    match decision {
+        ApprovalResponse::Yes => zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+        ApprovalResponse::Always => zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
+        ApprovalResponse::No => zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+        ApprovalResponse::ReplaceWith(replacement) => {
+            zeroclaw_api::channel::ChannelApprovalResponse::DenyWithEdit {
+                replacement: replacement.clone(),
+            }
+        }
+    }
+}
+
+fn approval_resolution_reason(
+    source: zeroclaw_api::channel::ApprovalSource,
+    decision: &ApprovalResponse,
+) -> &'static str {
+    if source.is_runtime_fail_closed() {
+        return match source {
+            zeroclaw_api::channel::ApprovalSource::TimedOut => "approval_timed_out",
+            zeroclaw_api::channel::ApprovalSource::Unreachable => "approval_route_unreachable",
+            _ => "approval_route_unavailable",
+        };
+    }
+    match decision {
+        ApprovalResponse::Yes | ApprovalResponse::Always => "operator_approved_call",
+        ApprovalResponse::ReplaceWith(_) => "operator_replaced_call",
+        ApprovalResponse::No => "operator_denied_call",
+    }
+}
+
+async fn persist_approval_resolution(
+    decision: &ApprovalResponse,
+    source: zeroclaw_api::channel::ApprovalSource,
+    reply_event_id: Option<zeroclaw_api::session_events::EventId>,
+    decision_channel: &str,
+    reason_override: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(prepared) = zeroclaw_api::session_events::capture::current_tool_preparation() else {
+        return Ok(());
+    };
+    let reason = reason_override.unwrap_or_else(|| approval_resolution_reason(source, decision));
+    let source_name = match source {
+        zeroclaw_api::channel::ApprovalSource::Operator => "operator",
+        zeroclaw_api::channel::ApprovalSource::TimedOut => "timed_out",
+        zeroclaw_api::channel::ApprovalSource::Unreachable => "unreachable",
+        zeroclaw_api::channel::ApprovalSource::Unavailable => "unavailable",
+        _ => "runtime",
+    };
+    let decision_name = match decision {
+        ApprovalResponse::Yes => "approve_once",
+        ApprovalResponse::Always => "approve_session",
+        ApprovalResponse::No => "deny",
+        ApprovalResponse::ReplaceWith(_) => "replace",
+    };
+    prepared
+        .resolve_approval(
+            approval_channel_response(decision),
+            reason,
+            reply_event_id,
+            serde_json::json!({
+                "channel": decision_channel,
+                "operator_reply_available": !source.is_runtime_fail_closed(),
+                "source": source_name,
+                "decision": decision_name,
+            }),
+        )
+        .await
+}
+
+fn approval_persistence_failure(error: &anyhow::Error) -> ApprovalGateOutcome {
+    let output =
+        format!("Tool call was not executed because its approval could not be recorded: {error}");
+    ::zeroclaw_log::record!(
+        ERROR,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_category(::zeroclaw_log::EventCategory::Tool)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"error": format!("{error:#}")})),
+        "approval request persistence failed"
+    );
+    ApprovalGateOutcome::Deny(ToolExecutionOutcome {
+        output,
+        success: false,
+        error_reason: Some("approval request persistence failed".into()),
+        duration: Duration::ZERO,
+        receipt: None,
+        output_data: None,
+        attachments: Vec::new(),
+    })
+}
+
 /// Run the approval flow for one tool call (upstream loop body, approval
 /// section): resolve the tool's approval requirement, prompt interactively on
 /// CLI or via the channel's inline approval on non-interactive channels
@@ -49,6 +152,9 @@ pub(crate) async fn gate_tool_approval(
     }
     let session_prompt_mutation = is_session_prompt_mutation(tool_name);
     if session_prompt_mutation && ctx.session_prompt_approval_required {
+        if let Err(error) = persist_approval_request().await {
+            return approval_persistence_failure(&error);
+        }
         return gate_session_prompt_approval(ctx, tool_name, tool_args, position).await;
     }
 
@@ -59,6 +165,9 @@ pub(crate) async fn gate_tool_approval(
     if let Some(mgr) = ctx.approval
         && approval_requirement == ApprovalRequirement::Prompt
     {
+        if let Err(error) = persist_approval_request().await {
+            return approval_persistence_failure(&error);
+        }
         // The relaxed session-prompt policy skips only the dedicated exact
         // confirmation. Ordinary approval and audit surfaces remain exports,
         // so they receive stable metadata rather than attachment content.
@@ -72,7 +181,9 @@ pub(crate) async fn gate_tool_approval(
         // Non-interactive (channels): try the channel's inline
         // approval (e.g. Telegram inline keyboard) before falling
         // back to auto-deny.
-        let (decision, decided_by, unanswerable) = if mgr.is_non_interactive() {
+        let (decision, decided_by, unanswerable, source, reply_event_id) = if mgr
+            .is_non_interactive()
+        {
             let attributed = if let Some(ch) = ctx.channel {
                 let arguments_summary = mgr.preview_args(&request.arguments);
                 let arguments_summary =
@@ -123,6 +234,17 @@ pub(crate) async fn gate_tool_approval(
                 match response {
                     Ok(Some(a)) => Some(a),
                     Ok(None) if mgr.unsupported_backchannel_may_fall_back(tool_name) => {
+                        if let Err(error) = persist_approval_resolution(
+                            &ApprovalResponse::No,
+                            zeroclaw_api::channel::ApprovalSource::Unavailable,
+                            None,
+                            ctx.channel_name,
+                            Some("approval_channel_unsupported"),
+                        )
+                        .await
+                        {
+                            return approval_persistence_failure(&error);
+                        }
                         return ApprovalGateOutcome::Proceed { approved: false };
                     }
                     Ok(None) => None,
@@ -148,6 +270,11 @@ pub(crate) async fn gate_tool_approval(
             // back on the response itself, so attribution can't be cross-wired
             // by a concurrent approval on the same channel instance.
             let decided_by = attributed.as_ref().and_then(|a| a.decided_by.clone());
+            let source = attributed
+                .as_ref()
+                .map(|a| a.source)
+                .unwrap_or(zeroclaw_api::channel::ApprovalSource::Unavailable);
+            let reply_event_id = attributed.as_ref().and_then(|a| a.reply_event_id.clone());
             // Whether an operator actually decided, taken from the response's own
             // provenance rather than inferred.
             //
@@ -175,11 +302,23 @@ pub(crate) async fn gate_tool_approval(
                 // Channel doesn't support approval — auto-deny.
                 None => ApprovalResponse::No,
             };
-            (decision, decided_by, unanswerable)
+            (decision, decided_by, unanswerable, source, reply_event_id)
         } else {
             match mgr.prompt_cli(&request) {
-                Ok(decision) => (decision, None, false),
-                Err(_) => (ApprovalResponse::No, None, true),
+                Ok(decision) => (
+                    decision,
+                    None,
+                    false,
+                    zeroclaw_api::channel::ApprovalSource::Operator,
+                    None,
+                ),
+                Err(_) => (
+                    ApprovalResponse::No,
+                    None,
+                    true,
+                    zeroclaw_api::channel::ApprovalSource::Unreachable,
+                    None,
+                ),
             }
         };
 
@@ -203,6 +342,12 @@ pub(crate) async fn gate_tool_approval(
             &audit_decision,
             &decision_channel,
         );
+        if let Err(error) =
+            persist_approval_resolution(&decision, source, reply_event_id, &decision_channel, None)
+                .await
+        {
+            return approval_persistence_failure(&error);
+        }
 
         if decision == ApprovalResponse::No {
             // This string is fed back to the MODEL, so it states the outcome and
@@ -395,7 +540,7 @@ fn session_prompt_approval_summary(
     tool_name: &str,
     tool_args: &serde_json::Value,
 ) -> Result<String, &'static str> {
-    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten()
@@ -539,9 +684,15 @@ async fn gate_session_prompt_approval(
         ));
     };
 
-    let (approved, decision_channel, denial_reason_key, runtime_denial) = if mgr
-        .is_non_interactive()
-    {
+    let (
+        approved,
+        decision_channel,
+        denial_reason_key,
+        runtime_denial,
+        resolution_response,
+        resolution_source,
+        reply_event_id,
+    ) = if mgr.is_non_interactive() {
         let Some(channel) = ctx.channel else {
             return denied(&crate::i18n::get_required_cli_string(
                 "session-prompt-approval-channel-unavailable",
@@ -568,34 +719,61 @@ async fn gate_session_prompt_approval(
                 .request_approval_attributed(ctx.channel_reply_target.unwrap_or_default(), &request)
                 .await
         };
-        let (approved, denial_reason_key, runtime_denial) = match response {
-            Ok(Some(attributed)) => (
-                is_one_time_session_prompt_approval(&attributed),
+        match response {
+            Ok(Some(attributed)) => {
+                let source = attributed.source;
+                let reply_event_id = attributed.reply_event_id.clone();
+                let response = attributed.response;
+                (
+                    !source.is_runtime_fail_closed()
+                        && matches!(
+                            &response,
+                            zeroclaw_api::channel::ChannelApprovalResponse::Approve
+                        ),
+                    ctx.channel_name,
+                    None,
+                    source.is_runtime_fail_closed(),
+                    response,
+                    source,
+                    reply_event_id,
+                )
+            }
+            Ok(None) => (
+                false,
+                ctx.channel_name,
+                Some("session-prompt-approval-unavailable"),
+                false,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                zeroclaw_api::channel::ApprovalSource::Unavailable,
                 None,
-                attributed.source.is_runtime_fail_closed(),
             ),
-            Ok(None) => (false, Some("session-prompt-approval-unavailable"), false),
             Err(_) => (
                 false,
+                ctx.channel_name,
                 Some("session-prompt-approval-delivery-failed"),
                 false,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                zeroclaw_api::channel::ApprovalSource::Unreachable,
+                None,
             ),
-        };
+        }
+    } else {
+        let approved = mgr.prompt_cli_once(
+            &crate::i18n::get_required_cli_string("session-prompt-approval-heading"),
+            &summary,
+        );
         (
             approved,
             ctx.channel_name,
-            denial_reason_key,
-            runtime_denial,
-        )
-    } else {
-        (
-            mgr.prompt_cli_once(
-                &crate::i18n::get_required_cli_string("session-prompt-approval-heading"),
-                &summary,
-            ),
-            ctx.channel_name,
             None,
             false,
+            if approved {
+                zeroclaw_api::channel::ChannelApprovalResponse::Approve
+            } else {
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny
+            },
+            zeroclaw_api::channel::ApprovalSource::Operator,
+            None,
         )
     };
 
@@ -610,6 +788,25 @@ async fn gate_session_prompt_approval(
         },
         decision_channel,
     );
+    let resolution = match resolution_response {
+        zeroclaw_api::channel::ChannelApprovalResponse::Approve => ApprovalResponse::Yes,
+        zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove => ApprovalResponse::Always,
+        zeroclaw_api::channel::ChannelApprovalResponse::Deny => ApprovalResponse::No,
+        zeroclaw_api::channel::ChannelApprovalResponse::DenyWithEdit { replacement } => {
+            ApprovalResponse::ReplaceWith(replacement)
+        }
+    };
+    if let Err(error) = persist_approval_resolution(
+        &resolution,
+        resolution_source,
+        reply_event_id,
+        decision_channel,
+        None,
+    )
+    .await
+    {
+        return approval_persistence_failure(&error);
+    }
 
     if approved {
         ApprovalGateOutcome::Proceed { approved: true }
@@ -630,6 +827,7 @@ async fn gate_session_prompt_approval(
     }
 }
 
+#[cfg(test)]
 fn is_one_time_session_prompt_approval(
     approval: &zeroclaw_api::channel::AttributedApprovalResponse,
 ) -> bool {
@@ -803,6 +1001,7 @@ mod tests {
         let approval = ApprovalManager::from_risk_profile(&profile);
         assert!(approval.needs_approval("shell"));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
             channel_name: "cli",
             ..test_ctx(&observer, &pacing, Some(&approval), None)
         };
@@ -1044,6 +1243,7 @@ mod tests {
         };
         for thread in [Some("$root:server"), None] {
             let ctx = TurnCtx {
+                session_prompt_approval_required: false,
                 channel_thread_ts: thread,
                 ..test_ctx(&observer, &pacing, Some(&approval), Some(&channel))
             };
@@ -1266,7 +1466,7 @@ mod tests {
                 ctx.session_prompt_approval_required = required;
                 // Same-agent SOP steps inherit the parent's session identity,
                 // but deliberately scope away its prompt-tool capability.
-                let outcome = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                let outcome = zeroclaw_api::TOOL_LOOP_SESSION_ID
                     .scope(
                         Some("parent-chat-session".into()),
                         zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, async {
@@ -1313,7 +1513,7 @@ mod tests {
             let outcome = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
                 .scope(
                     true,
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
                         Some("approval-test-session".into()),
                         async {
                             gate_tool_approval(
@@ -1385,7 +1585,7 @@ mod tests {
                 let outcome = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
                     .scope(
                         true,
-                        zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                        zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
                             Some("approval-test-session".into()),
                             async {
                                 gate_tool_approval(
@@ -1522,7 +1722,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_binds_session_id_content_and_digest() {
-        let summary = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let summary = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(
                 Some("matrix:room:thread".to_string()),
                 async {
@@ -1547,7 +1747,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_escapes_control_characters() {
-        let summary = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let summary = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("session".to_string()), async {
                 session_prompt_approval_summary(
                     "session_prompt_set",
@@ -1563,7 +1763,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_escapes_session_identifier_controls() {
-        let summary = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let summary = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("session\n\u{001b}[2J\u{202e}x".to_string()), async {
                 session_prompt_approval_summary(
                     "session_prompt_delete",
@@ -1643,9 +1843,9 @@ mod tests {
             assert_eq!(stored, content);
             let rendered = zeroclaw_infra::session_prompts::render_session_prompts(&[
                 zeroclaw_infra::session_prompts::SessionPrompt {
+                    updated_at: String::new(),
                     id: "task".into(),
                     content: stored,
-                    updated_at: String::new(),
                 },
             ]);
             assert!(
@@ -1726,7 +1926,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_canonicalizes_attachment_ids() {
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("matrix:room:thread".to_string()), async {
                 session_prompt_approval_summary(
                     "session_prompt_delete",

@@ -1677,23 +1677,29 @@ jobs:
         run: |
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
-      - name: Run tests
-        run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop
+      # Run the required hardware suite first so it is unconditional even
+      # while the workspace and external consumer collect failures below.
+      - name: Run hardware feature lib unit tests
+        id: hardware-tests
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-hardware --features hardware --lib
         env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      - name: Run tests
+        id: workspace-tests
+        if: ${{ !cancelled() && (steps.hardware-tests.outcome == 'success' || steps.hardware-tests.outcome == 'failure') }}
+        # Temporary diagnostic mode: collect every nextest failure in one CI
+        # run while the stacked session-history changes are being integrated.
+        run: cargo nextest run --locked --no-fail-fast --workspace --exclude zeroclaw-desktop
+        env:
+          RUST_MIN_STACK: 16777216
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       # The root package enables runtime/test-util and its forwarded kernel/test-util.
       # Select only the external consumer to exercise its public API contract.
       - name: Test runtime composition as an external consumer
-        run: cargo test --locked -p runtime-composition-consumer
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      # The crate's default feature set excludes the host-side hardware
-      # modules. Compile-only `ci-all` coverage cannot exercise their process,
-      # timeout, cleanup, and validation regressions.
-      - name: Run hardware feature lib unit tests
-        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-hardware --features hardware --lib
+        if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
+        run: cargo test --locked --no-fail-fast -p runtime-composition-consumer
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -1707,8 +1713,8 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          cargo nextest run --locked --workspace --exclude zeroclaw-desktop \
-            --run-ignored only --no-fail-fast \
+          cargo nextest run --locked --no-fail-fast --workspace --exclude zeroclaw-desktop \
+            --run-ignored only \
             -E 'package(zeroclaw-gateway) & binary(golden_frames)' 2>&1 | tee golden-frames.log
           status=${PIPESTATUS[0]}
           {
@@ -1745,27 +1751,27 @@ jobs:
       matrix:
         include:
           - name: WeChat
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-wechat --lib wechat::"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-wechat --lib wechat::"
           - name: Lark
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
           - name: Matrix
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
           - name: WhatsApp gateway
-            command: "cargo nextest run --locked -p zeroclaw-gateway --features channel-whatsapp-cloud --lib whatsapp_"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-gateway --features channel-whatsapp-cloud --lib whatsapp_"
           - name: XMPP
-            command: "cargo clippy --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib -- -D warnings && cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib xmpp:: xmpp_omemo:: xmpp_delivery:: build_channel_by_id_xmpp_ native_ingress_ compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+            command: "cargo clippy --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib -- -D warnings && cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-xmpp --lib xmpp:: xmpp_omemo:: xmpp_delivery:: build_channel_by_id_xmpp_ native_ingress_ compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: MQTT
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: Sendblue
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-sendblue --lib sendblue:: compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-sendblue --lib sendblue:: compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: Sendblue gateway
-            command: "cargo nextest run --locked -p zeroclaw-gateway --features channel-sendblue --lib sendblue"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-gateway --features channel-sendblue --lib sendblue"
           - name: QQ
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: Microsoft Teams
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-msteams --lib msteams a_teams_configuration_failure_is_reported_once_instead_of_restarted compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-msteams --lib msteams a_teams_configuration_failure_is_reported_once_instead_of_restarted compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: Zulip
-            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+            command: "cargo nextest run --locked --no-fail-fast -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -1838,6 +1844,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run opt-in tool tests
+        id: opt-in-tool-tests
         run: >-
           cargo nextest run --locked --no-fail-fast
           -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-skills -p zeroclaw-channels -p zeroclaw-gateway
@@ -1845,10 +1852,12 @@ jobs:
           --lib --test integration
           -E 'not binary(integration) or test(/^report_template_tool_test::/)'
         env:
+          RUST_MIN_STACK: 16777216
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
       - name: Run opt-in native SSH broker regressions
+        if: ${{ !cancelled() && (steps.opt-in-tool-tests.outcome == 'success' || steps.opt-in-tool-tests.outcome == 'failure') }}
         run: |
           cargo test --locked -p zeroclaw-tools --features task-ssh-broker --lib task_ssh_broker::tests
           cargo check --locked -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task
@@ -1858,8 +1867,9 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
       - name: Verify config-only feature cannot compile a concrete tool
+        if: ${{ !cancelled() && (steps.opt-in-tool-tests.outcome == 'success' || steps.opt-in-tool-tests.outcome == 'failure') }}
         run: >-
-          cargo nextest run --locked -p zeroclaw-tools --no-default-features
+          cargo nextest run --locked --no-fail-fast -p zeroclaw-tools --no-default-features
           --features zeroclaw-config/tool-notion --lib --run-ignored only
           -E 'test(/^inventory::tests::config_only_notion_feature_does_not_compile_owner$/)'
         env:
@@ -1917,7 +1927,7 @@ jobs:
         run: cargo clippy --locked -p zeroclaw --all-targets --no-default-features --features "${{ steps.features.outputs.list }}" -- -D warnings
       - name: Test (CLI-only build)
         if: matrix.task == 'tests'
-        run: cargo nextest run --locked -p zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}" --lib --bins --test component --test integration --test system --test architecture
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}" --lib --bins --test component --test integration --test system --test architecture
       - name: Artifact ratchet (CLI-only build)
         if: matrix.task == 'lint-and-artifact'
         run: |
@@ -1964,7 +1974,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run memory-postgres feature tests
-        run: cargo nextest run --locked -p zeroclaw-memory --features memory-postgres
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-memory --features memory-postgres
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -2014,7 +2024,7 @@ jobs:
       - name: Install cargo-nextest
         run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
       - name: Run memory-mariadb feature tests
-        run: cargo nextest run --locked -p zeroclaw-memory --features memory-mariadb
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-memory --features memory-mariadb
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -2156,7 +2166,10 @@ jobs:
       - name: Repeat parallel runtime tests
         run: ./scripts/ci/parallel_runtime_test_gate.sh
         env:
+          RUST_MIN_STACK: 16777216
           ZEROCLAW_PARALLEL_TEST_SCOPE: ${{ needs.parallel-runtime-test-changes.outputs.scope }}
+          # Temporary: finish the other crates and report the first failure at exit.
+          ZEROCLAW_PARALLEL_TEST_COLLECT_FAILURES: '1'
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
@@ -2187,7 +2200,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run Landlock tests
-        run: cargo nextest run --locked -p zeroclaw-security --features sandbox-landlock -- landlock
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-security --features sandbox-landlock -- landlock
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"

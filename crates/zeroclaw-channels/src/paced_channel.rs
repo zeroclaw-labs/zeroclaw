@@ -21,7 +21,8 @@ use zeroclaw_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_
 // messages retain their existing delivery contract even if their caller leaves.
 tokio::task_local! { static EPHEMERAL_PROGRESS: (); }
 
-pub(crate) async fn scope_progress_send<F: std::future::Future>(future: F) -> F::Output {
+#[cfg(test)]
+async fn scope_progress_send<F: std::future::Future>(future: F) -> F::Output {
     EPHEMERAL_PROGRESS.scope((), future).await
 }
 
@@ -816,6 +817,17 @@ impl Channel for PacedChannel {
         timeout: Duration,
     ) -> Result<Option<String>> {
         self.inner.request_choice(question, choices, timeout).await
+    }
+
+    async fn request_choice_outcome(
+        &self,
+        question: &str,
+        choices: &[String],
+        timeout: Duration,
+    ) -> Result<zeroclaw_api::channel::ChannelChoiceOutcome> {
+        self.inner
+            .request_choice_outcome(question, choices, timeout)
+            .await
     }
 
     async fn request_multi_choice(

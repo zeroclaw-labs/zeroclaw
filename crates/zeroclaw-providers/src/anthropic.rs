@@ -12,12 +12,22 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
 use zeroclaw_api::model_provider::{
-    AnthropicIncompleteError, AnthropicIncompleteReason, ThinkingDisplay, ThinkingLevel,
-    strip_think_tags,
+    AnthropicIncompleteError, AnthropicIncompleteReason, ProviderContentPosition,
+    ProviderOutputBlock, ThinkingDisplay, ThinkingLevel, strip_think_tags,
 };
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
 use zeroclaw_tool_call_parser::strip_trailing_terminal_markers;
+
+pub(crate) const SIGNED_REPLAY_REPRESENTATION: &str = "anthropic.signed_replay";
+
+fn signed_replay_block(payload: &str) -> StreamEvent {
+    StreamEvent::OutputBlock(ProviderOutputBlock::Reasoning {
+        representation: SIGNED_REPLAY_REPRESENTATION.into(),
+        bytes: payload.as_bytes().to_vec(),
+        replay_requirement: "provider_defined".into(),
+    })
+}
 
 fn supports_bridge_profile_effort(model: &str) -> bool {
     matches!(
@@ -89,16 +99,6 @@ use crate::multimodal::MAX_ENCODED_IMAGE_PAYLOAD_BYTES;
 use crate::safeguard_notice::{
     SafeguardFallbackKind, SafeguardFallbackNotice, commit_safeguard_fallback,
 };
-/// Replaces a raw `data:<media type>;base64,<payload>` run that survived marker
-/// parsing and would otherwise sit in a text position. See
-/// [`AnthropicModelProvider::sweep_residual_image_data`].
-///
-/// Worded without "image" on purpose. The sweep matches any media type, because
-/// any base64 blob in a text position is the token blowup it exists to stop, so
-/// a note claiming an image was removed would be false for
-/// `data:application/json;base64,…`. Like the omission note, this is prompt text
-/// the model reads as fact.
-const TRUNCATED_DATA_NOTE: &str = "[truncated inline data removed]";
 /// Stand-in prose for a user message whose only content is an image, so the
 /// message never ends on an `image` block. The turn then carries a block that
 /// `apply_cache_to_last_message` can mark, which keeps the rolling breakpoint
@@ -132,14 +132,7 @@ const UNDELIVERED_TOOL_RESULT_STUB: &str = "[tool result missing from history �
 /// prose does not restore the structural boundary. See
 /// [`AnthropicModelProvider::absorb_duplicate_tool_result`].
 const DUPLICATE_TOOL_RESULT_PREFIX: &str = "[duplicate result for tool call";
-/// Narrowest line width the residual sweep will read as line-wrapped base64. No
-/// encoder wraps this narrow — MIME uses 76, PEM and `base64` use 64, Ruby uses
-/// 60 — so below it a column of equal-length short tokens is far likelier than a
-/// wrapped payload. See [`AnthropicModelProvider::residual_payload_end`].
-const WRAPPED_BASE64_WIDTH_MIN: usize = 16;
-
 use crate::stream_guard::AbortOnDrop;
-use std::borrow::Cow;
 
 /// Maximum silence between body reads for Anthropic SSE streams.
 const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -379,6 +372,7 @@ async fn flush_streaming_thinking_block(
     thinking_signature: &mut String,
     thinking_block_active: &mut bool,
     reasoning_block_emitted: &mut bool,
+    capture: bool,
     tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
 ) -> bool {
     if !*thinking_block_active {
@@ -400,6 +394,9 @@ async fn flush_streaming_thinking_block(
     payload
         .push_str(&serde_json::json!({ "thinking": thinking, "signature": signature }).to_string());
     *reasoning_block_emitted = true;
+    if capture && tx.send(Ok(signed_replay_block(&payload))).await.is_err() {
+        return false;
+    }
     tx.send(Ok(StreamEvent::ReasoningFinalized(payload)))
         .await
         .is_ok()
@@ -515,18 +512,6 @@ fn leading_version_number(s: &str) -> Option<(u32, &str)> {
     Some((number.parse().ok()?, rest))
 }
 
-/// Characters legal between `data:` and `;base64,` in a data URI header: the
-/// media type plus any parameters. Whitespace, commas and brackets are excluded
-/// so a stray `data:` in prose cannot claim a `;base64,` further down the string.
-fn is_data_uri_header_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '+' | '-' | '.' | '_' | ';' | '=')
-}
-
-/// The standard base64 alphabet plus its padding character.
-fn is_base64_payload_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=')
-}
-
 #[derive(Debug, Serialize)]
 struct NativeMessage {
     role: String,
@@ -565,6 +550,8 @@ enum NativeContentOut {
         tool_use_id: String,
         content: ToolResultContent,
         #[serde(skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
     /// Thinking block for round-tripping extended thinking in conversation
@@ -576,6 +563,8 @@ enum NativeContentOut {
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
 }
 
 /// `tool_result.content` accepts either a plain string or a list of nested
@@ -764,6 +753,7 @@ struct SystemBlock {
 
 #[derive(Debug, Deserialize)]
 struct NativeChatResponse {
+    id: Option<String>,
     #[serde(default, deserialize_with = "present_native_content")]
     content: Option<Vec<NativeContentIn>>,
     #[serde(default)]
@@ -951,6 +941,8 @@ struct AnthropicUsageIteration {
 
 #[derive(Debug, Deserialize)]
 struct NativeContentIn {
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -966,6 +958,62 @@ struct NativeContentIn {
     name: Option<String>,
     #[serde(default)]
     input: Option<serde_json::Value>,
+}
+
+impl NativeContentIn {
+    fn output_blocks(&self, index: usize) -> Vec<ProviderOutputBlock> {
+        let mut value = self.extensions.clone();
+        value.insert("type".into(), serde_json::json!(self.kind));
+        for (key, field) in [
+            ("text", &self.text),
+            ("thinking", &self.thinking),
+            ("signature", &self.signature),
+            ("id", &self.id),
+            ("name", &self.name),
+        ] {
+            if let Some(field) = field {
+                value.insert(key.into(), serde_json::json!(field));
+            }
+        }
+        if let Some(input) = &self.input {
+            value.insert("input".into(), input.clone());
+        }
+        let mut blocks = crate::output::content_blocks(&serde_json::Value::Object(value));
+        for block in &mut blocks {
+            if let ProviderOutputBlock::ProtocolMetadata { metadata } = block {
+                metadata["position"] =
+                    serde_json::json!({"output_index": 0, "content_index": index});
+            }
+        }
+        blocks
+    }
+}
+
+fn response_metadata(
+    id: Option<&str>,
+    model: Option<&str>,
+    stop_reason: Option<&str>,
+) -> impl Iterator<Item = serde_json::Value> {
+    [
+        id.map(|id| {
+            serde_json::json!({
+                "kind": "provider_item", "type_name": "message",
+                "position": {"output_index": 0, "content_index": null}, "fields": {"id": id},
+            })
+        }),
+        model.map(|model| {
+            serde_json::json!({
+                "kind": "served_attribution", "protocol": "anthropic", "model": model,
+            })
+        }),
+        stop_reason.map(|reason| {
+            serde_json::json!({
+                "kind": "finish", "protocol": "anthropic", "stop_reason": reason,
+            })
+        }),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Typed builder for [`AnthropicModelProvider`].
@@ -1299,7 +1347,8 @@ impl AnthropicModelProvider {
                 }
                 NativeContentOut::ToolUse { .. }
                 | NativeContentOut::Image { .. }
-                | NativeContentOut::Thinking { .. } => {}
+                | NativeContentOut::Thinking { .. }
+                | NativeContentOut::RedactedThinking { .. } => {}
             }
         }
         false
@@ -1334,11 +1383,13 @@ impl AnthropicModelProvider {
         Some(native_tools)
     }
 
-    fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<NativeContentOut>> {
-        let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-        let tool_calls = value
-            .get("tool_calls")
-            .and_then(|v| serde_json::from_value::<Vec<ProviderToolCall>>(v.clone()).ok())?;
+    fn parse_assistant_tool_call_message(message: &ChatMessage) -> Option<Vec<NativeContentOut>> {
+        let value = crate::request_payload::tool_message_value(message)?;
+        let tool_calls = match value.get("tool_calls") {
+            Some(calls) => serde_json::from_value::<Vec<ProviderToolCall>>(calls.clone()).ok()?,
+            None if message.reasoning_content.is_some() => Vec::new(),
+            None => return None,
+        };
 
         let mut blocks = Vec::new();
 
@@ -1353,6 +1404,14 @@ impl AnthropicModelProvider {
         {
             for part in reasoning.split('\n') {
                 if let Ok(block) = serde_json::from_str::<serde_json::Value>(part) {
+                    if block.get("type").and_then(serde_json::Value::as_str)
+                        == Some("redacted_thinking")
+                    {
+                        if let Some(data) = block.get("data").and_then(serde_json::Value::as_str) {
+                            blocks.push(NativeContentOut::RedactedThinking { data: data.into() });
+                        }
+                        continue;
+                    }
                     let thinking = block
                         .get("thinking")
                         .and_then(|t| t.as_str())
@@ -1400,7 +1459,7 @@ impl AnthropicModelProvider {
                 cache_control: None,
             });
         }
-        Some(blocks)
+        (!blocks.is_empty()).then_some(blocks)
     }
 
     /// Note appended to text when an image reference could not be sent.
@@ -1439,7 +1498,7 @@ impl AnthropicModelProvider {
     /// about text relative to image inside a block list.)
     fn tool_result_content(
         content: &str,
-        attachments: Option<&[zeroclaw_api::media::RenderedMarker]>,
+        attachments: Option<&[zeroclaw_api::media::AttachmentReference]>,
     ) -> ToolResultContent {
         let Some(attachments) = attachments else {
             // A legacy carrier is delivered as its bytes: it never declared
@@ -1451,7 +1510,7 @@ impl AnthropicModelProvider {
         // is never scanned for markers.
         let refs: Vec<String> = attachments
             .iter()
-            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+            .filter(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
             .map(|marker| marker.target.clone())
             .collect();
         if refs.is_empty() {
@@ -1518,285 +1577,6 @@ impl AnthropicModelProvider {
         }
     }
 
-    /// Replaces every residual `data:<media type>;base64,<payload>` run in
-    /// `text` with [`TRUNCATED_DATA_NOTE`].
-    ///
-    /// `crate::multimodal::parse_image_markers` does not extract an
-    /// **unterminated** marker: with no closing `]` it copies the rest of the
-    /// string verbatim into the cleaned text and returns no reference at all. A
-    /// history truncated mid-marker would otherwise still put raw base64 in a
-    /// text position, which is what this adapter must not do.
-    ///
-    /// The scan starts at the `data:` prefix, never at a bare payload — a
-    /// payload whose header was already truncated away is indistinguishable from
-    /// prose and is left alone. A run ends at the first character outside the
-    /// base64 alphabet and its padding, except that it continues into the next
-    /// line when the lines are uniformly wide (see
-    /// [`Self::residual_payload_end`]). The whole run including its header is
-    /// replaced.
-    ///
-    /// A swept run is deliberately **not** added to the omission count: the
-    /// count means "references that were recognised and could not be sent", and
-    /// a truncated marker was never a reference. Keeping it out of the count is
-    /// what stops the sweep from double-reporting.
-    ///
-    /// This runs in exactly one place: the user arm, on marker-carrying text
-    /// that is not a tool-result carrier at all. Channel media pipelines
-    /// write data-URI markers into ordinary user text, and a truncated or
-    /// undeliverable marker can leave its payload behind as residue; that is
-    /// the residue this sweep exists to remove. No tool-result carrier body
-    /// — declared or legacy — is ever swept: a carrier's images are exactly
-    /// its declared attachments, and its body is delivered as the tool wrote
-    /// it, quoted data URIs included.
-    ///
-    /// **What this does not cover**, stated so a reader does not credit it with
-    /// more than it does:
-    ///
-    /// - A header whose media type holds a non-ASCII or otherwise implausible
-    ///   character, such as `data:imagé/png;base64,…`. Such a header cannot come
-    ///   from this crate's preparation code, and loosening the header rule would
-    ///   let any `data:` in prose claim a `;base64,` further down the string.
-    /// - Assistant message text. This runs only on the user arm, for
-    ///   marker-carrying messages that are not tool-result carriers.
-    ///   Assistant content is copied to the wire verbatim, so a data URI the
-    ///   model itself wrote is left as the model wrote it.
-    /// - A bare data URI a user typed with no image marker anywhere in the
-    ///   message. Nothing normalized it, so nothing is residual; it is the
-    ///   author's own text and is delivered as written.
-    /// - The last, shorter line of a wrapped payload, and the tail of a run that
-    ///   is not uniformly wrapped. See [`Self::residual_payload_end`].
-    ///
-    /// The whole pass is linear in the length of `text`, and deliberately so:
-    /// tool output is untrusted, and an earlier version that restarted a search
-    /// for `;base64,` from every rejected `data:` cost minutes of CPU on a
-    /// one-megabyte input that repeats `data:`.
-    fn sweep_residual_image_data(text: &str) -> Cow<'_, str> {
-        const SCHEME: &str = "data:";
-
-        let mut out: Option<String> = None;
-        // Everything before `copied` is already in `out`, and `uncopied` is the
-        // text from `copied` on; `scan` is where the next search for `data:`
-        // starts. They differ whenever a `data:` was examined and left alone.
-        //
-        // Every position the sweep slices at sits just past an ASCII byte (or
-        // at either end of `text`), so the `get` and `split_at_checked` calls
-        // below always succeed. Were one ever to fail, that `data:` is left
-        // alone like one with an implausible header.
-        let mut copied = 0usize;
-        let mut uncopied = text;
-        let mut scan = 0usize;
-
-        while let Some((skipped, after_scheme)) =
-            text.get(scan..).and_then(|rest| rest.split_once(SCHEME))
-        {
-            let start = scan + skipped.len();
-            let header_start = start + SCHEME.len();
-            // Walk the header forward rather than searching ahead for
-            // `;base64,`: a real header holds only media-type and parameter
-            // characters, so it either ends at `;base64,` or this `data:` is
-            // prose. Walking keeps the pass linear.
-            let header_len = Self::run_len(after_scheme, is_data_uri_header_char);
-            let header_end = header_start + header_len;
-            let (header, after_header) = after_scheme
-                .split_at_checked(header_len)
-                .unwrap_or_default();
-            // `base64` may sit anywhere in the parameter list, which is what
-            // `crate::multimodal::split_base64_image_data_uri` accepts. Requiring
-            // it last would leave `data:image/png;base64;charset=x,<payload>`
-            // unswept while the same header is delivered as an image elsewhere.
-            let mut header_parts = header.split(';');
-            let plausible_header = header_parts
-                .next()
-                .is_some_and(|media_type| !media_type.is_empty())
-                && header_parts.any(|parameter| parameter == "base64")
-                && after_header.starts_with(',');
-            if !plausible_header {
-                // Resume at the character after `data:`, not at `header_end`: the
-                // four letters of `data` are header-legal, so a second `data:`
-                // can start inside the header run just walked and jumping past it
-                // would let `data:data:image/png;base64,<payload>` through
-                // untouched. `data:` has no proper prefix that is also a suffix,
-                // so occurrences are at least five bytes apart and resuming here
-                // skips nothing.
-                //
-                // This stays linear. A header walk can only reach the `:` of the
-                // next `data:`, so the walks starting inside one another sum to
-                // at most the length of `text`.
-                scan = header_start;
-                continue;
-            }
-
-            let payload_start = header_end + 1;
-            let end = Self::residual_payload_end(text, payload_start);
-            let (Some(kept), Some(after_payload)) = (text.get(copied..start), text.get(end..))
-            else {
-                scan = header_start;
-                continue;
-            };
-
-            let buffer = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buffer.push_str(kept);
-            buffer.push_str(TRUNCATED_DATA_NOTE);
-            copied = end;
-            uncopied = after_payload;
-            scan = end;
-        }
-
-        match out {
-            Some(mut buffer) => {
-                buffer.push_str(uncopied);
-                Cow::Owned(buffer)
-            }
-            None => Cow::Borrowed(text),
-        }
-    }
-
-    /// Byte length of the leading run of characters satisfying `allowed`.
-    fn run_len(text: &str, allowed: fn(char) -> bool) -> usize {
-        text.find(|ch: char| !allowed(ch)).unwrap_or(text.len())
-    }
-
-    /// End of a residual base64 run that starts at `payload_start`.
-    ///
-    /// A run normally ends at the first character outside the base64 alphabet.
-    /// It continues into the next line only when the text is **uniformly
-    /// line-wrapped**, which is what a wrapped payload looks like and what a list
-    /// of long tokens does not. `crate::multimodal::parse_image_markers` only
-    /// collapses a wrapped marker when it is terminated, so a payload that was
-    /// line-wrapped and then truncated arrives with its newlines intact, and
-    /// stopping at the first newline would leave every line but the first sitting
-    /// in a text position — tens of thousands of prose tokens, which is the
-    /// original bug.
-    ///
-    /// The continuation rule, in full. The gap between two segments must be
-    /// exactly one line terminator — `\n`, `\r\n` or `\r` — so a space, an
-    /// indent or a blank line ends the run. The width of the first continued
-    /// line becomes the wrap width, and it is only accepted as a wrap width when
-    /// either the payload's own first line is exactly that wide (a payload
-    /// pre-wrapped by an encoder and then prefixed with a marker) or the whole
-    /// line the header sits on is exactly that wide (text wrapped as a whole).
-    /// Every later line must then match the same width, and the width itself must
-    /// be at least [`WRAPPED_BASE64_WIDTH_MIN`].
-    ///
-    /// That is what keeps real tool output out of the run. A `sha256sum` listing
-    /// after a quoted data URI has 64-character lines, but the header's line is
-    /// not 64 characters wide and the payload's own first line is not either, so
-    /// the run stops at the first newline and the digests survive. An earlier
-    /// version continued across any whitespace into any segment of 64 or more
-    /// base64 characters, which both ate such listings and missed every wrap
-    /// width below 64.
-    ///
-    /// Two residues are accepted. The last line of a wrapped payload is shorter
-    /// than the wrap width, so it stays in the text — at most a wrap width of
-    /// base64 characters, sitting next to the note that says data was removed.
-    /// Absorbing it would mean deleting whatever short word happens to follow a
-    /// quoted data URI. And a payload wrapped with an indent on its continuation
-    /// lines is not rejoined.
-    fn residual_payload_end(text: &str, payload_start: usize) -> usize {
-        let end = Self::residual_payload_run_end(text, payload_start);
-        Self::without_trailing_scheme_prefix(text, payload_start, end)
-    }
-
-    /// Backs `end` off a trailing `data` when the byte at `end` is the `:` of
-    /// another `data:`, so the overlapping occurrence is still examined.
-    ///
-    /// Every letter of `data` is in the base64 alphabet, so a payload run
-    /// swallows the scheme name of a following data URI and stops at its colon.
-    /// Resuming the scan there skipped the overlap entirely and left
-    /// `:<media type>;base64,<payload>` in a text position. Ending the run before
-    /// the scheme name instead moves the cursor *forward* from the run's start,
-    /// so the sweep still advances and stays linear.
-    fn without_trailing_scheme_prefix(text: &str, payload_start: usize, end: usize) -> usize {
-        const SCHEME_NAME: &str = "data";
-
-        if text.as_bytes().get(end) != Some(&b':') {
-            return end;
-        }
-        let Some(candidate) = end.checked_sub(SCHEME_NAME.len()) else {
-            return end;
-        };
-        // Never reach back into the header: only payload bytes may be given up.
-        if candidate < payload_start || text.get(candidate..end) != Some(SCHEME_NAME) {
-            return end;
-        }
-        candidate
-    }
-
-    /// End of the base64 run itself, before the overlap adjustment in
-    /// [`Self::residual_payload_end`].
-    fn residual_payload_run_end(text: &str, payload_start: usize) -> usize {
-        // `payload_start` follows the header's `,` and every later `end`
-        // follows a base64 character or a line terminator, all ASCII, so each
-        // `get` below succeeds. Were one to fail, the run would end there.
-        let first_len = text
-            .get(payload_start..)
-            .map_or(0, |payload| Self::run_len(payload, is_base64_payload_char));
-        let first_end = payload_start + first_len;
-        let mut end = first_end;
-        let mut wrap_width: Option<usize> = None;
-
-        loop {
-            let Some(rest) = text.get(end..) else {
-                return end;
-            };
-            let Some(gap) = Self::line_terminator_len(rest) else {
-                // The run ended at punctuation, at a space, or at the end of the
-                // string — not at a line break.
-                return end;
-            };
-            let Some(next_line) = rest.get(gap..) else {
-                return end;
-            };
-            let segment = Self::run_len(next_line, is_base64_payload_char);
-            match wrap_width {
-                Some(width) if segment == width => {}
-                Some(_) => return end,
-                None => {
-                    // First continuation: decide whether this is wrapping at all.
-                    if segment < WRAPPED_BASE64_WIDTH_MIN
-                        || (segment != first_len
-                            && !Self::line_ends_at_with_width(text, end, segment))
-                    {
-                        return end;
-                    }
-                    wrap_width = Some(segment);
-                }
-            }
-            end += gap + segment;
-        }
-    }
-
-    /// Length of the single line terminator at the start of `text`, or `None`
-    /// when `text` does not start with exactly one.
-    fn line_terminator_len(text: &str) -> Option<usize> {
-        if let Some(rest) = text.strip_prefix('\r') {
-            return Some(if rest.starts_with('\n') { 2 } else { 1 });
-        }
-        if text.starts_with('\n') {
-            return Some(1);
-        }
-        None
-    }
-
-    /// True when the line ending at byte index `line_end` is exactly `width`
-    /// bytes long.
-    ///
-    /// Byte length, not character count: a line holding a multi-byte character
-    /// is simply not recognised as a wrapped line, which costs nothing but a
-    /// sweep this function was never able to justify.
-    fn line_ends_at_with_width(text: &str, line_end: usize, width: usize) -> bool {
-        if line_end < width {
-            return false;
-        }
-        let line_start = line_end - width;
-        if line_start > 0 && !matches!(text.as_bytes()[line_start - 1], b'\n' | b'\r') {
-            return false;
-        }
-        // `get` rejects a boundary that falls inside a multi-byte character.
-        text.get(line_start..line_end)
-            .is_some_and(|line| !line.contains(['\n', '\r']))
-    }
-
     /// Splits a native tool-result envelope into its `tool_use_id` and result
     /// text. `None` when the message is not such an envelope, which sends the
     /// caller down the non-JSON carrier path with the raw message.
@@ -1859,7 +1639,7 @@ impl AnthropicModelProvider {
                     }
                 }
                 "assistant" => {
-                    if let Some(blocks) = Self::parse_assistant_tool_call_message(&msg.content) {
+                    if let Some(blocks) = Self::parse_assistant_tool_call_message(msg) {
                         run.begin(
                             blocks
                                 .iter()
@@ -1886,6 +1666,24 @@ impl AnthropicModelProvider {
                     }
                 }
                 "tool" => {
+                    if let Some(result) = &msg.tool_result {
+                        run.mark_answered(&result.tool_call_id);
+                        let tool_msg = Self::tool_result_message(
+                            result.tool_call_id.clone(),
+                            &msg.content,
+                            Some(&msg.attachments),
+                            result.success.map(|success| !success),
+                        );
+                        if let Some(last) = native_messages
+                            .last_mut()
+                            .filter(|message| message.role == tool_msg.role)
+                        {
+                            last.content.extend(tool_msg.content);
+                        } else {
+                            native_messages.push(tool_msg);
+                        }
+                        continue;
+                    }
                     let envelope = Self::parse_tool_result_envelope(&msg.content);
                     // The tool's own output: the envelope's `content` when this
                     // is an envelope at all, the raw message otherwise. A
@@ -1910,7 +1708,7 @@ impl AnthropicModelProvider {
                         .and_then(|parsed| parsed.tool_use_id.clone())
                     {
                         run.mark_answered(&tool_use_id);
-                        Self::tool_result_message(tool_use_id, carrier, attachments)
+                        Self::tool_result_message(tool_use_id, carrier, attachments, None)
                     } else if carrier.trim().is_empty() {
                         // No payload and no usable id: there is nothing to
                         // deliver, so the call is left to the backfill below.
@@ -1925,7 +1723,7 @@ impl AnthropicModelProvider {
                         // `backfill_orphaned_tool_uses` from putting a "tool
                         // result missing" stub next to the real result.
                         run.mark_answered(&tool_use_id);
-                        Self::tool_result_message(tool_use_id, carrier, attachments)
+                        Self::tool_result_message(tool_use_id, carrier, attachments, None)
                     } else {
                         // Zero candidates, or two or more: nothing proves which
                         // call this answers. A `tool_result` structurally requires
@@ -1972,15 +1770,7 @@ impl AnthropicModelProvider {
                     // turn before it.
                     run.end();
 
-                    // Carrier-aware user parsing, the same helper every other
-                    // adapter uses: a declared prompt carrier contributes only
-                    // its declared image attachments and its body survives
-                    // verbatim; a legacy carrier contributes nothing; ordinary
-                    // user text keeps its marker behavior. The raw
-                    // `parse_image_markers` call this replaced let a carrier
-                    // body quoting a marker attach the file it named.
-                    let (text, image_refs) =
-                        crate::multimodal::parse_user_message_image_refs(&msg.content);
+                    let (text, image_refs) = crate::multimodal::parse_user_message(msg);
                     let mut content_blocks: Vec<NativeContentOut> = Vec::new();
                     let mut omitted = 0usize;
 
@@ -2056,52 +1846,20 @@ impl AnthropicModelProvider {
                         });
                     }
 
-                    // The sweep runs only on marker-carrying text that is
-                    // not a tool-result carrier at all — ordinary user text.
-                    // Residual base64 in a user message can only come from
-                    // this crate's own
-                    // marker normalization, so a message with no marker at
-                    // all has nothing residual in it — and sweeping anyway
-                    // deleted a data URI the author quoted on purpose ("what
-                    // does this data:application/json;base64,… decode to?").
-                    // A prompt carrier quoting marker syntax in its body is
-                    // a tool reading source text — the ordinary shape of a
-                    // file-reading result — so its body is delivered
-                    // verbatim whether it declared its attachments or not,
-                    // the same rule the native arm applies.
-                    //
-                    // The test is on `text`, the *cleaned* content, not on
-                    // `msg.content`. For ordinary user text,
-                    // `parse_image_markers` lifts a loadable marker out
-                    // whole, so its payload is already gone from `text` and
-                    // its prefix with it; only the two shapes that can leave
-                    // residue — an unterminated marker, and a terminated one
-                    // whose reference will not load — are copied through
-                    // verbatim, and both keep the `[IMAGE:` prefix. Testing
-                    // the raw message instead opened the gate for the entire
-                    // text of any message that merely attached an image, so
-                    // a quoted data URI sitting beside a working attachment
-                    // was swept — the exact case this gate exists to
-                    // prevent, one message shape over.
-                    let swept = if zeroclaw_api::tool_carrier::classify(&msg.role, &msg.content)
-                        .is_none()
-                        && crate::multimodal::carries_image_marker(&text)
-                    {
-                        Self::sweep_residual_image_data(&text)
-                    } else {
-                        Cow::Borrowed(text.as_str())
-                    };
                     // Every reference that produced no block is counted, so a
                     // message whose images were all rejected says so instead of
                     // serializing as empty content.
-                    let text = Self::text_with_note(&swept, omitted);
+                    // Marker-looking text remains literal. Attachments are
+                    // supplied only by the typed message field above; this
+                    // provider boundary must not infer media by scanning prose.
+                    let text = Self::text_with_note(&text, omitted);
 
                     // The `[image]` placeholder is gated on a block having been
                     // built, not on references existing: after the stricter
                     // validation above a reference can be present and produce
                     // nothing, and telling the model an image is attached with
                     // none on the wire is worse than saying nothing.
-                    if text.is_empty() && !content_blocks.is_empty() {
+                    if text.trim().is_empty() && !content_blocks.is_empty() {
                         content_blocks.push(NativeContentOut::Text {
                             text: IMAGE_ONLY_TEXT_PLACEHOLDER.to_string(),
                             cache_control: None,
@@ -2168,17 +1926,20 @@ impl AnthropicModelProvider {
     /// A user-role message carrying one `tool_result` for `tool_use_id`, which is
     /// how Anthropic represents a tool's answer. `attachments` is `None` for a
     /// legacy carrier (no declaration at the fixed position), `Some` for a
-    /// declared one (including an empty declaration).
+    /// declared one (including an empty declaration). An absent error flag
+    /// leaves the execution outcome unspecified.
     fn tool_result_message(
         tool_use_id: String,
         carrier: &str,
-        attachments: Option<&[zeroclaw_api::media::RenderedMarker]>,
+        attachments: Option<&[zeroclaw_api::media::AttachmentReference]>,
+        is_error: Option<bool>,
     ) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
             content: vec![NativeContentOut::ToolResult {
                 tool_use_id,
                 content: Self::tool_result_content(carrier, attachments),
+                is_error,
                 cache_control: None,
             }],
         }
@@ -2194,7 +1955,8 @@ impl AnthropicModelProvider {
     /// merges into the same user message. A history restored with the same
     /// envelope twice reaches it too.
     ///
-    /// The first block wins, because it is the one adjacent to its `tool_use`.
+    /// The first block retains its position beside its `tool_use`. A known
+    /// failure in either result is retained in the wire error flag.
     /// The later one is neither thrown away nor turned into top-level content:
     /// its text and images are appended inside the surviving `tool_result`,
     /// behind a label naming the call. Tool output is untrusted, and a top-level
@@ -2241,14 +2003,31 @@ impl AnthropicModelProvider {
                 NativeContentOut::ToolResult {
                     tool_use_id,
                     content,
+                    is_error,
                     cache_control,
                 } => {
-                    if Self::answers_tool_use(&kept, &tool_use_id) {
-                        Self::absorb_into_answering_tool_result(&mut kept, &tool_use_id, content);
+                    let retained = kept.iter_mut().find_map(|block| match block {
+                        NativeContentOut::ToolResult {
+                            tool_use_id: id,
+                            content,
+                            is_error,
+                            ..
+                        } if id.as_str() == tool_use_id.as_str() => Some((content, is_error)),
+                        _ => None,
+                    });
+                    if let Some((retained, retained_error)) = retained {
+                        Self::absorb_duplicate_tool_result(retained, content, &tool_use_id);
+                        // Preserve known failures regardless of duplicate order;
+                        // absent status is not evidence of a successful execution.
+                        *retained_error = match (*retained_error, is_error) {
+                            (Some(first), Some(second)) => Some(first || second),
+                            (first, second) => first.or(second),
+                        };
                     } else {
                         kept.push(NativeContentOut::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                             cache_control,
                         });
                     }
@@ -2257,34 +2036,6 @@ impl AnthropicModelProvider {
             }
         }
         message.content = kept;
-    }
-
-    /// Whether any of `blocks` is a `tool_result` for `tool_use_id`.
-    fn answers_tool_use(blocks: &[NativeContentOut], tool_use_id: &str) -> bool {
-        blocks.iter().any(|block| {
-            matches!(block, NativeContentOut::ToolResult { tool_use_id: id, .. } if id.as_str() == tool_use_id)
-        })
-    }
-
-    /// Folds `duplicate` into whichever of `blocks` already answers
-    /// `tool_use_id`. A no-op when none does, which the caller rules out by
-    /// scanning with [`Self::answers_tool_use`] first.
-    fn absorb_into_answering_tool_result(
-        blocks: &mut [NativeContentOut],
-        tool_use_id: &str,
-        duplicate: ToolResultContent,
-    ) {
-        let retained = blocks.iter_mut().find_map(|block| match block {
-            NativeContentOut::ToolResult {
-                tool_use_id: id,
-                content,
-                ..
-            } if id.as_str() == tool_use_id => Some(content),
-            _ => None,
-        });
-        if let Some(retained) = retained {
-            Self::absorb_duplicate_tool_result(retained, duplicate, tool_use_id);
-        }
     }
 
     /// Merges a duplicate `tool_result`'s payload into the content of the block
@@ -2563,6 +2314,7 @@ impl AnthropicModelProvider {
         NativeContentOut::ToolResult {
             tool_use_id,
             content: ToolResultContent::Text(text.to_string()),
+            is_error: None,
             cache_control: None,
         }
     }
@@ -2675,6 +2427,19 @@ impl AnthropicModelProvider {
         let stop_reason = response.stop_reason.as_deref().unwrap_or("unknown");
         let content = response.content.unwrap_or_default();
         let content_block_count = content.len();
+        let output_blocks = content
+            .iter()
+            .enumerate()
+            .flat_map(|(index, block)| block.output_blocks(index))
+            .chain(
+                response_metadata(
+                    response.id.as_deref(),
+                    response.model.as_deref(),
+                    response.stop_reason.as_deref(),
+                )
+                .map(|metadata| ProviderOutputBlock::ProtocolMetadata { metadata }),
+            )
+            .collect();
         let mut content_block_types = Vec::with_capacity(content_block_count);
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
@@ -2707,6 +2472,13 @@ impl AnthropicModelProvider {
                             "signature": signature,
                         });
                         thinking_parts.push(json_block.to_string());
+                    }
+                }
+                "redacted_thinking" => {
+                    if let Some(data) = block.extensions.get("data").and_then(|data| data.as_str())
+                    {
+                        thinking_parts
+                            .push(serde_json::json!({"type": kind, "data": data}).to_string());
                     }
                 }
                 "tool_use" => {
@@ -2743,6 +2515,7 @@ impl AnthropicModelProvider {
             tool_calls,
             usage,
             reasoning_content,
+            output_blocks,
         };
 
         if parsed.is_semantically_empty_terminal() {
@@ -3028,6 +2801,7 @@ impl AnthropicModelProvider {
         requested_model: &str,
         observation: Option<NativeIncompleteObserver>,
         native_thinking: bool,
+        capture: bool,
     ) {
         use tokio_util::io::StreamReader;
 
@@ -3035,7 +2809,15 @@ impl AnthropicModelProvider {
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
         let reader = StreamReader::new(byte_stream);
-        Self::read_anthropic_sse(reader, tx, requested_model, observation, native_thinking).await;
+        Self::read_anthropic_sse(
+            reader,
+            tx,
+            requested_model,
+            observation,
+            native_thinking,
+            capture,
+        )
+        .await;
     }
 
     #[cfg(test)]
@@ -3046,7 +2828,7 @@ impl AnthropicModelProvider {
     ) where
         R: tokio::io::AsyncBufRead + Unpin,
     {
-        Self::read_anthropic_sse(reader, tx, requested_model, None, false).await;
+        Self::read_anthropic_sse(reader, tx, requested_model, None, false, false).await;
     }
 
     async fn read_anthropic_sse<R>(
@@ -3055,6 +2837,7 @@ impl AnthropicModelProvider {
         requested_model: &str,
         observation: Option<NativeIncompleteObserver>,
         native_thinking: bool,
+        capture: bool,
     ) where
         R: tokio::io::AsyncBufRead + Unpin,
     {
@@ -3225,6 +3008,25 @@ impl AnthropicModelProvider {
             match event_type {
                 "message_start" => {
                     let opening = event.get("message");
+                    if capture {
+                        for metadata in response_metadata(
+                            event
+                                .pointer("/message/id")
+                                .and_then(serde_json::Value::as_str),
+                            event
+                                .pointer("/message/model")
+                                .and_then(serde_json::Value::as_str),
+                            None,
+                        ) {
+                            if tx
+                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
                     recovery_veto |= received_opening
                         || !opening.is_some_and(|message| {
                             message.get("id").and_then(|id| id.as_str()).is_some()
@@ -3298,11 +3100,69 @@ impl AnthropicModelProvider {
                             &mut thinking_signature,
                             &mut thinking_block_active,
                             &mut reasoning_block_emitted,
+                            capture,
                             tx,
                         )
                         .await
                         {
                             return;
+                        }
+                        let emits_positioned_block = block_type == "redacted_thinking"
+                            || !matches!(block_type, "text" | "thinking" | "tool_use");
+                        if capture && emits_positioned_block {
+                            let position = ProviderContentPosition {
+                                output_index: 0,
+                                content_index: event
+                                    .get("index")
+                                    .and_then(serde_json::Value::as_u64),
+                            };
+                            if tx
+                                .send(Ok(StreamEvent::ContentPosition(position)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if let Some(ProviderOutputBlock::ProtocolMetadata { mut metadata }) =
+                                crate::output::content_metadata(block)
+                            {
+                                metadata["position"] = serde_json::json!({
+                                    "output_index": 0, "content_index": event.get("index"),
+                                });
+                                if tx
+                                    .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if !matches!(block_type, "text" | "thinking" | "tool_use")
+                                && tx
+                                    .send(Ok(StreamEvent::OutputBlock(
+                                        crate::output::content_block(block),
+                                    )))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if block_type == "redacted_thinking" {
+                            let mut payload = if reasoning_block_emitted {
+                                "\n".to_owned()
+                            } else {
+                                String::new()
+                            };
+                            payload.push_str(&block.to_string());
+                            reasoning_block_emitted = true;
+                            if tx
+                                .send(Ok(StreamEvent::ReasoningFinalized(payload)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                         if block_type == "thinking" {
                             thinking_block_active = true;
@@ -3347,6 +3207,39 @@ impl AnthropicModelProvider {
                             .get("type")
                             .and_then(|t| t.as_str())
                             .unwrap_or_default();
+                        if capture {
+                            let position = ProviderContentPosition {
+                                output_index: 0,
+                                content_index: event
+                                    .get("index")
+                                    .and_then(serde_json::Value::as_u64),
+                            };
+                            if tx
+                                .send(Ok(StreamEvent::ContentPosition(position)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if !matches!(delta_type, "text_delta" | "thinking_delta") {
+                                let component = if delta_type == "signature_delta" {
+                                    "reasoning"
+                                } else {
+                                    "opaque"
+                                };
+                                let metadata = serde_json::json!({
+                                    "kind": "partial_content", "protocol": "anthropic",
+                                    "component": component, "type_name": delta_type, "activity": event,
+                                });
+                                if tx
+                                    .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
                         match delta_type {
                             "text_delta" => {
                                 if let Some(text) = delta.get("text").and_then(|t| t.as_str())
@@ -3400,6 +3293,7 @@ impl AnthropicModelProvider {
                         &mut thinking_signature,
                         &mut thinking_block_active,
                         &mut reasoning_block_emitted,
+                        capture,
                         tx,
                     )
                     .await
@@ -3439,6 +3333,17 @@ impl AnthropicModelProvider {
                         }
                     }
                     let stop_reason = reason.and_then(|s| s.as_str());
+                    if capture {
+                        for metadata in response_metadata(None, None, stop_reason) {
+                            if tx
+                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
                     if incomplete.is_some() {
                         recovery_veto |= stop_reason.is_some_and(|reason| reason != "max_tokens");
                         continue;
@@ -3523,6 +3428,7 @@ impl AnthropicModelProvider {
                         &mut thinking_signature,
                         &mut thinking_block_active,
                         &mut reasoning_block_emitted,
+                        capture,
                         tx,
                     )
                     .await
@@ -4240,7 +4146,10 @@ impl ModelProvider for AnthropicModelProvider {
                 Ok(response)
             })
             .flat_map(|result| match result {
-                Ok(resp) => {
+                Ok(resp)
+                    if zeroclaw_api::session_events::capture::current_provider_admission()
+                        .is_none() =>
+                {
                     let mut events: Vec<StreamResult<StreamEvent>> = Vec::new();
                     if let Some(rc) = resp.reasoning_content {
                         // Readable thinking progress (transient): the raw
@@ -4261,6 +4170,83 @@ impl ModelProvider for AnthropicModelProvider {
                     }
                     for tc in resp.tool_calls {
                         events.push(Ok(StreamEvent::ToolCall(tc)));
+                    }
+                    if let Some(usage) = resp.usage {
+                        events.push(Ok(StreamEvent::Usage(usage)));
+                    }
+                    events.push(Ok(StreamEvent::Final));
+                    stream::iter(events)
+                }
+                Ok(resp) => {
+                    let mut events: Vec<StreamResult<StreamEvent>> = Vec::new();
+                    let mut reasoning_emitted = false;
+                    for block in resp.output_blocks {
+                        match block {
+                            ProviderOutputBlock::Text { text } => {
+                                if !text.is_empty() {
+                                    events
+                                        .push(Ok(StreamEvent::TextDelta(StreamChunk::delta(text))));
+                                }
+                            }
+                            ProviderOutputBlock::ToolCall { call } => {
+                                events.push(Ok(StreamEvent::ToolCall(call)));
+                            }
+                            ProviderOutputBlock::Reasoning {
+                                ref representation,
+                                ref bytes,
+                                ..
+                            } if matches!(
+                                representation.as_str(),
+                                "thinking" | "redacted_thinking"
+                            ) =>
+                            {
+                                let value: serde_json::Value = match serde_json::from_slice(bytes) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        return stream::iter(vec![Err(StreamError::Json(error))]);
+                                    }
+                                };
+                                if representation == "redacted_thinking" {
+                                    let mut payload = String::new();
+                                    if reasoning_emitted {
+                                        payload.push('\n');
+                                    }
+                                    payload.push_str(&value.to_string());
+                                    reasoning_emitted = true;
+                                    events.push(Ok(StreamEvent::OutputBlock(block)));
+                                    events.push(Ok(StreamEvent::ReasoningFinalized(payload)));
+                                    continue;
+                                }
+                                let thinking = value
+                                    .get("thinking")
+                                    .or_else(|| value.get("text"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let signature = value
+                                    .get("signature")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                if thinking.is_empty() && signature.is_empty() {
+                                    events.push(Ok(StreamEvent::OutputBlock(block)));
+                                    continue;
+                                }
+                                if !thinking.is_empty() {
+                                    events.push(Ok(StreamEvent::ThinkingDelta(thinking.into())));
+                                }
+                                let mut payload = String::new();
+                                if reasoning_emitted {
+                                    payload.push('\n');
+                                }
+                                payload.push_str(
+                                    &serde_json::json!({"thinking":thinking,"signature":signature})
+                                        .to_string(),
+                                );
+                                reasoning_emitted = true;
+                                events.push(Ok(signed_replay_block(&payload)));
+                                events.push(Ok(StreamEvent::ReasoningFinalized(payload)));
+                            }
+                            block => events.push(Ok(StreamEvent::OutputBlock(block))),
+                        }
                     }
                     if let Some(usage) = resp.usage {
                         events.push(Ok(StreamEvent::Usage(usage)));
@@ -4321,7 +4307,7 @@ impl ModelProvider for AnthropicModelProvider {
         let requested_model = model.to_string();
         let native_thinking = request.thinking.is_some();
 
-        let parse = move |observation, tx: tokio::sync::mpsc::Sender<_>| async move {
+        let parse = move |observation, capture, tx: tokio::sync::mpsc::Sender<_>| async move {
             let mut req = client
                 .post(&url)
                 .header("anthropic-version", "2023-06-01")
@@ -4393,6 +4379,7 @@ impl ModelProvider for AnthropicModelProvider {
                 &requested_model,
                 observation,
                 native_thinking,
+                capture,
             )
             .await;
         };
@@ -4403,7 +4390,9 @@ impl ModelProvider for AnthropicModelProvider {
         stream::once(async move {
             let observation = NativeIncompleteObserver::current();
             let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let handle = ::zeroclaw_spawn::spawn!(parse(observation, tx));
+            let capture =
+                zeroclaw_api::session_events::capture::current_provider_admission().is_some();
+            let handle = ::zeroclaw_spawn::spawn!(parse(observation, capture, tx));
             let guard = AbortOnDrop::new(handle.abort_handle());
             stream::unfold((rx, guard), |(mut rx, guard)| async move {
                 rx.recv().await.map(|event| (event, (rx, guard)))
@@ -4762,6 +4751,9 @@ data: {\"type\":\"message_stop\"}\n\n"
         let states: Vec<&str> = events
             .iter()
             .map(|e| match e.as_ref() {
+                Ok(StreamEvent::ContentPosition(_)) => "position",
+                Ok(StreamEvent::OutputBlock(_)) => "output_block",
+                Ok(StreamEvent::ProtocolMetadata(_)) => "protocol_metadata",
                 Ok(StreamEvent::TextDelta(_)) => "text",
                 Ok(StreamEvent::ThinkingDelta(_)) => "thinking",
                 Ok(StreamEvent::ReasoningFinalized(_)) => "reasoning_final",
@@ -5059,7 +5051,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         assert!(!saw_final, "truncated stream must not emit Final");
         let err = last_err.expect("truncated stream must emit a StreamError");
         assert!(
-            matches!(err, StreamError::Http(ref m) if m.contains("truncated")),
+            matches!(err, StreamError::MissingFinal(ref signal) if signal == "message_stop"),
             "expected truncation error, got: {err:?}"
         );
     }
@@ -5992,6 +5984,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let content = NativeContentOut::ToolResult {
             tool_use_id: "tool_123".to_string(),
             content: ToolResultContent::Text("Result data".to_string()),
+            is_error: None,
             cache_control: Some(CacheControl::ephemeral()),
         };
         let json = serde_json::to_string(&content).unwrap();
@@ -6032,14 +6025,8 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn should_cache_conversation_short() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "System prompt".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
+            ChatMessage::system("System prompt".to_string()),
+            ChatMessage::user("Hello".to_string()),
         ];
         // Only 1 non-system message — should not cache
         assert!(!AnthropicModelProvider::should_cache_conversation(
@@ -6049,15 +6036,17 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_long() {
-        let mut messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: "System prompt".to_string(),
-        }];
+        let mut messages = vec![ChatMessage::system("System prompt".to_string())];
         // Add 3 non-system messages
         for i in 0..3 {
             messages.push(ChatMessage {
                 role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                 content: format!("Message {i}"),
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             });
         }
         assert!(AnthropicModelProvider::should_cache_conversation(&messages));
@@ -6065,10 +6054,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_boundary() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Hello".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("Hello".to_string())];
         // Exactly 1 non-system message — should not cache
         assert!(!AnthropicModelProvider::should_cache_conversation(
             &messages
@@ -6076,14 +6062,8 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // Add one more to cross boundary (>1)
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Hi".to_string(),
-            },
+            ChatMessage::user("Hello".to_string()),
+            ChatMessage::assistant("Hi".to_string()),
         ];
         assert!(AnthropicModelProvider::should_cache_conversation(&messages));
     }
@@ -6115,6 +6095,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             content: vec![NativeContentOut::ToolResult {
                 tool_use_id: "tool_123".to_string(),
                 content: ToolResultContent::Text("Result".to_string()),
+                is_error: None,
                 cache_control: None,
             }],
         }];
@@ -6267,6 +6248,9 @@ data: {\"type\":\"message_stop\"}\n\n";
                     input: serde_json::json!({}),
                     cache_control: None,
                 },
+                NativeContentOut::RedactedThinking {
+                    data: "opaque-continuation".into(),
+                },
             ],
         }];
 
@@ -6281,7 +6265,8 @@ data: {\"type\":\"message_stop\"}\n\n";
         let wire = serde_json::to_value(&messages).expect("serialize native messages");
         assert!(
             wire[0]["content"][0].get("cache_control").is_none()
-                && wire[0]["content"][2].get("cache_control").is_none(),
+                && wire[0]["content"][2].get("cache_control").is_none()
+                && wire[0]["content"][3].get("cache_control").is_none(),
             "thinking and tool_use blocks must stay unmarked: {wire}"
         );
 
@@ -6362,7 +6347,9 @@ data: {\"type\":\"message_stop\"}\n\n";
                 NativeContentOut::Text { cache_control, .. }
                 | NativeContentOut::ToolResult { cache_control, .. }
                 | NativeContentOut::ToolUse { cache_control, .. } => cache_control.is_some(),
-                NativeContentOut::Image { .. } | NativeContentOut::Thinking { .. } => false,
+                NativeContentOut::Image { .. }
+                | NativeContentOut::Thinking { .. }
+                | NativeContentOut::RedactedThinking { .. } => false,
             })
             .count();
         assert_eq!(
@@ -6529,10 +6516,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_small_system_prompt_uses_blocks_with_cache() {
-        let messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: "Short system prompt".to_string(),
-        }];
+        let messages = vec![ChatMessage::system("Short system prompt".to_string())];
 
         let (system_prompt, _) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6555,10 +6539,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_large_system_prompt() {
         let large_content = "a".repeat(3073);
-        let messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: large_content.clone(),
-        }];
+        let messages = vec![ChatMessage::system(large_content.clone())];
 
         let (system_prompt, _) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6698,22 +6679,10 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_preserves_multi_turn_history() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are helpful.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "gen a 2 sum in golang".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "```go\nfunc twoSum(nums []int) {}\n```".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "what's meaning of make here?".to_string(),
-            },
+            ChatMessage::system("You are helpful.".to_string()),
+            ChatMessage::user("gen a 2 sum in golang".to_string()),
+            ChatMessage::assistant("```go\nfunc twoSum(nums []int) {}\n```".to_string()),
+            ChatMessage::user("what's meaning of make here?".to_string()),
         ];
 
         let (system, native_msgs) =
@@ -6726,6 +6695,120 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(native_msgs[0].role, "user");
         assert_eq!(native_msgs[1].role, "assistant");
         assert_eq!(native_msgs[2].role, "user");
+    }
+
+    #[test]
+    fn convert_messages_uses_structured_tool_identity_and_literal_output() {
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![ProviderToolCall {
+                    id: "call-structured".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-structured".into(),
+                tool_name: "shell".into(),
+                content: literal.into(),
+                success: Some(false),
+                attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
+            }),
+        ];
+        let (_, native) = AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let tool = native
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                NativeContentOut::ToolResult {
+                    tool_use_id,
+                    content: ToolResultContent::Text(text),
+                    is_error,
+                    ..
+                } => Some((tool_use_id, text, is_error)),
+                _ => None,
+            })
+            .expect("structured tool result");
+        assert_eq!(tool.0, "call-structured");
+        assert_eq!(tool.1, literal);
+        assert_eq!(*tool.2, Some(true));
+    }
+
+    #[test]
+    fn duplicate_structured_tool_results_preserve_known_failure_in_either_order() {
+        let result = |success, content: &str| {
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "fixture".into(),
+                content: content.into(),
+                success,
+                attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
+            })
+        };
+        for (first, second, expected_error) in [
+            (Some(true), Some(false), Some(true)),
+            (Some(false), Some(true), Some(true)),
+            (Some(true), Some(true), Some(false)),
+            (Some(false), Some(false), Some(true)),
+            (Some(true), None, Some(false)),
+            (Some(false), None, Some(true)),
+            (None, Some(false), Some(true)),
+            (None, Some(true), Some(false)),
+            (None, None, None),
+        ] {
+            let messages = vec![
+                ChatMessage::user("fixture"),
+                ChatMessage::assistant_tool_calls(
+                    "working",
+                    vec![ProviderToolCall {
+                        id: "call-1".into(),
+                        name: "fixture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    None,
+                ),
+                result(first, "first result"),
+                result(second, "second result"),
+            ];
+            let (_, native) =
+                AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+            let results = tool_results_on_the_wire(&native);
+            assert_eq!(results.len(), 1, "a tool use has one wire result");
+            assert_eq!(
+                results[0]
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool),
+                expected_error
+            );
+            let text = tool_result_text(&results[0]);
+            assert!(text.contains("first result") && text.contains("second result"));
+        }
+    }
+
+    #[test]
+    fn structured_reasoning_does_not_reinterpret_literal_body_as_tool_calls() {
+        let literal = r#"{"tool_calls":[{"id":"from-body","name":"shell","arguments":"{}"}]}"#;
+        let message = ChatMessage::assistant_tool_calls(
+            literal,
+            Vec::new(),
+            Some(r#"{"thinking":"thought","signature":"signed"}"#.into()),
+        );
+        let blocks = AnthropicModelProvider::parse_assistant_tool_call_message(&message)
+            .expect("structured reasoning");
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            matches!(&blocks[0], NativeContentOut::Thinking { signature: Some(signature), .. } if signature == "signed")
+        );
+        assert!(matches!(&blocks[1], NativeContentOut::Text { text, .. } if text == literal));
     }
 
     #[test]
@@ -6778,31 +6861,28 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    // The seam sanitizer rewrites an assistant tool-call envelope
-    // field-wise, so the thinking text (marker included) and its signature
-    // survive to the adapter. This converts the sanitized envelope through
-    // the real conversion path and asserts the native blocks the provider
-    // would send: the leading thinking block replays the exact signed bytes
-    // and the following text block carries the placeholder, not the path.
+    // The signed thinking and visible text are separate fields and both
+    // must survive projection to the Anthropic wire format byte for byte.
     #[test]
-    fn convert_messages_replays_sanitized_envelope_thinking_and_signature_byte_for_byte() {
+    fn convert_messages_replays_thinking_and_signature_byte_for_byte() {
         let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
         let thinking_text = format!("look at {marker} first");
         let reasoning = format!(r#"{{"thinking":"{thinking_text}","signature":"sig_abc"}}"#);
-        let envelope = serde_json::json!({
-            "content": format!("saved {marker}"),
-            "tool_calls": [{
-                "id": "toolu_1",
-                "name": "shell",
-                "arguments": "{}",
-                "extra_content": {"google": {"thought_signature": "sig_gemini"}},
-            }],
-            "reasoning_content": reasoning,
-        })
-        .to_string();
+        let visible = format!("saved {marker}");
         let messages = vec![
             ChatMessage::user("describe the screenshot"),
-            ChatMessage::assistant(envelope),
+            ChatMessage::assistant_tool_calls(
+                &visible,
+                vec![ProviderToolCall {
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: Some(
+                        serde_json::json!({"google": {"thought_signature": "sig_gemini"}}),
+                    ),
+                }],
+                Some(reasoning),
+            ),
             ChatMessage::tool(
                 serde_json::json!({
                     "content": "done",
@@ -6811,9 +6891,8 @@ data: {\"type\":\"message_stop\"}\n\n";
                 .to_string(),
             ),
         ];
-        let sanitized = crate::multimodal::sanitize_image_markers(&messages);
         let (_, native_msgs) =
-            AnthropicModelProvider::convert_messages(&sanitized, CacheTtl::default());
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
         let assistant = native_msgs
             .iter()
             .find(|m| m.role == "assistant")
@@ -6836,16 +6915,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             other => panic!("expected a leading thinking block, got {other:?}"),
         }
         match &assistant.content[1] {
-            NativeContentOut::Text { text, .. } => {
-                assert!(
-                    text.contains(crate::multimodal::MEDIA_PLACEHOLDER),
-                    "the content marker must be replaced with the placeholder: {text}"
-                );
-                assert!(
-                    !text.contains("/tmp/shot.png"),
-                    "no raw path may reach the provider as visible text: {text}"
-                );
-            }
+            NativeContentOut::Text { text, .. } => assert_eq!(text, &visible),
             other => panic!("expected a text block after the thinking block, got {other:?}"),
         }
     }
@@ -7128,12 +7198,15 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
-    fn convert_messages_with_image_marker_data_uri() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Check this image: [IMAGE:data:image/jpeg;base64,/9j/4AAQ] What do you see?"
-                .to_string(),
-        }];
+    fn convert_messages_with_image_attachment_data_uri() {
+        let messages = vec![
+            ChatMessage::user("Check this image: What do you see?").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/jpeg;base64,/9j/4AAQ".into(),
+                },
+            ]),
+        ];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -7172,10 +7245,12 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Payload is the canonical 1x1 PNG. The 11-character `iVBORw0KGgo`
         // this fixture used before is not a multiple of four, so it is not
         // canonical base64 and Anthropic's decoder would reject it.
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: format!("[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"),
-        }];
+        let messages = vec![ChatMessage::user("").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: format!("data:image/png;base64,{CANONICAL_PNG_B64}"),
+            },
+        ])];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -7202,10 +7277,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_without_image_marker() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Hello, how are you?".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("Hello, how are you?".to_string())];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -7247,17 +7319,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Simulate a multi-tool-call turn: assistant with two tool_use blocks
         // followed by two separate tool result messages.
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are helpful.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do two things.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::system("You are helpful.".to_string()),
+            ChatMessage::user("Do two things.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "call_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"},
@@ -7265,7 +7330,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     ]
                 })
                 .to_string(),
-            },
+            ),
             ChatMessage {
                 role: "tool".to_string(),
                 content: serde_json::json!({
@@ -7273,6 +7338,11 @@ data: {\"type\":\"message_stop\"}\n\n";
                     "content": "file1.txt\nfile2.txt"
                 })
                 .to_string(),
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             },
             ChatMessage {
                 role: "tool".to_string(),
@@ -7281,6 +7351,11 @@ data: {\"type\":\"message_stop\"}\n\n";
                     "content": "/home/user"
                 })
                 .to_string(),
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             },
         ];
 
@@ -7315,24 +7390,18 @@ data: {\"type\":\"message_stop\"}\n\n";
         // follows. Sending this raw is a hard 400. The converter must
         // synthesize a stub tool_result so the history stays well-formed.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do a thing.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "orphan_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"}
-                    ]
-                })
-                .to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Actually, never mind.".to_string(),
-            },
+            ChatMessage::user("Do a thing.".to_string()),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "orphan_1".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"ls"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::user("Actually, never mind.".to_string()),
         ];
 
         let (_, native_msgs) =
@@ -7371,20 +7440,17 @@ data: {\"type\":\"message_stop\"}\n\n";
         // The interrupted tool_use is the very last thing in history with no
         // following message at all. A tool_result message must be appended.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do a thing.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "trailing_1", "name": "shell", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
-            },
+            ChatMessage::user("Do a thing.".to_string()),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "trailing_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
         ];
 
         let (_, native_msgs) =
@@ -7406,20 +7472,16 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Verify that convert_messages never produces adjacent messages with the
         // same role, regardless of input ordering.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Hello".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "I'll run a command",
                     "tool_calls": [
                         {"id": "tc1", "name": "shell", "arguments": "{\"command\":\"echo hi\"}"}
                     ]
                 })
                 .to_string(),
-            },
+            ),
             ChatMessage {
                 role: "tool".to_string(),
                 content: serde_json::json!({
@@ -7427,11 +7489,13 @@ data: {\"type\":\"message_stop\"}\n\n";
                     "content": "hi"
                 })
                 .to_string(),
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Thanks!".to_string(),
-            },
+            ChatMessage::user("Thanks!".to_string()),
         ];
 
         let (_system, native_msgs) =
@@ -8132,7 +8196,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             .expect("delivered text is still a carrier");
         assert_eq!(parsed.text, body, "the body is byte-identical");
         assert!(
-            !text.contains(TRUNCATED_DATA_NOTE),
+            !text.contains("[truncated inline data removed]"),
             "a declared carrier's body is never swept: {text}"
         );
         assert!(
@@ -8162,15 +8226,11 @@ data: {\"type\":\"message_stop\"}\n\n";
         std::fs::write(&png, &signature).unwrap();
         let body =
             format!("source example: [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}] in prose");
-        let marker = zeroclaw_api::media::RenderedMarker {
+        let marker = zeroclaw_api::media::AttachmentReference {
             target: png.display().to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         };
-        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            &body,
-            std::slice::from_ref(&marker),
-        );
-        let messages = vec![ChatMessage::user(carrier)];
+        let messages = [ChatMessage::user(&body).with_attachments(vec![marker])];
 
         let prepared = crate::multimodal::prepare_messages_for_provider(
             &messages,
@@ -8200,13 +8260,12 @@ data: {\"type\":\"message_stop\"}\n\n";
             .and_then(|block| block["text"].as_str())
             .expect("one text block");
         assert_eq!(
-            text,
-            zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]),
+            text, body,
             "the body rides the text block byte-identical, quoted data URI included"
         );
         let wire = serde_json::to_string(&native_msgs).expect("serialize");
         assert!(
-            !wire.contains(TRUNCATED_DATA_NOTE),
+            !wire.contains("[truncated inline data removed]"),
             "a declared carrier's body is never swept: {wire}"
         );
     }
@@ -8240,11 +8299,13 @@ data: {\"type\":\"message_stop\"}\n\n";
             "the declared body is byte-identical, data URI included"
         );
         assert!(
-            !body.contains(TRUNCATED_DATA_NOTE),
+            !body.contains("[truncated inline data removed]"),
             "the fixture must not name the note itself"
         );
         assert!(
-            !tool_result.to_string().contains(TRUNCATED_DATA_NOTE),
+            !tool_result
+                .to_string()
+                .contains("[truncated inline data removed]"),
             "no truncation note may be appended to a declared body: {tool_result}"
         );
     }
@@ -8254,15 +8315,11 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn prompt_carrier_declared_image_builds_exactly_one_block() {
         let body = "<tool_result name=\"image_info\">File: /tmp/a.png</tool_result>";
-        let marker = zeroclaw_api::media::RenderedMarker {
+        let marker = zeroclaw_api::media::AttachmentReference {
             target: format!("data:image/png;base64,{DECODABLE_PNG_B64}"),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         };
-        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            body,
-            std::slice::from_ref(&marker),
-        );
-        let messages = vec![ChatMessage::user(carrier)];
+        let messages = [ChatMessage::user(body).with_attachments(vec![marker])];
 
         let prepared = crate::multimodal::prepare_messages_for_provider(
             &messages,
@@ -8287,11 +8344,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             .find(|block| block["type"] == "text")
             .and_then(|block| block["text"].as_str())
             .expect("one text block");
-        assert_eq!(
-            text,
-            zeroclaw_api::tool_carrier::render_prompt_tool_carrier(body, &[]),
-            "the body rides the text block verbatim"
-        );
+        assert_eq!(text, body, "the body rides the text block verbatim");
     }
 
     /// A legacy native carrier (no `attachments` key) whose body quotes a
@@ -8327,7 +8380,9 @@ data: {\"type\":\"message_stop\"}\n\n";
             "a legacy carrier's body is delivered byte for byte, data URI included"
         );
         assert!(
-            !tool_result.to_string().contains(TRUNCATED_DATA_NOTE),
+            !tool_result
+                .to_string()
+                .contains("[truncated inline data removed]"),
             "no residual sweep runs on a legacy carrier: {tool_result}"
         );
     }
@@ -8516,9 +8571,10 @@ data: {\"type\":\"message_stop\"}\n\n";
             ChatMessage::system("You look at pictures."),
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello"),
-            ChatMessage::user(format!(
-                "look at this [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
-            )),
+            crate::test_util::user_image(
+                "look at this",
+                format!("data:image/png;base64,{CANONICAL_PNG_B64}"),
+            ),
         ];
 
         let (_, mut native_msgs) =
@@ -9392,46 +9448,6 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    /// The residual sweep makes one pass over its input, and says so by the
-    /// clock rather than by hanging.
-    ///
-    /// Tool output is untrusted. An earlier version restarted a search for
-    /// `;base64,` from every rejected `data:`, which is quadratic: this input took
-    /// tens of seconds of CPU inside `convert_messages`, on every turn for as long
-    /// as the message stayed in history.
-    ///
-    /// Two things are pinned deliberately. The repeat count is **odd**, so the
-    /// examined `data:` positions do not land on the real header by arithmetic
-    /// accident — with an even count they do, and the earlier version of this test
-    /// passed even while the sweep could be bypassed entirely. And the elapsed
-    /// time is asserted, so a quadratic regression names itself instead of
-    /// stalling the whole suite with no attribution. The bound is three orders of
-    /// magnitude above the measured cost (tens of milliseconds) and three orders
-    /// below the quadratic version, so a loaded CI machine cannot flake it.
-    #[test]
-    fn residual_sweep_stays_linear_on_repeated_data_prefixes() {
-        let mut text = "data:".repeat(100_001);
-        text.push_str("data:image/png;base64,AAAA");
-
-        let started = std::time::Instant::now();
-        let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-        let elapsed = started.elapsed();
-
-        assert!(
-            swept.ends_with(TRUNCATED_DATA_NOTE),
-            "the real run at the end must still be swept"
-        );
-        assert!(
-            !swept.contains(";base64,"),
-            "no header may survive the sweep"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "the sweep must stay linear; took {elapsed:?} on {} bytes",
-            text.len()
-        );
-    }
-
     /// A data URI a user typed on purpose survives, because nothing normalized
     /// it and so nothing about it is residual.
     ///
@@ -9461,19 +9477,15 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// A quoted data URI survives even when the *same message* also attaches a
     /// working image.
     ///
-    /// The sweep gate reads the cleaned text, not the raw message. A loadable
-    /// marker is lifted out whole by `parse_image_markers`, taking its `[IMAGE:`
-    /// prefix with it, so an attachment alone leaves nothing residual behind and
-    /// must not open the gate for the prose around it. Gating on the raw message
-    /// did open it, and this exact message came back as "here is my shot — also
-    /// what does [truncated inline data removed] decode to?".
+    /// A structured attachment is separate from the prose and must not
+    /// cause a quoted URI in the prose to be removed.
     #[test]
     fn a_working_attachment_does_not_sweep_the_prose_beside_it() {
         let quoted = format!("data:application/json;base64,{CANONICAL_PNG_B64}");
-        let messages = vec![ChatMessage::user(format!(
-            "here is my shot [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}] \
-             — also what does {quoted} decode to?"
-        ))];
+        let messages = [crate::test_util::user_image(
+            format!("here is my shot — also what does {quoted} decode to?"),
+            format!("data:image/png;base64,{CANONICAL_PNG_B64}"),
+        )];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -9491,7 +9503,7 @@ data: {\"type\":\"message_stop\"}\n\n";
              unanswerable: {text}"
         );
         assert!(
-            !text.contains(TRUNCATED_DATA_NOTE),
+            !text.contains("[truncated inline data removed]"),
             "nothing in the prose was residue, so nothing may claim it was: {text}"
         );
         // The attachment itself still arrives as an image block, not as text.
@@ -9505,67 +9517,15 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    /// The user arm still sweeps when the message carries a marker, which is the
-    /// only way residual base64 gets into user text in the first place.
     #[test]
-    fn user_text_with_an_unterminated_marker_is_still_swept() {
-        let truncated = format!("here it is [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}");
-        let messages = vec![ChatMessage::user(&truncated)];
-
+    fn unterminated_image_marker_is_literal_prose() {
+        let body = format!("here it is [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}");
+        let messages = [ChatMessage::user(&body)];
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
-        let wire = serde_json::to_string(&native_msgs).expect("serialize");
-
-        assert!(
-            !wire.contains(CANONICAL_PNG_B64),
-            "marker residue must still be swept out of user text: {wire}"
-        );
-        assert!(
-            wire.contains("[truncated inline data removed]"),
-            "the replacement literal must say what happened: {wire}"
-        );
-    }
-
-    /// A `data:` that starts inside the *payload* of the run being swept is
-    /// still examined.
-    ///
-    /// The letters of `data` are all in the base64 alphabet, so a payload run
-    /// swallowed them and stopped at the `:` of the next scheme. Resuming the
-    /// scan at that colon meant the overlapping `data:` was never seen, and
-    /// `[IMAGE:data:image/png;base64,AAAAdata:image/png;base64,<payload>` came
-    /// back with `:image/png;base64,<payload>` still in a text position. Same
-    /// class of hole as [`Self::nested_data_prefix_does_not_bypass_the_sweep`],
-    /// at the other boundary of the run.
-    #[test]
-    fn payload_boundary_data_prefix_does_not_bypass_the_sweep() {
-        for (label, text) in [
-            (
-                "overlap after base64-legal payload bytes",
-                format!(
-                    "[IMAGE:data:image/png;base64,AAAAdata:image/png;base64,{CANONICAL_PNG_B64}"
-                ),
-            ),
-            (
-                "overlap with an empty payload before it",
-                format!("data:image/png;base64,data:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-            (
-                "two overlaps in a row",
-                format!(
-                    "data:image/png;base64,AAdata:image/png;base64,AAdata:image/png;base64,{CANONICAL_PNG_B64}"
-                ),
-            ),
-        ] {
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-            assert!(
-                !swept.contains(CANONICAL_PNG_B64),
-                "{label}: the payload must not survive: {swept}"
-            );
-            assert!(
-                !swept.contains(";base64,"),
-                "{label}: no header may survive either: {swept}"
-            );
-        }
+        let blocks = last_user_blocks(&native_msgs);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["text"], body);
     }
 
     /// A near-miss `base64` parameter is refused by the splitter, so it cannot
@@ -9595,175 +9555,6 @@ data: {\"type\":\"message_stop\"}\n\n";
                 "{header}: an exact base64 parameter must still be accepted"
             );
         }
-    }
-
-    /// A `data:` that starts inside another `data:` header is still examined.
-    ///
-    /// The four letters of `data` are legal header characters and only the `:`
-    /// stops the header walk, so resuming the search at the end of a rejected
-    /// header jumped straight over the nested occurrence. That let
-    /// `data:data:image/png;base64,<payload>` through with the payload intact —
-    /// the one thing the sweep exists to prevent, defeated by five extra
-    /// characters of untrusted tool output.
-    #[test]
-    fn nested_data_prefix_does_not_bypass_the_sweep() {
-        for (label, text) in [
-            (
-                "nested scheme",
-                format!("data:data:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-            (
-                "rejected header holding the real one",
-                format!("xdata:image/pngdata:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-            (
-                "three deep",
-                format!("data:data:data:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-        ] {
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-            assert!(
-                !swept.contains(CANONICAL_PNG_B64),
-                "{label}: the payload must not survive: {swept}"
-            );
-            assert!(
-                swept.contains(TRUNCATED_DATA_NOTE),
-                "{label}: the replacement literal must say what happened: {swept}"
-            );
-        }
-    }
-
-    /// A truncated wrapped payload is swept at every wrap width, not only at 64
-    /// columns and wider.
-    ///
-    /// The rule keys on uniform line width, so it does not care what the width
-    /// is. An earlier version needed each continued line to hold at least 64
-    /// base64 characters, which left a payload wrapped at 40, 56, 60 or 63
-    /// columns almost entirely in a text position — the bug it was written to
-    /// fix. Ruby's `Base64.encode64` wraps at 60.
-    #[test]
-    fn wrapped_payload_is_swept_at_every_wrap_width() {
-        for width in [40usize, 56, 60, 63, 64, 76] {
-            // The whole marker text wrapped at `width`, the shape a producer that
-            // hard-wraps its output emits: every line is exactly `width` wide.
-            // `Z` appears in neither the marker prefix nor the replacement
-            // literal, so counting it counts payload characters only.
-            let mut raw = format!("[IMAGE:data:image/png;base64,{}", "Z".repeat(4_000));
-            let mut wrapped = String::new();
-            while raw.len() > width {
-                let line: String = raw.drain(..width).collect();
-                wrapped.push_str(&line);
-                wrapped.push('\n');
-            }
-            let tail_len = raw.len();
-            wrapped.push_str(&raw);
-
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&wrapped);
-
-            // Only the last, shorter line may survive: it is not a wrap-width
-            // line, and absorbing it would mean deleting whatever short word
-            // follows a quoted data URI.
-            let left = swept.chars().filter(|ch| *ch == 'Z').count();
-            assert!(
-                left <= tail_len,
-                "width {width}: {left} base64 characters left in text, at most {tail_len} allowed: {swept}"
-            );
-            assert!(
-                swept.contains(TRUNCATED_DATA_NOTE),
-                "width {width}: the replacement literal must be present: {swept}"
-            );
-        }
-    }
-
-    /// Real tool output after a quoted data URI is not swallowed by the
-    /// continuation rule.
-    ///
-    /// A sha256 digest is exactly 64 characters of base64-alphabet text, so an
-    /// earlier rule that continued a run across any whitespace into any segment
-    /// of 64 or more such characters silently deleted digest listings, hex id
-    /// columns and PEM bodies that happened to follow a data URI. The
-    /// continuation now needs uniform line width, and none of these has it.
-    #[test]
-    fn output_after_a_quoted_data_uri_survives_the_sweep() {
-        let digest_a = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let digest_b = "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26";
-        for (label, text, must_survive) in [
-            (
-                "sha256sum listing",
-                format!("data:image/png;base64,AAAA\n{digest_a}  a.png\n{digest_b}  b.png"),
-                vec![digest_a, digest_b, "a.png", "b.png"],
-            ),
-            (
-                "single digest then prose",
-                format!("icon: data:image/png;base64,AAAA\n{digest_a}\nDone."),
-                vec![digest_a, "Done."],
-            ),
-            (
-                "a long token after one space",
-                format!("data:image/png;base64,AAAA {digest_a}"),
-                vec![digest_a],
-            ),
-            (
-                "uniform id column",
-                format!("data:image/png;base64,AAAA\n{digest_a}\n{digest_b}\n{digest_a}\nsummary"),
-                vec![digest_a, digest_b, "summary"],
-            ),
-            (
-                // Equal-length lines, but four characters is not a wrap width.
-                "uniform column of short codes",
-                "data:image/png;base64,AAAA\nQ4XZ\nP7KM\nR2VB\ndone".to_string(),
-                vec!["Q4XZ", "P7KM", "R2VB", "done"],
-            ),
-        ] {
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-            for expected in must_survive {
-                assert!(
-                    swept.contains(expected),
-                    "{label}: {expected} was real tool output and must survive: {swept}"
-                );
-            }
-            assert!(
-                swept.contains(TRUNCATED_DATA_NOTE),
-                "{label}: the data URI itself is still swept: {swept}"
-            );
-        }
-    }
-
-    /// The sweep's replacement literal does not claim an image was removed.
-    ///
-    /// The header rule accepts any media type, deliberately: any base64 blob in a
-    /// text position is the token blowup the sweep exists to stop. Saying "image"
-    /// would then be false for a JSON or text data URI — the same class of defect
-    /// as the old omission note that told the model Anthropic cannot carry images.
-    #[test]
-    fn sweep_note_does_not_claim_an_image_for_other_media_types() {
-        let swept = AnthropicModelProvider::sweep_residual_image_data(
-            "config blob: data:application/json;base64,eyJhIjoxfQ== (decode it)",
-        );
-
-        assert_eq!(
-            swept, "config blob: [truncated inline data removed] (decode it)",
-            "the note must not name a media type it did not see"
-        );
-    }
-
-    /// `;base64` is recognised anywhere in the header's parameter list.
-    ///
-    /// `crate::multimodal::split_base64_image_data_uri` accepts it in any
-    /// position, so a terminated `data:image/png;base64;charset=x,<payload>`
-    /// marker is delivered as an image. Requiring it last here left the same
-    /// header unswept when the marker was truncated, so the payload was billed as
-    /// prose.
-    #[test]
-    fn sweep_accepts_base64_before_other_header_parameters() {
-        let text = format!("data:image/png;base64;charset=utf-8,{CANONICAL_PNG_B64} tail");
-        let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-
-        assert!(
-            !swept.contains(CANONICAL_PNG_B64),
-            "the payload must not survive: {swept}"
-        );
-        assert!(swept.ends_with(" tail"), "prose must survive: {swept}");
     }
 
     /// A tool result whose `content` is structured JSON still reaches the model.
@@ -9868,7 +9659,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ("missing local path", "/definitely/not/here.png"),
             ("remote url", "http://example.com/a.png"),
         ] {
-            let messages = vec![ChatMessage::user(format!("look at [IMAGE:{reference}]"))];
+            let messages = [crate::test_util::user_image("look at this", reference)];
 
             let (_, native_msgs) =
                 AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -9946,38 +9737,6 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    #[test]
-    fn unterminated_marker_leaves_no_base64_in_text() {
-        // The sweep's remaining scope is ordinary user text: channel media
-        // pipelines write data-URI markers into user messages, and a
-        // truncated one can leave its payload behind as residue. (A tool
-        // result carrying the same shape is a legacy carrier: its body is
-        // delivered as its bytes, payload included.)
-        let unterminated = format!(
-            "[{}data:image/png;{}{CANONICAL_PNG_B64}",
-            "IMAGE:", "base64,"
-        );
-        let messages = vec![ChatMessage::user(format!("look at {unterminated}"))];
-
-        let (_, native_msgs) =
-            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
-        // The whole serialized request, not just `text` fields.
-        let wire = serde_json::to_string(&native_msgs).expect("serialize");
-
-        assert!(
-            !wire.contains(CANONICAL_PNG_B64),
-            "raw base64 must not survive anywhere on the wire: {wire}"
-        );
-        assert!(
-            wire.contains("[truncated inline data removed]"),
-            "the replacement literal must say what happened: {wire}"
-        );
-        // A truncated marker was never a reference, so it is not counted.
-        assert!(
-            !wire.contains("image(s) omitted"),
-            "a swept run must not be double-reported as an omission: {wire}"
-        );
-    }
     /// The user arm now runs its data URIs through the same structural check the
     /// tool arm uses. Each rejection class carries a deliverable PNG alongside
     /// it, and the all-rejected case must not claim an image is attached.
@@ -10011,9 +9770,12 @@ data: {\"type\":\"message_stop\"}\n\n";
         ];
 
         for (label, rejected) in cases {
-            let messages = vec![ChatMessage::user(format!(
-                "prose [IMAGE:{rejected}] [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
-            ))];
+            let messages = [ChatMessage::user("prose").with_attachments(vec![
+                crate::test_util::image_attachment(rejected.as_str()),
+                crate::test_util::image_attachment(format!(
+                    "data:image/png;base64,{CANONICAL_PNG_B64}"
+                )),
+            ])];
 
             let (_, native_msgs) =
                 AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -10053,9 +9815,9 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // A user message whose only reference is rejected must not tell the
         // model an image is attached with nothing on the wire.
-        let only_rejected = vec![ChatMessage::user(
-            "[IMAGE:data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=]",
-        )];
+        let only_rejected = vec![ChatMessage::user("prose").with_attachments(vec![
+            crate::test_util::image_attachment("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
+        ])];
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&only_rejected, CacheTtl::default());
         let blocks = last_user_blocks(&native_msgs);
@@ -10101,18 +9863,14 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// branches exhaustive, and this case fails if that trim is ever dropped.
     #[test]
     fn no_converted_message_ends_on_an_image_block() {
-        let marker = format!("[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]");
+        let image = |text| {
+            crate::test_util::user_image(text, format!("data:image/png;base64,{CANONICAL_PNG_B64}"))
+        };
 
         let histories = [
-            ("image only", vec![ChatMessage::user(marker.clone())]),
-            (
-                "prose and image",
-                vec![ChatMessage::user(format!("look at this {marker}"))],
-            ),
-            (
-                "blank prose and image",
-                vec![ChatMessage::user(format!(" {marker} "))],
-            ),
+            ("image only", vec![image("")]),
+            ("prose and image", vec![image("look at this")]),
+            ("blank prose and image", vec![image("  ")]),
             (
                 "image merged in behind a tool result",
                 vec![
@@ -10128,7 +9886,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                         serde_json::json!({"tool_call_id": "toolu_a", "content": "done"})
                             .to_string(),
                     ),
-                    ChatMessage::user(marker.clone()),
+                    image(""),
                 ],
             ),
         ];
@@ -10182,28 +9940,27 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![
             ChatMessage::user("take a screenshot"),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "toolu_shot", "name": "screenshot", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_shot".into(),
+                    name: "screenshot".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "toolu_shot",
-                    // Drive-letter paths are loadable references, so this works
-                    // on Windows as well as Unix.
-                    "content": "saved",
-                    "attachments": [{
-                        "kind": "image",
-                        "target": image_path.display().to_string()
-                    }],
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "toolu_shot".into(),
+                tool_name: "screenshot".into(),
+                content: "saved".into(),
+                success: Some(true),
+                session_prompt_tool_result: false,
+                attachments: vec![zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: image_path.display().to_string(),
+                }],
+            }),
         ];
 
         let prepared = crate::multimodal::prepare_messages_for_provider(
@@ -10265,8 +10022,9 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// validation and also why it cannot demonstrate it.
     #[test]
     fn user_message_images_still_become_image_blocks() {
-        let messages = vec![ChatMessage::user(
-            "what is this [IMAGE:data:image/jpeg;base64,/9j/4AAQ]",
+        let messages = [crate::test_util::user_image(
+            "what is this",
+            "data:image/jpeg;base64,/9j/4AAQ",
         )];
 
         let (_, native_msgs) =
@@ -10279,7 +10037,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert!(has_image, "user-message images must still be delivered");
     }
 
-    /// A user-message image marker pointing at a real file on disk must not
+    /// An unprepared image attachment pointing at a real file on disk must not
     /// be read: the reference is counted as omitted exactly like the
     /// tool-result arm, no `Image` block is built, and the omission note says
     /// so. The file carries a genuine PNG signature, so under the old
@@ -10287,7 +10045,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// an extension-inferred MIME type and no size or content validation; the
     /// note's count of one is the proof no read happened.
     #[test]
-    fn user_message_path_image_marker_is_omitted_not_read() {
+    fn unprepared_local_image_attachment_is_omitted_not_read() {
         let temp = tempfile::tempdir().expect("temp dir");
         let image_path = temp.path().join("photo.png");
         std::fs::write(
@@ -10296,10 +10054,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         )
         .expect("write png");
 
-        let messages = vec![ChatMessage::user(format!(
-            "what is this [IMAGE:{}]",
-            image_path.display()
-        ))];
+        let messages = [crate::test_util::user_image(
+            "what is this",
+            image_path.display().to_string(),
+        )];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -11776,6 +11534,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     "model-a",
                     Some(observer),
                     false,
+                    false,
                 )
                 .await;
             })
@@ -11857,7 +11616,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 writer.write_all(frames.as_bytes()).await.unwrap();
                 let (tx, mut rx) = tokio::sync::mpsc::channel(1);
                 let mut parser = Box::pin(AnthropicModelProvider::read_anthropic_sse(
-                    BufReader::new(reader), &tx, "model-a", Some(observer), false,
+                    BufReader::new(reader), &tx, "model-a", Some(observer), false, false,
                 ));
                 // The cap is observed and the stop data has arrived, but the
                 // envelope is still open. No event has reached a consumer.
@@ -13302,11 +13061,14 @@ data: {\"type\":\"message_stop\"}\n\n";
         let mut history = vec![ChatMessage::system("sys")];
         for i in 0..4 {
             let content = if i == 1 {
-                format!("[IMAGE:{}]", img(i).display())
+                String::new()
             } else {
-                format!("[IMAGE:{}]\ncaption {i}", img(i).display())
+                format!("caption {i}")
             };
-            history.push(ChatMessage::user(content));
+            history.push(crate::test_util::user_image(
+                content,
+                img(i).display().to_string(),
+            ));
             history.push(ChatMessage::assistant(format!("saw {i}")));
         }
 
@@ -13342,10 +13104,10 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // Fifth image arrives: the count drops to the mark of two, so the
         // three oldest image messages lose their images.
-        history.push(ChatMessage::user(format!(
-            "[IMAGE:{}]\ncaption 4",
-            img(4).display()
-        )));
+        history.push(crate::test_util::user_image(
+            "caption 4",
+            img(4).display().to_string(),
+        ));
         let p1 = convert_stripped(&history, &config).await;
         // The fixtures must reach the wire as image blocks; otherwise the
         // stability assertions below hold with no image in play.
@@ -14019,6 +13781,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn streaming_http_client_reuses_keepalive_connection_across_requests() {
         use std::sync::Arc;
+
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;

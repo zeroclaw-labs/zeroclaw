@@ -79,17 +79,14 @@ fn review_test_history() -> Vec<ChatMessage> {
         ChatMessage::system("test"),
         ChatMessage::user("hello"),
         ChatMessage::assistant("..."),
-        ChatMessage {
-            role: "tool".to_string(),
-            content: "ok".to_string(),
-        },
+        ChatMessage::tool("ok"),
     ]
 }
 
 #[tokio::test]
 async fn skill_review_routes_vision_through_the_turns_binding() {
     use zeroclaw_kernel::composition::test_support::{
-        IMAGE_TURN, VisionRouteProviders, capabilities_with_providers, counting_endpoint,
+        VisionRouteProviders, capabilities_with_providers, counting_endpoint, image_turn_message,
     };
     use zeroclaw_observability::observability::noop::NoopObserver;
 
@@ -130,11 +127,12 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
         let mut history = review_test_history();
-        history[1] = ChatMessage::user(IMAGE_TURN);
+        history[1] = image_turn_message();
         let review_config = zeroclaw_config::schema::SkillImprovementConfig {
             enabled: true,
             cooldown_secs: 0,
@@ -142,7 +140,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
             max_review_iterations: 2,
         };
 
-        crate::review::maybe_run_skill_review(
+        let _ = crate::review::maybe_run_skill_review(
             Some(&config),
             workspace.path().to_path_buf(),
             review_config,
@@ -203,6 +201,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]))),
         capabilities: ProviderCapabilities::default(),
     };
@@ -212,7 +211,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
         enabled: true,
         ..zeroclaw_config::schema::CostConfig::default()
     };
-    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
     let ctx =
         ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(review_test_pricing()));
 
@@ -223,7 +222,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
         max_review_iterations: 2,
     };
 
-    TOOL_LOOP_COST_TRACKING_CONTEXT
+    let _ = TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
             Some(ctx),
             crate::review::maybe_run_skill_review(
@@ -280,6 +279,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]))),
         capabilities: ProviderCapabilities::default(),
     };
@@ -290,7 +290,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
         daily_limit_usd: 0.001, // very low limit
         ..zeroclaw_config::schema::CostConfig::default()
     };
-    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
     // Record usage that already exceeds the daily limit.
     tracker
         .record_usage(zeroclaw_observability::cost::types::TokenUsage::new(
@@ -314,7 +314,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
         max_review_iterations: 2,
     };
 
-    TOOL_LOOP_COST_TRACKING_CONTEXT
+    let _ = TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
             Some(ctx),
             crate::review::maybe_run_skill_review(
@@ -376,10 +376,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
         ChatMessage::assistant("a2".to_string()),
         ChatMessage::user(format!("turn3 {big}")),
         ChatMessage::assistant("a3".to_string()),
-        ChatMessage {
-            role: "tool".to_string(),
-            content: "ok".to_string(),
-        },
+        ChatMessage::tool("ok"),
     ];
 
     // Turn 1: one native tool call against a real review tool, reporting
@@ -405,12 +402,14 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("Nothing to save.".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         ]))),
         capabilities: ProviderCapabilities {
@@ -428,7 +427,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
         max_review_iterations: 2,
     };
 
-    crate::review::maybe_run_skill_review(
+    let _ = crate::review::maybe_run_skill_review(
         None,
         workspace.path().to_path_buf(),
         review_config,
@@ -480,6 +479,7 @@ async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]))),
         capabilities: ProviderCapabilities::default(),
     };
@@ -509,7 +509,7 @@ async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
         enabled: true,
         ..zeroclaw_config::schema::CostConfig::default()
     };
-    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+    let tracker = Arc::new(CostTracker::new(cost_config, workspace.path(), "jsonl").unwrap());
     let ctx =
         ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(review_test_pricing()));
 
@@ -597,6 +597,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SkillHookProvider {
             tool_calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

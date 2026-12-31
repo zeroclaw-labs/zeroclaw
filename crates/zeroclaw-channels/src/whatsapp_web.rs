@@ -10798,7 +10798,8 @@ mod tests {
                 kind: TranscribedMediaKind::Document
             }
         ));
-        assert_eq!(pipeline.process("[Document]", &[]).await, "[Document]");
+        let processed = pipeline.process_message("[Document]", &[]).await;
+        assert_eq!(processed.content, "[Document]");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
         // 2. Empty audio document transcript likewise skips MediaPipeline
@@ -10850,8 +10851,12 @@ mod tests {
         else {
             panic!("expected video fallback attachment");
         };
-        let enriched = pipeline.process("[Video]", &[attachment]).await;
-        assert!(enriched.contains("[Video: whatsapp-video.mp4 attached]"));
+        let enriched = pipeline.process_message("[Video]", &[attachment]).await;
+        assert!(
+            enriched
+                .content
+                .contains("Video attached: whatsapp-video.mp4")
+        );
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
@@ -11011,9 +11016,9 @@ mod tests {
             false,
         );
         let processed = pipeline
-            .process(&dispatched.content, &dispatched.attachments)
+            .process_message(&dispatched.content, &dispatched.attachments)
             .await;
-        assert_eq!(processed, "[Document]");
+        assert_eq!(processed.content, "[Document]");
         assert!(
             server
                 .received_requests()
@@ -11170,8 +11175,9 @@ mod tests {
         assert!(dispatched.attachments.is_empty());
         assert_eq!(
             pipeline
-                .process(&dispatched.content, &dispatched.attachments)
-                .await,
+                .process_message(&dispatched.content, &dispatched.attachments)
+                .await
+                .content,
             "what did they say?"
         );
         assert!(
@@ -11197,8 +11203,9 @@ mod tests {
         assert!(over_attachments.is_empty());
         assert_eq!(
             pipeline
-                .process("what did they say?", &over_attachments)
-                .await,
+                .process_message("what did they say?", &over_attachments)
+                .await
+                .content,
             "what did they say?"
         );
         assert!(
@@ -11222,11 +11229,11 @@ mod tests {
         ));
         assert_eq!(in_limit_attachments.len(), 1);
         let enriched = pipeline
-            .process("what did they say?", &in_limit_attachments)
+            .process_message("what did they say?", &in_limit_attachments)
             .await;
         assert_eq!(
-            enriched,
-            "[Audio transcription: quoted recording transcript]\n\nwhat did they say?"
+            enriched.content,
+            "what did they say?\nAudio transcription: quoted recording transcript"
         );
         assert_eq!(
             server

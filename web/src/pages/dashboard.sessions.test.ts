@@ -19,7 +19,6 @@ function list(id: string) {
   return Response.json({
     sessions: [{
       session_id: id,
-      session_key: `gw_${id}`,
       message_count: 2,
       last_activity: "2026-01-01T10:00:00Z",
     }],
@@ -45,7 +44,7 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
           return new Promise<Response>((resolve) => { resolvePending = resolve; });
         }
         return list(`turn-${loads}`);
-      case "/api/sessions/gw_turn-3":
+      case "/api/sessions/turn-3":
         assert.equal(init?.method, "DELETE");
         return new Promise<Response>((resolve) => { finishDelete = resolve; });
       case "/api/cost": return Response.json({ cost: {} });

@@ -222,6 +222,16 @@
         ],
         "type": "string"
       },
+      "AttachmentKind": {
+        "description": "The provider-facing kind of a structured attachment reference.",
+        "enum": [
+          "image",
+          "audio",
+          "video",
+          "document"
+        ],
+        "type": "string"
+      },
       "BudgetWarningPeriod": {
         "description": "The cost-limit period a [`TurnEvent::BudgetWarning`] refers to.",
         "enum": [
@@ -407,13 +417,6 @@
           "alias"
         ],
         "type": "object"
-      },
-      "ChatMode": {
-        "enum": [
-          "chat",
-          "acp"
-        ],
-        "type": "string"
       },
       "CommandDescriptor": {
         "description": "Command identity and accepted tokens advertised to an RPC client.",
@@ -1341,8 +1344,8 @@
           "deduplicated": {
             "type": "boolean"
           },
-          "marker": {
-            "type": "string"
+          "kind": {
+            "$ref": "#/components/schemas/AttachmentKind"
           },
           "ref_id": {
             "type": "string"
@@ -1358,7 +1361,7 @@
         },
         "required": [
           "ref_id",
-          "marker",
+          "kind",
           "workspace_path",
           "size_bytes",
           "deduplicated"
@@ -2380,6 +2383,12 @@
               "null"
             ]
           },
+          "file_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "kind": {
             "allOf": [
               {
@@ -2387,6 +2396,12 @@
               }
             ],
             "default": "message"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "role": {
             "type": "string"
@@ -2409,6 +2424,12 @@
               "string",
               "null"
             ]
+          },
+          "unavailable_parts": {
+            "items": {
+              "$ref": "#/components/schemas/UnavailableContentPart"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2581,6 +2602,14 @@
       "OidcSignOutResult": {
         "description": "Empty acknowledgment object returned when a device-bound OIDC sign-out\ncompletes.",
         "type": "object"
+      },
+      "PayloadDisposition": {
+        "enum": [
+          "present",
+          "erasure_pending",
+          "redacted"
+        ],
+        "type": "string"
       },
       "PersonalityFileEntry": {
         "description": "Consolidates gateway `PersonalityIndexEntry`.",
@@ -3510,32 +3539,13 @@
         ],
         "type": "object"
       },
-      "SessionDeleteParams": {
-        "description": "Parameters for deleting a session from a selected storage domain.",
-        "properties": {
-          "chat_mode": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ChatMode"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional storage domain for `session/delete`. A live session\nsupplies its canonical domain. If omitted for a reaped session,\na uniquely resolved Chat or ACP domain is used; ambiguous or\nmissing sessions are refused according to ownership policy."
-          },
-          "session_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id"
-        ],
-        "type": "object"
-      },
       "SessionDeleteResult": {
         "properties": {
           "deleted": {
+            "type": "boolean"
+          },
+          "history_retained": {
+            "default": false,
             "type": "boolean"
           },
           "session_id": {
@@ -3565,6 +3575,12 @@
           "created_at": {
             "type": "string"
           },
+          "creation_source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_activity": {
             "type": "string"
           },
@@ -3573,22 +3589,18 @@
             "minimum": 0,
             "type": "integer"
           },
-          "name": {
+          "session_id": {
+            "type": "string"
+          },
+          "title": {
             "type": [
               "string",
               "null"
             ]
-          },
-          "session_id": {
-            "type": "string"
-          },
-          "session_key": {
-            "type": "string"
           }
         },
         "required": [
           "session_id",
-          "session_key",
           "created_at",
           "last_activity",
           "message_count"
@@ -3886,31 +3898,31 @@
       },
       "SessionRenameParams": {
         "properties": {
-          "name": {
+          "session_id": {
             "type": "string"
           },
-          "session_id": {
+          "title": {
             "type": "string"
           }
         },
         "required": [
           "session_id",
-          "name"
+          "title"
         ],
         "type": "object"
       },
       "SessionRenameResult": {
         "properties": {
-          "name": {
+          "session_id": {
             "type": "string"
           },
-          "session_id": {
+          "title": {
             "type": "string"
           }
         },
         "required": [
           "session_id",
-          "name"
+          "title"
         ],
         "type": "object"
       },
@@ -5057,6 +5069,24 @@
           }
         },
         "type": "object"
+      },
+      "UnavailableContentPart": {
+        "description": "Read-side state derived from the current erasure chain, never persisted.",
+        "properties": {
+          "disposition": {
+            "$ref": "#/components/schemas/PayloadDisposition"
+          },
+          "part_index": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "part_index",
+          "disposition"
+        ],
+        "type": "object"
       }
     }
   },
@@ -5600,6 +5630,98 @@
       }
     },
     {
+      "name": "session/events",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "description": "Free-form JSON shaped by the daemon at runtime."
+        },
+        "x-zeroclaw-shape": "untyped"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "grant",
+        "resource": "sessions",
+        "verb": "read"
+      },
+      "x-zeroclaw-params": {
+        "description": "Free-form JSON object shaped by the daemon at runtime; keys are not enumerable here.",
+        "shape": "untyped"
+      }
+    },
+    {
+      "name": "session/events-subscribe",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "description": "Free-form JSON shaped by the daemon at runtime."
+        },
+        "x-zeroclaw-shape": "untyped"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "grant",
+        "resource": "sessions",
+        "verb": "read"
+      },
+      "x-zeroclaw-params": {
+        "description": "Free-form JSON object shaped by the daemon at runtime; keys are not enumerable here.",
+        "shape": "untyped"
+      }
+    },
+    {
+      "name": "session/payload",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "description": "Free-form JSON shaped by the daemon at runtime."
+        },
+        "x-zeroclaw-shape": "untyped"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "grant",
+        "resource": "sessions",
+        "verb": "read"
+      },
+      "x-zeroclaw-params": {
+        "description": "Free-form JSON object shaped by the daemon at runtime; keys are not enumerable here.",
+        "shape": "untyped"
+      }
+    },
+    {
+      "name": "session/compact",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionAppendResult"
+        },
+        "x-zeroclaw-shape": "typed"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "grant",
+        "resource": "sessions",
+        "verb": "execute"
+      },
+      "x-zeroclaw-params": {
+        "shape": "typed",
+        "type": "SessionIdParams"
+      }
+    },
+    {
       "name": "session/state",
       "paramStructure": "by-name",
       "params": [
@@ -5638,21 +5760,6 @@
           "schema": {
             "type": "string"
           }
-        },
-        {
-          "name": "chat_mode",
-          "required": false,
-          "schema": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ChatMode"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional storage domain for `session/delete`. A live session\nsupplies its canonical domain. If omitted for a reaped session,\na uniquely resolved Chat or ACP domain is used; ambiguous or\nmissing sessions are refused according to ownership policy."
-          }
         }
       ],
       "result": {
@@ -5669,7 +5776,7 @@
       },
       "x-zeroclaw-params": {
         "shape": "typed",
-        "type": "SessionDeleteParams"
+        "type": "SessionIdParams"
       }
     },
     {
@@ -5860,14 +5967,14 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "name": "name",
+          "name": "session_id",
           "required": true,
           "schema": {
             "type": "string"
           }
         },
         {
-          "name": "session_id",
+          "name": "title",
           "required": true,
           "schema": {
             "type": "string"

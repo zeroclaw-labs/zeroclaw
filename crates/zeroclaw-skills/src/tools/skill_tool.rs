@@ -18,25 +18,18 @@ const SKILL_SHELL_TIMEOUT_SECS: u64 = 60;
 
 pub use zeroclaw_kernel::ports::skills::composed_tool_name;
 
-/// Name of the environment variable that carries the caller-visible session
+/// Name of the environment variable that carries the canonical session
 /// ID into skill shell tools.
 const SESSION_ID_ENV_VAR: &str = "ZEROCLAW_SESSION_ID";
 
-/// The caller-visible session ID for the current turn, or `None` when the turn
-/// is unscoped (one-shot / webhook). Fall back to the storage key for callers
-/// that do not provide a distinct ID; empty values are treated as absent.
+/// The canonical session ID for the current turn, or `None` when the turn is
+/// unscoped (one-shot / webhook). Empty values are treated as absent.
 fn get_session_id() -> Option<String> {
     zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten()
-        .or_else(|| {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok()
-                .flatten()
-        })
-        .filter(|key| !key.is_empty())
+        .filter(|session_id| !session_id.is_empty())
 }
 
 /// A tool derived from a skill's `[[tools]]` section that executes shell commands.
@@ -231,12 +224,44 @@ impl Tool for SkillShellTool {
 
         reapply_command_env(&mut cmd, builder_env);
 
-        Ok(zeroclaw_kernel::tools::shell::run_shell_command(
-            cmd,
-            self.timeout_secs,
-            self.security.shell_max_memory_mb,
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(self.timeout_secs),
+            cmd.output(),
         )
-        .await)
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error.to_string()),
+                });
+            }
+            Err(_) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "skill shell command timed out after {}s",
+                        self.timeout_secs
+                    )),
+                });
+            }
+        };
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&stderr);
+        }
+        Ok(ToolResult {
+            success: output.status.success(),
+            output: ToolOutput::text(text),
+            error: (!output.status.success()).then(|| format!("exit status: {}", output.status)),
+        })
     }
 }
 
@@ -503,8 +528,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_falls_back_to_scoped_storage_key() {
-        let got = zeroclaw_kernel::agent::loop_::scope_session_key(
+    async fn get_session_id_reads_the_scoped_session_id() {
+        let got = zeroclaw_kernel::agent::loop_::scope_session_id(
             Some("gw_abc-123".to_string()),
             async { get_session_id() },
         )
@@ -513,14 +538,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_prefers_caller_id_over_namespaced_storage_key() {
-        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
-            .scope(Some("rpc_alpha".to_string()), async {
-                zeroclaw_kernel::agent::loop_::scope_session_key(
-                    Some("rpc_rpc_alpha".to_string()),
-                    async { get_session_id() },
-                )
-                .await
+    async fn get_session_id_uses_the_single_canonical_scope() {
+        let got =
+            zeroclaw_kernel::agent::loop_::scope_session_id(Some("rpc_alpha".to_string()), async {
+                get_session_id()
             })
             .await;
         assert_eq!(got.as_deref(), Some("rpc_alpha"));
@@ -532,15 +553,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_none_for_empty_caller_id_and_rpc_storage_key() {
-        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
-            .scope(Some(String::new()), async {
-                zeroclaw_kernel::agent::loop_::scope_session_key(Some("rpc_".to_string()), async {
-                    get_session_id()
-                })
-                .await
-            })
-            .await;
+    async fn get_session_id_none_for_empty_session_id() {
+        let got = zeroclaw_kernel::agent::loop_::scope_session_id(Some(String::new()), async {
+            get_session_id()
+        })
+        .await;
         assert_eq!(got, None);
     }
 

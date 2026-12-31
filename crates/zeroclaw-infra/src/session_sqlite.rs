@@ -835,6 +835,11 @@ impl SqliteSessionBackend {
             .map(|row| ChatMessage {
                 role: row.role,
                 content: row.content,
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             })
             .collect())
     }
@@ -1919,6 +1924,11 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(ChatMessage {
                 role: row.get(0)?,
                 content: row.get(1)?,
+                timestamp: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
             })
         }) {
             Ok(r) => r,
@@ -1940,6 +1950,11 @@ impl SessionBackend for SqliteSessionBackend {
                 Ok(ChatMessage {
                     role: row.get(0)?,
                     content: row.get(1)?,
+                    timestamp: None,
+                    attachments: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_result: None,
+                    reasoning_content: None,
                 })
             })
             .map_err(std::io::Error::other)?;
@@ -1969,7 +1984,15 @@ impl SessionBackend for SqliteSessionBackend {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
             Ok(TimestampedMessage {
-                message: ChatMessage { role, content },
+                message: ChatMessage {
+                    role,
+                    content,
+                    timestamp: None,
+                    attachments: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_result: None,
+                    reasoning_content: None,
+                },
                 created_at,
             })
         }) {

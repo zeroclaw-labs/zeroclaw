@@ -273,19 +273,8 @@ fn split_note(request: &[ChatMessage]) -> (Vec<ChatMessage>, Option<String>) {
         return (request, None);
     };
     assert_eq!(last.content.matches(NOTE).count(), 1, "one note a request");
-    let note;
-    if last.role == "tool" {
-        let mut envelope: serde_json::Value =
-            serde_json::from_str(&last.content).expect("the envelope still parses");
-        let text = envelope["content"].as_str().unwrap();
-        let (result, tail) = text.split_at(text.find(NOTE).unwrap());
-        note = tail.to_string();
-        envelope["content"] = result.strip_suffix("\n\n").unwrap().into();
-        last.content = envelope.to_string();
-    } else {
-        note = last.content.split_off(at);
-        last.content = last.content.strip_suffix("\n\n").unwrap().into();
-    }
+    let note = last.content.split_off(at);
+    last.content = last.content.strip_suffix("\n\n").unwrap().into();
     (request, Some(note))
 }
 
@@ -1037,11 +1026,15 @@ async fn detector_notes_only_touch_the_end_of_native_and_text_requests() {
             text_response(&format!("<tool_call>{call}</tool_call>"))
         })
         .collect();
-    for (responses, result_role) in [(native, "tool"), (text, "user")] {
+    for responses in [native, text] {
         let (requests, history, result) = run_plain_loop("poll", responses, ROUNDS).await;
         result.expect("plain loop completes");
         assert_eq!(requests.len(), ROUNDS + 1);
-        assert!(requests[1].last().unwrap().role == result_role);
+        assert_eq!(
+            requests[1].last().unwrap().role,
+            "tool",
+            "both text and native execution now retain typed tool results"
+        );
         let notes = assert_only_appended(&requests);
         assert_eq!(notes.iter().take_while(|note| note.is_none()).count(), 5);
         assert!(notes[5..].iter().all(Option::is_some), "{notes:?}");

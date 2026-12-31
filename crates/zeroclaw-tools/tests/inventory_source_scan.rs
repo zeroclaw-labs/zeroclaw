@@ -29,14 +29,6 @@ const SOURCE_TREES: [&str; 5] = [
 /// First-party tools with a literal name that stay out of the inventory, and why.
 const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     (
-        "sessions_reset",
-        "implemented, but the agent registry does not register it",
-    ),
-    (
-        "sessions_delete",
-        "implemented, but the agent registry does not register it",
-    ),
-    (
         "skills_list",
         "only the opt-in background skill review registers it",
     ),

@@ -83,6 +83,7 @@ fn chat_response_text_only() {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
+        output_blocks: vec![],
     };
 
     assert_eq!(resp.text_or_empty(), "Hello world");
@@ -101,6 +102,7 @@ fn chat_response_with_tool_calls() {
         }],
         usage: None,
         reasoning_content: None,
+        output_blocks: vec![],
     };
 
     assert!(resp.has_tool_calls());
@@ -113,6 +115,7 @@ fn chat_response_text_or_empty_handles_none() {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
+        output_blocks: vec![],
     };
 
     assert_eq!(resp.text_or_empty(), "");

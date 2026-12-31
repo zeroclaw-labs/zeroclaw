@@ -12,17 +12,9 @@ pub(crate) fn preflight_history_maintenance(history: &mut Vec<ChatMessage>) {
     // reloading. Without this, model_providers like MiniMax reject the
     // request with "tool result's tool id not found".
     //
-    // Only the orphaned tool-role half is removed here. Repairing the other
-    // half — an assistant tool_call whose result is missing — is deliberately
-    // left to the provider adapters, which have the pairing context this flat,
-    // shared pass lacks: the OpenAI-compatible adapter borrows the preceding
-    // call id for an id-less result, and the Anthropic adapter backfills an
-    // interrupted call. Stripping the assistant call here — on flat provider
-    // JSON that cannot tell a native `AssistantToolCalls` from a model-authored
-    // answer that merely contains a `tool_calls` array — would defeat both and
-    // could rewrite an ordinary assistant answer. Restored ACP transcripts are
-    // instead repaired earlier, while still typed `ConversationMessage` data
-    // (see `repair_incomplete_tool_calls` on the ACP `session/load` path).
+    // Missing results are resolved by the provider adapters, which own the
+    // wire protocol's interrupted-result behavior. This pass only removes
+    // unpaired result messages using explicit call identity.
     let pruned_in_loop = crate::agent::history_pruner::remove_orphaned_tool_messages(history);
     if !pruned_in_loop.is_empty() {
         ::zeroclaw_log::record!(
@@ -41,6 +33,48 @@ pub(crate) fn preflight_history_maintenance(history: &mut Vec<ChatMessage>) {
         );
     }
     normalize_system_messages(history);
+}
+
+/// Return whether a hook kept the original message rows in place.
+///
+/// Hook implementations may rewrite visible content (for example, to cap a
+/// tool result) while retaining the same message identity. Those edits are
+/// safe for transient request annotations and suffix extraction. Insertions,
+/// removals, reordering, or changes to typed tool identity are structural and
+/// must still be treated as an unsafe mutation.
+pub(super) fn preserves_message_prefix(request: &[ChatMessage], original: &[ChatMessage]) -> bool {
+    request.len() >= original.len()
+        && request.iter().zip(original).all(|(current, before)| {
+            current.role == before.role
+                // Tool-result caps may rewrite only the visible result body;
+                // user/system/assistant rewrites can change the note's turn
+                // boundary and therefore remain structural.
+                && (current.content == before.content || current.role == "tool")
+                && current.timestamp == before.timestamp
+                && current.attachments == before.attachments
+                && current.reasoning_content == before.reasoning_content
+                && current.tool_calls.len() == before.tool_calls.len()
+                && current
+                    .tool_calls
+                    .iter()
+                    .zip(&before.tool_calls)
+                    .all(|(left, right)| {
+                        left.id == right.id
+                            && left.name == right.name
+                            && left.arguments == right.arguments
+                            && left.extra_content == right.extra_content
+                    })
+                && match (&current.tool_result, &before.tool_result) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => {
+                        left.tool_call_id == right.tool_call_id
+                            && left.tool_name == right.tool_name
+                            && left.success == right.success
+                            && left.session_prompt_tool_result == right.session_prompt_tool_result
+                    }
+                    _ => false,
+                }
+        })
 }
 
 /// Join the loop notes that wait for the next request.
@@ -81,16 +115,7 @@ pub(super) fn append_loop_note(
     let (Some(newest), Some(note)) = (newest, note) else {
         return false;
     };
-    if newest.role == "tool"
-        && let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(&newest.content)
-    {
-        let Some(serde_json::Value::String(text)) = envelope.get_mut("content") else {
-            return false;
-        };
-        text.push_str("\n\n");
-        text.push_str(note);
-        newest.content = envelope.to_string();
-    } else if zeroclaw_providers::multimodal::ends_with_image_outcome(newest) {
+    if zeroclaw_providers::multimodal::ends_with_image_outcome(newest) {
         newest.content = format!("{note}\n\n{}", newest.content);
     } else if matches!(newest.role.as_str(), "tool" | "user") {
         newest.content = format!("{}\n\n{note}", newest.content);
@@ -106,8 +131,14 @@ mod tests {
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            timestamp: None,
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
             role: role.to_string(),
             content: content.to_string(),
+
+            attachments: Vec::new(),
         }
     }
 
@@ -118,51 +149,33 @@ mod tests {
 
     #[test]
     fn a_loop_note_only_changes_the_end_of_a_request() {
-        use zeroclaw_api::tool_carrier::classify;
-        let native = r#"{"attachments":[{"kind":"image","target":"/a.png"}],"content":"{\"lines\":42}","tool_call_id":"c1"}"#;
-        let prompt = "[Tool results]\n[Tool attachments: 1]\n[IMAGE:/a.png]\nbody";
-        for (role, content) in [("tool", native), ("user", prompt)] {
-            let mut request = vec![
+        let native = ChatMessage::tool_result(zeroclaw_providers::ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "shell".into(),
+            content: "body".into(),
+            success: Some(true),
+            attachments: vec![zeroclaw_api::media::AttachmentReference {
+                target: "/a.png".into(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            }],
+            session_prompt_tool_result: false,
+        });
+        for mut request in [
+            vec![msg("system", "prompt"), msg("user", "task"), native],
+            vec![
                 msg("system", "prompt"),
                 msg("user", "task"),
-                msg(role, content),
-            ];
+                msg("user", "body"),
+            ],
+        ] {
+            let original = request[2].clone();
             append(&mut request, None);
-            assert_eq!(request[2].content, content);
+            assert_eq!(request[2].content, original.content);
             assert!(append(&mut request, Some("note")));
             assert_eq!(request.len(), 3, "no message is added");
-            let before = classify(role, content).expect("a tool result");
-            let after = classify(role, &request[2].content).expect("still a tool result");
-            assert_eq!(after.text, format!("{}\n\nnote", before.text));
-            assert_eq!(after.attachments, before.attachments);
-            assert_eq!(
-                after.attachments.len(),
-                usize::from(role == "user" || !before.attachments.is_empty())
-            );
+            assert_eq!(request[2].content, "body\n\nnote");
+            assert_eq!(request[2].attachments, original.attachments);
             assert_eq!(request[1].content, "task");
-            if role == "tool" {
-                let envelope: serde_json::Value =
-                    serde_json::from_str(&request[2].content).unwrap();
-                assert_eq!(envelope["tool_call_id"], "c1");
-            }
-        }
-
-        for (role, content) in [("tool", "raw"), ("user", "steer")] {
-            let mut request = vec![msg("system", "prompt"), msg(role, content)];
-            assert!(append(&mut request, Some("note")));
-            assert_eq!(request.len(), 2);
-            assert_eq!(request[1].content, format!("{content}\n\nnote"));
-        }
-
-        // JSON without text in `content` has no place for the note.
-        for result in [
-            r#"{"tool_call_id":"c1","content":{"ok":true}}"#,
-            r#"{"tool_call_id":"c1","error":"quota exceeded"}"#,
-            r#"["quota exceeded"]"#,
-        ] {
-            let mut request = vec![msg("tool", result)];
-            assert!(!append(&mut request, Some("note")));
-            assert_eq!(request[0].content, result);
         }
 
         // The note joins the newest message from before the hooks, not one they
@@ -230,12 +243,19 @@ mod tests {
     // reachable — it must not strip the assistant call on this flat history.
     #[test]
     fn preflight_keeps_call_and_idless_result_for_adapter_fallback() {
-        let assistant =
-            r#"{"content":null,"tool_calls":[{"id":"fc_123","name":"shell","arguments":"{}"}]}"#;
-        let idless_result = r#"{"content":"pwd output"}"#;
+        let idless_result = "pwd output";
         let mut history = vec![
             msg("user", "run pwd"),
-            msg("assistant", assistant),
+            ChatMessage::assistant_tool_calls(
+                String::new(),
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "fc_123".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
             msg("tool", idless_result),
         ];
 
@@ -247,7 +267,7 @@ mod tests {
             "neither the assistant call nor the id-less result may be removed: {history:?}"
         );
         assert!(
-            history[1].content.contains("fc_123"),
+            history[1].tool_calls.iter().any(|call| call.id == "fc_123"),
             "assistant native call must survive for the adapter fallback: {}",
             history[1].content
         );
@@ -261,7 +281,7 @@ mod tests {
     fn preflight_leaves_ordinary_assistant_json_untouched() {
         let assistant_json =
             r#"{"answer":"here","tool_calls":[{"id":"x","name":"noop","arguments":"{}"}]}"#;
-        let mut history = vec![msg("user", "hi"), msg("assistant", assistant_json)];
+        let mut history = vec![msg("user", "hi"), ChatMessage::assistant(assistant_json)];
 
         preflight_history_maintenance(&mut history);
 

@@ -2628,7 +2628,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
         built.tools.retain(|tool| tool.name() == "memory_export");

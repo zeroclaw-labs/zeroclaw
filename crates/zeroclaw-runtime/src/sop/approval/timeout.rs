@@ -115,7 +115,7 @@ fn deliver_escalation_route(engine: &SopEngine, run_id: &str) {
         let span = ::zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",
             "zeroclaw_scope",
-            session_key = %run_id,
+            session_id = %run_id,
             sop_name = %sop_name,
         );
         let _guard = span.enter();

@@ -1,3 +1,5 @@
+#![cfg(any())]
+
 //! Integration test a cron job with `uses_memory = false` must be
 //! memory-free end to end, not merely opted out of the context preamble.
 

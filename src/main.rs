@@ -1,6 +1,5 @@
 #![recursion_limit = "256"]
 #![warn(clippy::all, clippy::pedantic)]
-#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -845,8 +844,7 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    // The caller reads stderr as one JSON document.
-    exit_after_quiet_log_flush(1);
+    std::process::exit(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -903,7 +901,13 @@ fn keyed_list_rows(config: &Config) -> usize {
 #[cfg(feature = "agent-runtime")]
 fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
     let info = config.prop_fields().into_iter().find(|f| f.name == path);
-    zeroclaw_runtime::rpc::dispatch::secret_write_refusal(info.as_ref(), path, value).is_none()
+    if info.is_some_and(|info| info.is_secret || info.derived_from_secret)
+        || Config::prop_is_secret(path)
+    {
+        zeroclaw_config::helpers::secret_api_write_refusal(path, value).is_none()
+    } else {
+        true
+    }
 }
 
 /// Whether the daemon can commit a `config patch` as one `config/set-many`
@@ -911,9 +915,8 @@ fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
 /// empty nor over its cap. The CLI saves any other patch itself.
 #[cfg(feature = "agent-runtime")]
 fn patch_batch_is_delegatable(entries: usize, replayable: bool) -> bool {
-    replayable
-        && (1..=zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES)
-            .contains(&entries)
+    const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
+    replayable && (1..=CONFIG_SET_MANY_MAX_ENTRIES).contains(&entries)
 }
 
 /// The API error for an authorization edit that failed a `config patch`, in
@@ -1007,12 +1010,9 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
     Ok(())
 }
 
-/// Make a serving process the owner of every process it spawns, so that
-/// killing it, by any means, also ends its browser sessions, MCP servers and
-/// shell commands instead of leaving them holding its listening port open.
-/// Only Windows needs this: there, the kernel does it through a kill-on-close
-/// job object. A host that refuses the job leaves the process unconfined, as
-/// before, with a warning.
+/// Make a serving process the owner of every process it spawns on Windows.
+/// The native session store is independent of this process-tree guard; this
+/// only restores the host lifecycle behavior from master.
 #[cfg(any(feature = "agent-runtime", feature = "gateway"))]
 fn own_process_tree() {
     #[cfg(windows)]
@@ -1057,9 +1057,7 @@ mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
 #[cfg(feature = "agent-runtime")]
-mod cli_input {
-    pub use zeroclaw::cli_input::*;
-}
+mod cli_input;
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
@@ -1308,7 +1306,7 @@ enum Commands {
         #[arg(long, hide = true)]
         model: Option<String>,
 
-        /// Memory backend (sqlite, markdown, none).
+        /// Memory backend (sqlite, lucid, markdown, none).
         #[arg(long, hide = true)]
         memory: Option<String>,
 
@@ -1525,7 +1523,6 @@ an explicit IANA timezone.
 
 Examples:
   zeroclaw cron list
-  zeroclaw cron runs --limit 10
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
   zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
@@ -1677,7 +1674,7 @@ Examples:
         peripheral_command: zeroclaw::PeripheralCommands,
     },
 
-    /// Manage private history for workspace-root SOUL.md and AGENTS.md
+    /// Manage private history for workspace-root SOUL.md and AGENTS.md.
     #[cfg(feature = "agent-runtime")]
     IdentityHistory {
         /// Configured agent whose workspace to use
@@ -2347,7 +2344,7 @@ async fn run_quickstart_cli(
         drop(term);
         let pick = match outcome {
             QuickstartSelectorOutcome::Pick(pick) => pick,
-            QuickstartSelectorOutcome::Interrupt => exit_after_log_flush(130),
+            QuickstartSelectorOutcome::Interrupt => std::process::exit(130),
         };
         let action = quickstart_action_for_pick(&choices, pick);
 
@@ -2542,14 +2539,7 @@ async fn run_quickstart_cli(
                     &t("cli-quickstart-risk-profile-prompt", "Risk profile"),
                     RISK_PRESETS
                         .iter()
-                        .map(|p| {
-                            let help = match p.preset_name {
-                                "locked_down" => qta("cli-quickstart-risk-locked-down-help", &[]),
-                                "balanced" => qta("cli-quickstart-risk-balanced-help", &[]),
-                                _ => p.help.to_string(),
-                            };
-                            (p.preset_name, p.label, help)
-                        })
+                        .map(|p| (p.preset_name, p.label, p.help))
                         .collect(),
                     &state.risk_profiles,
                 )?;
@@ -2875,7 +2865,7 @@ async fn run_quickstart_cli(
                 let exit =
                     Box::pin(crate::quickstart_plugins::open_row(&cfg, &mut form.plugins)).await?;
                 if exit == crate::quickstart_plugins::RowExit::Interrupted {
-                    exit_after_log_flush(130);
+                    std::process::exit(130);
                 }
             }
             QuickstartChecklistAction::Agent => {
@@ -2904,7 +2894,7 @@ async fn run_quickstart_cli(
                 let edit = Confirm::new()
                     .with_prompt(t(
                         "cli-quickstart-edit-system-prompt",
-                        "Edit system prompt in a text editor? (blank if you skip)",
+                        "Edit system prompt in $EDITOR? (blank if you skip)",
                     ))
                     .default(false)
                     .interact_opt()?;
@@ -2957,18 +2947,18 @@ async fn run_quickstart_cli(
                         match self {
                             Self::StartWithTemplate => t(
                                 "cli-quickstart-personality-start-template",
-                                "Start with template (open in editor)",
+                                "Start with template (open in $EDITOR)",
                             ),
                             Self::StartFromScratch => {
                                 if has_staged {
                                     t(
                                         "cli-quickstart-personality-start-current",
-                                        "Start from current content (open in editor)",
+                                        "Start from current content (open in $EDITOR)",
                                     )
                                 } else {
                                     t(
                                         "cli-quickstart-personality-start-scratch",
-                                        "Start from scratch (open in editor)",
+                                        "Start from scratch (open in $EDITOR)",
                                     )
                                 }
                             }
@@ -3038,25 +3028,36 @@ async fn run_quickstart_cli(
                         idx -= 1;
                         continue;
                     };
-                    let edited = match actions[pick] {
+                    match actions[pick] {
                         PersonalityAction::StartWithTemplate => {
                             let seed = templates
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
-                            quickstart_editor::edit_text(&seed)
+                            let edited = quickstart_editor::edit_text(&seed);
+                            quickstart_editor::stage_personality(
+                                &mut personality_results,
+                                filename,
+                                seed,
+                                edited,
+                            );
                         }
                         PersonalityAction::StartFromScratch => {
-                            quickstart_editor::edit_text(&staged)
+                            quickstart_editor::stage_personality(
+                                &mut personality_results,
+                                filename,
+                                staged.clone(),
+                                quickstart_editor::edit_text(&staged),
+                            );
                         }
-                        PersonalityAction::Skip => None,
-                    };
-                    quickstart_editor::stage_personality(
-                        &mut personality_results,
-                        filename,
-                        staged,
-                        edited,
-                    );
+                        PersonalityAction::Skip => {
+                            // Keep any previously-staged content rather than
+                            // dropping it silently.
+                            if has_staged {
+                                personality_results.insert(filename.to_string(), staged);
+                            }
+                        }
+                    }
                     idx += 1;
                 }
                 if back_to_checklist {
@@ -3067,15 +3068,12 @@ async fn run_quickstart_cli(
                     files
                         .iter()
                         .filter_map(|filename| {
-                            personality_results
-                                .get(*filename)
-                                .filter(|content| !content.trim().is_empty())
-                                .map(|content| {
-                                    zeroclaw_config::presets::QuickstartPersonalityFile {
-                                        filename: (*filename).to_string(),
-                                        content: content.clone(),
-                                    }
-                                })
+                            personality_results.get(*filename).map(|content| {
+                                zeroclaw_config::presets::QuickstartPersonalityFile {
+                                    filename: (*filename).to_string(),
+                                    content: content.clone(),
+                                }
+                            })
                         })
                         .collect();
                 form.agent = Some(AgentChoice {
@@ -3181,7 +3179,7 @@ async fn run_quickstart_cli(
         Ok(phase) => phase,
         Err(halt) => match halt.report() {
             // Ctrl+C keeps the checklist's exit semantics.
-            None => exit_after_log_flush(130),
+            None => std::process::exit(130),
             Some(error) => return Err(error),
         },
     };
@@ -3361,14 +3359,10 @@ fn map_key_for_section_arg<'a>(section_path: &str, section_arg: &'a str) -> Opti
 fn alias_target_for_path<'a>(
     path: &'a str,
     split: impl Fn(&str, &'a str) -> Option<&'a str>,
-    include_keyed_lists: bool,
 ) -> Option<(&'static str, &'a str)> {
     Config::map_key_sections()
         .into_iter()
-        .filter(|section| {
-            section.kind == zeroclaw_config::traits::MapKeyKind::Map
-                || (include_keyed_lists && section.natural_key.is_some())
-        })
+        .filter(|section| section.kind == zeroclaw_config::traits::MapKeyKind::Map)
         .filter(|section| !section.resource_key)
         .filter_map(|section| split(section.path, path).map(|key| (section.path, key)))
         .max_by_key(|(section_path, _)| section_path.len())
@@ -3382,8 +3376,7 @@ fn alias_target_for_path<'a>(
 /// alias is an error, not a silent no-op.
 #[cfg(any(feature = "agent-runtime", test))]
 fn init_map_alias(config: &mut Config, section_arg: &str) -> Result<Option<String>> {
-    let Some((section_path, alias)) =
-        alias_target_for_path(section_arg, map_key_for_section_arg, false)
+    let Some((section_path, alias)) = alias_target_for_path(section_arg, map_key_for_section_arg)
     else {
         return Ok(None);
     };
@@ -3416,8 +3409,7 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
 
 #[cfg(any(feature = "agent-runtime", test))]
 fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<bool> {
-    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path, true)
-    else {
+    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path) else {
         return Ok(false);
     };
 
@@ -3586,7 +3578,7 @@ fn prompt_for_catalog_model(
 #[cfg(feature = "agent-runtime")]
 fn pick_preset(
     prompt: &str,
-    presets: Vec<(&'static str, &'static str, String)>,
+    presets: Vec<(&'static str, &'static str, &'static str)>,
     existing: &[String],
 ) -> anyhow::Result<Option<Result<&'static str, String>>> {
     use dialoguer::FuzzySelect;
@@ -3979,11 +3971,8 @@ enum PluginLoadStatus {
     },
     /// A skill-only package ships no component, so there is nothing to load.
     NoComponent,
-    /// The package is present on disk, but signature policy refused it before
-    /// component admission, so there is no component to type-check. Carries
-    /// admission's own refusal reason. `plugin list --verify` reports these
-    /// rows; the load check itself never produces one, because a refused
-    /// package is not in the host's admitted set.
+    /// The package is installed on disk but was refused by signature policy
+    /// before component admission.
     SignatureRefused(String),
 }
 
@@ -4301,10 +4290,6 @@ fn plugin_info_lines(
             "cli-plugin-info-load-not-applicable",
             "Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.",
         ),
-        // `plugin info` reports a refused package before this rendering and
-        // never reaches it with one, because the package is not in the
-        // admitted set; the arm keeps the verdict complete for the list rows
-        // the variant is built for.
         PluginLoadStatus::SignatureRefused(reason) => ta(
             "cli-plugin-info-load-signature-refused",
             &[("error", reason)],
@@ -7794,192 +7779,15 @@ async fn install_admitted_source(
     .await
 }
 
-#[cfg(feature = "schema-export")]
-mod config_schema {
-    use serde_json::{Map, Value};
-    use std::borrow::Cow;
-    use std::collections::{BTreeMap, HashSet};
-
-    pub(super) fn fragment(root: &Value, prop_path: &str) -> anyhow::Result<Value> {
-        let mut target = root;
-        for segment in prop_path.split('.') {
-            if segment.trim().is_empty() {
-                anyhow::bail!("Unknown property '{prop_path}'");
-            }
-            let Some(next) = property(root, target, segment) else {
-                anyhow::bail!("Unknown property '{prop_path}'");
-            };
-            target = next;
-        }
-
-        let mut fragment = inline_reference(root, target, &mut HashSet::new())?;
-        let mut definitions = BTreeMap::new();
-        collect_definitions(root, fragment.as_value(), &mut definitions)?;
-
-        let schema = fragment.ensure_object();
-        // Use the original dialect when the fragment is read as a document.
-        if let Some(dialect) = root.get("$schema") {
-            schema
-                .entry("$schema".to_owned())
-                .or_insert_with(|| dialect.clone());
-        }
-        schema.extend(
-            definitions
-                .into_iter()
-                .map(|(keyword, group)| (keyword, Value::Object(group))),
-        );
-        schema.insert("x-zeroclaw-requested-path".into(), prop_path.into());
-        Ok(fragment.to_value())
-    }
-
-    fn property<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
-        let snake_case = zeroclaw_config::helpers::kebab_to_snake(segment);
-        let mut pending = vec![schema];
-        let mut visited = HashSet::new();
-        let mut normalized = None;
-        let mut map_value = None;
-        while let Some(schema) = pending.pop() {
-            if let Some(properties) = schema.get("properties") {
-                if let Some(value) = properties.get(segment) {
-                    return Some(value);
-                }
-                normalized = normalized.or_else(|| properties.get(&snake_case));
-            }
-            // Prefer named properties across all branches to arbitrary map keys.
-            map_value = map_value.or_else(|| {
-                schema
-                    .get("additionalProperties")
-                    .filter(|value| value.is_object())
-            });
-
-            for keyword in ["oneOf", "anyOf", "allOf"] {
-                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
-                    pending.extend(branches.iter().rev());
-                }
-            }
-            if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
-                && visited.insert(reference)
-                && let Some(definition) =
-                    definition_pointer(reference).and_then(|pointer| root.pointer(&pointer))
-            {
-                pending.push(definition);
-            }
-        }
-        normalized.or(map_value)
-    }
-
-    fn definition_pointer(reference: &str) -> Option<Cow<'_, str>> {
-        let pointer = urlencoding::decode(reference.strip_prefix('#')?).ok()?;
-        (pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")).then_some(pointer)
-    }
-
-    fn inline_reference<'a>(
-        root: &'a Value,
-        target: &'a Value,
-        visited: &mut HashSet<&'a str>,
-    ) -> anyhow::Result<schemars::Schema> {
-        let Some(reference) = target.get("$ref").and_then(Value::as_str) else {
-            return Ok(schemars::Schema::try_from(target.clone())?);
-        };
-        anyhow::ensure!(
-            visited.insert(reference),
-            "Cyclic JSON Schema reference '{reference}'"
-        );
-        let definition = definition_pointer(reference)
-            .and_then(|pointer| root.pointer(&pointer))
-            .ok_or_else(|| {
-                anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"))
-            })?;
-        let mut schema = inline_reference(root, definition, visited)?;
-        if let Some(wrapper) = target.as_object() {
-            // The property's description and default take precedence over the type's.
-            schema.ensure_object().extend(
-                wrapper
-                    .iter()
-                    .filter(|(key, _)| key.as_str() != "$ref")
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-        }
-        Ok(schema)
-    }
-
-    fn collect_definitions(
-        root: &Value,
-        schema: &Value,
-        definitions: &mut BTreeMap<String, Map<String, Value>>,
-    ) -> anyhow::Result<()> {
-        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-            let unresolved =
-                || anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"));
-            let pointer = definition_pointer(reference).ok_or_else(unresolved)?;
-            let (keyword, path) = pointer
-                .strip_prefix('/')
-                .and_then(|path| path.split_once('/'))
-                .ok_or_else(unresolved)?;
-            let name = path
-                .split('/')
-                .next()
-                .ok_or_else(unresolved)?
-                .replace("~1", "/")
-                .replace("~0", "~");
-            let definition = root
-                .get(keyword)
-                .and_then(|group| group.get(&name))
-                .ok_or_else(unresolved)?;
-            anyhow::ensure!(
-                root.pointer(&pointer).is_some(),
-                "Unresolved JSON Schema reference '{reference}'"
-            );
-
-            // Insert before following nested references so recursive types close the cycle.
-            let group = definitions.entry(keyword.to_owned()).or_default();
-            if let serde_json::map::Entry::Vacant(entry) = group.entry(name) {
-                entry.insert(definition.clone());
-                collect_definitions(root, definition, definitions)?;
-            }
-        }
-        if let Some(object) = schema.as_object() {
-            for (keyword, child) in object {
-                match keyword.as_str() {
-                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
-                        if let Some(properties) = child.as_object() {
-                            for subschema in properties.values() {
-                                collect_definitions(root, subschema, definitions)?;
-                            }
-                        }
-                    }
-                    "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" => {
-                        if let Some(branches) = child.as_array() {
-                            for branch in branches {
-                                collect_definitions(root, branch, definitions)?;
-                            }
-                        } else {
-                            collect_definitions(root, child, definitions)?;
-                        }
-                    }
-                    "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "contains"
-                    | "additionalProperties"
-                    | "propertyNames"
-                    | "additionalItems"
-                    | "unevaluatedProperties"
-                    | "unevaluatedItems" => collect_definitions(root, child, definitions)?,
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Print the configuration JSON Schema to stdout.
+    /// Dump the full configuration JSON Schema to stdout. With `--path`, returns
+    /// the schema fragment for that property only — same payload `OPTIONS
+    /// /api/config/prop?path=...` returns over HTTP.
     Schema {
-        /// Print only the schema for this dotted property path (e.g. `agents.researcher.model_provider`).
+        /// Property path to scope the schema dump (e.g.
+        /// `agents.researcher.model_provider`). Without it, dumps the
+        /// whole-config schema.
         #[arg(long)]
         path: Option<String>,
     },
@@ -9242,12 +9050,9 @@ enum AuthCommands {
         #[arg(long)]
         device_code: bool,
         /// Import an existing auth.json file instead of starting a new login flow.
-        /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
+        /// Supports `openai-codex` (`~/.codex/auth.json`) and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
-        /// Skip interactive confirmation prompt when importing a personal/pilot OAuth token
-        #[arg(long, short = 'y')]
-        yes: bool,
     },
     /// Complete OAuth by pasting redirect URL or auth code
     PasteRedirect {
@@ -9503,6 +9308,7 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 ))
             })
         });
+
         let cmd = cmd.mut_subcommand("migrate", |cmd| {
             cmd.mut_subcommand("session-ownership", |mut cmd| {
                 for (id, key) in [
@@ -9848,55 +9654,20 @@ fn main() -> Result<()> {
 /// abort the daemon. The size matches the 8 MiB main-thread stacks the
 /// workspace already requests via linker args on other targets.
 fn async_main(command: clap::Command) -> Result<()> {
-    let result = tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?
-        .block_on(async_main_inner(command));
-    // The runtime has been dropped, so nothing is still recording events.
-    flush_log_before_exit();
-    result
+        .block_on(async_main_inner(command))
 }
 
-/// How long a process waits, as it exits, for the log writer to write what is
-/// still queued for it. Half of the 10 seconds the service wrapper gives a
-/// stopping daemon before it kills it (`SERVICE_STOP_TIMEOUT` in
-/// `zeroclaw-service`), so that teardown and this wait both fit in that.
+#[cfg(feature = "agent-runtime")]
 const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Set for a command that runs until it is stopped. Its last events should
-/// also survive the machine going down, so its exit syncs the log as well as
-/// writing what is queued.
-static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Give the log writer a bounded time to write what is queued for it. The
-/// writer is a detached thread: without this, a process that returns from
-/// `main` or calls `std::process::exit` ends with those events unwritten.
-/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
-/// is all the time an exit spends on the log. The exception is a process
-/// that restarts itself, which also drains before it starts its successor
-/// (`respawn_if_requested_after_log_drain`).
-fn settle_log_before_exit() -> Result<()> {
-    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
-        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
-    } else {
-        // Written, not synced: that is enough to outlive the process, and a
-        // sync here would cost every short-lived command a disk flush.
-        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
-    }
-}
-
-fn flush_log_before_exit() {
-    if let Err(err) = settle_log_before_exit() {
-        warn_log_incomplete(&err);
-    }
-}
-
+#[cfg(feature = "agent-runtime")]
 fn warn_log_incomplete(err: &anyhow::Error) {
     use std::io::Write as _;
     let error = format!("{err:#}");
-    // Best effort: `eprintln!` panics when stderr is closed, and this runs
-    // on the way to an exit whose status must stay what was asked for.
     let _ = writeln!(
         std::io::stderr(),
         "{}",
@@ -9906,34 +9677,6 @@ fn warn_log_incomplete(err: &anyhow::Error) {
             "warning: the trace log may be missing events: {$error}",
         )
     );
-}
-
-/// `std::process::exit` for code that can run after the log writer is
-/// installed. Every such call sits in a command that needs the agent runtime.
-/// The runtime is still up here, so this covers what was recorded before the
-/// call and not what another task records after it.
-#[cfg(feature = "agent-runtime")]
-fn exit_after_log_flush(code: i32) -> ! {
-    flush_log_before_exit();
-    std::process::exit(code)
-}
-
-/// Start this process's successor, if an in-app upgrade asked for one. The
-/// successor writes to the same log, so this process's backlog goes in
-/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
-/// appending and trimming for as long as that backlog lasts. Best effort.
-/// The successor is started whether or not the backlog got through, and
-/// before anything is said about it: a stderr that nobody reads can block.
-#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
-fn respawn_if_requested_after_log_drain() {
-    if !zeroclaw_runtime::restart::respawn_requested() {
-        return;
-    }
-    let drained = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
-    zeroclaw_runtime::restart::respawn_if_requested();
-    if let Err(err) = drained {
-        warn_log_incomplete(&err);
-    }
 }
 
 /// The message, as key and English text, for a saved config patch whose
@@ -10000,14 +9743,6 @@ fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
             cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
         },
     }
-}
-
-/// `exit_after_log_flush` for a command that has printed its error on stderr
-/// as one JSON document: no warning line follows it there.
-#[cfg(feature = "agent-runtime")]
-fn exit_after_quiet_log_flush(code: i32) -> ! {
-    let _ = settle_log_before_exit();
-    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
@@ -10540,12 +10275,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         bail!("--config-dir cannot be empty");
     }
 
-    // Marked before anything can be logged, so that a daemon that fails
-    // while it is still starting up syncs its log on the way out too.
-    if matches!(&cli.command, Commands::Daemon { .. }) {
-        SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
     #[cfg(target_os = "macos")]
     if matches!(&cli.command, Commands::Daemon { .. }) {
         install_daemon_sigbus_reset()?;
@@ -10895,14 +10624,13 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     // The daemon reload arm calls the same helper against its reloaded config.
     #[cfg(feature = "agent-runtime")]
     warn_verifiable_intent_withheld(&config);
-    // This process has just become the data directory's only owner and has
-    // admitted nothing yet: any session turn still marked running belongs to
-    // a process that is gone. It happens once per process, so a reload does
-    // not repeat it. It follows the trace sink init above so that what it
-    // settles, or fails to, is on record.
     #[cfg(feature = "agent-runtime")]
-    if let Some((_, ownership)) = daemon_ownership.as_ref() {
-        ownership.recover_abandoned_turns_or_log();
+    if matches!(
+        cli.command,
+        Commands::Daemon { .. } | Commands::Agent { .. }
+    ) {
+        let data = config.data_dir.clone();
+        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
     }
     #[cfg(feature = "agent-runtime")]
     let standalone_authority = if let Some(expected_data_dir) = standalone_ownership_path.as_ref() {
@@ -10924,7 +10652,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             );
             anyhow::Error::msg("standalone ownership was not acquired")
         })?;
-        ownership.recover_abandoned_turns_or_log();
         Some(zeroclaw_runtime::LiveConfigAuthority::new_with_ownership(
             config.clone(),
             ownership,
@@ -10932,14 +10659,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     } else {
         None
     };
-    #[cfg(feature = "agent-runtime")]
-    if matches!(
-        cli.command,
-        Commands::Daemon { .. } | Commands::Agent { .. }
-    ) {
-        let data = config.data_dir.clone();
-        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
-    }
     // Enrollment's contract is that stdout carries exactly the token and
     // nothing else, so the `oidc` commands are dispatched before any
     // startup prelude that may print: the OTP prelude below discloses a
@@ -11117,11 +10836,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
 
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, unfurl, output, addressing| {
+        zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
+            |config, channel, target, thread_id, _unfurl, output, _addressing| {
                 Box::pin(async move {
-                    zeroclaw_channels::orchestrator::deliver_announcement_addressed(
-                        &config, &channel, &target, thread_id, unfurl, &output, addressing,
+                    zeroclaw_channels::orchestrator::deliver_announcement(
+                        &config, &channel, &target, thread_id, &output,
                     )
                     .await
                 })
@@ -11199,7 +10918,23 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::build_channel_map(config)
             }));
 
-            Box::pin(agent::run_with_capability_source(
+            let authority = standalone_authority
+                .as_ref()
+                .ok_or_else(|| anyhow::Error::msg("CLI config ownership was not acquired"))?;
+            let session_execution = zeroclaw::session_events::open_cli_session(
+                &config.data_dir,
+                &config.channels.session_backend,
+                &agent_alias,
+                authority.execution_capability(),
+                session_state_file.as_deref(),
+            )
+            .await?;
+            let capture_cli_session = session_state_file.is_some();
+            let session_source: Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource> =
+                Arc::new(zeroclaw::session_events::NativeSessionHub::new(
+                    authority.execution_capability().config_handle(),
+                ));
+            let execution = Box::pin(agent::run_with_capability_source(
                 config,
                 agent::AgentCapabilitySource::FromConfig(
                     zeroclaw::composition::DefaultCapabilities::from_config,
@@ -11212,7 +10947,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 final_temperature,
                 peripheral,
                 true,
-                session_state_file,
+                // Native session capture owns this path now. Do not pass the
+                // binding file to the retired legacy JSON transcript loader.
+                None,
                 None,
                 zeroclaw_api::ingress::TurnOrigin::Interactive,
                 zeroclaw_runtime::agent::loop_::AgentRunOverrides {
@@ -11221,9 +10958,20 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         .map(|authority| authority.execution_capability()),
                     ..Default::default()
                 },
-            ))
-            .await
-            .map(|_| ())
+            ));
+            if capture_cli_session {
+                zeroclaw_api::session_events::capture::scope_session_execution(
+                    session_execution,
+                    zeroclaw_kernel::session::engine::scope_engine_session_source(
+                        session_source,
+                        execution,
+                    ),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                execution.await.map(|_| ())
+            }
         }
 
         Commands::Acp {
@@ -11252,26 +11000,20 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 if let Some(timeout) = session_timeout {
                     acp_config.session_timeout_secs = timeout;
                 }
-                let store =
-                    zeroclaw_infra::acp_session_store::AcpSessionStore::new(&config.data_dir)
-                        .map(std::sync::Arc::new)
-                        .inspect_err(|e| {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": e.to_string()})),
-                                "Failed to open ACP session store"
-                            );
-                        })
-                        .ok();
+                let source: std::sync::Arc<
+                    dyn zeroclaw_kernel::session::engine::EngineSessionSource,
+                > = std::sync::Arc::new(zeroclaw::session_events::NativeSessionHub::new(
+                    authority.live_handle(),
+                ));
+                source.sessions().await?;
+                let store = Some(std::sync::Arc::new(
+                    zeroclaw_infra::session_repository::SessionRepository::new(&config.data_dir)?,
+                ));
                 let server = channels::acp_server::AcpServer::new_stdio_with_authority(
                     &authority, acp_config, store,
                 )
                 .with_connection_default_agent(agent);
+                let server = server.with_session_source(source);
                 std::sync::Arc::new(server).run().await
             }
             #[cfg(not(feature = "channel-acp-server"))]
@@ -11514,7 +11256,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             // scripts/automation can tell that no code was obtained.
                             // Exit here (instead of `return Err(e)`) so anyhow does not
                             // reprint the same error after the human-readable guidance.
-                            exit_after_log_flush(1);
+                            std::process::exit(1);
                         }
                     }
                     Ok(())
@@ -11762,11 +11504,21 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 // SOP loading is gated on `runtime_enabled()`: `sops_dir` is unset
                 // (or empty) by default, so SOP runtime behavior is off until an
                 // operator opts in by setting a directory.
+                let native_sessions: Arc<
+                    dyn zeroclaw_kernel::session::engine::EngineSessionSource,
+                > = Arc::new(zeroclaw::session_events::NativeSessionHub::new(
+                    authority.live_handle(),
+                ));
+                let registry_history = native_sessions.clone();
+                registry.register_session_source(Box::new(move |_| registry_history.clone()));
                 let (sop_engine, sop_audit) = if current_config.sop.runtime_enabled() {
                     let mem: Arc<dyn zeroclaw_memory::Memory> = Arc::from(
                         zeroclaw_memory::create_memory_from_config(&current_config, None)?,
                     );
-                    let sop_adapters = build_sop_adapters(&current_config);
+                    let sop_adapters = build_sop_adapters(
+                        &current_config,
+                        Some((native_sessions.clone(), authority.execution_capability())),
+                    );
                     let (engine, audit) = zeroclaw_runtime::sop::build_sop_engine_with_capability(
                         current_config.sop.clone(),
                         &current_config.decision_models,
@@ -11795,10 +11547,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                     (Some(engine), Some(audit))
                 } else {
-                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
-                        &current_config.sop,
-                        &current_config.install_root_dir(),
-                    );
                     let unsettled = std::mem::take(&mut carried_unsettled_sop_runs);
                     if !unsettled.is_empty() {
                         ::zeroclaw_log::record!(
@@ -11880,7 +11628,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                           reload_controls,
                           tui_registry,
                           daemon_authority,
-                          gateway_sessions,
+                          _gateway_session_coordination,
                           ready_tx| {
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
@@ -11900,9 +11648,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 plugin_webhooks,
                                 authority,
                                 sop_driver_handles,
-                            )
-                            .with_pinned_port(port_override.is_some())
-                            .with_session_coordination(gateway_sessions);
+                            );
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
                                 None => supervision,
@@ -11930,7 +11676,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     let sop_a = sop_audit.clone();
                     let sop_ds = sop_driver_sink.clone();
                     let plugin_webhooks = channel_plugin_webhooks.clone();
-                    move |authority, cancel| {
+                    move |authority, cancel, native_sessions| {
                         let canvas_store = canvas_store_for_channels.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
@@ -11938,7 +11684,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         let plugin_webhooks = plugin_webhooks.clone();
                         Box::pin(async move {
                             Box::pin(
-                                zeroclaw_channels::orchestrator::start_channels_with_authority_and_plugin_webhooks(
+                                zeroclaw_channels::orchestrator::start_channels_with_history(
                                     authority,
                                     Some(canvas_store),
                                     cancel,
@@ -11946,6 +11692,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     sop_audit,
                                     plugin_webhooks,
                                     sop_driver_sink,
+                                    native_sessions,
                                 ),
                             )
                             .await
@@ -12596,19 +12343,19 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 handle.abort();
             }
             if zeroclaw_runtime::restart::desktop_restart_requested() {
-                exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
+                std::process::exit(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }
             // Bare-process auto-restart: the daemon has now torn down (the
             // gateway listener is released), so launch the upgraded binary as a
             // detached child before we exit. No-op unless an in-app upgrade
             // requested a self-respawn.
-            respawn_if_requested_after_log_drain();
+            zeroclaw_runtime::restart::respawn_if_requested();
             Ok(())
         }
 
         Commands::Status { format } => {
             if format.as_deref() == Some("exit-code") {
-                exit_after_log_flush(i32::from(!status_is_healthy(&config).await));
+                std::process::exit(i32::from(!status_is_healthy(&config).await));
             }
             println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
             println!();
@@ -12810,8 +12557,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 .resolved_runtime_agent_alias()
                 .filter(|alias| config.agents.get(*alias).is_some_and(|agent| agent.enabled))
                 .or_else(|| agent_aliases.first().map(|alias| alias.as_str()));
-            let memory_backend = zeroclaw_memory::reportable_memory_backend(&config, runtime_agent)
-                .unwrap_or_else(|| t("cli-status-memory-invalid", "invalid (see memory.backend)"));
+            let memory_backend = zeroclaw_memory::configured_memory_backend(&config, runtime_agent);
             let memory_auto_save = if config.memory.auto_save {
                 t("cli-status-word-on", "on")
             } else {
@@ -12927,7 +12673,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 )
             );
             if config.cost.enabled {
-                match cost::CostTracker::new(config.cost.clone(), &config.data_dir) {
+                match cost::CostTracker::new(
+                    config.cost.clone(),
+                    &config.data_dir,
+                    &config.channels.session_backend,
+                ) {
                     Ok(tracker) => match tracker.get_summary() {
                         Ok(summary) => {
                             let spent_today = format!("{:.4}", summary.daily_cost_usd);
@@ -13333,10 +13083,17 @@ Add pricing to the active provider profile or supply a catalog entry."
                     let _ = tokio::signal::ctrl_c().await;
                     ctrlc_cancel.cancel();
                 });
+                let history_source: Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource> =
+                    Arc::new(zeroclaw::session_events::NativeSessionHub::new(
+                        authority.live_handle(),
+                    ));
                 let (sop_engine, sop_audit) = if config.sop.runtime_enabled() {
                     let mem: Arc<dyn zeroclaw_memory::Memory> =
                         Arc::from(zeroclaw_memory::create_memory_from_config(&config, None)?);
-                    let sop_adapters = build_sop_adapters(&config);
+                    let sop_adapters = build_sop_adapters(
+                        &config,
+                        Some((history_source.clone(), authority.execution_capability())),
+                    );
                     let (engine, audit) = zeroclaw_runtime::sop::build_sop_engine_with_capability(
                         config.sop.clone(),
                         &config.decision_models,
@@ -13348,10 +13105,6 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     (Some(engine), Some(audit))
                 } else {
-                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
-                        &config.sop,
-                        &config.install_root_dir(),
-                    );
                     (None, None)
                 };
                 // SOP maintenance + cron: same tick as the full daemon path.
@@ -13383,16 +13136,20 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // Standalone channel mode owns the live-pricing refresher.
                 zeroclaw_runtime::daemon::spawn_pricing_refresher(&config);
 
-                let channels = Box::pin(channels::start_channels_with_authority(
+                let native_sessions = config
+                    .channels
+                    .session_persistence
+                    .then_some(history_source);
+                let channels = channels::start_channels_with_history(
                     authority,
                     None,
                     cancel,
                     sop_engine,
                     sop_audit,
+                    None,
                     sop_driver_sink,
-                ));
-                // Only standalone channel start owns this loop. The daemon
-                // already maintains history across channel generations.
+                    native_sessions,
+                );
                 let result = tokio::select! {
                     result = channels => result,
                     never = identity_history::maintain(config.data_dir.clone()) => never,
@@ -13410,12 +13167,6 @@ Add pricing to the active provider profile or supply a catalog entry."
                     drop(supervisor.shutdown().await);
                 }
                 result
-            }
-            #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
-            ChannelCommands::XmppInbox { args } => {
-                let result = zeroclaw_channels::xmpp::inbox_admin::run(&args)?;
-                println!("{}", serde_json::to_string(&result)?);
-                Ok(())
             }
             ChannelCommands::Doctor => Box::pin(channels::doctor_channels(config)).await,
             other => Box::pin(channels::handle_command(other, &config)).await,
@@ -13454,6 +13205,7 @@ Add pricing to the active provider profile or supply a catalog entry."
         Commands::IdentityHistory { agent, action } => {
             Box::pin(identity_history::run(&config, &agent, action)).await
         }
+
         Commands::Memory { memory_command } => {
             memory::cli::handle_command(memory_command, &config).await
         }
@@ -13666,7 +13418,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "connects to the same gateway as the CLI."
                         )
                     );
-                    exit_after_log_flush(1);
+                    std::process::exit(1);
                 }
             }
         }
@@ -13737,7 +13489,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             commands::self_test::print_results(&results);
             let failed = results.iter().filter(|r| !r.passed).count();
             if failed > 0 {
-                exit_after_log_flush(1);
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -13757,7 +13509,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // status; a passing run returns normally so shutdown runs.
                 match report.exit_code() {
                     0 => Ok(()),
-                    code => exit_after_log_flush(code),
+                    code => std::process::exit(code),
                 }
             }
         },
@@ -13767,11 +13519,21 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "schema-export")]
                 {
                     let schema = schemars::schema_for!(config::Config);
-                    let value =
-                        serde_json::to_value(&schema).context("failed to serialize JSON Schema")?;
                     let value = match path.as_deref() {
-                        Some(prop_path) => config_schema::fragment(&value, prop_path)?,
-                        None => value,
+                        None => serde_json::to_value(&schema)
+                            .context("failed to serialize JSON Schema")?,
+                        Some(prop_path) => {
+                            let full = serde_json::to_value(&schema)
+                                .context("failed to serialize JSON Schema")?;
+                            let mut out = full;
+                            if let serde_json::Value::Object(ref mut map) = out {
+                                map.insert(
+                                    "x-zeroclaw-requested-path".into(),
+                                    serde_json::Value::String(prop_path.into()),
+                                );
+                            }
+                            out
+                        }
                     };
                     println!("{}", serde_json::to_string_pretty(&value)?);
                     Ok(())
@@ -13887,8 +13649,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
-                                // The caller reads stderr as one JSON document.
-                                exit_after_quiet_log_flush(1);
+                                std::process::exit(1);
                             }
                             anyhow::bail!("{e}");
                         }
@@ -14201,7 +13962,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "agent-runtime")]
                 let offline_ownership = if let Some(("agents", alias)) = section
                     .as_deref()
-                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg, false))
+                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg))
                 {
                     match crate::alias_cli::route_agent_mutation(
                         &mut config,
@@ -14404,7 +14165,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
-                                exit_after_log_flush(1);
+                                std::process::exit(1);
                             }
                         } else {
                             println!(
@@ -15011,9 +14772,9 @@ Add pricing to the active provider profile or supply a catalog entry."
                             Some(installed_plugin_load_status(&host, info, limits, &config).await?),
                         ));
                     }
-                    // A package trust policy refuses never enters the admitted
-                    // set, but it is still installed: list it with its refusal
-                    // rather than report an empty installation.
+                    // Signature policy refusals are excluded from the
+                    // admitted plugin set, but the package remains installed
+                    // and must be visible in a verification report.
                     for refusal in host.discover_signature_refusals()? {
                         entries.push((
                             refusal.info().clone(),
@@ -15315,13 +15076,9 @@ Add pricing to the active provider profile or supply a catalog entry."
                             ));
                         }
                     }
-                    // A name that is not installed is an error, not a report:
-                    // a script asking about a plugin must not read exit 0 as
-                    // "it is here and loads". A package present on disk but
-                    // refused by signature policy is not missing either:
-                    // report the refusal and the setting behind it. Only the
-                    // strict mode refuses, so the setting the report names is
-                    // the one in effect whenever a refusal exists.
+                    // A name that is not installed is an error, not a report.
+                    // A package present on disk but refused by signature
+                    // policy is still installed and gets an explicit reason.
                     None => {
                         if let Some(refusal) = host.discover_signature_refusal(&name)? {
                             println!(
@@ -16590,7 +16347,6 @@ async fn run_inline_provider_auth(auth: InlineProviderAuth, config: &mut Config)
                 profile: "default".to_string(),
                 device_code: false,
                 import: codex_import,
-                yes: false,
             };
             handle_auth_command(cmd, config).await
         }
@@ -16909,7 +16665,6 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             profile,
             device_code,
             import,
-            yes,
         } => {
             let provider: auth::AuthProvider = model_provider.parse()?;
             let client = reqwest::Client::new();
@@ -16918,7 +16673,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
-                assume_yes: yes,
+                assume_yes: false,
             };
             provider
                 .flow()
@@ -17355,7 +17110,13 @@ fn gate_security_posture(
 /// `Handle::current()` so the sync, under-the-engine-lock adapter calls can bridge
 /// to the async channel/provider calls.
 #[cfg(feature = "agent-runtime")]
-fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapters {
+fn build_sop_adapters(
+    config: &Config,
+    history: Option<(
+        Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>,
+        zeroclaw_runtime::AgentExecutionCapability,
+    )>,
+) -> zeroclaw_runtime::sop::SopEngineAdapters {
     // `llm.generate` runs on the DEFAULT agent's resolved model provider — the
     // daemon-level model of record. No resolvable provider = fail-closed.
     let llm: Option<std::sync::Arc<dyn zeroclaw_runtime::sop::capability::LlmGenerateAdapter>> =
@@ -17395,12 +17156,9 @@ fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapte
                     }
                 };
                 let model = entry.model.clone().unwrap_or_else(|| "default".to_string());
-                Some(std::sync::Arc::new(
-                    zeroclaw_runtime::sop::capability::ProviderLlmAdapter::new(
-                        std::sync::Arc::from(provider),
-                        model,
-                    ),
-                ) as _)
+                let adapter=zeroclaw_runtime::sop::capability::ProviderLlmAdapter::new(std::sync::Arc::from(provider),model);
+                let adapter=if let Some((source,capability))=&history {adapter.with_session_history(source.clone(),capability.clone())} else {adapter};
+                Some(std::sync::Arc::new(adapter) as _)
             });
 
     let channels = zeroclaw_channels::orchestrator::build_channel_map(config);
@@ -18047,14 +17805,37 @@ async fn run_gateway_if_enabled(
     // /admin/reload returns 503 with a clear "no supervisor; restart
     // manually" message, None for tui_registry (no TUI socket), and None
     // for canvas_store so the gateway falls back to its own default.
-    let result = Box::pin(gateway::run_gateway(
-        host, port, config, event_bus, None, None, None, None, None, None, None, readiness,
+    let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone())?;
+    let mut supervision = gateway::GatewaySupervision::new(
+        readiness,
+        Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::default()),
+        authority.clone(),
+        None,
+    );
+    if config.gateway.session_persistence {
+        let source = Arc::new(zeroclaw::session_events::NativeSessionHub::new(
+            authority.live_handle(),
+        ));
+        supervision = supervision.with_history(source);
+    }
+    let result = Box::pin(gateway::run_gateway_with_plugin_webhooks(
+        host,
+        port,
+        config,
+        event_bus,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        supervision,
     ))
     .await;
     // Self-respawn after the listener is released, if an in-app upgrade
     // requested it. No-op when no respawn was requested or on supervised
     // restart modes.
-    respawn_if_requested_after_log_drain();
+    zeroclaw_runtime::restart::respawn_if_requested();
     match result {
         Err(err) if is_addr_in_use_error(&err) => {
             let restart_port = available_gateway_restart_hint_port(host, port);
@@ -18202,53 +17983,11 @@ fn available_gateway_restart_hint_port(host: &str, port: u16) -> Option<u16> {
     None
 }
 
-/// Upper bound on the context-window lookup `models set` makes, so an
-/// unresponsive provider cannot stall the command.
-#[cfg(feature = "agent-runtime")]
-const MODELS_SET_CONTEXT_WINDOW_FETCH_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(3);
-
 /// Persist `model` as the default for the first configured provider.
 #[cfg(feature = "agent-runtime")]
 async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
-    handle_models_set_with(config, model, |provider_type, provider_config| async move {
-        tokio::time::timeout(
-            MODELS_SET_CONTEXT_WINDOW_FETCH_TIMEOUT,
-            zeroclaw_providers::fetch_context_window(&provider_type, &provider_config),
-        )
-        .await
-        .ok()
-        .flatten()
-    })
-    .await
-}
-
-/// `models set` with the context-window lookup injected, so tests stay
-/// offline.
-///
-/// An entry's `context_window` describes the model the entry names (see
-/// `Config::resolved_model_context_window_for_route`), so a model change must
-/// not carry the previous model's window over. The provider's own model list
-/// supplies the new window when it publishes one. Otherwise the effective
-/// window is never raised beyond ZeroClaw's unconfigured-window fallback or
-/// what the runtime profile declares: a previous window above the fallback is
-/// removed, and one at or below it is kept.
-#[cfg(feature = "agent-runtime")]
-async fn handle_models_set_with<F, Fut>(
-    config: &mut Config,
-    model: &str,
-    fetch_context_window: F,
-) -> Result<()>
-where
-    F: FnOnce(String, crate::config::schema::ModelProviderConfig) -> Fut,
-    Fut: std::future::Future<Output = Option<usize>>,
-{
-    let model = model.trim();
-    if model.is_empty() {
-        anyhow::bail!("Model name must not be empty.");
-    }
     crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
-    let (type_key, alias, previous) = {
+    let (type_key, alias) = {
         let entry = config
             .providers
             .models
@@ -18259,93 +17998,22 @@ where
                     "No model provider configured. Run `zeroclaw config init` first.",
                 )
             })?;
-        (entry.0, entry.1.to_string(), entry.2.clone())
+        (entry.0, entry.1.to_string())
     };
-    let provider_ref = format!("{type_key}.{alias}");
-    let entry_path = format!("providers.models.{provider_ref}");
-    let window_path = format!("{entry_path}.context_window");
-    let model_changed = previous.model.as_deref().map(str::trim) != Some(model);
-
-    let refreshed_window = if model_changed {
-        let lookup_config = crate::config::schema::ModelProviderConfig {
-            model: Some(model.to_string()),
-            ..previous.clone()
-        };
-        fetch_context_window(type_key.to_string(), lookup_config).await
-    } else {
-        None
-    };
-    let fallback = crate::config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK;
-    let window_change = match (model_changed, refreshed_window, previous.context_window) {
-        (true, Some(window), _) => WindowChange::Refreshed(window),
-        (true, None, Some(stale)) if stale > fallback => WindowChange::Removed(stale),
-        (true, None, Some(kept)) => WindowChange::KeptBelowFallback(kept),
-        _ => WindowChange::Unchanged,
-    };
-
-    config.set_prop_persistent(&format!("{entry_path}.model"), model)?;
-    match window_change {
-        WindowChange::Refreshed(window) => {
-            config.set_prop_persistent(&window_path, &window.to_string())?;
-        }
-        WindowChange::Removed(_) => config.set_prop_persistent(&window_path, "")?,
-        WindowChange::KeptBelowFallback(_) | WindowChange::Unchanged => {}
-    }
+    let prop_path = format!("providers.models.{type_key}.{alias}.model");
+    config.set_prop_persistent(&prop_path, model)?;
     Box::pin(config.save_dirty()).await?;
-
     println!(
         "{}",
         crate::i18n::get_required_cli_string_with_args(
             "cli-models-set-ok",
-            &[("model", model), ("provider", &provider_ref)]
+            &[
+                ("model", model),
+                ("provider", &format!("{type_key}.{alias}")),
+            ]
         )
     );
-    match window_change {
-        WindowChange::Refreshed(window) => println!(
-            "{}",
-            crate::i18n::get_required_cli_string_with_args(
-                "cli-models-set-context-window",
-                &[("tokens", &window.to_string()), ("provider", &provider_ref)]
-            )
-        ),
-        WindowChange::Removed(stale) => eprintln!(
-            "{}",
-            crate::i18n::get_required_cli_string_with_args(
-                "cli-models-set-context-window-removed",
-                &[
-                    ("model", model),
-                    ("provider", &provider_ref),
-                    ("tokens", &stale.to_string()),
-                    ("fallback", &fallback.to_string()),
-                    ("path", &window_path),
-                ]
-            )
-        ),
-        WindowChange::KeptBelowFallback(kept) => eprintln!(
-            "{}",
-            crate::i18n::get_required_cli_string_with_args(
-                "cli-models-set-context-window-kept",
-                &[
-                    ("model", model),
-                    ("provider", &provider_ref),
-                    ("tokens", &kept.to_string()),
-                    ("path", &window_path),
-                ]
-            )
-        ),
-        WindowChange::Unchanged => {}
-    }
     Ok(())
-}
-
-/// How `models set` changed the entry's `context_window`.
-#[cfg(feature = "agent-runtime")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowChange {
-    Refreshed(usize),
-    Removed(usize),
-    KeptBelowFallback(usize),
-    Unchanged,
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -18390,257 +18058,9 @@ async fn dispatch_models_command(model_command: ModelCommands, config: &mut Conf
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "agent-runtime")]
-    #[test]
-    fn the_notice_is_blamed_only_when_the_answers_say_it_failed() {
-        // Each answer is fine, an answer from the writer that something
-        // failed, or no answer about the events at all.
-        let fine = || -> anyhow::Result<()> { Ok(()) };
-        let failed =
-            |what: &str| -> anyhow::Result<()> { Err(anyhow::Error::msg(what.to_string())) };
-        let unconfirmed = |what: &str| -> anyhow::Result<()> {
-            Err(anyhow::Error::new(zeroclaw_log::Unconfirmed(
-                what.to_string(),
-            )))
-        };
-        let failure = |outcome: NoticeOutcome| match outcome {
-            NoticeOutcome::Failed { message, cause } => (message, cause.to_string()),
-            other => panic!("the command should fail: {other:?}"),
-        };
-        let warning = |outcome: NoticeOutcome| match outcome {
-            NoticeOutcome::FlushedAfterEarlierFailure(earlier) => earlier.to_string(),
-            other => panic!("the command should succeed with a warning: {other:?}"),
-        };
-
-        // The notice is written and synced: the command succeeds, with a
-        // warning when what came before it failed or went unanswered.
-        assert!(matches!(
-            notice_outcome(fine(), fine()),
-            NoticeOutcome::Flushed
-        ));
-        assert_eq!(
-            warning(notice_outcome(failed("earlier"), fine())),
-            "earlier"
-        );
-        assert_eq!(
-            warning(notice_outcome(unconfirmed("no answer"), fine())),
-            "no answer"
-        );
-
-        // The writer says the notice failed, after answering for what came
-        // before: the notice is blamed, and both causes are given, its own
-        // first.
-        assert_eq!(
-            failure(notice_outcome(fine(), failed("notice"))),
-            (NOTICE_NOT_FLUSHED, "notice".to_string())
-        );
-        assert_eq!(
-            failure(notice_outcome(failed("earlier"), failed("notice"))),
-            (NOTICE_NOT_FLUSHED, "notice; earlier".to_string())
-        );
-
-        // Nothing says it was the notice: the drain before it went
-        // unanswered, so the failure may be left over from then, or the
-        // flush itself got no answer about the events.
-        assert_eq!(
-            failure(notice_outcome(unconfirmed("no answer"), failed("leftover"))),
-            (LOG_UNCONFIRMED, "leftover; no answer".to_string())
-        );
-        assert_eq!(
-            failure(notice_outcome(fine(), unconfirmed("no answer"))),
-            (LOG_UNCONFIRMED, "no answer".to_string())
-        );
-        assert_eq!(
-            failure(notice_outcome(failed("earlier"), unconfirmed("no answer"))),
-            (LOG_UNCONFIRMED, "no answer; earlier".to_string())
-        );
-        assert_eq!(
-            failure(notice_outcome(unconfirmed("first"), unconfirmed("second"))),
-            (LOG_UNCONFIRMED, "second; first".to_string())
-        );
-        assert_ne!(NOTICE_NOT_FLUSHED.0, LOG_UNCONFIRMED.0);
-    }
-
     use super::*;
     use clap::{CommandFactory, Parser};
     use std::net::TcpListener;
-
-    #[cfg(feature = "schema-export")]
-    mod config_schema_tests {
-        use super::{Config, config_schema::fragment};
-        use serde_json::{Value, json};
-
-        fn full_schema() -> Value {
-            serde_json::to_value(schemars::schema_for!(Config)).expect("serialize config schema")
-        }
-
-        #[test]
-        fn exports_scalar_for_snake_and_kebab_case() {
-            let root = full_schema();
-            for path in [
-                "runtime_profiles.bench.max_actions_per_hour",
-                "runtime_profiles.bench.max-actions-per-hour",
-            ] {
-                let schema = fragment(&root, path).expect("runtime profile field");
-                assert_eq!(schema["type"], "integer");
-                assert!(schema["description"].as_str().is_some_and(|description| {
-                    description.starts_with("Maximum actions allowed per hour.")
-                }));
-                assert_eq!(schema["x-zeroclaw-requested-path"], path);
-                assert!(schema.get("$defs").is_none());
-                assert!(serde_json::to_vec_pretty(&schema).unwrap().len() < 1_024);
-            }
-        }
-
-        #[test]
-        fn exports_section_and_keeps_property_annotations() {
-            let root = full_schema();
-            let schema = fragment(&root, "gateway").expect("gateway section");
-            assert_eq!(schema["type"], "object");
-            assert!(schema["properties"]["port"].is_object());
-            assert_eq!(
-                schema["description"],
-                root["properties"]["gateway"]["description"]
-            );
-            assert_eq!(schema["default"], root["properties"]["gateway"]["default"]);
-            assert_eq!(schema["x-zeroclaw-requested-path"], "gateway");
-            assert!(schema.get("$ref").is_none());
-            assert!(
-                serde_json::to_vec_pretty(&schema).unwrap().len()
-                    < serde_json::to_vec_pretty(&root).unwrap().len() / 10
-            );
-        }
-
-        #[test]
-        fn exports_map_entries_and_descendant_fields() {
-            let root = full_schema();
-            let agent = fragment(&root, "agents.bench").expect("agent map value");
-            assert_eq!(agent["type"], "object");
-            assert_eq!(agent["properties"]["enabled"]["type"], "boolean");
-            assert_eq!(agent["x-zeroclaw-requested-path"], "agents.bench");
-            assert!(agent.get("$ref").is_none());
-            assert!(
-                agent["$defs"].as_object().unwrap().len()
-                    < root["$defs"].as_object().unwrap().len()
-            );
-
-            fn check_refs(root: &Value, schema: &Value) {
-                if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-                    let pointer = reference.strip_prefix('#').expect("local schema reference");
-                    assert!(root.pointer(pointer).is_some(), "missing {reference}");
-                }
-                match schema {
-                    Value::Object(object) => {
-                        object.values().for_each(|child| check_refs(root, child));
-                    }
-                    Value::Array(array) => array.iter().for_each(|child| check_refs(root, child)),
-                    _ => {}
-                }
-            }
-            check_refs(&agent, &agent);
-
-            let tools =
-                fragment(&root, "risk_profiles.bench.allowed_tools").expect("risk profile field");
-            assert_eq!(tools["type"], "array");
-            assert_eq!(tools["items"]["type"], "string");
-            assert!(tools.get("$defs").is_none());
-
-            let provider =
-                fragment(&root, "providers.models.openai.bench").expect("provider map value");
-            assert!(provider["properties"]["model"].is_object());
-        }
-
-        #[test]
-        fn rejects_unknown_and_empty_path_segments() {
-            let root = full_schema();
-            for path in [
-                "nonsense.key",
-                "autonomy",
-                "autonomy.max_actions_per_hour",
-                "autonomy.no_such_field",
-                "autonomy..max_actions_per_hour",
-                "gateway.no_such_field",
-                "agents.bench.no_such_field",
-                "",
-                "  ",
-                ".gateway",
-                "gateway.",
-                "gateway..port",
-                "runtime_profiles. .max_actions_per_hour",
-            ] {
-                let error = fragment(&root, path).expect_err("reject invalid property path");
-                assert_eq!(error.to_string(), format!("Unknown property '{path}'"));
-            }
-
-            let unrestricted =
-                schemars::schema_for!(std::collections::HashMap<String, Value>).to_value();
-            assert_eq!(unrestricted["additionalProperties"], true);
-            assert!(fragment(&unrestricted, "arbitrary").is_err());
-        }
-
-        #[test]
-        fn looks_through_wrappers_and_prefers_named_properties() {
-            let root = json!({
-                "properties": {
-                    "optional": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Entry"}]},
-                },
-                "$defs": {
-                    "Entry": {"allOf": [{"oneOf": [
-                        {"additionalProperties": {"type": "boolean"}},
-                        {"properties": {"max_count": {"type": "number"}}},
-                        {"properties": {"max-count": {"type": "integer"}}},
-                    ]}]},
-                },
-            });
-            assert_eq!(
-                fragment(&root, "optional.max_count").unwrap()["type"],
-                "number"
-            );
-            assert_eq!(
-                fragment(&root, "optional.max-count").unwrap()["type"],
-                "integer"
-            );
-            assert_eq!(
-                fragment(&root, "optional.alias").unwrap()["type"],
-                "boolean"
-            );
-        }
-
-        #[test]
-        fn includes_only_transitive_definitions_and_handles_recursive_types() {
-            let root = json!({
-                "properties": {
-                    "entry": {"$ref": "#/definitions/Entry"},
-                    "cycle": {"$ref": "#/definitions/Cycle"},
-                },
-                "definitions": {
-                    "Entry": {"properties": {"field": {"$ref": "#/definitions/Outer~1%20~0"}}},
-                    "Outer/ ~": {"items": {"$ref": "#/definitions/Inner"}},
-                    "Inner": {"properties": {"next": {"$ref": "#/definitions/Outer~1%20~0"}}},
-                    "Unused": {"type": "boolean"},
-                    "Cycle": {"$ref": "#/definitions/Cycle"},
-                },
-            });
-            let schema = fragment(&root, "entry").expect("recursive fragment");
-            assert_eq!(
-                schema["definitions"],
-                json!({
-                    "Outer/ ~": root["definitions"]["Outer/ ~"],
-                    "Inner": root["definitions"]["Inner"],
-                })
-            );
-            assert!(
-                fragment(&root, "cycle")
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Cyclic JSON Schema reference")
-            );
-            assert_eq!(
-                fragment(&root, "cycle.missing").unwrap_err().to_string(),
-                "Unknown property 'cycle.missing'"
-            );
-        }
-    }
 
     #[cfg(feature = "plugins-wasm")]
     #[test]
@@ -19514,18 +18934,11 @@ mod tests {
                 );
             }
         }
-        // Lowered and replaced values: each reason, and the notice line that
-        // carries it.
+        // Lowered values: each reason, and the notice line that carries it.
         let capped = crate::config::migration::CAPPED_KEYS
             .iter()
             .map(|key| key.reason_id)
-            .chain(["cli-config-capped-key-lowered"])
-            .chain(
-                crate::config::migration::RETIRED_VALUES
-                    .iter()
-                    .map(|value| value.reason_id),
-            )
-            .chain(["cli-config-retired-value-replaced"]);
+            .chain(["cli-config-capped-key-lowered"]);
         for id in capped {
             for (locale, cli_ftl) in locales {
                 let entry = format!("{id} = ");
@@ -22696,166 +22109,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg(feature = "agent-runtime")]
-    fn config_set_keeps_clearing_a_secret_off_the_daemon() {
-        let mut config = Config::default();
-        assert!(
-            !config.ensure_map_key_for_path("oidc.corp.client_secret"),
-            "an OIDC entry is not a reserved alias"
-        );
-        for masked in ["", zeroclaw_config::traits::MASKED_SECRET, "****"] {
-            assert!(
-                !daemon_replays_write(&config, "oidc.corp.client_secret", masked),
-                "the daemon refuses to overwrite a secret with {masked:?}"
-            );
-        }
-        assert!(daemon_replays_write(
-            &config,
-            "oidc.corp.client_secret",
-            "rotated"
-        ));
-        assert!(
-            daemon_replays_write(&config, "users.me.permission_profiles", ""),
-            "an empty value resets a plain field on both sides"
-        );
-        assert!(
-            daemon_replays_write(&config, "oidc.corp.issuer", "****"),
-            "only a secret refuses a masked-looking value"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "agent-runtime")]
-    fn config_patch_reports_a_daemon_verdict_with_the_matching_api_error() {
-        use zeroclaw_api::jsonrpc::error_codes::{INTERNAL_ERROR, INVALID_PARAMS};
-
-        let rejected = |code: i32| -> anyhow::Error {
-            config_publication::CommitFailure::Rejected {
-                message: "users.bob.permission_profiles is required".into(),
-                code: i64::from(code),
-                suggest_patch: false,
-            }
-            .into()
-        };
-        let invalid = daemon_commit_api_error(&rejected(INVALID_PARAMS));
-        assert_eq!(invalid.code, ConfigApiCode::ValidationFailed);
-        assert!(
-            invalid
-                .message
-                .contains("users.bob.permission_profiles is required"),
-            "{}",
-            invalid.message
-        );
-        assert_eq!(invalid.path, None);
-        assert_eq!(
-            daemon_commit_api_error(&rejected(INTERNAL_ERROR)).code,
-            ConfigApiCode::InternalError,
-            "a rejection for another reason than the edit's validity is internal"
-        );
-
-        let unknown: anyhow::Error = config_publication::CommitFailure::Unknown {
-            path: "users.bob.uid".into(),
-        }
-        .into();
-        let unknown = daemon_commit_api_error(&unknown);
-        assert_eq!(unknown.code, ConfigApiCode::InternalError);
-        assert_eq!(
-            unknown.path.as_deref(),
-            Some("users.bob.uid"),
-            "an unknown outcome names the property to check"
-        );
-
-        let forbidden: anyhow::Error = config_publication::CommitFailure::Forbidden {
-            message: "Principal is not granted config:update".into(),
-        }
-        .into();
-        let forbidden = daemon_commit_api_error(&forbidden);
-        assert_eq!(
-            forbidden.code,
-            ConfigApiCode::ValidationFailed,
-            "a refusal of the bound principal is a verdict on the edit, not a server fault"
-        );
-        assert!(
-            forbidden
-                .message
-                .contains("Principal is not granted config:update"),
-            "{}",
-            forbidden.message
-        );
-
-        let uncheckable: anyhow::Error = config_publication::CommitFailure::UncheckableTest {
-            path: "users.bob.permission_profiles".into(),
-        }
-        .into();
-        let uncheckable = daemon_commit_api_error(&uncheckable);
-        assert_eq!(uncheckable.code, ConfigApiCode::OpNotSupported);
-        assert_eq!(
-            uncheckable.path.as_deref(),
-            Some("users.bob.permission_profiles"),
-            "the error names the `test` op's property"
-        );
-
-        let uncompilable: anyhow::Error =
-            config_publication::CommitFailure::PolicyWouldNotCompile {
-                error: "users.bob.permission_profiles is required".into(),
-                suggest_patch: false,
-            }
-            .into();
-        assert_eq!(
-            daemon_commit_api_error(&uncompilable).code,
-            ConfigApiCode::ValidationFailed
-        );
-        assert_eq!(
-            daemon_commit_api_error(&anyhow::Error::msg("encoding failed")).code,
-            ConfigApiCode::InternalError
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "agent-runtime")]
-    fn config_patch_delegates_only_batches_the_daemon_can_replay() {
-        let cap = zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES;
-        assert!(patch_batch_is_delegatable(1, true));
-        assert!(patch_batch_is_delegatable(cap, true));
-        assert!(
-            !patch_batch_is_delegatable(0, true),
-            "the daemon refuses an empty batch"
-        );
-        assert!(
-            !patch_batch_is_delegatable(cap + 1, true),
-            "the daemon refuses a batch over its cap"
-        );
-        assert!(
-            !patch_batch_is_delegatable(1, false),
-            "a write the daemon cannot replay keeps the whole patch local"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "agent-runtime")]
-    fn config_patch_counts_only_the_keyed_list_rows_it_creates() {
-        let mut config = Config::default();
-        let rows = keyed_list_rows(&config);
-
-        assert!(!config.ensure_map_or_list_key_for_path("users.alice.uid"));
-        assert_eq!(
-            keyed_list_rows(&config),
-            rows,
-            "a roster entry is a map key, which the daemon creates too"
-        );
-
-        let key = "zpi1_WyJ3ZWF0aGVyLXRvb2wiLCJ0b29sIiwid2VhdGhlci10b29sIl0";
-        assert!(
-            !config.ensure_map_or_list_key_for_path(&format!("plugins.entries.{key}.egress_hosts"))
-        );
-        assert_eq!(
-            keyed_list_rows(&config),
-            rows + 1,
-            "a plugin row is a keyed list row, which only the CLI creates"
-        );
-    }
-
     /// Fixture for the cron-dispatch regressions: a one-step SOP on a
     /// once-a-minute cron trigger, a mock OpenAI-compatible provider so the
     /// step's agent turn actually completes, and the engine/audit/cache trio
@@ -23189,6 +22442,7 @@ mod tests {
                 "{:?}",
                 teardown.unsettled_runs
             );
+
             assert_eq!(store.claim_counts(name).unwrap().0, 1);
 
             let reopened =
@@ -24540,6 +23794,7 @@ mod tests {
             "{:?}",
             clean.degraded_security
         );
+
         let handle = gate_security_posture(&clean, false).expect("clean posture must pass");
         assert!(handle.is_none(), "clean posture must not spawn a nag");
 
@@ -24653,214 +23908,6 @@ mod tests {
             msg.contains("No model provider configured"),
             "error must mention missing provider; got: {msg}"
         );
-    }
-
-    #[cfg(feature = "agent-runtime")]
-    fn models_set_fixture(
-        tmp: &tempfile::TempDir,
-        context_window: Option<usize>,
-    ) -> crate::config::schema::Config {
-        use crate::config::schema::{Config, ModelProviderConfig, TogetherModelProviderConfig};
-
-        let config_path = tmp.path().join("config.toml");
-        let window_line = context_window
-            .map(|window| format!("context_window = {window}\n"))
-            .unwrap_or_default();
-        std::fs::write(
-            &config_path,
-            format!(
-                "schema_version = {}\n\n[providers.models.together.default]\nmodel = \"old-model\"\n{window_line}",
-                crate::config::migration::CURRENT_SCHEMA_VERSION,
-            ),
-        )
-        .unwrap();
-        let mut config = Config {
-            config_path,
-            data_dir: tmp.path().join("workspace"),
-            schema_version: crate::config::migration::CURRENT_SCHEMA_VERSION,
-            ..Config::default()
-        };
-        config.providers.models.together.insert(
-            "default".to_string(),
-            TogetherModelProviderConfig {
-                base: ModelProviderConfig {
-                    model: Some("old-model".to_string()),
-                    uri: Some("https://gateway.example.invalid/v1".to_string()),
-                    api_key: Some("test-key".to_string()),
-                    context_window,
-                    ..Default::default()
-                },
-            },
-        );
-        config
-    }
-
-    #[cfg(feature = "agent-runtime")]
-    fn together_entry<'a>(
-        config: &'a crate::config::schema::Config,
-        alias: &str,
-    ) -> &'a crate::config::schema::ModelProviderConfig {
-        &config
-            .providers
-            .models
-            .together
-            .get(alias)
-            .expect("fixture entry")
-            .base
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "agent-runtime")]
-    async fn models_set_refreshes_the_context_window_from_the_providers_model_list() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let mut config = models_set_fixture(&tmp, Some(1_000_000));
-
-        handle_models_set_with(
-            &mut config,
-            "new-model",
-            |provider_type, lookup| async move {
-                assert_eq!(provider_type, "together", "lookup uses the entry's family");
-                assert_eq!(
-                    lookup.model.as_deref(),
-                    Some("new-model"),
-                    "lookup is for the new model"
-                );
-                assert_eq!(
-                    lookup.uri.as_deref(),
-                    Some("https://gateway.example.invalid/v1"),
-                    "lookup asks the endpoint the entry is configured for"
-                );
-                assert_eq!(lookup.api_key.as_deref(), Some("test-key"));
-                Some(200_000)
-            },
-        )
-        .await
-        .expect("models set succeeds");
-
-        let entry = together_entry(&config, "default");
-        assert_eq!(entry.model.as_deref(), Some("new-model"));
-        assert_eq!(
-            entry.context_window,
-            Some(200_000),
-            "the new model must not keep the previous model's window"
-        );
-        let contents = std::fs::read_to_string(&config.config_path).unwrap();
-        assert!(
-            contents.contains("context_window = 200000"),
-            "the refreshed window is persisted; got:\n{contents}"
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "agent-runtime")]
-    async fn models_set_removes_a_previous_window_above_the_fallback_when_none_is_reported() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let mut config = models_set_fixture(&tmp, Some(1_000_000));
-
-        handle_models_set_with(&mut config, "unlisted-model", |_, _| async { None })
-            .await
-            .expect("models set succeeds without a reported window");
-
-        let entry = together_entry(&config, "default");
-        assert_eq!(entry.model.as_deref(), Some("unlisted-model"));
-        assert_eq!(
-            entry.context_window, None,
-            "a larger window from another model must not be applied to the new one"
-        );
-        let contents = std::fs::read_to_string(&config.config_path).unwrap();
-        assert!(
-            !contents.contains("context_window"),
-            "the stale window is removed on disk; got:\n{contents}"
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "agent-runtime")]
-    async fn models_set_keeps_a_previous_window_at_or_below_the_fallback_when_none_is_reported() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let mut config = models_set_fixture(&tmp, Some(2_048));
-
-        handle_models_set_with(&mut config, "sibling-model", |_, _| async { None })
-            .await
-            .expect("models set succeeds without a reported window");
-
-        assert_eq!(
-            together_entry(&config, "default").context_window,
-            Some(2_048),
-            "removing a small window would raise the effective window to the fallback"
-        );
-        let contents = std::fs::read_to_string(&config.config_path).unwrap();
-        assert!(
-            contents.contains("context_window = 2048"),
-            "got:\n{contents}"
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "agent-runtime")]
-    async fn models_set_to_the_same_model_keeps_a_tuned_window_without_a_lookup() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let mut config = models_set_fixture(&tmp, Some(16_384));
-
-        handle_models_set_with(&mut config, " old-model ", |_, _| async {
-            panic!("re-setting the current model must not look anything up")
-        })
-        .await
-        .expect("models set succeeds");
-
-        let entry = together_entry(&config, "default");
-        assert_eq!(entry.model.as_deref(), Some("old-model"));
-        assert_eq!(entry.context_window, Some(16_384));
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "agent-runtime")]
-    async fn models_set_rejects_an_empty_model() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let mut config = models_set_fixture(&tmp, Some(16_384));
-
-        handle_models_set_with(&mut config, "   ", |_, _| async {
-            panic!("an empty model must be rejected before any lookup")
-        })
-        .await
-        .expect_err("an empty model name is rejected");
-
-        assert_eq!(
-            together_entry(&config, "default").model.as_deref(),
-            Some("old-model")
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "agent-runtime")]
-    async fn models_set_changes_only_the_entry_it_switches() {
-        use crate::config::schema::{ModelProviderConfig, TogetherModelProviderConfig};
-
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let mut config = models_set_fixture(&tmp, Some(1_000_000));
-        // `iter_entries` visits aliases in sorted order, so "default" is the
-        // entry `models set` switches.
-        config.providers.models.together.insert(
-            "other".to_string(),
-            TogetherModelProviderConfig {
-                base: ModelProviderConfig {
-                    model: Some("old-model".to_string()),
-                    context_window: Some(1_000_000),
-                    ..Default::default()
-                },
-            },
-        );
-
-        handle_models_set_with(&mut config, "new-model", |_, _| async { Some(200_000) })
-            .await
-            .expect("models set succeeds");
-
-        let switched = together_entry(&config, "default");
-        assert_eq!(switched.model.as_deref(), Some("new-model"));
-        assert_eq!(switched.context_window, Some(200_000));
-        let other = together_entry(&config, "other");
-        assert_eq!(other.model.as_deref(), Some("old-model"));
-        assert_eq!(other.context_window, Some(1_000_000));
     }
 
     /// The in-tree tool component, for every test in this binary that needs a

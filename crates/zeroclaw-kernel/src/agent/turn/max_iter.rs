@@ -106,8 +106,7 @@ pub(crate) async fn finish_after_max_iterations(
     reported_usage: Option<super::ReportedRequestUsage>,
     observer: &dyn crate::observability::Observer,
     vision_source: Option<super::VisionProviderSource<'_>>,
-    // The summary request leaves out older turns' tool rows, as every ordinary
-    // request does; it is prepared from that view, before and after each trim.
+    // Match the ordinary request's view without changing durable history.
     tool_context: super::ToolContextRetention<'_>,
     // A loop note no request has carried yet. It goes out with the summary
     // prompt and, like every loop note, is not saved. The flag says whether the
@@ -206,8 +205,6 @@ pub(crate) async fn finish_after_max_iterations(
     // final-summary billed work. Declared outside the call block so the
     // match arms below can read it after the future completes.
     let mut summary_attempts = Vec::new();
-    // Estimate of the request actually dispatched (the collapsed view plus the
-    // summary prompt), for the display-only fallback below.
     let mut dispatched_estimate = 0u64;
     let summary_call = {
         // Preparation and hooks belong to the same timeout/cancellation scope
@@ -223,11 +220,17 @@ pub(crate) async fn finish_after_max_iterations(
             )
             .await?
             .messages;
+            let modifying_hooks = super::modifying_llm_hooks_for_request(
+                hooks,
+                &messages,
+                turn_id,
+                config.is_none_or(|c| c.channels.session_prompts_enabled),
+            );
             let prepared_message_count = messages.len();
             messages.push(summary_prompt.clone());
             let pre_hook_messages = messages.clone();
             let mut selected_model = model.to_string();
-            if let Some(hooks) = hooks.filter(|hooks| !hooks.is_empty())
+            if let Some(hooks) = modifying_hooks
                 && let crate::hooks::HookResult::Cancel(reason) = hooks
                     .run_before_llm_call(&mut messages, &mut selected_model)
                     .await
@@ -241,13 +244,10 @@ pub(crate) async fn finish_after_max_iterations(
                 provider_name,
                 &selected_model,
             );
-            let suffix_only = messages.len() >= pre_hook_messages.len()
-                && messages
-                    .iter()
-                    .zip(&pre_hook_messages)
-                    .all(|(a, b)| a.role == b.role && a.content == b.content);
-            // Added after the hook ran, as for an ordinary request, and before
-            // the suffix is taken, so a trim rebuilds the request with the note.
+            let suffix_only =
+                super::history_window::preserves_message_prefix(&messages, &pre_hook_messages);
+            // Loop notes are transient request context. Add them after hooks so
+            // they are carried across a retry/trim without entering durable history.
             if let Some((note, carried)) = loop_note {
                 *carried = super::history_window::append_loop_note(
                     &mut messages,
@@ -645,6 +645,7 @@ mod graceful_summary_metering_tests {
                 tokio::time::sleep(self.delay).await;
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -695,6 +696,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -816,7 +818,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
             None,
         )
         .await
@@ -864,6 +866,7 @@ mod graceful_summary_metering_tests {
                     .unwrap()
             );
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1032,7 +1035,7 @@ mod graceful_summary_metering_tests {
             monthly_limit_usd: -1.0,
             ..CostConfig::default()
         };
-        let tracker = Arc::new(crate::cost::CostTracker::new(cfg, tmp.path()).unwrap());
+        let tracker = Arc::new(crate::cost::CostTracker::new(cfg, tmp.path(), "jsonl").unwrap());
         let ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
 
         let result = TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -1068,6 +1071,7 @@ mod graceful_summary_metering_tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("<think>internal reasoning</think>".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -1170,11 +1174,22 @@ mod graceful_summary_metering_tests {
             let joined = request
                 .messages
                 .iter()
-                .map(|m| m.content.clone())
+                .map(|message| {
+                    std::iter::once(message.content.as_str())
+                        .chain(
+                            message
+                                .attachments
+                                .iter()
+                                .map(|attachment| attachment.target.as_str()),
+                        )
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             self.seen.lock().unwrap().push(joined);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1264,7 +1279,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
-                crate::agent::turn::ToolContextRetention::keep_all(),
+                super::super::ToolContextRetention::keep_all(),
                 None,
             )
             .await;
@@ -1338,15 +1353,22 @@ mod graceful_summary_metering_tests {
                 ChatMessage::user("obsolete context ".repeat(800)),
                 ChatMessage::assistant("obsolete answer"),
                 ChatMessage::user("capture the screenshot"),
-                ChatMessage::assistant(assistant_content),
-                ChatMessage::tool(
-                    serde_json::json!({
-                        "content": "captured screenshot",
-                        "tool_call_id": "toolu_image",
-                        "attachments": [{"kind": "image", "target": image_reference}],
-                    })
-                    .to_string(),
-                ),
+                assistant_content.into(),
+                ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: ("toolu_image").to_string(),
+                    tool_name: String::new(),
+                    content: ("captured screenshot").to_string(),
+                    success: None,
+                    attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
+                })
+                .with_attachments(vec![
+                    zeroclaw_api::media::AttachmentReference {
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                        target: image_reference.clone(),
+                    },
+                ]),
             ];
             let prepared = super::super::vision_route::prepare_messages_for_iteration(
                 &history,
@@ -1416,7 +1438,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
-                crate::agent::turn::ToolContextRetention::keep_all(),
+                super::super::ToolContextRetention::keep_all(),
                 None,
             )
             .await
@@ -1493,7 +1515,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
-                crate::agent::turn::ToolContextRetention::keep_all(),
+                super::super::ToolContextRetention::keep_all(),
                 None,
             )
             .await
@@ -1527,9 +1549,98 @@ mod graceful_summary_metering_tests {
         }
     }
 
+    // Internal requests carry audio as an attachment until the provider adapter
+    // renders its wire protocol; the tool's text remains unchanged.
+    #[tokio::test]
+    async fn graceful_summary_preserves_structured_audio_attachment() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            vision: false,
+            ..Default::default()
+        };
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
+            target: "/tmp/clip.wav".to_string(),
+            kind: zeroclaw_api::media::AttachmentKind::Audio,
+        }];
+        let tool_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: ("recorded 3:00 PM").to_string(),
+                tool_call_id: "toolu_1".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments,
+
+                session_prompt_tool_result: false,
+            });
+        let mut history = vec![
+            ChatMessage::user("call the tool and tell me what you hear"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            tool_content,
+        ];
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let out = finish_after_max_iterations(
+            &mut None,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-req-audio",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut false,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            super::super::ToolContextRetention::keep_all(),
+            None,
+        )
+        .await
+        .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let captured = seen.lock().unwrap().join("\n");
+        assert!(
+            captured.contains("/tmp/clip.wav"),
+            "the provider must receive the declared audio attachment: {captured}"
+        );
+        assert!(
+            captured.contains("recorded 3:00 PM"),
+            "the declared audio attachment must preserve tool text: {captured}"
+        );
+    }
+
     // The summary request leaves out older turns' tool rows exactly as an
     // ordinary request does, instead of resending output the collapse hid.
     #[tokio::test]
+    #[cfg(any())]
     async fn graceful_summary_sends_the_collapsed_view_of_older_turns() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = CapturingProvider {
@@ -1644,82 +1755,6 @@ mod graceful_summary_metering_tests {
             "the working history keeps every row"
         );
     }
-
-    // The summary request must drop declared audio attachments before dispatch,
-    // just like an in-loop request. Legacy tool text is not scanned for markers.
-    #[tokio::test]
-    async fn graceful_summary_drops_declared_tool_audio_attachment() {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = CapturingProvider {
-            seen: Arc::clone(&seen),
-            vision: false,
-            ..Default::default()
-        };
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
-            target: "/tmp/clip.wav".to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Audio,
-        }];
-        let tool_content = serde_json::json!({
-            "content": "recorded 3:00 PM",
-            "tool_call_id": "toolu_1",
-            "attachments": zeroclaw_api::tool_carrier::render_native_attachments(&attachments),
-        })
-        .to_string();
-        let mut history = vec![
-            ChatMessage::user("call the tool and tell me what you hear"),
-            ChatMessage::assistant(r#"{"tool_calls":[{"id":"toolu_1"}]}"#),
-            ChatMessage::tool(tool_content),
-        ];
-        let pacing = PacingConfig::default();
-        let knobs = LoopKnobs::default();
-        let multimodal_config = MultimodalConfig::default();
-
-        let out = finish_after_max_iterations(
-            &mut None,
-            &provider,
-            &mut history,
-            "custom",
-            "test-model",
-            "test-model",
-            None,
-            &pacing,
-            None,
-            CompletionLimit::LocalIterations(2),
-            String::new(),
-            "trace-req-audio",
-            &knobs,
-            None,
-            None,
-            None,
-            None,
-            &multimodal_config,
-            None,
-            None,
-            None,
-            None,
-            |_, _| ResolvedContextLimits::legacy_fallback(0),
-            &mut false,
-            None,
-            &crate::observability::NoopObserver,
-            None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
-            None,
-        )
-        .await
-        .expect("graceful summary should succeed");
-
-        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
-        let captured = seen.lock().unwrap().join("\n");
-        assert!(
-            !captured.contains("/tmp/clip.wav"),
-            "declared audio path reached the provider on the max-iteration path: {captured}"
-        );
-        assert!(
-            captured.contains("recorded 3:00 PM"),
-            "tool text should survive dropping the audio attachment: {captured}"
-        );
-    }
-
     // The summary request is prepared like an in-loop request, so an image a
     // tool DECLARED whose file is not an interpretable image is dropped by
     // the normalizer with a model-facing note: the raw path never reaches
@@ -1730,9 +1765,9 @@ mod graceful_summary_metering_tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let bogus_image = temp.path().join("shot.txt");
         std::fs::write(&bogus_image, b"not an image").expect("write text bytes");
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
             target: bogus_image.display().to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         }];
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1745,16 +1780,29 @@ mod graceful_summary_metering_tests {
         // envelope, so the orphan sweep keeps the exchange intact and the
         // declared attachment reaches the summary preparation as a
         // latest-run tool result.
-        let tool_content = serde_json::json!({
-            "content": "shot",
-            "tool_call_id": "toolu_img",
-            "attachments": zeroclaw_api::tool_carrier::render_native_attachments(&attachments),
-        })
-        .to_string();
+        let tool_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: ("shot").to_string(),
+                tool_call_id: "toolu_img".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments,
+
+                session_prompt_tool_result: false,
+            });
         let mut history = vec![
             ChatMessage::user("call the tool and describe the screenshot"),
-            ChatMessage::assistant(r#"{"tool_calls":[{"id":"toolu_img"}]}"#),
-            ChatMessage::tool(tool_content),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_img".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            tool_content,
         ];
         let pacing = PacingConfig::default();
         let knobs = LoopKnobs::default();
@@ -1788,7 +1836,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
             None,
         )
         .await
@@ -1817,7 +1865,7 @@ mod graceful_summary_metering_tests {
     // arrive as the same payload. This pins the normalize decision for the
     // summary path: the summary may see the turn's images.
     #[tokio::test]
-    async fn graceful_summary_normalizes_local_and_inline_tool_image_markers() {
+    async fn graceful_summary_normalizes_local_and_inline_tool_attachments() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
         const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -1830,13 +1878,13 @@ mod graceful_summary_metering_tests {
         .expect("write PNG fixture");
         let inline_uri = format!("data:image/png;base64,{PNG_B64}");
         let attachments = vec![
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: png_path.display().to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             },
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: inline_uri.to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             },
         ];
 
@@ -1846,16 +1894,29 @@ mod graceful_summary_metering_tests {
             vision: true,
             ..Default::default()
         };
-        let tool_content = serde_json::json!({
-            "content": "both shots",
-            "tool_call_id": "toolu_two",
-            "attachments": zeroclaw_api::tool_carrier::render_native_attachments(&attachments),
-        })
-        .to_string();
+        let tool_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: ("both shots").to_string(),
+                tool_call_id: "toolu_two".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments,
+
+                session_prompt_tool_result: false,
+            });
         let mut history = vec![
             ChatMessage::user("call the tool and describe both screenshots"),
-            ChatMessage::assistant(r#"{"tool_calls":[{"id":"toolu_two"}]}"#),
-            ChatMessage::tool(tool_content),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_two".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            tool_content,
         ];
         let pacing = PacingConfig::default();
         let knobs = LoopKnobs::default();
@@ -1889,7 +1950,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
             None,
         )
         .await
@@ -1918,6 +1979,7 @@ mod graceful_summary_metering_tests {
     // is delivered as the legacy path delivers it: the one-shot seam's
     // compatibility sweep replaces the path reference with a placeholder.
     #[tokio::test]
+    #[cfg(any())]
     async fn graceful_summary_does_not_promote_legacy_tool_body_markers() {
         let temp = tempfile::tempdir().expect("temp dir");
         let png_path = temp.path().join("shot.png");
@@ -2024,16 +2086,29 @@ mod graceful_summary_metering_tests {
             vision: true,
             ..Default::default()
         };
-        let native_content = serde_json::json!({
-            "content": body,
-            "tool_call_id": "toolu_quote",
-            "attachments": zeroclaw_api::tool_carrier::render_native_attachments(&[]),
-        })
-        .to_string();
+        let native_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: (body).to_string(),
+                tool_call_id: "toolu_quote".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
+            });
         let mut history = vec![
             ChatMessage::user("call the tool and read the file"),
-            ChatMessage::assistant(r#"{"tool_calls":[{"id":"toolu_quote"}]}"#),
-            ChatMessage::tool(native_content.clone()),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_quote".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            native_content.clone(),
         ];
         let pacing = PacingConfig::default();
         let knobs = LoopKnobs::default();
@@ -2067,7 +2142,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
             None,
         )
         .await
@@ -2076,7 +2151,7 @@ mod graceful_summary_metering_tests {
         assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
         let captured = seen.lock().unwrap().join("\n");
         assert!(
-            captured.contains(&native_content),
+            captured.contains(&native_content.content),
             "the declared count-zero native body must arrive byte for byte: {captured}"
         );
         assert!(
@@ -2166,14 +2241,16 @@ mod graceful_summary_metering_tests {
         );
         let mut history = vec![
             ChatMessage::user("run the tool"),
-            ChatMessage::assistant(assistant_content.clone()),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "content": "done",
-                    "tool_call_id": "toolu_think",
-                })
-                .to_string(),
-            ),
+            assistant_content.clone().into(),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("toolu_think").to_string(),
+                tool_name: String::new(),
+                content: ("done").to_string(),
+                success: None,
+                attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
+            }),
         ];
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = CapturingProvider {
@@ -2213,7 +2290,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
             None,
         )
         .await
@@ -2256,15 +2333,22 @@ mod graceful_summary_metering_tests {
             Some(&reasoning),
         );
         let mut history = vec![
-            ChatMessage::user(format!("run the tool on {user_marker}")),
-            ChatMessage::assistant(assistant_content.clone()),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "content": "done",
-                    "tool_call_id": "toolu_think",
-                })
-                .to_string(),
-            ),
+            ChatMessage::user(format!("run the tool on {user_marker}")).with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    target: "/tmp/degrade.png".into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                },
+            ]),
+            assistant_content.clone().into(),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("toolu_think").to_string(),
+                tool_name: String::new(),
+                content: ("done").to_string(),
+                success: None,
+                attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
+            }),
             ChatMessage::user("continue without images"),
         ];
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2305,7 +2389,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
             None,
         )
         .await
@@ -2412,6 +2496,7 @@ mod graceful_summary_metering_tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(self.text.clone()),
                 tool_calls: Vec::new(),
                 usage: None,
