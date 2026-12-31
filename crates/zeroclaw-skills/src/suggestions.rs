@@ -44,7 +44,9 @@ impl InstallSuggestion {
             Err(label) => {
                 return format!(
                     "{label}: {}",
-                    crate::i18n::get_required_cli_string("cli-plugin-registry-command-unavailable")
+                    zeroclaw_i18n::get_required_cli_string(
+                        "cli-plugin-registry-command-unavailable"
+                    )
                 );
             }
         };
@@ -56,7 +58,7 @@ impl InstallSuggestion {
             #[cfg(feature = "plugins-wasm")]
             InstallKind::Plugin => ("cli-plugin-install-suggestion", source.to_string()),
         };
-        crate::i18n::get_required_cli_string_with_args(
+        zeroclaw_i18n::get_required_cli_string_with_args(
             message_key,
             &[
                 ("name", &self.name),
@@ -562,7 +564,7 @@ mod tests {
         let suggestion =
             suggest_missing_skill_install("use personal calendar", &[], &[], &catalog).unwrap();
         let message = suggestion.render_user_message();
-        assert!(message.contains(&crate::i18n::get_required_cli_string(
+        assert!(message.contains(&zeroclaw_i18n::get_required_cli_string(
             "cli-plugin-registry-command-unavailable"
         )));
         assert!(!message.contains("ZC_REGISTRY_MARKER"));
