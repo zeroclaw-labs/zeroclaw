@@ -10976,7 +10976,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (HTML, default, no key), "duckduckgo-lite" (Lite, no key), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -40237,6 +40237,8 @@ enabled = true
             "Context.dev",
             "perplexity",
             " ddg ",
+            "duckduckgo-lite",
+            " DDG_Lite ",
             "default",
             "",
             "sofya",

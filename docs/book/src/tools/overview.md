@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, Codex (opt-in subscription), or AI/ML API |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo HTML (default, no key), DuckDuckGo Lite (no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, Codex (opt-in subscription), or AI/ML API |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -208,6 +208,35 @@ JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
 literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
 spans and incomplete escaped tails are omitted rather than exposed.
 This does not make remote content trusted instructions.
+
+### DuckDuckGo HTML and Lite
+
+On builds with `tools-external`, the default `duckduckgo` provider sends
+search terms to `html.duckduckgo.com/html/`. To try the more compact Lite
+page, select `duckduckgo-lite` in `config.toml` and reload.
+
+```toml
+[web_search]
+search_provider = "duckduckgo-lite"
+```
+
+Lite sends the search terms to `lite.duckduckgo.com/lite/` and labels the
+results `(via DuckDuckGo Lite)`. Both options use DuckDuckGo's
+[non-JavaScript search pages](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript)
+and require no API key. See [DuckDuckGo's privacy policy](https://duckduckgo.com/privacy)
+for how it handles queries.
+
+Both pages can rate-limit automated searches. ZeroClaw shares the same
+request pacing across them and never retries a blocked query on the other
+page. Set `search_provider = "duckduckgo"` to switch back to HTML.
+
+You can test Lite from a source checkout with one public example query
+to DuckDuckGo.
+
+```sh
+cargo test --locked -p zeroclaw-tools --features tools-external --lib duckduckgo_lite_live -- --ignored
+```
+
 ### Parallel provider
 
 To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
