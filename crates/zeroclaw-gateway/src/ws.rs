@@ -965,20 +965,6 @@ async fn handle_socket(
     let mut resumed = false;
     let mut message_count: usize = 0;
     let mut effective_name: Option<String> = None;
-    let cold_operator = usage::operator(
-        &state.pairing,
-        auth_subject.as_deref(),
-        session_watch
-            .as_ref()
-            .is_some_and(crate::dashboard_session::SessionWatch::is_operator),
-    );
-    let mut cold_route = cold_operator.map(|_| {
-        (
-            configured_route(&config, &agent_alias),
-            state.config.revision(),
-        )
-    });
-
     if state.native_sessions.is_some() {
         let restored = async {
             if let Some(native) =
@@ -1009,6 +995,18 @@ async fn handle_socket(
         }
     }
 
+    let admin = session_watch
+        .as_ref()
+        .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    let mut cold_route =
+        usage::operator(&state.pairing, auth_subject.as_deref(), admin).then(|| {
+            let live_config = state.config.read();
+            (
+                configured_route(&live_config, &agent_alias),
+                live_config.revision(),
+            )
+        });
+
     // Send session_start message to client
     let mut session_start = serde_json::json!({
         "type": "session_start",
@@ -1019,7 +1017,10 @@ async fn handle_socket(
     if let Some(ref name) = effective_name {
         session_start["name"] = serde_json::Value::String(name.clone());
     }
-    attach_operator_route(&mut session_start, cold_route.as_ref());
+    attach_operator_route(
+        &mut session_start,
+        cold_route.as_ref().map(|(route, _)| route),
+    );
     let _ = sender
         .send(Message::Text(session_start.to_string().into()))
         .await;
