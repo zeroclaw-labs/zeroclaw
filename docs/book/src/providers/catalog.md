@@ -922,6 +922,19 @@ model = "deepseek-v4.1-flash"
 api_key = "..."
 ```
 
+**Guts Verse**: slot `gutsverse`. API gateway for models from several labs on
+one key. Guts Verse passes each request to a third-party provider that runs the
+model. OpenAI-compatible endpoint `https://api.gutsverse.com/v1` with
+bearer-token auth. `GET https://api.gutsverse.com/v1/models` lists model IDs,
+context lengths, and prices without a key; the list also includes image models.
+Create a key in the [console](https://gutsverse.com/console).
+
+```toml
+[providers.models.gutsverse.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a
