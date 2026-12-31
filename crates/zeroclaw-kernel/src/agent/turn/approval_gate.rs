@@ -24,6 +24,7 @@ pub(crate) enum ApprovalGateOutcome {
 pub(crate) async fn gate_tool_approval(
     ctx: &TurnCtx<'_>,
     tool_name: &str,
+    revision: Option<u64>,
     tool_args: &serde_json::Value,
     iteration: usize,
     position: zeroclaw_api::channel::ApprovalPosition,
@@ -54,7 +55,7 @@ pub(crate) async fn gate_tool_approval(
 
     let mut approval_requirement = ctx
         .approval
-        .map(|mgr| mgr.approval_requirement(tool_name))
+        .map(|mgr| mgr.approval_requirement_for_revision(tool_name, revision))
         .unwrap_or(ApprovalRequirement::NotRequired);
     if let Some(mgr) = ctx.approval
         && approval_requirement == ApprovalRequirement::Prompt
@@ -197,11 +198,12 @@ pub(crate) async fn gate_tool_approval(
         } else {
             decision.clone()
         };
-        mgr.record_decision(
+        mgr.record_decision_for_revision(
             tool_name,
             &approval_args,
             &audit_decision,
             &decision_channel,
+            revision,
         );
 
         if decision == ApprovalResponse::No {
@@ -809,6 +811,7 @@ mod tests {
         let outcome = gate_tool_approval(
             &ctx,
             "shell",
+            None,
             &serde_json::json!({"command": "true"}),
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -924,6 +927,7 @@ mod tests {
         match gate_tool_approval(
             &ctx,
             "shell",
+            None,
             &serde_json::json!({"command": "ls"}),
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -948,6 +952,7 @@ mod tests {
         match gate_tool_approval(
             &ctx,
             "file_write",
+            None,
             &serde_json::json!({"path": "x"}),
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -982,6 +987,7 @@ mod tests {
         match gate_tool_approval(
             &ctx,
             "shell",
+            None,
             &serde_json::json!({"command": "ls"}),
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1010,6 +1016,7 @@ mod tests {
         match gate_tool_approval(
             &ctx,
             "file_write",
+            None,
             &serde_json::json!({"path": "x"}),
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1050,6 +1057,7 @@ mod tests {
             let outcome = gate_tool_approval(
                 &ctx,
                 "shell",
+                None,
                 &serde_json::json!({"command": "ls"}),
                 0,
                 zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1158,6 +1166,7 @@ mod tests {
         let approval_wait = gate_tool_approval(
             &ctx,
             "shell",
+            None,
             &arguments,
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1232,6 +1241,7 @@ mod tests {
         let outcome = gate_tool_approval(
             &ctx,
             "session_prompt_list",
+            None,
             &serde_json::json!({}),
             0,
             zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1273,6 +1283,7 @@ mod tests {
                             gate_tool_approval(
                                 &ctx,
                                 tool,
+                                None,
                                 &serde_json::json!({"id": "task", "content": marker}),
                                 0,
                                 zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1319,6 +1330,7 @@ mod tests {
                             gate_tool_approval(
                                 &ctx,
                                 "session_prompt_set",
+                                None,
                                 &serde_json::json!({"id": "task", "content": marker}),
                                 0,
                                 zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1391,6 +1403,7 @@ mod tests {
                                 gate_tool_approval(
                                     &ctx,
                                     "session_prompt_set",
+                                    None,
                                     &serde_json::json!({"id": "task", "content": marker}),
                                     0,
                                     zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
@@ -1487,6 +1500,7 @@ mod tests {
                     gate_tool_approval(
                         &ctx,
                         "session_prompt_set",
+                        None,
                         &serde_json::json!({"id": "task", "content": marker}),
                         0,
                         zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },

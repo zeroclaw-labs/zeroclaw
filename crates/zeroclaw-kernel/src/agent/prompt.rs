@@ -924,11 +924,11 @@ impl PromptSection for ToolsSection {
     }
 
     fn build(&self, ctx: &PromptContext<'_>) -> Result<String> {
-        if !ctx
-            .tools
-            .iter()
-            .any(|tool| tool_is_advertised_for_current_turn(tool.name()))
-        {
+        let advertised = ctx.tools.iter().filter(|tool| {
+            tool_is_advertised_for_current_turn(tool.name())
+                && tool.definition_state() != zeroclaw_api::tool::ToolDefinitionState::Unavailable
+        });
+        if advertised.clone().next().is_none() {
             return Ok(String::new());
         }
         if ctx.sends_native_tool_specs {
@@ -936,25 +936,22 @@ impl PromptSection for ToolsSection {
         }
 
         let mut out = String::from("## Tools\n\n");
-        for tool in ctx
-            .tools
-            .iter()
-            .filter(|tool| tool_is_advertised_for_current_turn(tool.name()))
-        {
+        for tool in advertised {
             if ctx
                 .hidden_builtin_names
                 .is_some_and(|names| names.contains(tool.name()))
             {
                 continue;
             }
-            let i18n_description = crate::i18n::get_tool_description(tool.name());
-            let desc = i18n_description.unwrap_or_else(|| tool.description());
+            // Keep the description and schema on the same revision.
+            let spec = tool.spec();
+            let desc = crate::i18n::get_tool_description(tool.name()).unwrap_or(&spec.description);
             let _ = writeln!(
                 out,
                 "- **{}**: {}\n  Parameters: `{}`",
                 tool.name(),
                 desc,
-                tool.parameters_schema()
+                spec.parameters
             );
         }
         if !ctx.dispatcher_instructions.is_empty() {

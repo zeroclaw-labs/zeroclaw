@@ -366,6 +366,10 @@ impl zeroclaw_api::attribution::Attributable for BoundedMemoryActTool {
 
 #[async_trait]
 impl Tool for BoundedMemoryActTool {
+    fn definition_state(&self) -> zeroclaw_api::tool::ToolDefinitionState {
+        self.inner.definition_state()
+    }
+
     fn requires_unrestricted_principal(&self) -> bool {
         self.inner.requires_unrestricted_principal()
     }
@@ -6325,6 +6329,10 @@ impl ::zeroclaw_api::attribution::Attributable for ToolArcRef {
 #[cfg(test)]
 #[async_trait]
 impl Tool for ToolArcRef {
+    fn definition_state(&self) -> zeroclaw_api::tool::ToolDefinitionState {
+        self.inner.definition_state()
+    }
+
     fn requires_unrestricted_principal(&self) -> bool {
         self.inner.requires_unrestricted_principal()
     }

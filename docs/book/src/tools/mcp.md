@@ -644,6 +644,12 @@ person until explicit credential slots or per-principal credentials exist.
 
 `mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools. Activated tools stay in that list, so activating a tool does not change the system prompt; the list changes only when the admitted tool catalog or access policy changes.
 
+## Reconnecting a server
+
+After reconnecting, ZeroClaw asks the server for its tool list again. It updates the descriptions and input schemas of tools already admitted to the session, including tools loaded through `tool_search`. Newly advertised names require a fresh session. Removed tools become unavailable.
+
+A session **Always** decision stays valid when the tool definition is unchanged, including when only the order of JSON object keys changes. If the description or input schema changes, a pending call cannot retry against the new definition. The next call follows the normal approval policy again. Other tools keep their existing decisions. If the server cannot supply a valid tool list on reconnect, ZeroClaw stops using that connection.
+
 ## Security and approval
 
 MCP tool calls go through the same approval gate as every other tool, governed by the agent's risk profile (`risk_profiles.<alias>`). The `tool_search` discovery step is auto-approved so deferred MCP loading can work in non-interactive sessions, but tools discovered from MCP servers still follow the normal approval policy:
