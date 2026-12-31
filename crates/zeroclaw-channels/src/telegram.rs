@@ -6195,7 +6195,9 @@ impl TelegramChannel {
         let voice_chats = self.voice_chats.clone();
         let voice_peer_resolver = self.voice_peer_resolver.clone();
         let api_base = self.api_base.clone();
-        let bot_token = self.bot_token.borrow().current.clone();
+        // Speech synthesis can outlive a same-bot rotation. Keep the slot
+        // through encoding so the upload uses the active sender.
+        let bot_token = self.bot_token.clone();
         let proxy_url = self.proxy_url.clone();
         zeroclaw_spawn::spawn!(async move {
             let mut result = job.finish(&text).await;
@@ -6244,7 +6246,7 @@ impl TelegramChannel {
     /// audio as a single voice note, logging the outcome.
     async fn deliver_voice_parts(
         api_base: &str,
-        bot_token: &str,
+        bot_token: &tokio::sync::watch::Sender<BotToken>,
         proxy_url: Option<&str>,
         chat_id: &str,
         thread_id: Option<&str>,
@@ -6304,7 +6306,7 @@ impl TelegramChannel {
     /// upload it as a Telegram voice note. Returns the uploaded byte length.
     async fn send_voice_parts(
         api_base: &str,
-        bot_token: &str,
+        bot_token: &tokio::sync::watch::Sender<BotToken>,
         proxy_url: Option<&str>,
         chat_id: &str,
         thread_id: Option<&str>,
@@ -6322,7 +6324,6 @@ impl TelegramChannel {
 
         let (method, field, filename, mime) = telegram_audio_send_spec("opus")?;
 
-        let url = format!("{api_base}/bot{bot_token}/{method}");
         // The same per-channel proxy every other Telegram request uses; the
         // global proxy alone dropped a configured `proxy_url` for voice uploads.
         let client =
@@ -6341,6 +6342,7 @@ impl TelegramChannel {
             form = form.text("message_thread_id", tid.to_string());
         }
 
+        let url = format!("{api_base}/bot{}/{method}", bot_token.borrow().current);
         let resp = client.post(&url).multipart(form).send_without_url().await?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -11918,7 +11920,12 @@ impl Channel for TelegramChannel {
                     }
                 }
                 Ok(resp) => {
-                    match resp.json_without_token(&self.bot_token).await {
+                    let body = tokio::select! {
+                        biased;
+                        _ = rotation.changed() => continue,
+                        result = resp.json_without_token(&self.bot_token) => result,
+                    };
+                    match body {
                         Err(e) if e.is_timeout() => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -12115,7 +12122,14 @@ impl Channel for TelegramChannel {
                 }
             };
 
-            let data: serde_json::Value = match resp.json_without_token(&self.bot_token).await {
+            // Do not let a partial body keep the old request alive after
+            // rotation. No update from it has advanced the offset yet.
+            let response_body = tokio::select! {
+                biased;
+                _ = rotation.changed() => continue,
+                result = resp.json_without_token(&self.bot_token) => result,
+            };
+            let data: serde_json::Value = match response_body {
                 Ok(d) => d,
                 Err(e) if e.is_timeout() => {
                     ::zeroclaw_log::record!(
@@ -13354,6 +13368,138 @@ mod tests {
                 .ends_with("/bot41:candidate/sendMessage")
         );
         assert_eq!(commit.published_revision(), revision);
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_interrupts_a_partial_poll_body() {
+        for startup in [true, false] {
+            let headers = Arc::new(tokio::sync::Notify::new());
+            let started = headers.clone();
+            let server = spawn_raw_telegram_server(move |_, request| match request.path.as_str() {
+                "/bot41:initial/getUpdates" if !startup && raw_is_startup_probe(request) => {
+                    RawTelegramReply::Json(serde_json::json!({
+                        "ok":true,"result":[{"update_id":77,"unrecognized":true}]
+                    }))
+                }
+                "/bot41:initial/getUpdates" => RawTelegramReply::HeldBody {
+                    started: started.clone(),
+                    release: Arc::new(tokio::sync::Notify::new()),
+                    bytes: br#"{"ok":true,"result":[]}"#,
+                },
+                "/bot41:candidate/getMe" => RawTelegramReply::Json(serde_json::json!({
+                    "ok":true,"result":{"is_bot":true,"id":41}
+                })),
+                "/bot41:candidate/getUpdates" => RawTelegramReply::StalledHeaders,
+                // Command registration runs between the probe and long poll.
+                _ => RawTelegramReply::Json(serde_json::json!({"ok":true,"result":true})),
+            })
+            .await;
+            let (authority, channel) = rotating_channel(server.api_base.clone(), "41:initial");
+            let channel = channel.with_poll_request_timeout(Duration::from_secs(60));
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let rotate = async {
+                headers.notified().await;
+                let (_commit, install) =
+                    publish_rotation(&authority, "41:candidate").await.unwrap();
+                install();
+                loop {
+                    if let Some(poll) = server
+                        .requests()
+                        .into_iter()
+                        .find(|request| request.path == "/bot41:candidate/getUpdates")
+                    {
+                        assert_eq!(poll.body["offset"], if startup { 0 } else { 78 });
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = channel.listen(tx) => panic!("the listener ended"),
+                result = tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, rotate) => {
+                    assert!(result.is_ok(), "no replacement poll after partial body, startup={startup}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_reaches_an_already_queued_voice_reply() {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = spawn_raw_telegram_server({
+            let started = started.clone();
+            let release = release.clone();
+            move |_, request| match request.path.as_str() {
+                "/speech" => RawTelegramReply::HeldBody {
+                    started: started.clone(),
+                    release: release.clone(),
+                    bytes: b"fixture audio",
+                },
+                "/bot41:candidate/getMe" => RawTelegramReply::Json(serde_json::json!({
+                    "ok":true,"result":{"is_bot":true,"id":41}
+                })),
+                _ => RawTelegramReply::Json(serde_json::json!({"ok":true,"result":true})),
+            }
+        })
+        .await;
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "speaker".into(),
+            AliasedAgentConfig {
+                tts_provider: "openai.default".into(),
+                channels: vec!["telegram.fixture".into()],
+                ..Default::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "default".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("fixture".into()),
+                    model: Some("test-model".into()),
+                    uri: Some(format!("{}/speech", server.api_base)),
+                    voice: Some("alloy".into()),
+                    response_format: Some("opus".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let (authority, channel) = rotating_channel(server.api_base.clone(), "41:initial");
+        let channel = channel.with_tts(&config);
+        let _owner = channel.register_live_rotation().await.unwrap();
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        channel.queue_voice_reply(
+            "123",
+            "An ordinary voice reply with enough text to trigger synthesis.",
+            None,
+            true,
+        );
+        await_telegram_mock(deadline, "speech request", started.notified()).await;
+        let (_commit, install) = publish_rotation(&authority, "41:candidate").await.unwrap();
+        install();
+        release.notify_one();
+        await_telegram_mock(deadline, "voice upload", async {
+            loop {
+                let uploads: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|r| r.path.ends_with("/sendVoice"))
+                    .collect();
+                if !uploads.is_empty() {
+                    assert_eq!(uploads.len(), 1);
+                    assert_eq!(uploads[0].path, "/bot41:candidate/sendVoice");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 
     /// A poll that timed out is retried after a pause. A rotation ends that
@@ -28797,6 +28943,11 @@ mod tests {
 
     /// What [`RawTelegramServer`] writes back for one request.
     enum RawTelegramReply {
+        HeldBody {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            bytes: &'static [u8],
+        },
         Json(serde_json::Value),
         JsonAfter {
             delay: Duration,
@@ -28933,6 +29084,22 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         match reply {
+            RawTelegramReply::HeldBody {
+                started,
+                release,
+                bytes,
+            } => {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&bytes[..1]).await.unwrap();
+                stream.flush().await.unwrap();
+                started.notify_one();
+                release.notified().await;
+                let _ = stream.write_all(&bytes[1..]).await;
+            }
             RawTelegramReply::Json(value) => {
                 let body = serde_json::to_vec(&value).expect("serialize raw Telegram JSON reply");
                 write_raw_http_body(stream, "application/json", &body).await;
