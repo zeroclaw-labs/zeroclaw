@@ -2460,6 +2460,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("droprouter", "DropRouter", false),
             ("synap402", "Synap", false),
             ("gmicloud", "GMI Cloud", false),
+            ("aiapi_network", "AI API (aiapi.network)", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3353,6 +3354,65 @@ model = "{MODEL}"
         assert!(
             create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
             "AIGROW should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn aiapi_network_provider_sends_the_configured_key_to_models_and_chat() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "aiapi_network" && provider.display_name == "AI API (aiapi.network)"
+        }));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.aiapi_network.default]
+uri = "{}/v1"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#,
+            server.uri()
+        ))
+        .unwrap();
+        let configured =
+            create_model_provider_from_ref_with_model(&config, "aiapi_network.default")
+                .expect("AI API should construct from its configured alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![MODEL.to_owned()]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
         );
     }
 

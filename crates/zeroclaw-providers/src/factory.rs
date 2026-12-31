@@ -631,13 +631,13 @@ pub(crate) fn fallback_auth_ready_for_alias(
 }
 
 use zeroclaw_config::schema::{
-    Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
-    AimlapiModelProviderConfig, AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
-    AnyscaleModelProviderConfig, ArceeModelProviderConfig, AstraiModelProviderConfig,
-    AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig, AtomicChatModelProviderConfig,
-    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
-    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    Ai21ModelProviderConfig, AiapiNetworkModelProviderConfig, AigrowModelProviderConfig,
+    AihubmixModelProviderConfig, AimlapiModelProviderConfig, AnthropicModelProviderConfig,
+    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
+    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
+    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
+    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
+    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CommentLlmModelProviderConfig,
     CopilotModelProviderConfig, CrusoeModelProviderConfig, CustomModelProviderConfig,
     DeepinfraModelProviderConfig, DeepmystModelProviderConfig, DeepseekModelProviderConfig,
@@ -850,6 +850,11 @@ impl CompatFamilySpec for Synap402ModelProviderConfig {
 impl CompatFamilySpec for GmiCloudModelProviderConfig {
     const DISPLAY: &'static str = "GMI Cloud";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::GmiCloudEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for AiapiNetworkModelProviderConfig {
+    const DISPLAY: &'static str = "AI API (aiapi.network)";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AiapiNetworkEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for AimlapiModelProviderConfig {
@@ -3434,6 +3439,20 @@ mod tests {
             ]
         );
         server.abort();
+    }
+
+    #[test]
+    fn aiapi_network_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AiapiNetworkEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AiapiNetworkModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AiapiNetworkEndpoint::default().uri(),
+            "schema AiapiNetworkEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AiapiNetworkEndpoint::default().uri(),
+            "https://api.aiapi.network/v1"
+        );
     }
 
     #[test]
