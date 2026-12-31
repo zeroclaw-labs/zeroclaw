@@ -6852,6 +6852,33 @@ async fn handle_pair_code(State(state): State<AppState>) -> impl IntoResponse {
 pub(crate) static PRICING_BINDING_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
+/// Test capture installs a process-global subscriber and a TRACE-level log
+/// bridge that cannot be uninstalled. Keep them off unrelated socket tests,
+/// while still capturing events from the config loader's blocking thread.
+#[cfg(test)]
+fn ran_capture_test_in_child(name: &str) -> bool {
+    const CHILD: &str = "ZEROCLAW_GATEWAY_CAPTURE_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--format=pretty", "--color=never"])
+        .env(CHILD, name)
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A stale --exact filter exits successfully with zero tests. Require this test by name.
+    let passed = format!("test {name} ... ok");
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == passed),
+        "{name} ({}): {stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     impl AppState {
@@ -9913,6 +9940,10 @@ path = "{trigger_path}"
     /// records for every connection.
     #[test]
     fn serve_tasks_record_their_lifecycle_below_info() {
+        if crate::ran_capture_test_in_child("tests::serve_tasks_record_their_lifecycle_below_info")
+        {
+            return;
+        }
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
         let mut receiver = zeroclaw_log::subscribe_or_install();
@@ -9934,8 +9965,7 @@ path = "{trigger_path}"
         loop {
             let event = match receiver.try_recv() {
                 Ok(event) => event,
-                // Other tests log into the same capture; a lagged receiver
-                // has only dropped older events, so keep reading.
+                // A lagged receiver can still read the remaining events.
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             };
@@ -17255,6 +17285,9 @@ data: [DONE]\n\n";
 
     #[test]
     fn duplicate_idempotency_log_omits_caller_key() {
+        if crate::ran_capture_test_in_child("tests::duplicate_idempotency_log_omits_caller_key") {
+            return;
+        }
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
         let mut receiver = zeroclaw_log::subscribe_or_install();

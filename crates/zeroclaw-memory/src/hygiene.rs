@@ -242,7 +242,9 @@ fn archive_session_files(workspace_dir: &Path, archive_after_days: u32) -> Resul
             continue;
         };
 
-        if !is_legacy_session_artifact(filename) {
+        // The JSONL session backend keeps live transcripts here and never reads
+        // the archive.
+        if filename.ends_with(".jsonl") || !is_legacy_session_artifact(filename) {
             continue;
         }
 
@@ -648,28 +650,49 @@ mod tests {
     }
 
     #[test]
-    fn archives_old_legacy_jsonl_session_files() {
+    fn keeps_idle_jsonl_sessions_loadable() {
+        use zeroclaw_api::model_provider::ChatMessage;
+
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+        let sessions = zeroclaw_infra::make_session_backend(workspace, "jsonl").unwrap();
+        // Past the archive window, and past the purge window as well.
+        for (key, days_idle) in [("idle", 10), ("long_idle", 40)] {
+            sessions.append(key, &ChatMessage::user("hello")).unwrap();
+            let file = workspace.join("sessions").join(format!("{key}.jsonl"));
+            set_old_mtime(&file, days_idle);
+        }
+
+        run_if_due(&default_cfg(), workspace).unwrap();
+
+        for key in ["idle", "long_idle"] {
+            assert_eq!(
+                sessions.load(key).len(),
+                1,
+                "session {key} should keep its history"
+            );
+        }
+    }
+
+    #[test]
+    fn archives_old_migrated_jsonl_session_files() {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path();
         let sessions_dir = workspace.join("sessions");
         fs::create_dir_all(&sessions_dir).unwrap();
 
-        let legacy_file = sessions_dir.join("legacy_session.jsonl");
-        fs::write(&legacy_file, "legacy session").unwrap();
-        set_old_mtime(&legacy_file, 10);
+        let migrated = sessions_dir.join("old_session.jsonl.migrated");
+        fs::write(&migrated, "migrated session").unwrap();
+        set_old_mtime(&migrated, 10);
 
         run_if_due(&default_cfg(), workspace).unwrap();
 
-        assert!(
-            !legacy_file.exists(),
-            "old legacy JSONL session file should be archived"
-        );
+        assert!(!migrated.exists());
         assert!(
             sessions_dir
                 .join("archive")
-                .join("legacy_session.jsonl")
-                .exists(),
-            "archived legacy JSONL session file should exist"
+                .join("old_session.jsonl.migrated")
+                .exists()
         );
     }
 

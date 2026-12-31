@@ -376,7 +376,9 @@ This step matters — bad eval queries lead to bad descriptions.
 
 Tell the user: "This will take some time — I'll run the optimization loop in the background and check on it periodically."
 
-Save the eval set to the workspace, then run in the background:
+Save the eval set to the workspace, then run from the skill-creator directory (`.agents/skills/skill-creator/` in this repo). The `claude` CLI must be on `PATH`. The evaluator finds the project root and writes temporary commands to `.claude/commands/` for Claude Code to discover; the repository skills stay in `.agents/skills/`.
+
+Run in the background:
 
 ```bash
 python -m scripts.run_loop \
