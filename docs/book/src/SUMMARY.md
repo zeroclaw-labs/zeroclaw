@@ -211,6 +211,7 @@
   - [PR workflow](./maintainers/pr-workflow.md)
   - [Reviewer playbook](./maintainers/reviewer-playbook.md)
   - [Labels](./maintainers/labels.md)
+  - [Stability tiers](./maintainers/stability-tiers.md)
   - [Superseding PRs](./maintainers/superseding.md)
   - [Release runbook](./maintainers/release-runbook.md)
   - [Release artifact verification](./maintainers/release-verification.md)
