@@ -919,11 +919,7 @@ impl Chat {
                 Ok(result)
             }
             Err(failure) => {
-                if let Err(code) =
-                    crate::dashboard_session::session_admits_now(&mut self.watch, &self.state).await
-                {
-                    return Err(code);
-                }
+                crate::dashboard_session::session_admits_now(&mut self.watch, &self.state).await?;
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
