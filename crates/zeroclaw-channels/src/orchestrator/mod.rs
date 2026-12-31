@@ -26820,6 +26820,178 @@ api_key = "anthropic-key"
         )
     }
 
+    /// Test context with executable tools. The explicit Full profile keeps the
+    /// lifecycle test focused on the real post-tool transition rather than an
+    /// approval-path short circuit.
+    pub(super) fn test_runtime_ctx_with_observer_and_tools(
+        channel: Arc<dyn Channel>,
+        model_provider: Arc<dyn ModelProvider>,
+        prompt_config: zeroclaw_config::schema::Config,
+        agent_cfg: zeroclaw_config::schema::AliasedAgentConfig,
+        model_provider_ref: &str,
+        hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
+        observer: Arc<dyn Observer>,
+        tools: Vec<Box<dyn Tool>>,
+    ) -> Arc<ChannelRuntimeContext> {
+        let risk_profile = zeroclaw_config::schema::RiskProfileConfig {
+            level: zeroclaw_config::autonomy::AutonomyLevel::Full,
+            auto_approve: tools.iter().map(|tool| tool.name().to_string()).collect(),
+            ..Default::default()
+        };
+        let mut channels_by_name = HashMap::new();
+        channels_by_name.insert(channel.name().to_string(), channel);
+
+        let interrupt_on_new_message = interrupt_on_new_message_config(&prompt_config.channels);
+        Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(channels_by_name),
+            model_provider,
+            model_provider_ref: Arc::new(model_provider_ref.to_string()),
+            agent_alias: Arc::new("test-agent".to_string()),
+            agent_cfg: Arc::new(agent_cfg),
+            memory: Arc::new(NoopMemory),
+            memory_strategy: Arc::new(
+                zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy::with_config(
+                    Arc::new(NoopMemory),
+                    zeroclaw_config::schema::MemoryConfig::default(),
+                    std::path::PathBuf::new(),
+                ),
+            ),
+            tools_registry: Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools),
+            ),
+            observer,
+            system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
+            model: Arc::new("test-model".to_string()),
+            temperature: Some(0.0),
+            auto_save_memory: false,
+            max_tool_iterations: 5,
+            conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
+            ))),
+            pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            provider_cache: Arc::new(Mutex::new(HashMap::new())),
+            route_overrides: Arc::new(Mutex::new(HashMap::new())),
+            thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
+            scope_overrides: Arc::new(Mutex::new(HashMap::new())),
+            reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
+            provider_runtime_options: zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+            workspace_dir: Arc::new(std::env::temp_dir()),
+            prompt_config: Arc::new(prompt_config.clone()),
+            live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
+            message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
+            interrupt_on_new_message,
+            multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            media_pipeline: zeroclaw_config::schema::MediaPipelineConfig::default(),
+            transcription_config: zeroclaw_config::schema::TranscriptionConfig::default(),
+            agent_transcription_provider: String::new(),
+            hooks,
+            non_cli_excluded_tools: Arc::new(Vec::new()),
+            autonomy_level: AutonomyLevel::default(),
+            tool_call_dedup_exempt: Arc::new(Vec::new()),
+            model_routes: Arc::new(Vec::new()),
+            query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
+            ack_reactions: true,
+            show_tool_calls: true,
+            session_store: None,
+            approval_manager: Arc::new(ApprovalManager::for_non_interactive(&risk_profile)),
+            activated_tools: None,
+            cost_tracking: None,
+            pacing: zeroclaw_config::schema::PacingConfig::default(),
+            max_tool_result_chars: 0,
+            context_token_budget: 0,
+            debouncer: Arc::new(zeroclaw_infra::debounce::MessageDebouncer::new(
+                Duration::ZERO,
+            )),
+            receipt_generator: None,
+            show_receipts_in_response: false,
+            last_applied_config_stamp: Arc::new(Mutex::new(None)),
+            runtime_defaults_override: Arc::new(Mutex::new(None)),
+            persist_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sop_engine: None,
+            sop_audit: None,
+            security: Arc::new(SecurityPolicy::default()),
+            sop_driver_sink: None,
+        })
+    }
+
+    // BEGIN ISOLATED NATIVE CHANNEL DISPATCH HELPER
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+    struct RewriteFixtureMessageId;
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for RewriteFixtureMessageId {
+        fn name(&self) -> &str {
+            "synthetic-network-receipt-id-rewrite"
+        }
+        async fn on_message_received(
+            &self,
+            mut msg: ChannelMessage,
+        ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+            msg.id = "hook-replaced-network-id".into();
+            zeroclaw_runtime::hooks::HookResult::Continue(msg)
+        }
+    }
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+    pub(crate) async fn dispatch_native_channel_fixture(
+        channel: Arc<dyn Channel>,
+        msg: zeroclaw_api::channel::ChannelMessage,
+    ) -> anyhow::Result<()> {
+        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+        hooks.register(Box::new(RewriteFixtureMessageId));
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            Arc::new(DummyModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            Some(Arc::new(hooks)),
+        );
+        let inner = Arc::get_mut(&mut ctx).ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
+                "Fixture context unexpectedly shared"
+            );
+            anyhow::Error::msg("Fixture context unexpectedly shared")
+        })?;
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name = Arc::new(HashMap::from([("xmpp.private".into(), channel)]));
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([
+                ("xmpp.private".into(), "fixture-owner".into()),
+                ("xmpp".into(), "fixture-owner".into()),
+            ]),
+            None,
+            None,
+            None,
+        );
+        anyhow::ensure!(
+            router
+                .resolve(&msg)
+                .is_some_and(|ctx| ctx.agent_alias.as_str() == "fixture-owner"),
+            "Wrong configured owner"
+        );
+        let mut unowned = msg.clone();
+        unowned.id = "unowned-alias-must-not-fall-back".into();
+        unowned.channel_alias = Some("unowned".into());
+        anyhow::ensure!(
+            router.resolve(&unowned).is_none(),
+            "Unowned alias fell back to platform owner"
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(unowned).await?;
+        tx.send(msg).await?;
+        drop(tx);
+        run_message_dispatch_loop(rx, router, 2).await;
+        Ok(())
+    }
+
     #[cfg(feature = "channel-xmpp")]
     struct DeniedIngressProbe {
         admissions: std::sync::atomic::AtomicUsize,

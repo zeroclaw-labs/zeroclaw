@@ -151,17 +151,14 @@ const EMFILE: i32 = 24; // too many open files (this process)
 const ENFILE: i32 = 23; // too many open files (system-wide)
 
 fn is_recoverable_accept_error(e: &std::io::Error) -> bool {
-    if matches!(
-        e.kind(),
-        ErrorKind::ConnectionAborted | ErrorKind::Interrupted | ErrorKind::WouldBlock
-    ) {
-        return true;
-    }
     #[cfg(unix)]
     if matches!(e.raw_os_error(), Some(EMFILE) | Some(ENFILE)) {
         return true;
     }
-    false
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::Interrupted | ErrorKind::WouldBlock
+    )
 }
 
 pub fn socket_path(config: &Config) -> PathBuf {
