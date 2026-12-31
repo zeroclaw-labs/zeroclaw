@@ -840,8 +840,12 @@ impl CoreChat {
                 }
                 Err(ClientError::Disconnected(_)) => {}
                 Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED => {
-                    self.caller.end_session();
-                    return Err(CoreFailure::SessionEnded);
+                    // The runtime may require a fresh OIDC handshake after
+                    // its authorization generation moved while this renewal
+                    // was in flight. Leave the dashboard session intact so
+                    // SessionWatch can distinguish a narrowed grant (4403)
+                    // from an actually expired or revoked credential (4401).
+                    return Err(CoreFailure::Forbidden(error.message));
                 }
                 Err(ClientError::Rpc(error)) if error.code == FORBIDDEN => {
                     // A live grant can be narrowed while the bearer remains
