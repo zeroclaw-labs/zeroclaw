@@ -356,8 +356,14 @@ pub enum MemoryPolicyDecision {
 /// wrapper's routing.
 #[async_trait]
 pub trait Memory: Send + Sync + crate::attribution::Attributable {
-    /// Backend name
+    /// Display name, which can include a routing prefix.
     fn name(&self) -> &str;
+
+    /// Storage backend for comparisons with the configured store. Routing
+    /// wrappers forward this without changing their display name or owner.
+    fn backend_name(&self) -> &str {
+        self.name()
+    }
 
     /// The principal scope every operation through this handle is routed to,
     /// when it is a principal-plane view (the memory of a session pinned to

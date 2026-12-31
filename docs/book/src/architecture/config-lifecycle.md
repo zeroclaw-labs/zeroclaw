@@ -263,6 +263,11 @@ same registry settings as above. A pause can still take effect after
 other edits. The session reports adoption separately for memory and
 knowledge. Work already delegated keeps its original memory until it ends.
 
+The session checks that `memory/brain.db` is a regular file when it
+records the database identity. If the file is missing or is a symlink at
+that point, restore a regular file and open a new session. Replacing a
+database at the same path also requires a new session.
+
 If the session cannot stop using a disabled store, cannot resume safely,
 or would have to use a different database, it refuses prompts until a
 reload or a corrective edit. A chat opened with memory disabled can

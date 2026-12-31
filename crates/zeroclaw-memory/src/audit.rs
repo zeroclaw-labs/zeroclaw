@@ -180,6 +180,10 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         self.inner.name()
     }
 
+    fn backend_name(&self) -> &str {
+        self.inner.backend_name()
+    }
+
     fn refresh_embedder(
         &self,
         model_provider: &str,

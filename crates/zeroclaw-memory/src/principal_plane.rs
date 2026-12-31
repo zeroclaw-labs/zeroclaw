@@ -74,6 +74,10 @@ impl Memory for PrincipalPlaneMemory {
         &self.name
     }
 
+    fn backend_name(&self) -> &str {
+        self.inner.backend_name()
+    }
+
     fn principal_scope(&self) -> Option<PrincipalScope> {
         Some(self.scope.clone())
     }

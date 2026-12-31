@@ -983,6 +983,10 @@ impl Memory for NativeMemoryBinding {
         self.selected().name()
     }
 
+    fn backend_name(&self) -> &str {
+        self.selected().backend_name()
+    }
+
     fn principal_scope(&self) -> Option<zeroclaw_api::memory_traits::PrincipalScope> {
         self.selected().principal_scope()
     }

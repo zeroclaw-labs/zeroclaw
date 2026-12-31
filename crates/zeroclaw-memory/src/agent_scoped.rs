@@ -165,6 +165,10 @@ impl Memory for AgentScopedMemory {
         self.inner.name()
     }
 
+    fn backend_name(&self) -> &str {
+        self.inner.backend_name()
+    }
+
     // Private-plane operations already carry the authorized owner and agent
     // alias in `scope`. Forward them to the backend; the UUID-based shared
     // agent grants above must never replace that ownership predicate.

@@ -115,10 +115,19 @@ pub(super) struct RegistryRecipe {
 #[derive(Clone)]
 struct InstalledStore {
     memory: Arc<dyn Memory>,
-    identity: (u64, u64),
+    // Keep an unavailable initial identity distinct from an ineligible
+    // backend. A later file at this path cannot establish what we opened.
+    identity: Option<(u64, u64)>,
     // Witness of the most recent successful identity check for this session.
     // A full round trip through "none" can leave the backend name unchanged.
     verified: Option<ConfigRevision>,
+}
+
+impl InstalledStore {
+    fn matches_file(&self, config: &Config) -> bool {
+        self.identity
+            .is_some_and(|id| store_identity(config) == Some(id))
+    }
 }
 
 impl RegistryRecipe {
@@ -146,14 +155,11 @@ impl RegistryRecipe {
                 && config.memory.backend == "sqlite"
                 && memory.principal_scope().is_none()
                 && memory.name() == "sqlite")
-                .then(|| {
-                    store_identity(config).map(|identity| InstalledStore {
-                        memory: memory.clone(),
-                        identity,
-                        verified: None,
-                    })
-                })
-                .flatten(),
+                .then(|| InstalledStore {
+                    memory: memory.clone(),
+                    identity: store_identity(config),
+                    verified: None,
+                }),
             runtime: request.runtime.clone(),
             capabilities: capabilities.clone(),
             execution: execution?.clone(),
@@ -291,14 +297,18 @@ impl Agent {
         // with a store the settings no longer name, or without the one they
         // name. Supplied and explicitly memory-free sessions retain their
         // caller's own contract.
-        self.supplied_capabilities.is_none()
-            && self.inject_memory
-            && self
+        if self.supplied_capabilities.is_some()
+            || !self.inject_memory
+            || self
                 .provider_switch_config
                 .as_ref()
-                .is_some_and(|s| s.live.is_some())
-            && (config.memory.backend == "none" || matches!(self.memory.name(), "none" | "sqlite"))
-            && self.memory.name()
+                .is_none_or(|s| s.live.is_none())
+        {
+            return false;
+        }
+        let installed = self.memory.backend_name();
+        (config.memory.backend == "none" || matches!(installed, "none" | "sqlite"))
+            && installed
                 != zeroclaw_memory::configured_memory_backend(config, Some(&self.agent_alias))
     }
 
@@ -340,9 +350,8 @@ impl Agent {
         }
         let (_, healthy) = probe.filter(|(revision, _)| *revision == config.revision())?;
         let original = self.registry_recipe.as_mut()?.original_store.as_mut()?;
-        let matched = healthy
-            && Arc::ptr_eq(&self.memory, &original.memory)
-            && store_identity(config) == Some(original.identity);
+        let matched =
+            healthy && Arc::ptr_eq(&self.memory, &original.memory) && original.matches_file(config);
         if matched {
             original.verified = Some(config.revision());
         }
@@ -413,8 +422,7 @@ impl Agent {
                     .clone()
                     .context("no installed SQLite store")?;
                 ensure!(
-                    store_identity(&config) == Some(original.identity)
-                        && original.memory.health_check().await,
+                    original.matches_file(&config) && original.memory.health_check().await,
                     "original store unavailable"
                 );
                 original.memory
@@ -546,8 +554,7 @@ impl Agent {
                 .as_ref()
                 .and_then(|r| r.original_store.as_ref())
                 .is_some_and(|original| {
-                    Arc::ptr_eq(&original.memory, &memory)
-                        && store_identity(admitted) == Some(original.identity)
+                    Arc::ptr_eq(&original.memory, &memory) && original.matches_file(admitted)
                 })
         {
             return false;
@@ -606,5 +613,32 @@ impl Agent {
             original.verified = Some(admitted.revision());
         }
         true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unverified_store_cannot_adopt_a_later_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let memory = zeroclaw_memory::sqlite::SqliteMemory::new("fixture", tmp.path()).unwrap();
+        let path = tmp.path().join("memory/brain.db");
+        let original = tmp.path().join("memory/old.db");
+        std::fs::rename(&path, &original).unwrap();
+        let retained = InstalledStore {
+            memory: Arc::new(memory),
+            identity: store_identity(&config),
+            verified: None,
+        };
+        assert!(!retained.matches_file(&config));
+        std::fs::rename(original, path).unwrap();
+        assert!(store_identity(&config).is_some());
+        assert!(!retained.matches_file(&config));
     }
 }

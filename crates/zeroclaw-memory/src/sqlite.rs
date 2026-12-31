@@ -2564,9 +2564,29 @@ impl Memory for SqliteMemory {
 
     async fn health_check(&self) -> bool {
         let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || conn.lock().execute_batch("SELECT 1").is_ok())
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock();
+            // A query alone can succeed on an unlinked database. Ask the
+            // open connection whether it still owns the file at its path,
+            // including when replacement preceded the first path sample.
+            #[cfg(unix)]
+            {
+                let mut moved = -1;
+                if conn
+                    .file_control(
+                        rusqlite::DEFAULT_NAME,
+                        rusqlite::FileControl::HasMoved(&mut moved),
+                    )
+                    .is_err()
+                    || moved != 0
+                {
+                    return false;
+                }
+            }
+            conn.execute_batch("SELECT 1").is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn reindex(&self) -> anyhow::Result<usize> {
@@ -2999,6 +3019,23 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mem = SqliteMemory::new("test", tmp.path()).unwrap();
         (tmp, mem)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_check_follows_the_open_database_across_path_replacement() {
+        let (tmp, memory) = temp_sqlite();
+        assert!(memory.health_check().await);
+        let path = tmp.path().join("memory/brain.db");
+        let moved = tmp.path().join("memory/original.db");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, []).unwrap();
+        // The session could first inspect the pathname here. A query on
+        // the old connection alone still succeeds after replacement.
+        assert!(memory.connection().lock().execute_batch("SELECT 1").is_ok());
+        assert!(!memory.health_check().await);
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(memory.health_check().await);
     }
 
     #[tokio::test]

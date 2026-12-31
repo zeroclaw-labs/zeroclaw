@@ -31022,6 +31022,49 @@ mod tests {
         assert!(got.to_string().contains("alice-on-test-agent"), "{got}");
     }
 
+    #[tokio::test]
+    async fn live_store_owned_chat_with_memory_off_starts_and_restores() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = two_user_config_with_administrator_alice(&tmp);
+        config.memory.backend = "none".into();
+        config.memory.embedding_provider = "none".into();
+        config.reliability.provider_retries = 0;
+        let provider = config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap();
+        provider.uri = Some(server.uri());
+        provider.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let owner = scoped_dispatcher(&fixture.ctx, 4242).await;
+        let sid = "owned-no-memory";
+        for restore in [false, true] {
+            if restore {
+                assert!(sessions.remove(sid).await);
+            }
+            owner
+                .handle_session_new_for_test(&json!({
+                    "agent_alias":"test-agent", "session_id":sid, "chat_mode":"chat"
+                }))
+                .await
+                .unwrap();
+            let agent = sessions.get_agent(sid).await.unwrap();
+            assert_eq!(agent.lock().await.memory_principal(), Some("user:alice"));
+            answer(&owner, sid)
+                .await
+                .expect("no backend change to apply");
+        }
+        let sent = server.received_requests().await.unwrap().len();
+        assert_eq!(sent, 2);
+        // A real switch still requires reconstruction for an owned session.
+        edit_after_opening(&owner, |config| config.memory.backend = "sqlite".into());
+        assert_eq!(answer(&owner, sid).await.unwrap_err().code, INVALID_PARAMS);
+        assert_eq!(server.received_requests().await.unwrap().len(), sent);
+    }
+
     /// An owned session's memory handle is pinned to the owner's private
     /// plane at construction and stays there whoever prompts it later; the
     /// shared operator's session keeps the shared handle.
@@ -50229,6 +50272,36 @@ mod tests {
                         && r["revision"] == saved["revision"])
             );
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_needs_a_regular_file_at_first_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = answering_model().await;
+        let config = live_store_fixture(&tmp, &server.uri());
+        let db = config.data_dir.join("memory/brain.db");
+        let target = db.with_extension("original");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&target, []).unwrap();
+        std::os::unix::fs::symlink(&target, &db).unwrap();
+        let (dispatcher, _rx, _sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        assert_eq!(
+            answer(&dispatcher, &sid).await.unwrap_err().code,
+            INVALID_PARAMS
+        );
+
+        // Even making the original inode visible as a regular file cannot
+        // retroactively establish the missing witness at session creation.
+        let link = db.with_extension("hardlink");
+        std::fs::hard_link(&target, &link).unwrap();
+        std::fs::rename(link, &db).unwrap();
+        assert_eq!(
+            answer(&dispatcher, &sid).await.unwrap_err().code,
+            INVALID_PARAMS
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
