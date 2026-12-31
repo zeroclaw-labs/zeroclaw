@@ -3221,7 +3221,8 @@ pub(crate) mod tests {
         let mut config = zeroclaw_config::schema::Config::default();
         config.cost.enabled = true;
         let tracker =
-            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path(), "jsonl")
+                .unwrap();
         for (reported, reasoning) in [(true, Some(0)), (false, None)] {
             let mut usage =
                 zeroclaw_config::cost::TokenUsage::new("test/model", 100, 25, 0, 0., 0., 0.);

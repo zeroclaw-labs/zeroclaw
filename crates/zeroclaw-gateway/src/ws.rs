@@ -3087,6 +3087,23 @@ async fn send_terminal_ws_frame(
     }
 }
 
+fn record_session_prompt_load_failure(session_key: &str, error: &std::io::Error) {
+    let span = ::zeroclaw_log::info_span!(
+        target: "zeroclaw_log_internal_scope",
+        "zeroclaw_scope",
+        session_key = %session_key,
+        channel = WS_CHANNEL_KEY,
+    );
+    let _guard = span.entered();
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+        "Failed to load persistent session prompts"
+    );
+}
+
 #[cfg(test)]
 mod tests {
 

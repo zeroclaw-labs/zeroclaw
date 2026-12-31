@@ -1037,6 +1037,56 @@ pub async fn handle_api_channel_bind(
     .into_response()
 }
 
+fn load_on_disk_for_drift(raw: &str) -> Option<Box<zeroclaw_config::schema::Config>> {
+    match zeroclaw_config::migration::migrate_to_current(raw) {
+        Ok(config) => Some(Box::new(config)),
+        // Not TOML: nothing to salvage, and the salvaging loader would log
+        // the parser's message, which quotes the offending line.
+        Err(_) if toml::from_str::<toml::Value>(raw).is_err() => None,
+        Err(_) => {
+            let load = Box::new(zeroclaw_config::migration::migrate_to_current_salvaged(raw));
+            if load
+                .dropped_security
+                .iter()
+                .any(|path| path == zeroclaw_config::migration::WHOLE_CONFIG_SENTINEL)
+            {
+                return None;
+            }
+            Some(Box::new(load.config))
+        }
+    }
+}
+
+/// The on-disk config the drift check compares with, from its loading task.
+/// A task that did not finish (a panic in the loader, a runtime shutting
+/// down) says nothing about the file, so it is not reported as malformed.
+/// The panic payload stays out of the message: it is shown to the dashboard.
+fn on_disk_for_drift(
+    loaded: Result<Option<Box<zeroclaw_config::schema::Config>>, tokio::task::JoinError>,
+) -> Result<Box<zeroclaw_config::schema::Config>, ConfigApiError> {
+    match loaded {
+        Ok(Some(config)) => Ok(config),
+        Ok(None) => Err(ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "cannot compare changes because the canonical config is malformed",
+        )),
+        Err(join_error) => {
+            let how = if join_error.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            Err(ConfigApiError::new(
+                ConfigApiCode::ConfigChangedExternally,
+                format!(
+                    "cannot compare changes because loading the canonical config did not \
+                     finish (the loading task {how})"
+                ),
+            ))
+        }
+    }
+}
+
 /// Fields the gateway owns end-to-end (mints, rotates, persists itself).
 /// They're skipped by [`compute_drift`] so the dashboard doesn't surface a
 /// banner the operator can't act on. Add new entries here when a similar
@@ -1078,13 +1128,9 @@ async fn compare_drift(
         }
     };
 
-    // Re-parse the on-disk form into a fresh Config for value-by-value comparison.
-    let mut on_disk = toml::from_str::<zeroclaw_config::schema::Config>(&raw).map_err(|_| {
-        ConfigApiError::new(
-            ConfigApiCode::ConfigChangedExternally,
-            "cannot compare changes because the canonical config is malformed",
-        )
-    })?;
+    // Keep the migration/loader stack on its own blocking-thread stack.
+    let loaded = tokio::task::spawn_blocking(move || load_on_disk_for_drift(&raw)).await;
+    let mut on_disk = on_disk_for_drift(loaded)?;
     on_disk.config_path = path.clone();
 
     let in_memory_props: std::collections::HashMap<String, zeroclaw_config::traits::PropFieldInfo> =
