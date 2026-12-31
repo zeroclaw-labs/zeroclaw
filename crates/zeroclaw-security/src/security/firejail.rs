@@ -42,22 +42,83 @@ const PRIVATE_DEV_OVERRIDE_PREFIX: &str = "--keep-dev-";
 fn home_dir() -> Option<PathBuf> {
     home_dir_with(
         std::env::var_os("HOME").filter(|home| !home.is_empty()),
-        || directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()),
+        account_home,
     )
 }
 
 /// Resolve the home directory Firejail will hide.
 ///
-/// Firejail reads the account home from the password database, not `$HOME`,
-/// so a daemon started without `HOME` must still compare paths against that
-/// account home. The config resolver already falls back to
-/// `directories::UserDirs` when expanding `~`; matching it here keeps the
-/// workspace visible instead of hidden behind `--private`.
+/// Firejail reads the account home from the password database, not `$HOME`.
+/// A service can therefore run with `HOME` pointing elsewhere while Firejail
+/// still hides the password-database home. Compare paths against that account
+/// home so a workspace under it is kept visible instead of being hidden behind
+/// `--private`. The environment value is accepted only so the regression test
+/// can prove it is ignored.
 fn home_dir_with(
-    env_home: Option<OsString>,
+    _env_home: Option<OsString>,
     account_home: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    env_home.map(PathBuf::from).or_else(account_home)
+    account_home()
+}
+
+/// Current user's home directory from the password database (`getpwuid_r`).
+///
+/// This is the directory Firejail resolves from the account, so it is the
+/// source of truth for whether a path needs whitelisting. `$HOME` is not
+/// interchangeable with it for a service whose environment was overridden.
+fn account_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::{CStr, OsString};
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStringExt;
+
+        const MAX_BUFFER_BYTES: usize = 1 << 20;
+        let uid = unsafe { libc::getuid() };
+        let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+        let mut size = usize::try_from(suggested)
+            .ok()
+            .filter(|size| *size > 0)
+            .unwrap_or(1024);
+        loop {
+            let mut buffer = vec![0u8; size];
+            let mut entry = MaybeUninit::<libc::passwd>::zeroed();
+            let mut result = std::ptr::null_mut();
+            // SAFETY: the buffer and output slot are valid for the call's
+            // lifetime, and `getpwuid_r` writes only into them.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast::<libc::c_char>(),
+                    buffer.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && size < MAX_BUFFER_BYTES {
+                size = (size * 2).min(MAX_BUFFER_BYTES);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwuid_r` returned success and initialized `entry`.
+            let entry = unsafe { entry.assume_init() };
+            if entry.pw_dir.is_null() {
+                return None;
+            }
+            // SAFETY: `pw_dir` is a NUL-terminated string owned by `entry`'s buffer.
+            let bytes = unsafe { CStr::from_ptr(entry.pw_dir) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(OsString::from_vec(bytes.to_vec())));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+    }
 }
 
 fn absolute_path(path: &Path) -> Option<PathBuf> {
@@ -724,6 +785,43 @@ mod tests {
     }
 
     #[test]
+    fn workspace_under_account_home_stays_visible_when_env_home_points_elsewhere() {
+        let account_home = tempfile::tempdir().unwrap();
+        let env_home = tempfile::tempdir().unwrap();
+        let workspace = account_home.path().join("agents/a/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let resolved_home = home_dir_with(Some(env_home.path().as_os_str().to_os_string()), || {
+            Some(account_home.path().to_path_buf())
+        });
+        assert_eq!(
+            resolved_home.as_deref(),
+            Some(account_home.path()),
+            "isolated account home must win over the environment HOME"
+        );
+
+        let sandbox = FirejailSandbox::for_test();
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(&workspace);
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                resolved_home.as_deref(),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            args.contains(&format!("--whitelist={}", workspace.display())),
+            "workspace under the account home must stay visible: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--private".to_string()),
+            "the account home is the isolation boundary, not the environment HOME: {args:?}"
+        );
+    }
+
+    #[test]
     fn firejail_whitelists_allowed_roots_under_home_and_keeps_read_only_roots_read_only() {
         let home = tempfile::tempdir().unwrap();
         let writable_root = home.path().join("shared/writable");
@@ -804,17 +902,33 @@ mod tests {
     }
 
     #[test]
-    fn home_dir_falls_back_to_the_account_home_when_home_is_unset() {
+    fn home_dir_uses_the_account_home_and_ignores_home_env() {
         let account_home = PathBuf::from("/account/home");
         assert_eq!(
             home_dir_with(None, || Some(account_home.clone())),
             Some(account_home.clone())
         );
         assert_eq!(
-            home_dir_with(Some(OsString::from("/env/home")), || Some(account_home)),
-            Some(PathBuf::from("/env/home"))
+            home_dir_with(Some(OsString::from("/env/home")), || Some(
+                account_home.clone()
+            )),
+            Some(account_home)
         );
-        assert_eq!(home_dir_with(None, || None), None);
+        assert_eq!(
+            home_dir_with(Some(OsString::from("/env/home")), || None),
+            None,
+            "an environment HOME must not be used when the account home is unavailable"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn account_home_lookup_resolves_the_current_user() {
+        let home = account_home().expect("current Linux user must have a password-database home");
+        assert!(
+            home.is_absolute(),
+            "password-database home must be an absolute path: {home:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
