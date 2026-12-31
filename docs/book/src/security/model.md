@@ -85,10 +85,12 @@ Listing a tool in `allowed_commands` does not admit every way to call it. The va
 | `python`, `python3` | `-c` and `-m`, also inside a flag group such as `-Ic`; a program from a pipe, heredoc or here-string |
 | `node` | `-e`, `-p`, `data:` URLs and `--entry-url`; a program from a pipe, heredoc or here-string |
 | `npm` | Every subcommand outside a reviewed list. `run`, `test`, `ls`, `view`, `outdated` and `audit` work; `exec`, `install`, `init <name>`, `pkg set` and their aliases do not. Options that name a program or a settings file, such as `--script-shell`, `--node-options` and `--userconfig` |
-| `pip`, `pip3` | Every subcommand outside a reviewed list. `list`, `show`, `check`, `freeze` and `uninstall` work; `install`, `download` and `wheel` do not. `--python` |
+| `pip`, `pip3` | Every subcommand outside a reviewed list. `list`, `show`, `check`, `freeze` and `uninstall` work; `install`, `download` and `wheel` do not. Options outside a reviewed list, such as `--python`, `--log` and `--cache-dir` |
 | `cargo` | `install` and `--config`; compiler flags `-C` and `-Z` after `--` for `rustc`, `rustdoc` and `clippy` |
 | `find` | `-exec`, `-ok` and their variants; `-delete`, `-fprint`, `-fprintf` and `-fls` |
 | `git` | Options and subcommands that start a helper program, such as `--upload-pack`, `difftool` and `submodule foreach` |
+
+Subcommands of these tools that commit, publish, sign in, delete files or change what is installed are rated medium risk and need approval, for example `npm version patch`, `pip uninstall` and `cargo publish`.
 
 A script may still read data from a pipe: `cat data.json | python3 report.py` is allowed.
 

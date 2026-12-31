@@ -3048,8 +3048,9 @@ fn npm_option_names_program(arg: &str) -> bool {
 ///
 /// npm resolves aliases, misspellings and unique prefixes (`x`, `isntall`,
 /// `exe`) to commands that install packages or run a command the caller names,
-/// so a list of refused names can never be complete. The names here run
-/// scripts the project already has, or only read.
+/// so a list of refused names can never be complete. The low-risk names here
+/// read, run scripts the project already has, or write one file that npm names
+/// itself (`init -y`, `pack`).
 fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
     let (subcommand, rest) = package_tool_subcommand("npm", args)?;
     if rest
@@ -3060,14 +3061,19 @@ fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
         return None;
     }
     let first = rest.first().map(String::as_str);
+    let only_options = rest.iter().all(|arg| arg.starts_with('-') && arg != "--");
     let reviewed = match subcommand {
         "update" | "up" | "upgrade" | "udpate" | "uninstall" | "remove" | "rm" | "r" | "un"
         | "unlink" | "publish" => return Some(CommandRiskLevel::Medium),
+        // `version <new>` changes the package, commits and tags, and runs
+        // scripts around that. Alone it prints versions.
+        "version" if !only_options => return Some(CommandRiskLevel::Medium),
         "" | "test" | "t" | "tst" | "run" | "run-script" | "rum" | "urn" | "start" | "stop"
         | "restart" | "ls" | "list" | "la" | "ll" | "view" | "info" | "show" | "v" | "outdated"
         | "explain" | "why" | "query" | "search" | "s" | "se" | "find" | "root" | "prefix"
-        | "ping" | "whoami" | "fund" | "doctor" | "sbom" | "get" | "help" | "help-search"
-        | "version" => true,
+        | "ping" | "whoami" | "doctor" | "sbom" | "get" | "help" | "help-search" | "version" => {
+            true
+        }
         // `fix` installs packages.
         "audit" => !rest.iter().any(|arg| arg == "fix"),
         // `set` can write the scripts that `npm run` executes.
@@ -3078,31 +3084,113 @@ fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
         "init" => rest
             .iter()
             .all(|arg| matches!(arg.as_str(), "-y" | "--yes")),
-        // `pack <git url>` runs that repository's scripts.
-        "pack" => rest.iter().all(|arg| arg.starts_with('-') && arg != "--"),
+        // `pack <git url>` runs that repository's scripts, and `fund <package>`
+        // opens a browser, as `docs` and `repo` do.
+        "fund" | "pack" => only_options,
         _ => false,
     };
     reviewed.then_some(CommandRiskLevel::Low)
 }
 
-/// Whether a pip command line neither builds a package nor names a program.
-/// `wheel` and `lock` run a package's build code, and `--python <program>` runs
-/// that program.
-fn pip_args_are_reviewed(args: &[String]) -> bool {
-    let Some((subcommand, rest)) = package_tool_subcommand("pip", args) else {
-        return false;
-    };
-    match subcommand {
-        "" | "cache" | "check" | "debug" | "freeze" | "hash" | "help" | "index" | "inspect"
-        | "list" | "search" | "show" | "uninstall" => true,
-        // `edit` opens the program `--editor` names, and `set` can redirect
-        // later installs.
-        "config" => matches!(
-            rest.first().map(String::as_str),
-            Some("get" | "list" | "debug")
-        ),
-        _ => false,
+/// Whether this policy has reviewed a word that follows a pip subcommand.
+///
+/// pip takes its general options there too, and some choose a file or folder to
+/// write: `--log <file>` appends to any file. It also accepts unique prefixes,
+/// so `--local` means `--local-log` for a subcommand without a `--local` of its
+/// own. A long option therefore has to be the full name of one that is listed
+/// for its subcommand. Values and one-letter options pass, because no one-letter
+/// option does any of this.
+fn pip_word_is_reviewed(subcommand: &str, word: &str) -> bool {
+    if !word.starts_with("--") {
+        return true;
     }
+    let option = word.split_once('=').map_or(word, |(name, _)| name);
+    package_tool_option_takes_value("pip", option).is_some()
+        || matches!(
+            (subcommand, option),
+            ("cache" | "list", "--format")
+                | ("config", "--global" | "--site" | "--user")
+                | (
+                    "debug" | "index",
+                    "--abi" | "--implementation" | "--platform" | "--python-version",
+                )
+                | ("freeze", "--all")
+                | (
+                    "freeze" | "inspect" | "list",
+                    "--local" | "--path" | "--user"
+                )
+                | ("freeze" | "list", "--exclude" | "--exclude-editable")
+                | ("freeze" | "uninstall", "--requirement")
+                | ("hash", "--algorithm")
+                | ("index", "--ignore-requires-python" | "--json")
+                | (
+                    "index" | "list",
+                    "--all-releases"
+                        | "--extra-index-url"
+                        | "--find-links"
+                        | "--index-url"
+                        | "--no-binary"
+                        | "--no-index"
+                        | "--only-binary"
+                        | "--only-final"
+                        | "--pre"
+                        | "--prefer-binary"
+                        | "--pypi-url"
+                        | "--refresh-package"
+                        | "--uploaded-prior-to",
+                )
+                | ("index" | "list" | "search", "--retries" | "--timeout")
+                | (
+                    "list",
+                    "--editable"
+                        | "--include-editable"
+                        | "--not-required"
+                        | "--outdated"
+                        | "--uptodate",
+                )
+                | ("search", "--index")
+                | ("show", "--files")
+                | (
+                    "uninstall",
+                    "--break-system-packages" | "--root-user-action" | "--yes",
+                )
+        )
+}
+
+/// The risk of a pip command line, or `None` for one this policy has not
+/// reviewed. `wheel` and `lock` run a package's build code, as `install` and
+/// `download` do, and `--python <program>` runs that program.
+fn pip_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
+    let (subcommand, rest) = package_tool_subcommand("pip", args)?;
+    if !rest
+        .iter()
+        .all(|word| pip_word_is_reviewed(subcommand, word))
+    {
+        return None;
+    }
+    let reviewed = match subcommand {
+        "uninstall" => return Some(CommandRiskLevel::Medium),
+        // `purge` and `remove` delete files.
+        "cache"
+            if !matches!(
+                rest.first().map(String::as_str),
+                Some("dir" | "info" | "list")
+            ) =>
+        {
+            return Some(CommandRiskLevel::Medium);
+        }
+        "" | "cache" | "check" | "debug" | "freeze" | "hash" | "help" | "index" | "inspect"
+        | "list" | "search" | "show" => true,
+        // `edit` opens the program `--editor` names, and `set` can redirect
+        // later installs. The options reviewed for `config` take no value, so
+        // the first other word is what it does.
+        "config" => rest
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .is_some_and(|action| matches!(action.as_str(), "get" | "list" | "debug")),
+        _ => false,
+    };
+    reviewed.then_some(CommandRiskLevel::Low)
 }
 
 /// The cargo subcommand after a `+toolchain` and global options.
@@ -5896,6 +5984,7 @@ fn generic_segment_risk(
             CommandRiskLevel::Low
         }),
         "npm" => Some(npm_command_risk(args).unwrap_or(CommandRiskLevel::Medium)),
+        "pip" | "pip3" => Some(pip_command_risk(args).unwrap_or(CommandRiskLevel::Medium)),
         "pnpm" | "yarn" => Some(
             if args.first().is_some_and(|verb| {
                 let verb = verb.to_ascii_lowercase();
@@ -5915,7 +6004,17 @@ fn generic_segment_risk(
                 let verb = verb.to_ascii_lowercase();
                 matches!(
                     verb.as_str(),
-                    "add" | "remove" | "rm" | "install" | "clean" | "publish"
+                    "add"
+                        | "remove"
+                        | "rm"
+                        | "install"
+                        | "uninstall"
+                        | "clean"
+                        | "publish"
+                        | "yank"
+                        | "owner"
+                        | "login"
+                        | "logout"
                 )
             }) {
                 CommandRiskLevel::Medium
@@ -6048,6 +6147,9 @@ impl SecurityPolicy {
                         | "fish"
                         | "wsl"
                 )
+                // `generic_segment_risk` rates pip for the other shells. Here it
+                // stays with the names PowerShell could resolve to anything.
+                || matches!(base, "pip" | "pip3")
             {
                 return CommandRiskLevel::High;
             }
@@ -6772,7 +6874,7 @@ impl SecurityPolicy {
                 // install/download fetch external packages; setup.py runs arbitrary code
                 // Ref: https://blog.phylum.io/python-package-installation-attacks/
                 !args.iter().any(|arg| arg == "install" || arg == "download")
-                    && pip_args_are_reviewed(args_cased)
+                    && pip_command_risk(args_cased).is_some()
             }
             "npm" => {
                 // exec can fetch+run remote packages (npx behavior)
@@ -12534,6 +12636,9 @@ mod tests {
             "npm init --workspace=a",
             "npm pack git+https://example.com/a.git",
             "npm cache add git+https://example.com/a.git",
+            // Commands that open a browser.
+            "npm docs some-package",
+            "npm fund some-package",
             // Settings and scripts that a later npm command runs.
             "npm pkg set scripts.a=id",
             "npm pkg --workspace get set scripts.a=id",
@@ -12566,6 +12671,7 @@ mod tests {
             "npm config get registry",
             "npm init -y",
             "npm pack --dry-run",
+            "npm fund --json",
             "npm --version",
         ] {
             assert!(p.is_command_allowed(command), "{command:?}");
@@ -12605,6 +12711,7 @@ mod tests {
             "pip config edit --editor ./a",
             "pip config --editor ./a edit",
             "pip config set global.index-url https://example.com",
+            "pip config --user set global.index-url https://example.com",
         ] {
             assert!(!p.is_command_allowed(command), "{command:?}");
         }
@@ -12614,6 +12721,49 @@ mod tests {
             "pip check",
             "pip index versions requests",
             "pip config list",
+        ] {
+            assert!(p.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn pip_options_after_the_subcommand_are_reviewed() {
+        let p = default_policy();
+        for command in [
+            "pip list --python ./a",
+            "pip list --python=./a",
+            "pip3 list --pyth=./a",
+            // Every name of the option that appends to a file.
+            "pip list --log ./a",
+            "pip list --log=./a",
+            "pip check --log-file ./a",
+            "pip freeze --local-log=./a",
+            "pip show requests --log ./a",
+            // pip accepts any unique prefix, and `show` has no `--local`.
+            "pip list --log-f ./a",
+            "pip show --local ./a requests",
+            "pip show --local=./a requests",
+            "pip cache purge --cache-dir ./a",
+            "pip cache purge --cache-dir=./a",
+            "pip config list --editor ./a",
+            "pip config list --editor=./a",
+            "pip list --unknown",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command:?}");
+        }
+        for command in [
+            "pip list --local --format json",
+            "pip list --outdated --format=json --index-url https://example.com/simple",
+            "pip list -o --timeout 5",
+            "pip freeze --local --exclude setuptools -r requirements.txt",
+            "pip show --files requests",
+            "pip show -f --no-color requests",
+            "pip index versions requests --pre --python-version 3.12",
+            "pip inspect --local",
+            "pip hash --algorithm sha512 dist/a.whl",
+            "pip cache list --format abspath",
+            "pip config --user list",
+            "pip uninstall --yes -r requirements.txt",
         ] {
             assert!(p.is_command_allowed(command), "{command:?}");
         }
@@ -12697,13 +12847,29 @@ mod tests {
             "npm --silent update",
             "npm rm some-package",
             "npm --silent publish",
+            "npm version patch",
+            "npm version 1.2.3 --no-git-tag-version",
+            "npm version --preid beta prerelease",
+            "npm version -- patch",
+            "npm --silent version patch",
+            "pip uninstall -y some-package",
+            "pip3 --quiet uninstall some-package",
+            "pip cache purge",
+            "pip cache remove some-package",
             // Refused by the default allowlist, and never low risk without it.
             "npm x -c id",
+            "pip install some-package",
+            "pip list --log ./a",
             "cargo add serde",
             "cargo -q add serde",
             "cargo +nightly add serde",
             "cargo --color never publish",
             "cargo rm serde",
+            "cargo uninstall some-tool",
+            "cargo owner --add someone some-crate",
+            "cargo -q yank --version 1.0.0 some-crate",
+            "cargo login",
+            "cargo logout",
             "cargo --unknown build",
         ] {
             assert_eq!(
@@ -12715,6 +12881,11 @@ mod tests {
         for command in [
             "npm --silent run build",
             "npm --version",
+            "npm version",
+            "npm version --json",
+            "pip list --outdated",
+            "pip --quiet show some-package",
+            "pip cache dir",
             "cargo -q test add",
             "cargo +nightly fmt",
             "cargo --version",
@@ -12725,6 +12896,11 @@ mod tests {
                 "{command:?}"
             );
         }
+        // PowerShell can resolve a name it does not know to an alias or script.
+        assert_eq!(
+            p.command_risk_level_for_shell("pip list", ShellDialect::PowerShell),
+            CommandRiskLevel::High
+        );
     }
 
     #[test]
@@ -12742,6 +12918,7 @@ mod tests {
             "npm --prefix 'a run\" x -c id \"b'",
             "npm --prefix '' run x",
             "cargo run 'a b\" --config \"c'",
+            "pip list '--log=./a'",
         ] {
             assert!(
                 !p.is_command_allowed_for_shell(command, ShellDialect::PowerShell),
