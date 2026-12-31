@@ -576,10 +576,10 @@ pub(crate) async fn reconcile_slash_commands(
         .collect();
     let ask_desired = desired_names.contains("ask");
     // Best-effort cleanup of the now-inactive scope first; a 429 surfaces the
-    // cooldown like any active-scope pass would. A failed delete of a disabled
-    // `/ask` is not best-effort: the pass still updates the active scope, then
-    // reports Err so the fingerprint is not recorded and the next READY retries.
-    let mut failed_disabled_ask_deletes = 0usize;
+    // cooldown like any active-scope pass would. During opt-out, a failed
+    // listing or /ask delete leaves cleanup unconfirmed. Finish the active
+    // pass but keep the fingerprint pending so the next READY retries.
+    let mut ask_cleanup_failures = 0usize;
     for base in &inactive {
         match reap_all_owned_commands(
             client,
@@ -587,7 +587,7 @@ pub(crate) async fn reconcile_slash_commands(
             base,
             &projection_owned,
             ask_desired,
-            &mut failed_disabled_ask_deletes,
+            &mut ask_cleanup_failures,
         )
         .await?
         {
@@ -606,9 +606,9 @@ pub(crate) async fn reconcile_slash_commands(
             return Ok(ReconcileOutcome::RateLimited { until });
         }
     }
-    if failed_disabled_ask_deletes > 0 {
+    if ask_cleanup_failures > 0 {
         anyhow::bail!(
-            "{failed_disabled_ask_deletes} disabled /ask delete(s) failed in the inactive slash scope; \
+            "{ask_cleanup_failures} inactive slash scope cleanup failure(s) while disabling /ask; \
              reconcile not recorded, next READY retries"
         );
     }
@@ -621,7 +621,7 @@ async fn reap_all_owned_commands(
     base: &str,
     projection_owned: &[&serde_json::Value],
     ask_desired: bool,
-    failed_disabled_ask_deletes: &mut usize,
+    ask_cleanup_failures: &mut usize,
 ) -> anyhow::Result<ReconcileOutcome> {
     // `with_localizations=true` so the listing echoes the full `*_localizations`
     // dictionaries; without it Discord returns them null and our `/ask`
@@ -645,11 +645,11 @@ async fn reap_all_owned_commands(
                 .with_attrs(::serde_json::json!({"status": resp.status().as_u16()})),
             "inactive-scope command listing failed; skipping cross-scope cleanup"
         );
+        if !ask_desired {
+            *ask_cleanup_failures += 1;
+        }
         return Ok(ReconcileOutcome::Reconciled);
     }
-    // Best-effort: a malformed listing body must not abort the (more important)
-    // active-scope reconcile - log and skip cross-scope cleanup, as for a failed
-    // listing status above.
     let existing: Vec<serde_json::Value> = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
@@ -659,6 +659,9 @@ async fn reap_all_owned_commands(
                     .with_attrs(::serde_json::json!({"err": e.without_url().to_string()})),
                 "inactive-scope command listing returned an unparseable body; skipping cross-scope cleanup"
             );
+            if !ask_desired {
+                *ask_cleanup_failures += 1;
+            }
             return Ok(ReconcileOutcome::Reconciled);
         }
     };
@@ -695,7 +698,7 @@ async fn reap_all_owned_commands(
             );
         } else {
             if reap_disabled_ask {
-                *failed_disabled_ask_deletes += 1;
+                *ask_cleanup_failures += 1;
             }
             ::zeroclaw_log::record!(
                 WARN,

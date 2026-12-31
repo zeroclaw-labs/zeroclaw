@@ -6506,8 +6506,76 @@ mod tests {
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("disabled /ask delete(s) failed in the inactive slash scope")
+                .contains("inactive slash scope cleanup failure(s) while disabling /ask")
         );
+    }
+
+    #[tokio::test]
+    async fn builtin_ask_inactive_listing_failure_retries_only_for_opt_out() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for enabled in [false, true] {
+            for failure in [
+                ResponseTemplate::new(503),
+                ResponseTemplate::new(200).set_body_string("not JSON"),
+            ] {
+                let server = MockServer::start().await;
+                let desired = slash_command_registration_body(&[], enabled);
+                let global = "/applications/app1/commands";
+                Mock::given(method("GET"))
+                    .and(path(global))
+                    .respond_with(failure)
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(path(global))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!([older_builds_ask("old")])),
+                    )
+                    .mount(&server)
+                    .await;
+                Mock::given(method("DELETE"))
+                    .and(path("/applications/app1/commands/old"))
+                    .respond_with(ResponseTemplate::new(204))
+                    .expect(if enabled { 0 } else { 1 })
+                    .mount(&server)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(path("/applications/app1/guilds/g1/commands"))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+                    )
+                    .expect(if enabled { 1 } else { 2 })
+                    .mount(&server)
+                    .await;
+
+                let client = reqwest::Client::new();
+                let base = server.uri();
+                let guilds = ["g1".to_string()];
+                let reconcile = || {
+                    reconcile_slash_commands(
+                        &client,
+                        "tok",
+                        "app1",
+                        &desired,
+                        &base,
+                        SlashScope::Guild,
+                        &guilds,
+                    )
+                };
+                if !enabled {
+                    assert!(reconcile().await.is_err(), "opt-out must stay pending");
+                }
+                assert!(matches!(
+                    reconcile().await,
+                    Ok(ReconcileOutcome::Reconciled)
+                ));
+            }
+        }
     }
 
     #[tokio::test]
