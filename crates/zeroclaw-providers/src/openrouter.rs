@@ -2700,7 +2700,6 @@ data: [DONE]
             .into_response("OpenRouter")
             .expect("response")
             .usage
-            .map(UsageInfo::into_token_usage)
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
@@ -2718,7 +2717,6 @@ data: [DONE]
             .into_response("OpenRouter")
             .expect("response")
             .usage
-            .map(UsageInfo::into_token_usage)
             .expect("usage should be Some");
         assert!(
             usage.cached_input_tokens.is_none(),

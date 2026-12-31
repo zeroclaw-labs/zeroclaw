@@ -2098,7 +2098,7 @@ mod tests {
     #[test]
     fn conversation_report_keeps_valid_prefix_and_ignores_non_boolean_markers() {
         let tmp = TempDir::new().unwrap();
-        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path(), "jsonl").unwrap();
         let path = storage_path(tmp.path());
         let mut usage = TokenUsage::new("fixture", 10, 3, 0, 0., 0., 0.);
         usage.reasoning_tokens = Some(2);
