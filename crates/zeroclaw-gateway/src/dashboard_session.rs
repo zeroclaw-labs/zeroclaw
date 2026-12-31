@@ -1008,12 +1008,23 @@ impl DashboardAuth {
         };
         let grants = match self.inbound.current_grants(&auth) {
             Ok(grants) => grants,
+            Err(denied) if denied.code == zeroclaw_runtime::rpc::auth::FORBIDDEN => {
+                // The credential is still valid, but the live policy no
+                // longer grants this principal anything. Keep the session
+                // identity so long-lived sockets can report access-lost
+                // (4403); expiring it would misclassify a policy change as
+                // an authentication failure (4401).
+                ResolvedGrants::none()
+            }
             // The accepted policy can move between a resolution and its
             // check; that is no reason to sign somebody out. Verify once
             // more with the token held, then fail closed.
             Err(_) => match self.reverify(&key, &alias, &pinned, &bearer, &auth).await {
                 Some(fresh) => match self.inbound.current_grants(&fresh) {
                     Ok(grants) => grants,
+                    Err(denied) if denied.code == zeroclaw_runtime::rpc::auth::FORBIDDEN => {
+                        ResolvedGrants::none()
+                    }
                     Err(denied) => {
                         ::zeroclaw_log::record!(
                             WARN,

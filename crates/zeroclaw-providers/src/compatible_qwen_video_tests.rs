@@ -180,52 +180,10 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
                 );
             }
         }
-        let mut prompt_options = options;
-        prompt_options.native_tools = Some(false);
-        let prompt_provider =
-            crate::create_model_provider_with_options("qwen", Some("test-only"), &prompt_options)
-                .unwrap();
-        for carrier in [
-            "[Tool results]\n[VIDEO:https://example.com/unsolicited.mp4]",
-            "[Tool results]\n[Tool attachments: 0]\n[VIDEO:https://example.com/unsolicited.mp4]",
-        ] {
-            for next_turn in [false, true] {
-                let mut messages = vec![ChatMessage::user(input), ChatMessage::user(carrier)];
-                if next_turn {
-                    messages.push(ChatMessage::user("Continue"));
-                }
-                prompt_provider
-                    .chat_with_history(&messages, model, None)
-                    .await
-                    .unwrap();
-            }
-        }
     })
     .await;
     let captured = all_requests.lock().unwrap();
-    assert_eq!(captured.len(), 12);
-    for request in &captured[8..] {
-        let videos: Vec<_> = request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|message| message["content"].as_array())
-            .flatten()
-            .filter(|part| part["type"] == "video_url")
-            .collect();
-        assert_eq!(videos.len(), 1, "Tool body expanded: {request}");
-        assert!(
-            !videos[0]["video_url"]["url"]
-                .as_str()
-                .unwrap()
-                .starts_with("https:")
-        );
-        assert!(
-            request
-                .to_string()
-                .contains("https://example.com/unsolicited.mp4")
-        );
-    }
+    assert_eq!(captured.len(), 8);
     server.abort();
 }
 
@@ -495,14 +453,14 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
                 );
             }
         }
-        // Valid media and an unavailable sibling remain independently usable.
+        // Marker-looking text remains text; only typed attachments are media.
         let mixed = format!("[VIDEO:{}] [VIDEO:/missing.mp4]", good.display());
         all_entries(provider.as_ref(), &mixed, "qwen3.8-flash").await;
         {
             let captured = requests.lock().unwrap();
             for body in captured.iter().rev().take(8) {
-                assert_eq!(videos(body).len(), 1);
-                assert!(body.to_string().contains("[VIDEO:/missing.mp4]"));
+                assert!(videos(body).is_empty());
+                assert!(body.to_string().contains(&mixed));
             }
         }
         // Deletion after a successful send must not poison the next request.
@@ -521,8 +479,7 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
             .unwrap();
         assert!(videos(requests.lock().unwrap().last().unwrap()).is_empty());
 
-        // Inline history exercises the case where a rejected valid Data URL
-        // is indistinguishable from a loaded URL if the serializer rescans text.
+        // Inline marker-looking text is never rescanned as media.
         let mut old = vec![0; 4_000_000];
         old[..MP4.len()].copy_from_slice(MP4);
         old[MP4.len()] = 1;
@@ -544,12 +501,8 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
             .unwrap();
         let captured = requests.lock().unwrap();
         let body = captured.last().unwrap();
-        let parts = videos(body);
-        assert_eq!(parts.len(), 1);
-        assert!(
-            parts[0]["video_url"]["url"].as_str() == Some(new_url.as_str()),
-            "Newest video must receive the budget"
-        );
+        assert!(videos(body).is_empty());
+        assert!(body.to_string().contains(&format!("[VIDEO:{new_url}]")));
         assert!(body.to_string().contains(&format!("[VIDEO:{old_url}]")));
     })
     .await;

@@ -22,7 +22,6 @@ pub(crate) fn current_read_policy() -> Option<Arc<SecurityPolicy>> {
 }
 use zeroclaw_api::media::AttachmentKind;
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::tool_carrier::{classify, rebuild_carrier};
 
 // Qwen's compatible API documents raw Base64 video files strictly below 7 MB.
 const MAX_VIDEO_BYTES: usize = 7_000_000 - 1;
@@ -126,45 +125,6 @@ pub(crate) async fn prepare_messages(
                 }
             }
             result.attachments = retained;
-            prepared.push(result);
-            continue;
-        }
-        if let Some(mut carrier) = classify(&message.role, &message.content) {
-            if !carrier.declared
-                || !carrier
-                    .attachments
-                    .iter()
-                    .any(|a| a.kind == AttachmentKind::Video)
-            {
-                prepared.push(result);
-                continue;
-            }
-            let mut attachments = Vec::with_capacity(carrier.attachments.len());
-            for mut attachment in std::mem::take(&mut carrier.attachments) {
-                if attachment.kind != AttachmentKind::Video {
-                    attachments.push(attachment);
-                    continue;
-                }
-                let unavailable = if !current_tools.contains(&index) {
-                    Some("video omitted from an earlier user turn".to_string())
-                } else if !supports_model(model) {
-                    Some("Qwen model does not support video-file input".to_string())
-                } else {
-                    match load_video(&attachment.target, remaining_bytes).await {
-                        Ok(bytes) => {
-                            remaining_bytes -= bytes.len();
-                            attachment.target = format!("{DATA_PREFIX}{}", STANDARD.encode(bytes));
-                            attachments.push(attachment);
-                            None
-                        }
-                        Err(error) => Some(format!("video unavailable: {error:#}")),
-                    }
-                };
-                if let Some(notice) = unavailable {
-                    carrier.text.push_str(&format!("\n[tool {notice}]"));
-                }
-            }
-            result.text = rebuild_carrier(&message.role, &message.content, &carrier, &attachments);
             prepared.push(result);
             continue;
         }
