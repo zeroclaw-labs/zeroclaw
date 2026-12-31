@@ -156,6 +156,9 @@ pub fn profile_name_for(canonical: &CanonicalResource) -> String {
 pub struct McpTokenStore {
     store: AuthProfilesStore,
     writes_allowed: bool,
+    // Inject a failure or concurrent change after inspection, before the locked compare.
+    #[cfg(test)]
+    pub(super) before_clear: Option<fn(&Path) -> Result<()>>,
 }
 
 impl std::fmt::Debug for McpTokenStore {
@@ -176,6 +179,8 @@ impl McpTokenStore {
         Ok(Self {
             store: AuthProfilesStore::new(state_dir, true),
             writes_allowed: true,
+            #[cfg(test)]
+            before_clear: None,
         })
     }
 
@@ -190,6 +195,8 @@ impl McpTokenStore {
         Self {
             store: AuthProfilesStore::new(state_dir, true),
             writes_allowed: encrypt_secrets,
+            #[cfg(test)]
+            before_clear: None,
         }
     }
 
@@ -586,6 +593,10 @@ impl McpTokenStore {
     ) -> Result<bool> {
         let canonical = key.canonical();
         let id = profile_id(MCP_MODEL_PROVIDER, key.profile_name());
+        #[cfg(test)]
+        if let Some(before_clear) = self.before_clear {
+            before_clear(self.store.path())?;
+        }
         self.store
             .remove_profile_if(&id, |profile| {
                 profile_account_matches(profile, key)

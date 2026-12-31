@@ -325,8 +325,7 @@ pub(crate) async fn prepare_tool_calls(
             &tool_name,
             &mut tool_args,
             ctx.channel_name,
-            ctx.channel
-                .map(zeroclaw_api::attribution::Attributable::alias),
+            ctx.channel_alias,
             ctx.channel_reply_target,
         );
 
@@ -757,6 +756,7 @@ mod tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         }
     }
@@ -1448,7 +1448,6 @@ mod tests {
             let results = super::super::results_collect::collect_tool_results(
                 &prepared.ordered_results,
                 &[Some(prepared.executable_calls[0].clone())],
-                &mut history,
                 &mut crate::agent::loop_detector::LoopDetector::new(Default::default()),
                 &HashSet::new(),
                 10_000,

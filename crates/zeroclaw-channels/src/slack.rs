@@ -1963,7 +1963,9 @@ impl SlackChannel {
         let mut blocks = Vec::new();
         blocks.extend(attachment_blocks);
         blocks.extend(permalink_blocks);
-        let body = Self::compose_incoming_content(normalized_text, blocks)?;
+        // Mention and permalink detection above rely on Slack's raw `<...>`
+        // control sequences, so only decode entities for the text we forward.
+        let body = Self::compose_incoming_content(decode_slack_entities(&normalized_text), blocks)?;
         Some(match backfill_block {
             Some(block) => format!("{block}\n\n{body}"),
             None => body,
@@ -2678,10 +2680,11 @@ impl SlackChannel {
             .and_then(|value| value.as_str())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or("[no text]");
+            .map(decode_slack_entities)
+            .unwrap_or_else(|| "[no text]".to_string());
         let attachment_blocks = self.render_file_attachments(message).await;
-        let content = Self::compose_incoming_content(text.to_string(), attachment_blocks)
-            .unwrap_or_else(|| text.to_string())
+        let content = Self::compose_incoming_content(text.clone(), attachment_blocks)
+            .unwrap_or(text)
             .replace('\n', " ");
         let prefix = if highlight { ">" } else { "-" };
         Some(format!("{prefix} {sender}: {content}"))
@@ -5365,6 +5368,24 @@ fn apply_unfurl(body: &mut serde_json::Value, unfurl: zeroclaw_api::channel::Lin
     }
 }
 
+/// Undo the entity escaping Slack applies to `&`, `<` and `>` in message
+/// text. Done in a single pass so `&amp;lt;` decodes to the literal `&lt;`.
+fn decode_slack_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((head, tail)) = rest.split_once('&') {
+        out.push_str(head);
+        let (decoded, remaining) = [("amp;", '&'), ("lt;", '<'), ("gt;", '>')]
+            .into_iter()
+            .find_map(|(entity, ch)| tail.strip_prefix(entity).map(|r| (ch, r)))
+            .unwrap_or(('&', tail));
+        out.push(decoded);
+        rest = remaining;
+    }
+    out.push_str(rest);
+    out
+}
+
 // Slack decodes these entities for display without interpreting their contents
 // as mention/link control syntax. Encode ampersands first to preserve literals.
 fn escape_strict_approval_text(text: &str) -> String {
@@ -5440,10 +5461,77 @@ fn build_socket_mode_approval_body(
 
 const SLACK_TRUNCATION_INDICATOR: &str = "\n\n...[message truncated]";
 
+/// Room kept free in each chunk of a fenced message for the fence that closes
+/// a code block at the end of one chunk and the one that reopens it at the
+/// start of the next.
+const SLACK_FENCE_RESERVE: usize = 32;
+/// Longest opening fence line (with its language tag) repeated when a code
+/// block is reopened; a longer one is reopened as a bare fence.
+const SLACK_MAX_REOPEN_FENCE_CHARS: usize = 24;
+
 /// Split `text` into chunks of at most `max_chars` bytes, breaking at newline or
 /// space boundaries when possible. Returns at most `max_chunks` pieces; if the
 /// text would require more, the last chunk includes a truncation indicator.
+/// Each chunk is rendered as its own block, so a fenced code block cut across
+/// chunks is closed at the end of each chunk and reopened (with its language
+/// tag) at the start of the next.
 fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Vec<String> {
+    if text.len() <= max_chars {
+        return vec![text.to_string()];
+    }
+    if !text.contains("```") || max_chars <= SLACK_FENCE_RESERVE * 2 {
+        return split_plain_into_chunks(text, max_chars, max_chunks);
+    }
+
+    let pieces = split_plain_into_chunks(text, max_chars - SLACK_FENCE_RESERVE, max_chunks);
+    let piece_count = pieces.len();
+    let mut chunks = Vec::with_capacity(piece_count);
+    let mut open_fence: Option<String> = None;
+    for (index, piece) in pieces.into_iter().enumerate() {
+        let mut chunk = String::with_capacity(piece.len() + SLACK_FENCE_RESERVE);
+        if let Some(fence) = &open_fence {
+            chunk.push_str(fence);
+            chunk.push('\n');
+        }
+        for line in piece.lines() {
+            // A line with an even number of fences (e.g. "```x```") opens and
+            // closes a block on the same line, so it leaves the state as is.
+            if line.matches("```").count() % 2 == 0 {
+                continue;
+            }
+            let trimmed = line.trim();
+            open_fence = match open_fence {
+                Some(_) => None,
+                None if trimmed.starts_with("```")
+                    && trimmed.len() <= SLACK_MAX_REOPEN_FENCE_CHARS =>
+                {
+                    Some(trimmed.to_string())
+                }
+                None => Some("```".to_string()),
+            };
+        }
+        // A truncated last chunk keeps its indicator after the closing fence.
+        let (body, indicator) = match piece.strip_suffix(SLACK_TRUNCATION_INDICATOR) {
+            Some(body) if index + 1 == max_chunks && index + 1 == piece_count => {
+                (body, SLACK_TRUNCATION_INDICATOR)
+            }
+            _ => (piece.as_str(), ""),
+        };
+        chunk.push_str(body);
+        if open_fence.is_some() {
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
+            chunk.push_str("```");
+        }
+        chunk.push_str(indicator);
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+/// Fence-unaware splitting behind [`split_text_into_chunks`].
+fn split_plain_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Vec<String> {
     if text.len() <= max_chars {
         return vec![text.to_string()];
     }
@@ -7034,6 +7122,90 @@ mod tests {
             .collect()
     }
 
+    fn fence_count(chunk: &str) -> usize {
+        chunk
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count()
+    }
+
+    #[test]
+    fn split_text_into_chunks_keeps_code_fence_balanced_per_block() {
+        // Each section block renders its mrkdwn on its own, so a code block
+        // cut across blocks must be closed and reopened in every chunk.
+        let body: String = (0..200)
+            .map(|i| format!("let value_{i:03} = {i};\n"))
+            .collect();
+        let text = format!("Here is the file:\n\n```rust\n{body}```\n");
+        assert!(text.len() > SLACK_BLOCK_TEXT_MAX_CHARS);
+        assert!(text.len() <= SLACK_MARKDOWN_BLOCK_MAX_CHARS);
+        let chunks = split_text_into_chunks(
+            &text,
+            SLACK_BLOCK_TEXT_MAX_CHARS,
+            SLACK_MAX_BLOCKS_PER_MESSAGE,
+        );
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks[1].starts_with("```rust\n"),
+            "continuation chunk should reopen the code block: {:?}",
+            chunks[1]
+        );
+        for chunk in &chunks {
+            assert!(chunk.len() <= SLACK_BLOCK_TEXT_MAX_CHARS);
+            assert_eq!(
+                fence_count(chunk) % 2,
+                0,
+                "unbalanced fence in chunk: {chunk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_text_into_chunks_closes_fence_before_truncation_indicator() {
+        let body: String = (0..400)
+            .map(|i| format!("let value_{i:03} = {i};\n"))
+            .collect();
+        let text = format!("```\n{body}```\n");
+        assert!(text.len() > 2 * SLACK_BLOCK_TEXT_MAX_CHARS);
+        let chunks = split_text_into_chunks(&text, SLACK_BLOCK_TEXT_MAX_CHARS, 2);
+        assert_eq!(chunks.len(), 2);
+        let last = &chunks[1];
+        assert!(last.len() <= SLACK_BLOCK_TEXT_MAX_CHARS);
+        assert!(
+            last.ends_with(&format!("```{SLACK_TRUNCATION_INDICATOR}")),
+            "truncation indicator should follow the closing fence: {last:?}"
+        );
+        for chunk in &chunks {
+            assert_eq!(
+                fence_count(chunk) % 2,
+                0,
+                "unbalanced fence in chunk: {chunk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_text_into_chunks_ignores_fence_closed_on_same_line() {
+        // "```x```" opens and closes on one line; the prose after it must not
+        // be treated as an open code block in later chunks.
+        let prose: String = (0..400)
+            .map(|i| format!("line {i:03} of plain prose\n"))
+            .collect();
+        let text = format!("```x```\n{prose}");
+        assert!(text.len() > SLACK_BLOCK_TEXT_MAX_CHARS);
+        let chunks = split_text_into_chunks(
+            &text,
+            SLACK_BLOCK_TEXT_MAX_CHARS,
+            SLACK_MAX_BLOCKS_PER_MESSAGE,
+        );
+        assert!(chunks.len() > 1);
+        assert!(chunks[0].starts_with("```x```\n"), "{:?}", chunks[0]);
+        assert_eq!(chunks[0].matches("```").count(), 2, "{:?}", chunks[0]);
+        for chunk in &chunks[1..] {
+            assert!(!chunk.contains("```"), "unexpected fence: {chunk:?}");
+        }
+    }
+
     #[test]
     fn split_text_into_chunks_safe_on_multibyte_utf8() {
         let text = format!(
@@ -7542,6 +7714,49 @@ mod tests {
             ch.cached_sender_display_name("U123").as_deref(),
             Some("Cached Name")
         );
+    }
+
+    #[tokio::test]
+    async fn build_incoming_content_decodes_slack_html_entities() {
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_ONE".into()],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_USER".to_string()]),
+        );
+        let message = serde_json::json!({
+            "ts": "1700000000.000100",
+            "user": "U_USER",
+            "text": "<@U_BOT> is a &lt; b &amp;&amp; c &gt; d? keep &amp;lt; literal",
+        });
+        let content = ch
+            .build_incoming_content(&message, "C_ONE", true, "U_BOT")
+            .await
+            .expect("mentioned message must be forwarded");
+        assert_eq!(content, "<@U_BOT> is a < b && c > d? keep &lt; literal");
+    }
+
+    #[tokio::test]
+    async fn render_permalink_message_line_decodes_slack_html_entities() {
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_ONE".into()],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_USER".to_string()]),
+        );
+        ch.cache_sender_display_name("U_USER", "alice");
+        let message = serde_json::json!({
+            "ts": "1700000000.000100",
+            "user": "U_USER",
+            "text": "Vec&lt;String&gt; &amp; friends",
+        });
+        let line = ch
+            .render_permalink_message_line(&message, true)
+            .await
+            .expect("line");
+        assert_eq!(line, "> alice: Vec<String> & friends");
     }
 
     #[test]

@@ -4448,24 +4448,17 @@ mod tests {
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let base = Box::pin(test_config(&tmp)).await;
         const ALIAS: &str = "probe_unavailable_model_case";
 
         let server = MockServer::start().await;
         mount_model_not_found(&server, "gpt-missing").await;
 
-        let mut saved = (*base).clone();
-        {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
-            entry.api_key = Some("sk-test-key".to_string());
-            entry.model = Some("gpt-known".to_string());
-            entry.uri = Some(format!("{}/v1", server.uri()));
-        }
-        saved.save().await.unwrap();
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
         let before = read_saved_provider_entry(&cfg_path, "openai", ALIAS)
             .expect("precondition: the alias exists before set_default updates it");
 
-        let tool = ModelRoutingConfigTool::new(Arc::new(saved), test_security());
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
         let result = tool
             .execute(json!({
                 "action": "set_default",
@@ -4773,7 +4766,10 @@ mod tests {
         const ALIAS: &str = "rollback_write_lock_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(200)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        // Boxed: both futures hold a whole `Config`, which an unoptimized
+        // build would otherwise carry in this test's own frame.
+        let base = Box::pin(test_config(&tmp)).await;
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         let lock = zeroclaw_config::write_lock::shared_config_write_lock();
@@ -4825,26 +4821,19 @@ mod tests {
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let base = Box::pin(test_config(&tmp)).await;
         const ALIAS: &str = "probe_env_model_diagnostic_case";
 
         let server = MockServer::start().await;
         mount_model_not_found(&server, "gpt-env-missing").await;
 
-        let mut saved = (*base).clone();
-        {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
-            entry.api_key = Some("sk-test-key".to_string());
-            entry.model = Some("gpt-known".to_string());
-            entry.uri = Some(format!("{}/v1", server.uri()));
-        }
-        saved.save().await.unwrap();
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
 
         let model_var =
             "ZEROCLAW_providers__models__openai__probe_env_model_diagnostic_case__model";
         let _model = TestEnvVar::set(&_env_guard, model_var, "gpt-env-missing");
 
-        let tool = ModelRoutingConfigTool::new(Arc::new(saved), test_security());
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
         let result = tool
             .execute(json!({
                 "action": "set_default",
@@ -5253,11 +5242,12 @@ mod tests {
              temperature = 0.25\n",
         );
         let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             reached.await.unwrap();
             set_prop_as_another_writer(&tmp, "providers.models.openai.trial.model", "other").await;
             let _ = release.send(test_probe_gate::Release::Reject);
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",

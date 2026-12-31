@@ -69,6 +69,7 @@ mod tests {
     const AUTOM_PROVIDER: &str = "autom";
     const SOFYA_PROVIDER: &str = "sofya";
     const SEARCHAPI_PROVIDER: &str = "searchapi";
+    const TINYFISH_PROVIDER: &str = "tinyfish";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -257,6 +258,21 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::SearchApi);
             assert_eq!(resolved.canonical_provider, SEARCHAPI_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_tinyfish() {
+        for alias in [
+            "tinyfish",
+            "tinyfish-search",
+            "tinyfish_search",
+            " TinyFish ",
+        ] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::TinyFish);
+            assert_eq!(resolved.canonical_provider, TINYFISH_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }

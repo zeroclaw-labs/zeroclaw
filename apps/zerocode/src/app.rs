@@ -1357,6 +1357,25 @@ const MODES: &[Mode] = &[
     Mode::Sop,
 ];
 
+/// SOP is optional: show it only when initialize advertised `sops/list`.
+fn sop_surface_available(rpc: &RpcClient) -> bool {
+    rpc.has_capability(crate::client::method::SOPS_LIST)
+}
+
+fn visible_modes(sop_available: bool) -> Vec<Mode> {
+    MODES
+        .iter()
+        .copied()
+        .filter(|mode| sop_available || *mode != Mode::Sop)
+        .collect()
+}
+
+fn clamp_mode_to_capabilities(mode: &mut Mode, sop_available: bool) {
+    if *mode == Mode::Sop && !sop_available {
+        *mode = Mode::Dashboard;
+    }
+}
+
 // ── Mode enum ────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1558,18 +1577,26 @@ impl Mode {
         }
     }
 
+    #[cfg(test)]
     fn cycle(self, offset: isize) -> Mode {
-        let len = MODES.len() as isize;
+        self.cycle_in(offset, MODES)
+    }
+
+    fn cycle_in(self, offset: isize, modes: &[Mode]) -> Mode {
+        let len = modes.len() as isize;
         // Defensive for future modes outside the nav bar.
-        let Some(cur) = MODES.iter().position(|m| *m == self) else {
+        if len == 0 {
+            return self;
+        }
+        let Some(cur) = modes.iter().position(|m| *m == self) else {
             return if offset >= 0 {
-                MODES[0]
+                modes[0]
             } else {
-                MODES[MODES.len() - 1]
+                modes[modes.len() - 1]
             };
         };
         let next = ((cur as isize + offset).rem_euclid(len)) as usize;
-        MODES[next]
+        modes[next]
     }
 }
 
@@ -2070,6 +2097,8 @@ pub async fn run(
         tokio::task::yield_now().await;
 
         pause_config_query_outside_mode(mode, &mut config_app);
+        let sop_available = sop_surface_available(&rpc);
+        clamp_mode_to_capabilities(&mut mode, sop_available);
         // Draw
         let conn_state = rpc.connection_state();
         if matches!(conn_state, ConnectionState::Disconnected { .. }) {
@@ -2177,8 +2206,13 @@ pub async fn run(
                 &mut chat_pane,
                 &mut acp_pane,
                 |frame, chunks, chat_pane, acp_pane| {
-                    mode_bar_layout =
-                        draw_mode_bar(frame, chunks[0], mode, chrome_summary.as_ref());
+                    mode_bar_layout = draw_mode_bar(
+                        frame,
+                        chunks[0],
+                        mode,
+                        chrome_summary.as_ref(),
+                        sop_available,
+                    );
                     // The dock shares the content row; the mode,
                     // info, and status bars stay full-width. Panes render into (and
                     // hit-test against) the remaining `content_area` untouched.
@@ -2763,7 +2797,7 @@ pub async fn run(
                     editor_claims_pane_navigation,
                     pane_can_receive_editor_chord,
                 )
-                .map(|delta| mode.cycle(delta));
+                .map(|delta| mode.cycle_in(delta, &visible_modes(sop_available)));
                 if let Some(next) = switch_to {
                     remember_quickstart_return(mode, next, &mut quickstart_return);
                     switch_mode(
@@ -3298,14 +3332,16 @@ fn draw_mode_bar(
     area: Rect,
     active: Mode,
     chrome_summary: Option<&Line<'static>>,
+    sop_available: bool,
 ) -> ModeBarLayout {
     use ratatui::widgets::Tabs;
 
+    let modes = visible_modes(sop_available);
     // Keep the active navigation target visible even when the terminal is too
     // narrow to show the complete mode list.
-    let active_idx = MODES.iter().position(|m| *m == active);
+    let active_idx = modes.iter().position(|m| *m == active);
     let window_anchor = active_idx.unwrap_or(0);
-    let base_titles: Vec<String> = MODES
+    let base_titles: Vec<String> = modes
         .iter()
         .map(|mode| format!(" {} ", crate::i18n::t(mode.fluent_key())))
         .collect();
@@ -3329,7 +3365,7 @@ fn draw_mode_bar(
 
     let (start, end, show_overflow_markers) =
         visible_mode_window(&base_titles, window_anchor, usize::from(tab_area.width));
-    let mut visible: Vec<(Mode, String)> = MODES[start..end]
+    let mut visible: Vec<(Mode, String)> = modes[start..end]
         .iter()
         .copied()
         .zip(base_titles[start..end].iter().cloned())
@@ -3337,7 +3373,7 @@ fn draw_mode_bar(
     if show_overflow_markers && start > 0 {
         visible[0].1.insert(0, '‹');
     }
-    if show_overflow_markers && end < MODES.len() {
+    if show_overflow_markers && end < modes.len() {
         visible
             .last_mut()
             .expect("active mode is visible")
@@ -6039,7 +6075,7 @@ pub(crate) mod tests {
 
         terminal
             .draw(|frame| {
-                layout = draw_mode_bar(frame, frame.area(), Mode::Sop, Some(&summary));
+                layout = draw_mode_bar(frame, frame.area(), Mode::Sop, Some(&summary), true);
             })
             .expect("draw narrow mode bar");
 
@@ -6090,7 +6126,7 @@ pub(crate) mod tests {
         let mut layout = ModeBarLayout::default();
         terminal
             .draw(|frame| {
-                layout = draw_mode_bar(frame, frame.area(), Mode::Quickstart, None);
+                layout = draw_mode_bar(frame, frame.area(), Mode::Quickstart, None, true);
             })
             .expect("draw narrow mode bar");
 
@@ -6126,6 +6162,48 @@ pub(crate) mod tests {
         assert_eq!(Mode::Quickstart.cycle(-1), MODES[quickstart - 1]);
         assert_eq!(MODES[0].cycle(1), MODES[1]);
         assert_eq!(MODES[0].cycle(-1), MODES[MODES.len() - 1]);
+    }
+
+    #[test]
+    fn sop_tab_is_gated_on_advertised_sops_list() {
+        let with_sop = visible_modes(true);
+        let without_sop = visible_modes(false);
+        assert!(with_sop.contains(&Mode::Sop));
+        assert!(!without_sop.contains(&Mode::Sop));
+        assert_eq!(
+            Mode::Quickstart.cycle_in(1, &without_sop),
+            Mode::Dashboard,
+            "cycling past Quickstart must skip a hidden SOP tab"
+        );
+
+        let mut mode = Mode::Sop;
+        clamp_mode_to_capabilities(&mut mode, false);
+        assert_eq!(mode, Mode::Dashboard);
+    }
+
+    #[test]
+    fn mode_bar_omits_sop_when_sops_list_is_not_advertised() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let backend = TestBackend::new(80, 1);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                draw_mode_bar(frame, frame.area(), Mode::Dashboard, None, false);
+            })
+            .expect("draw mode bar without SOP");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            !rendered.contains("SOPs"),
+            "SOP tab must stay hidden without sops/list: {rendered:?}"
+        );
     }
 
     #[test]
