@@ -125,6 +125,10 @@ pub struct OpenAiCompatibleModelProvider {
     /// providers so missing credentials still fall through to catalog sources.
     /// When `true`, the `/models` endpoint is treated as publicly accessible.
     public_model_listing: bool,
+    /// When set, the native `/models` listing keeps only entries whose `type`
+    /// equals this value. Catalogs that mix chat, image and audio models (for
+    /// example AI/ML API) use it so a chat picker offers chat models only.
+    model_type_filter: Option<String>,
     /// Wire field name for reasoning content on outgoing requests. `None` sends
     /// the canonical `reasoning_content`.
     reasoning_key: Option<String>,
@@ -433,6 +437,10 @@ pub(crate) struct ModelsResponse {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    /// Model kind reported by catalogs that mix model types, such as
+    /// `"openai/chat-completions"`. Absent on most OpenAI-compatible servers.
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
     /// Pricing data from the provider's `/models` endpoint.
     /// Kilo Gateway: `{"pricing": {"prompt": "0", "completion": "0"}}`
     /// OpenRouter: `{"pricing": {"prompt": "0.000003", "completion": "0.000015"}}`
@@ -470,6 +478,14 @@ fn normalize_model_ids(body: ModelsResponse) -> Vec<String> {
         .collect();
     ids.sort();
     ids
+}
+
+/// Keep only entries whose `type` equals `model_type`; no filter keeps all.
+fn retain_model_type(body: &mut ModelsResponse, model_type: Option<&str>) {
+    if let Some(model_type) = model_type {
+        body.data
+            .retain(|entry| entry.model_type.as_deref() == Some(model_type));
+    }
 }
 
 pub(crate) fn parse_model_ids_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
@@ -578,6 +594,7 @@ pub struct OpenAiCompatibleBuilder {
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
     public_model_listing: bool,
+    model_type_filter: Option<String>,
     reasoning_key: Option<String>,
     tls_ca_cert_path: Option<String>,
     extra_body: Option<serde_json::Value>,
@@ -822,6 +839,12 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Keep only native `/models` entries whose `type` equals `model_type`.
+    pub fn model_type_filter(mut self, model_type: &str) -> Self {
+        self.model_type_filter = Some(model_type.to_string());
+        self
+    }
+
     /// Override the wire field name for reasoning content on outgoing
     /// chat-completions requests. Blank and canonical (`"reasoning_content"`)
     /// values normalize to `None`.
@@ -947,6 +970,7 @@ impl OpenAiCompatibleBuilder {
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
             public_model_listing: self.public_model_listing,
+            model_type_filter: self.model_type_filter,
             reasoning_key: self.reasoning_key,
             tls_ca_cert_pem,
             extra_body: self.extra_body,
@@ -996,6 +1020,7 @@ impl OpenAiCompatibleModelProvider {
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
             public_model_listing: false,
+            model_type_filter: None,
             reasoning_key: None,
             tls_ca_cert_path: None,
             extra_body: None,
@@ -2163,6 +2188,10 @@ struct PromptTokensDetails {
     /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cache_creation_input_tokens: Option<u64>,
+    /// Cache-write tokens in Moonshot/Kimi's Chat Completions shape
+    /// (`prompt_tokens_details.cache_write_tokens`).
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -2187,9 +2216,11 @@ impl UsageInfo {
     }
 
     fn cache_creation_input_tokens(&self) -> Option<u64> {
-        self.prompt_tokens_details
-            .as_ref()
-            .and_then(|details| details.cache_creation_input_tokens)
+        self.prompt_tokens_details.as_ref().and_then(|details| {
+            details
+                .cache_creation_input_tokens
+                .or(details.cache_write_tokens)
+        })
     }
 
     fn into_provider_usage(self) -> zeroclaw_api::model_provider::TokenUsage {
@@ -3062,7 +3093,7 @@ fn decode_sse_line<'a>(
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
-/// body-read timeout errors, including whether `timeout_secs` can raise it.
+/// body-read timeout errors.
 fn sse_bytes_to_chunks(
     response: reqwest::Response,
     count_tokens: bool,
@@ -3138,17 +3169,15 @@ fn sse_bytes_to_chunks(
     .boxed()
 }
 
-/// Convert SSE byte stream to structured streaming events.
+/// Convert SSE byte stream to structured streaming events. `idle_timeout` is
+/// the streaming client's read-idle bound; it names the bound that fired in
+/// body-read timeout errors.
 pub(crate) fn sse_bytes_to_events(
     response: reqwest::Response,
     count_tokens: bool,
+    idle_timeout: super::StreamIdleBound,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-    sse_bytes_to_events_for_contract(
-        response,
-        count_tokens,
-        false,
-        super::StreamIdleBound::Fixed(super::STREAM_IDLE_TIMEOUT),
-    )
+    sse_bytes_to_events_for_contract(response, count_tokens, false, idle_timeout)
 }
 
 fn sse_bytes_to_events_for_contract(
@@ -4727,7 +4756,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
+            let mut body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -4744,6 +4773,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     self.name
                 ))
             })?;
+            retain_model_type(&mut body, self.model_type_filter.as_deref());
             return Ok(normalize_model_ids(body));
         }
         // No credential — try models.dev first, then OpenRouter as a
@@ -4830,7 +4860,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
+            let mut body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -4847,6 +4877,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     self.name
                 ))
             })?;
+            retain_model_type(&mut body, self.model_type_filter.as_deref());
             return Ok(normalize_models_with_pricing(body));
         }
         // No credential — try models.dev first (no pricing from that source),
@@ -10845,7 +10876,11 @@ mod tests {
     }
 
     async fn collect_stream_events(body: &'static str) -> Vec<StreamResult<StreamEvent>> {
-        let mut stream = sse_bytes_to_events(sse_response(body), false);
+        let mut stream = sse_bytes_to_events(
+            sse_response(body),
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut events = Vec::new();
         while let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
@@ -10898,7 +10933,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
         );
 
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
@@ -10922,7 +10957,11 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
         )
         .await;
-        let mut stream = sse_bytes_to_events(response, false);
+        let mut stream = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut saw_final = false;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -10979,7 +11018,13 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .expect("test response should build"),
         );
-        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        let events: Vec<_> = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        )
+        .collect()
+        .await;
         assert!(
             !events
                 .iter()
@@ -15757,6 +15802,36 @@ mod tests {
     }
 
     #[test]
+    fn usage_info_parses_moonshot_cache_write_tokens() {
+        // Moonshot/Kimi Chat Completions reports cache writes as
+        // `prompt_tokens_details.cache_write_tokens`, billed separately.
+        let json = r#"{
+            "choices": [{"message": {"content": "Hello"}}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "total_tokens": 1240,
+                "prompt_tokens_details": {
+                    "cached_tokens": 900,
+                    "cache_write_tokens": 256
+                }
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.cached_input_tokens, Some(900));
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
+
+        let chunk: StreamChunkResponse = serde_json::from_str(
+            r#"{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 40,
+                "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 256}}}"#,
+        )
+        .unwrap();
+        let usage = chunk.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
+    }
+
+    #[test]
     fn stream_chunk_parses_cached_tokens() {
         let json = r#"{
             "choices": [],
@@ -17611,11 +17686,11 @@ mod tests {
     fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
         assert_eq!(
             crate::stream_idle_timeout(120),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
         assert_eq!(
             crate::stream_idle_timeout(300),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
     }
 
@@ -17623,11 +17698,11 @@ mod tests {
     fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
         assert_eq!(
             crate::stream_idle_timeout(301),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(301))
+            crate::StreamIdleBound(std::time::Duration::from_secs(301))
         );
         assert_eq!(
             crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(3600))
+            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 
@@ -17660,7 +17735,7 @@ mod tests {
         assert!(!err.is_connect(), "the connection itself succeeded: {err}");
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert!(
             message.contains("no data from provider for 300s"),
@@ -17693,7 +17768,7 @@ mod tests {
         );
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert_eq!(
             message,
@@ -17741,7 +17816,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
@@ -17768,8 +17843,8 @@ mod tests {
             "idle message must name the idle timeout: {message}"
         );
         assert!(
-            !message.contains("timeout_secs"),
-            "a fixed idle bound has no knob advice: {message}"
+            message.contains("raise timeout_secs above 300s"),
+            "idle message must name the knob that raises the bound: {message}"
         );
     }
 
@@ -19490,7 +19565,7 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+        let bound = crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT);
 
         // 1. Verify sse_bytes_to_chunks
         let resp = client
@@ -19540,7 +19615,7 @@ mod tests {
                 let chunks: Vec<_> = sse_bytes_to_chunks(
                     response(),
                     false,
-                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
                 )
                 .try_collect()
                 .await
@@ -19551,10 +19626,14 @@ mod tests {
                             && tail.delta == "tail" && !tail.is_final && end.is_final),
                     "width {width}: {chunks:?}"
                 );
-                let events: Vec<_> = sse_bytes_to_events(response(), false)
-                    .try_collect()
-                    .await
-                    .unwrap();
+                let events: Vec<_> = sse_bytes_to_events(
+                    response(),
+                    false,
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
                 assert!(
                     matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
                         if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),

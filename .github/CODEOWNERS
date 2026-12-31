@@ -114,7 +114,7 @@
 # Skills, plugins (per Jordan's suggested patch on PR #6537)
 # ---------------------------------------------------------------------------
 /crates/zeroclaw-plugins/**                @JordanTheJet @Audacity88
-/crates/zeroclaw-runtime/src/skills/**     @JordanTheJet @Audacity88
+/crates/zeroclaw-skills/**                 @JordanTheJet @Audacity88
 /src/plugins/**                            @JordanTheJet @Audacity88
 /src/skills/**                             @JordanTheJet @Audacity88
 /.claude/skills/**                         @JordanTheJet @Audacity88

@@ -350,11 +350,23 @@ static CELLS: &[Cell] = &[
                 .ok_or_else(|| req_field("pull", "create", "head"))?;
             let base = GitForgeTool::str_arg(args, "base")
                 .ok_or_else(|| req_field("pull", "create", "base"))?;
+            // A non-boolean `draft` (e.g. the string "true") used to fall back
+            // to `false`, opening a ready-for-review PR instead of a draft.
+            let draft = match args.get("draft") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(ferr_args(
+                        "tool-channel-room-error-bool-param",
+                        &[("param", "draft")],
+                    ));
+                }
+            };
             let mut body = json!({
                 "title": title,
                 "head": head,
                 "base": base,
-                "draft": args.get("draft").and_then(Value::as_bool).unwrap_or(false),
+                "draft": draft,
             });
             if let Some(b) = GitForgeTool::str_arg(args, "body") {
                 body["body"] = json!(b);
@@ -1200,6 +1212,32 @@ mod tests {
         let body = req.body.unwrap();
         assert_eq!(body["head"], "topic");
         assert_eq!(body["draft"], true);
+    }
+
+    #[tokio::test]
+    async fn pull_create_rejects_non_boolean_draft_without_sending() {
+        for draft in [json!("true"), json!(1), json!({ "value": true })] {
+            let mock = Arc::new(ForgeMock::new(201, json!({ "number": 9 })));
+            let tool = tool_with(Arc::clone(&mock) as Arc<dyn Channel>);
+            let result = tool
+                .execute(json!({
+                    "action": "create",
+                    "resource": "pull",
+                    "repo": "octo/repo",
+                    "title": "feat: thing",
+                    "head": "topic",
+                    "base": "master",
+                    "draft": draft.clone()
+                }))
+                .await
+                .unwrap();
+            assert!(!result.success, "draft {draft} should be rejected");
+            assert!(result.error.unwrap().contains("draft"));
+            assert!(
+                mock.last.lock().is_none(),
+                "no pull request should be opened for draft {draft}"
+            );
+        }
     }
 
     #[tokio::test]
