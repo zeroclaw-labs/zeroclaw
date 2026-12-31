@@ -2914,6 +2914,17 @@ impl AnthropicModelProvider {
         Self::usage_equal(Some(&sum), top)
     }
 
+    fn foreign_iterations(iterations: &[AnthropicUsageIteration]) -> bool {
+        iterations.is_empty()
+            || iterations.iter().enumerate().any(|(index, iteration)| {
+                match iteration.kind.as_deref() {
+                    Some("message") => false,
+                    Some("fallback_message") => index + 1 != iterations.len(),
+                    _ => true,
+                }
+            })
+    }
+
     /// Project a decoded response into physical usage observations without
     /// inferring a missing attempt or adding the returned attempt twice.
     fn usage_chain(response: &NativeChatResponse, requested_model: &str) -> Option<UsageChain> {
@@ -2972,14 +2983,7 @@ impl AnthropicModelProvider {
             });
         };
 
-        let foreign = iterations.is_empty()
-            || iterations.iter().enumerate().any(|(index, iteration)| {
-                match iteration.kind.as_deref() {
-                    Some("message") => false,
-                    Some("fallback_message") => index + 1 != iterations.len(),
-                    _ => true,
-                }
-            });
+        let foreign = Self::foreign_iterations(iterations);
         let mut entries: Vec<_> = iterations.iter().map(Self::iteration_record).collect();
         let sum_signature = entries.last().is_some_and(|terminal| {
             !Self::usage_equal(terminal.usage.as_ref(), top.as_ref())
@@ -3195,18 +3199,7 @@ impl AnthropicModelProvider {
             let reason = match iterations {
                 None if fallback_blocks == 0 => "incomplete_top_level_usage",
                 None => "handoff_without_iterations",
-                Some(iterations)
-                    if iterations.is_empty()
-                        || iterations.iter().enumerate().any(
-                            |(index, iteration)| match iteration.kind.as_deref() {
-                                Some("message") => false,
-                                Some("fallback_message") => index + 1 != iterations.len(),
-                                _ => true,
-                            },
-                        ) =>
-                {
-                    "foreign_iterations"
-                }
+                Some(iterations) if Self::foreign_iterations(iterations) => "foreign_iterations",
                 Some(iterations) if iterations.len() > 1 && chain.prior.is_empty() => {
                     "summed_iterations"
                 }
