@@ -63,6 +63,7 @@ cli-config-init-about = Initialize unconfigured sections with defaults (enabled=
 cli-config-migrate-about = Migrate config.toml to the current schema version on disk (preserves comments)
 
 cli-service-install-about = Install daemon service unit for auto-start and restart
+cli-service-install-pass-env-help = Comma-separated environment variable names to copy from the current shell into the service file (systemd/launchd only); values are stored in plaintext
 cli-service-start-about = Start daemon service
 cli-service-stop-about = Stop daemon service
 cli-service-restart-about = Restart daemon service to apply latest config
@@ -618,8 +619,13 @@ cli-self-test-web-dist-dir-pass-literal = {$path} (literal path)
 cli-self-test-web-dist-dir-fail-expansion = WARNING: {$path} — {$reason}; gateway.web_dist_dir is read verbatim, so expand the value yourself (e.g. an absolute path)
 cli-self-test-gateway-not-in-build = not included in this build (CLI-only)
 
-# Service lifecycle warnings.
+# Service lifecycle warnings and environment capture errors.
 cli-service-systemd-linger-disabled-warning = systemd user lingering is disabled. ZeroClaw's user service may stop after logout. Enable it with: loginctl enable-linger {$user}
+cli-service-pass-env-invalid-name = Invalid environment variable name '{$name}'; expected a letter or underscore followed by letters, digits, or underscores
+cli-service-pass-env-missing = Environment variable '{$name}' is not set in the current shell
+cli-service-pass-env-not-unicode = Environment variable '{$name}' does not contain valid Unicode
+cli-service-pass-env-invalid-launchd-value = Environment variable '{$name}' contains a control character that launchd plist XML cannot represent
+cli-service-pass-env-unsupported = --pass-env is only supported for systemd and launchd service installation
 cli-config-lifecycle-dir-not-directory =
     Config lifecycle path {$path} is not a directory. ZeroClaw creates it as a directory, so something else replaced it. Check what it is, remove it, then retry:
     {$command}
@@ -1639,6 +1645,9 @@ turn-system-floor-exceeds-budget-error = This request was not sent: the system p
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+# Returned to the model for a later tool call in the same reply as a question
+# that waits for a user response, so nothing runs before the answer is known.
+turn-tool-skipped-after-question = Skipped because an earlier tool call in this reply waits for the user's answer. Review that result and re-issue this call if it is still needed.
 turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.

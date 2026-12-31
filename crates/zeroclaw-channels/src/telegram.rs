@@ -2565,6 +2565,9 @@ pub struct TelegramChannel {
     /// Fallback for a handle with no live-config authority; see
     /// `send_transcript_enabled`.
     send_transcript: bool,
+    /// Fallback for a handle with no live-config authority; see
+    /// `register_commands_enabled`.
+    register_commands: bool,
     /// When `false`, group-chat sessions are shared per chat/topic instead of
     /// per sender. See `with_per_user_session`.
     per_user_session: bool,
@@ -4295,6 +4298,7 @@ impl TelegramChannel {
             mention_only,
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
             per_user_session: true,
             passive_group_context: false,
             bot_username: Mutex::new(None),
@@ -4478,6 +4482,42 @@ impl TelegramChannel {
             .telegram
             .get(&self.alias)
             .is_some_and(|telegram| telegram.rich_messages)
+    }
+
+    /// Skip or keep the startup bot command menu registration.
+    ///
+    /// This value is only the fallback for a handle with no live-config
+    /// authority. A wired authority is read at startup.
+    pub fn with_register_commands(mut self, enabled: bool) -> Self {
+        self.register_commands = enabled;
+        self
+    }
+
+    /// Whether the bot command menu is registered at startup.
+    ///
+    /// A long-lived channel reads `channels.telegram.<alias>.register_commands`
+    /// from the live config. The constructor snapshot is used when no
+    /// authority is wired or the alias is absent, as with one-shot handles and
+    /// tests, so the default stays `true`.
+    fn register_commands_enabled(&self) -> bool {
+        let Some(authority) = &self.persist else {
+            return self.register_commands;
+        };
+        let config = authority.live_handle();
+        let cfg = config.read();
+        cfg.channels
+            .telegram
+            .get(&self.alias)
+            .map_or(self.register_commands, |telegram| {
+                telegram.register_commands
+            })
+    }
+
+    /// Register the command menu at startup unless `register_commands` is off.
+    async fn maybe_register_bot_commands(&self) {
+        if self.register_commands_enabled() {
+            self.register_bot_commands().await;
+        }
     }
 
     /// Echo each voice-note transcript back to the sender when `enabled`.
@@ -8359,11 +8399,21 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 "[Voice message]".to_string()
             }
         } else if reply.get("photo").is_some() {
-            "[Photo]".to_string()
-        } else if reply.get("document").is_some() {
-            "[Document]".to_string()
-        } else if reply.get("video").is_some() {
-            "[Video]".to_string()
+            Self::reply_media_label("Photo", None, reply)
+        } else if let Some(document) = reply.get("document") {
+            let file_name = document
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            Self::reply_media_label("Document", file_name, reply)
+        } else if let Some(video) = reply.get("video") {
+            let file_name = video
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            Self::reply_media_label("Video", file_name, reply)
         } else if reply.get("sticker").is_some() {
             "[Sticker]".to_string()
         } else {
@@ -8377,7 +8427,37 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .collect::<Vec<_>>()
             .join("\n");
 
-        Some(format!("> @{reply_sender}:\n{quoted_lines}"))
+        // The quoted message id tells apart replies to several captionless files
+        // sent in one turn. Text and voice replies already quote their content.
+        let is_file_media = ["document", "photo", "video", "sticker"]
+            .iter()
+            .any(|key| reply.get(key).is_some());
+        let header = match reply_mid {
+            Some(mid) if is_file_media => format!("> @{reply_sender} (message {mid}):"),
+            _ => format!("> @{reply_sender}:"),
+        };
+        Some(format!("{header}\n{quoted_lines}"))
+    }
+
+    /// Render a replied-to media message so the quote identifies *which*
+    /// attachment was meant: `[Document: name.pdf]` plus its caption, when
+    /// present. A bare `[Document]` is ambiguous whenever the bot sent more
+    /// than one file in a turn, and the agent then acts on the wrong one.
+    fn reply_media_label(kind: &str, file_name: Option<&str>, reply: &serde_json::Value) -> String {
+        let mut label = match file_name {
+            Some(name) => format!("[{kind}: {name}]"),
+            None => format!("[{kind}]"),
+        };
+        if let Some(caption) = reply
+            .get("caption")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|caption| !caption.is_empty())
+        {
+            label.push('\n');
+            label.push_str(caption);
+        }
+        label
     }
 
     /// Forum-topic thread id, if this message belongs to a genuine forum
@@ -11951,7 +12031,7 @@ impl Channel for TelegramChannel {
             "Startup probe succeeded; entering main long-poll loop."
         );
 
-        self.register_bot_commands().await;
+        self.maybe_register_bot_commands().await;
 
         loop {
             if self.mention_only {
@@ -26774,6 +26854,66 @@ mod tests {
     }
 
     #[test]
+    fn extract_reply_context_document_names_the_file_and_message() {
+        let ch = TelegramChannel::new(
+            "t".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        );
+        let msg = serde_json::json!({
+            "chat": { "id": 42 },
+            "reply_to_message": {
+                "message_id": 501,
+                "from": { "username": "zcbot" },
+                "document": { "file_id": "x", "file_name": "report-a.pdf" },
+                "caption": "First draft"
+            }
+        });
+        let ctx = ch.extract_reply_context(&msg).unwrap();
+        assert_eq!(
+            ctx,
+            "> @zcbot (message 501):\n> [Document: report-a.pdf]\n> First draft"
+        );
+    }
+
+    #[test]
+    fn extract_reply_context_unnamed_media_keeps_marker_caption_and_message() {
+        let ch = TelegramChannel::new(
+            "t".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        );
+        let photo = serde_json::json!({
+            "chat": { "id": 42 },
+            "reply_to_message": {
+                "message_id": 502,
+                "from": { "username": "zcbot" },
+                "photo": [{ "file_id": "x" }],
+                "caption": "Chart\nby month"
+            }
+        });
+        assert_eq!(
+            ch.extract_reply_context(&photo).unwrap(),
+            "> @zcbot (message 502):\n> [Photo]\n> Chart\n> by month"
+        );
+
+        let video = serde_json::json!({
+            "chat": { "id": 42 },
+            "reply_to_message": {
+                "message_id": 503,
+                "from": { "username": "zcbot" },
+                "video": { "file_id": "x" }
+            }
+        });
+        assert_eq!(
+            ch.extract_reply_context(&video).unwrap(),
+            "> @zcbot (message 503):\n> [Video]"
+        );
+    }
+
+    #[test]
     fn extract_reply_context_no_reply() {
         let mention_only = false;
         let ch = TelegramChannel::new(
@@ -34326,6 +34466,115 @@ mod tests {
         .with_mock_api_base(mock_server.uri());
 
         ch.register_bot_commands().await;
+    }
+
+    #[tokio::test]
+    async fn register_commands_disabled_skips_startup_registration() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
+            )
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_register_commands(false);
+
+        ch.maybe_register_bot_commands().await;
+        // Mock expectation (0 setMyCommands calls) asserts on MockServer drop.
+    }
+
+    #[tokio::test]
+    async fn register_commands_enabled_registers_at_startup() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+
+        let expected_body = serde_json::json!({
+            "commands": expected_builtin_command_json()
+        });
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
+            .and(body_json(&expected_body))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        ch.maybe_register_bot_commands().await;
+        // Mock expectation (1 setMyCommands call) asserts on MockServer drop.
+    }
+
+    #[test]
+    fn register_commands_enabled_reads_live_config_not_the_snapshot() {
+        let mut disabled = Config::default();
+        disabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                register_commands: false,
+                ..Default::default()
+            },
+        );
+        let from_live_off = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_register_commands(true)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(disabled));
+        assert!(!from_live_off.register_commands_enabled());
+
+        let mut enabled = Config::default();
+        enabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        let from_live_on = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_register_commands(false)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(enabled));
+        assert!(from_live_on.register_commands_enabled());
+
+        let snapshot = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_register_commands(false);
+        assert!(!snapshot.register_commands_enabled());
     }
 
     #[tokio::test]

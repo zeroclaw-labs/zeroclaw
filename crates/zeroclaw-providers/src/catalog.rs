@@ -129,10 +129,10 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // APIs with no published catalog. Operator pastes a credential and
         // the provider's `/models` endpoint serves the list directly.
         "sambanova" | "hyperbolic" | "anyscale" | "nscale" | "lepton" | "yi" | "baichuan"
-        | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
+        | "oaklm" | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "gmicloud" | "oaklm" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "aiapi_network" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -894,6 +894,13 @@ model = "openai/gpt-5.6-luna"
     #[test]
     fn gmicloud_family_has_no_keyless_catalog_source() {
         let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn aiapi_network_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("aiapi_network").expect("aiapi_network is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
