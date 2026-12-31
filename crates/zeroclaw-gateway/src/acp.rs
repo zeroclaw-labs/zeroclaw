@@ -250,7 +250,6 @@ async fn handle_socket(
                 // The output bridge owns the sink. Dropping the input side
                 // and aborting that bridge closes the socket without leaving
                 // a second concurrent writer or moving the sink twice.
-                drop(input_tx);
                 output_task.abort();
                 break;
             }
