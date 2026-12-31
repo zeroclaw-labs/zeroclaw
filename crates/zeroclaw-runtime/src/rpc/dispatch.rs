@@ -8355,10 +8355,9 @@ impl RpcDispatcher {
                     let expected_owner =
                         authorized.as_ref().and_then(|record| record.owner.clone());
                     tokio::task::spawn_blocking(move || {
-                        let store =
-                            current.ctx.acp_session_store.as_ref().ok_or_else(|| {
-                                anyhow::anyhow!("ACP session store is not available")
-                            })?;
+                        let store = current.ctx.acp_session_store.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("ACP session store is not available")
+                        })?;
                         store.admit_prompt_snapshot(&sid, &alias, |actual| {
                             current.durable_effect_lease(
                                 Method::SessionPrompt,
