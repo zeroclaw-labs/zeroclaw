@@ -172,12 +172,18 @@ struct NativeToolCall {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
     function: NativeFunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra_content: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct NativeFunctionCall {
     name: String,
     arguments: String,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,12 +249,52 @@ struct NativeChoice {
 #[derive(Debug, Deserialize)]
 struct NativeResponseMessage {
     #[serde(default)]
+    output_blocks: Vec<zeroclaw_api::model_provider::ProviderOutputBlock>,
+    #[serde(default)]
     content: Option<String>,
     /// Reasoning/thinking models may return output in `reasoning_content`.
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<NativeToolCall>>,
+}
+
+impl NativeResponseMessage {
+    fn into_response(self) -> ProviderChatResponse {
+        let text = self.content.clone().filter(|text| !text.is_empty());
+        let tool_calls = self
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|call| ProviderToolCall {
+                id: call.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                name: call.function.name,
+                arguments: call.function.arguments,
+                extra_content: call.extra_content,
+            })
+            .collect();
+        ProviderChatResponse {
+            output_blocks: self.output_blocks,
+            text,
+            tool_calls,
+            usage: None,
+            reasoning_content: self.reasoning_content,
+        }
+    }
+}
+
+impl NativeChatResponse {
+    fn into_response(self, provider_name: &str) -> anyhow::Result<ProviderChatResponse> {
+        let usage = self.usage.map(UsageInfo::into_token_usage);
+        let mut response = self
+            .choices
+            .into_iter()
+            .next()
+            .map(|choice| choice.message.into_response())
+            .ok_or_else(|| anyhow::Error::msg(format!("No response from {provider_name}")))?;
+        response.usage = usage;
+        Ok(response)
+    }
 }
 
 /// Typed builder for [`OpenRouterModelProvider`].
@@ -938,7 +984,7 @@ impl OpenRouterModelProvider {
                 );
                 anyhow::Error::msg("No response from OpenRouter")
             })?;
-        let mut result = Self::parse_native_response(message);
+        let mut result = message.into_response();
         result.usage = usage;
         Ok(result)
     }
@@ -1444,7 +1490,7 @@ impl ModelProvider for OpenRouterModelProvider {
                 );
                 anyhow::Error::msg("No response from OpenRouter")
             })?;
-        let mut result = Self::parse_native_response(message);
+        let mut result = message.into_response();
         result.usage = usage;
         Ok(result)
     }

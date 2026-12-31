@@ -964,6 +964,7 @@ impl ModelProvider for OpenAiModelProvider {
             .then_some(false),
             tools,
             max_tokens: self.max_tokens,
+            max_completion_tokens: None,
             reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
         if ::zeroclaw_log::debug_enabled() {
