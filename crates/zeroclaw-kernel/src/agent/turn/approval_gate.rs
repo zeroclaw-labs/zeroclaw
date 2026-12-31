@@ -827,6 +827,7 @@ async fn gate_session_prompt_approval(
     }
 }
 
+#[cfg(test)]
 fn is_one_time_session_prompt_approval(
     approval: &zeroclaw_api::channel::AttributedApprovalResponse,
 ) -> bool {
