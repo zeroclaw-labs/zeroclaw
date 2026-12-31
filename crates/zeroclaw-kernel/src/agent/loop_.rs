@@ -1101,7 +1101,7 @@ fn remove_interactive_memory_preamble(
     }
 }
 
-fn autosave_memory_key(prefix: &str) -> String {
+pub(super) fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
 
