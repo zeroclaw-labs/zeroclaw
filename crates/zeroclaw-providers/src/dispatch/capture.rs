@@ -624,9 +624,26 @@ impl Recorder {
         let transport = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<reqwest::Error>());
-        let stream_error = error
+        // Provider errors can be wrapped by `Terminal`/`CaptureStopped` while
+        // the original typed stream failure remains deeper in the chain. Use
+        // the first concrete cause for classification so a definite HTTP or
+        // protocol failure is not downgraded to an unknown outcome merely
+        // because capture added its lifecycle wrapper.
+        let stream_errors: Vec<&zeroclaw_api::model_provider::StreamError> = error
             .chain()
-            .find_map(|cause| cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>());
+            .filter_map(|cause| cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>())
+            .collect();
+        let stream_error = stream_errors
+            .iter()
+            .copied()
+            .find(|cause| {
+                !matches!(
+                    cause,
+                    zeroclaw_api::model_provider::StreamError::Terminal(_)
+                        | zeroclaw_api::model_provider::StreamError::CaptureStopped(_)
+                )
+            })
+            .or_else(|| stream_errors.first().copied());
         let stream_http = match stream_error {
             Some(zeroclaw_api::model_provider::StreamError::HttpStatus { status, .. }) => {
                 Some(*status)

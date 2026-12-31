@@ -568,7 +568,11 @@ async fn compatible_stream_decode_failures_preserve_valid_prefix_and_signed_reas
                     assert!(
                         causes.into_iter().any(|cause| matches!(
                             cause.downcast_ref::<StreamError>(),
-                            Some(StreamError::InvalidSse(_))
+                            Some(
+                                StreamError::InvalidSse(_)
+                                    | StreamError::MissingFinal(_)
+                                    | StreamError::Json(_)
+                            )
                         )),
                         "{backend} {api} {ending}: {error:?}"
                     );

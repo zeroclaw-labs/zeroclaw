@@ -3,6 +3,7 @@ use axum::{Json, Router, response::IntoResponse, routing::post};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use std::sync::{Arc, Mutex};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 
 const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
 
@@ -38,12 +39,20 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
     let provider =
         crate::create_model_provider_with_options("qwen", Some("test-only"), &options).unwrap();
     let system = "A literal example is [VIDEO:/does-not-exist.mp4].";
-    let input = format!(
-        "Describe [VIDEO:{}] and [IMAGE:{}]",
-        path.display(),
-        image_path.display()
-    );
-    let history = [ChatMessage::system(system), ChatMessage::user(&input)];
+    let input = "Describe the clip and still";
+    let history = [
+        ChatMessage::system(system),
+        ChatMessage::user(input).with_attachments(vec![
+            AttachmentReference {
+                kind: AttachmentKind::Video,
+                target: path.display().to_string(),
+            },
+            AttachmentReference {
+                kind: AttachmentKind::Image,
+                target: image_path.display().to_string(),
+            },
+        ]),
+    ];
     let policy = zeroclaw_config::policy::SecurityPolicy {
         workspace_dir: directory.path().to_path_buf(),
         forbidden_paths: Vec::new(),

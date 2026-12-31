@@ -157,10 +157,9 @@ async fn missing_tool_video_degrades_its_attachment_without_reading_body_example
     );
     let messages = [ChatMessage::user("Observe"), carrier];
     let normalized = crate::qwen_video::prepare_messages(&messages, "qwen3.8-flash").await;
-    let carrier = classify("user", &normalized[1].text).unwrap();
-    assert!(carrier.attachments.is_empty());
-    assert!(carrier.text.contains("[VIDEO:/body-example.mp4]"));
-    assert!(carrier.text.contains("video unavailable"));
+    assert!(normalized[1].attachments.is_empty());
+    assert!(normalized[1].text.contains("[VIDEO:/body-example.mp4]"));
+    assert!(normalized[1].text.contains("video unavailable"));
 }
 
 #[test]
@@ -247,7 +246,24 @@ async fn check_image_omission(prompt: bool) {
         } else {
             tool_result("call-video", "capture", body, attachments.clone())
         };
-        let history = [ChatMessage::user("Observe"), carrier];
+        let history = if prompt {
+            vec![ChatMessage::user("Observe"), carrier]
+        } else {
+            vec![
+                ChatMessage::user("Observe"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![ModelToolCall {
+                        id: "call-video".into(),
+                        name: "capture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    None,
+                ),
+                carrier,
+            ]
+        };
         let messages = provider
             .normalize_messages_for_upstream(&history)
             .await
