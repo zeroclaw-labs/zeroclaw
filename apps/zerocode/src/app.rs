@@ -1169,6 +1169,21 @@ fn parse_sgr_mouse_button(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
     Some((kind, modifiers))
 }
 
+fn open_confirmation(
+    open: &mut bool,
+    chat: &mut chat::Chat,
+    code: &mut acp::Acp,
+    logs: &mut logs::Logs,
+    sop: &mut sop_pane::SopPane,
+) {
+    // The modal consumes the release, so finish any gesture before it takes over.
+    chat.finish_mouse_drag();
+    code.finish_mouse_drag();
+    logs.finish_text_drag();
+    sop.finish_pan();
+    *open = true;
+}
+
 /// Returns whether an application-level confirmation modal owns an input event.
 ///
 /// Block clicks on underlying controls and pastes into the composer. Keys
@@ -2671,7 +2686,13 @@ pub async fn run(
                     reload_confirm = false;
                     reload_status = None;
                     sidebar.close_picker();
-                    quit_confirm = true;
+                    open_confirmation(
+                        &mut quit_confirm,
+                        &mut chat_pane,
+                        &mut acp_pane,
+                        &mut logs_pane,
+                        &mut sop_pane,
+                    );
                     continue;
                 }
 
@@ -2708,7 +2729,13 @@ pub async fn run(
                 }
 
                 if global == Some(GlobalAction::ReloadDaemon) && !in_text_input {
-                    reload_confirm = true;
+                    open_confirmation(
+                        &mut reload_confirm,
+                        &mut chat_pane,
+                        &mut acp_pane,
+                        &mut logs_pane,
+                        &mut sop_pane,
+                    );
                     continue;
                 }
 
@@ -4897,6 +4924,45 @@ pub(crate) mod tests {
                 session_id: "chat-session".into(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn confirmation_modal_finishes_drags_and_keeps_selected_text() {
+        let (tx, _rx) = mpsc::channel::<String>(1);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut chat = chat::Chat::new(client.clone(), chat::PaneKind::Chat);
+        let mut code = acp::Acp::new(client.clone());
+        let mut logs = logs::Logs::new(client.clone());
+        let mut sop = sop_pane::SopPane::new(client);
+        chat.activate_session_for_test("chat-session");
+        code.activate_session_for_test("code-session");
+
+        for moved in [false, true] {
+            chat.begin_transcript_drag_for_test(moved);
+            code.begin_transcript_drag_for_test(moved);
+            let mut open = false;
+            open_confirmation(&mut open, &mut chat, &mut code, &mut logs, &mut sop);
+            assert!(open);
+            // Holding the button through dismissal must not restart the old selection.
+            let Event::Mouse(drag) = mouse_event(MouseEventKind::Drag(MouseButton::Left), 1, 0)
+            else {
+                unreachable!()
+            };
+            let area = Rect::new(0, 0, 5, 1);
+            chat.handle_mouse(drag, area).await;
+            code.handle_mouse(drag, area).await;
+            let expected = moved.then_some("hello");
+            assert_eq!(
+                chat.transcript_selected_text_for_test().as_deref(),
+                expected
+            );
+            assert_eq!(
+                code.transcript_selected_text_for_test().as_deref(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
