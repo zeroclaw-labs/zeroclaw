@@ -414,31 +414,6 @@ impl AcpTurnHub {
         (!turn.completed && turn.principal_id.is_none()).then_some((turn.identity, turn.started_at))
     }
 
-    /// Cancel matching turns while waiting for the operator's delete permit.
-    /// Queued prompts ahead of the delete can acquire the permit after the
-    /// first turn exits. Cancel those too as soon as they register.
-    pub(crate) async fn acquire_for_webchat_delete(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionGuard, SessionQueueError> {
-        let acquire = self.queue.acquire(session_id);
-        tokio::pin!(acquire);
-        loop {
-            let started = self.turn_started.notified();
-            let _ = self.cancel_turn(session_id, None);
-            tokio::select! {
-                permit = &mut acquire => return permit,
-                () = started => {}
-            }
-        }
-    }
-
-    /// Forget the replay buffer after deleting the conversation under its queue permit.
-    pub(crate) fn forget_deleted_webchat(&self, permit: &SessionGuard) {
-        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        turns.remove(permit.session_id());
-    }
-
     /// Cancel an active turn if owned by `principal_id`.
     pub(crate) fn cancel_turn(
         &self,
