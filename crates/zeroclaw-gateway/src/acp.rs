@@ -61,10 +61,13 @@ pub async fn handle_ws_acp(
         (Some(Extension(auth)), Some(session)) => Some(auth.recheck(&state, session).await),
         _ => caller,
     };
-    let session = session.or_else(|| match caller.as_ref() {
+    // Use the rechecked session as the sole authority snapshot. Keeping the
+    // request-time `SessionAuth` here would make operator metadata depend on
+    // a stale grant set when policy changed while the upgrade was queued.
+    let session = match caller.as_ref() {
         Some(crate::dashboard_session::DashboardCaller::Session(session)) => Some(session.clone()),
         _ => None,
-    });
+    };
     let dashboard_subject = session
         .as_ref()
         .map(|session| session.principal().id.0.clone());
