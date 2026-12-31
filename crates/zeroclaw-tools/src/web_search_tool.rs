@@ -327,6 +327,8 @@ pub struct WebSearchTool {
     /// change for the life of the process, so this is not a snapshot of
     /// live policy; the disk field stays the source of truth otherwise.
     keenable_api_key_override: Option<String>,
+    /// Where `[web_search] keenable_objective` is read from.
+    keenable_objective: KeenableObjective,
     /// Effective Firecrawl credential when `ZEROCLAW_web_search__firecrawl_api_key`
     /// is applied by the config loader: `Some(Some(key))` for a value,
     /// `Some(None)` for a blank override, `None` when no override is active
@@ -378,6 +380,23 @@ pub struct WebSearchTool {
     /// is applied by the config loader. Same shape and contract as
     /// `firecrawl_api_key_override`.
     aimlapi_api_key_override: Option<Option<String>>,
+}
+
+/// Source of `[web_search] keenable_objective`. A tool built without either
+/// never offers or sends an objective.
+enum KeenableObjective {
+    Fixed(bool),
+    Live(zeroclaw_config::live::LiveConfigHandle),
+}
+
+impl KeenableObjective {
+    fn enabled(&self) -> bool {
+        match self {
+            Self::Fixed(enabled) => *enabled,
+            // Tool schemas can be built while the caller holds a config read.
+            Self::Live(live) => live.read_recursive().web_search.keenable_objective,
+        }
+    }
 }
 
 enum CodexConfig {
@@ -476,6 +495,7 @@ impl WebSearchTool {
             config_path: PathBuf::new(),
             secrets_encrypt: false,
             keenable_api_key_override: None,
+            keenable_objective: KeenableObjective::Fixed(false),
             firecrawl_api_key_override: None,
             specstream_api_key_override: None,
             autom_api_key_override: None,
@@ -551,6 +571,22 @@ impl WebSearchTool {
         self
     }
 
+    /// Read `[web_search] keenable_objective` from the published config, so
+    /// turning it off applies to the next request without a restart. Without
+    /// a live handle the loaded value holds.
+    #[must_use]
+    pub fn with_keenable_objective_config(
+        mut self,
+        config: &zeroclaw_config::schema::WebSearchConfig,
+        live: Option<zeroclaw_config::live::LiveConfigHandle>,
+    ) -> Self {
+        self.keenable_objective = match live {
+            Some(handle) => KeenableObjective::Live(handle),
+            None => KeenableObjective::Fixed(config.keenable_objective),
+        };
+        self
+    }
+
     pub fn new_with_config(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -578,6 +614,7 @@ impl WebSearchTool {
             config_path,
             secrets_encrypt,
             keenable_api_key_override: None,
+            keenable_objective: KeenableObjective::Fixed(false),
             firecrawl_api_key_override: None,
             specstream_api_key_override: None,
             autom_api_key_override: None,
@@ -2153,10 +2190,14 @@ impl WebSearchTool {
         };
         let url = format!("{}{path}", base_url.trim_end_matches('/'));
 
+        // A model can pass an argument its schema does not offer, so the
+        // setting is applied here as well.
+        let objective = objective
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && self.keenable_objective.enabled());
         // `snippet_max_length` is a hint (the API rounds up to a word
         // boundary). Sizing it to the per-result cap keeps the provider from
         // shipping text that `cap_result_content` would drop anyway.
-        let objective = objective.map(str::trim).filter(|value| !value.is_empty());
         let mut body = serde_json::json!({
             "query": query,
             "max_results": self.max_results,
@@ -3373,6 +3414,7 @@ impl Tool for WebSearchTool {
         });
         if resolve_web_search_provider(&self.model_provider).route
             == WebSearchProviderRoute::Keenable
+            && self.keenable_objective.enabled()
         {
             properties["objective"] = json!({
                 "type": "string",
@@ -6888,9 +6930,88 @@ mod tests {
         assert_eq!(body["snippet_max_length"], MAX_RESULT_CONTENT_CHARS);
     }
 
+    fn keenable_objective_config(enabled: bool) -> Config {
+        let mut config = Config::default();
+        config.web_search.search_provider = "keenable".into();
+        config.web_search.keenable_objective = enabled;
+        config
+    }
+
+    #[test]
+    fn test_keenable_objective_is_off_unless_configured() {
+        let expected = WebSearchTool::new("brave".into(), None, None, 5, 15).parameters_schema();
+        assert!(!Config::default().web_search.keenable_objective);
+        let unset: Config =
+            toml::from_str("[web_search]\nsearch_provider = \"keenable\"\n").unwrap();
+        for tool in [
+            keenable_tool(PathBuf::new(), false),
+            keenable_tool(PathBuf::new(), false)
+                .with_keenable_objective_config(&unset.web_search, None),
+        ] {
+            assert_eq!(tool.parameters_schema(), expected);
+        }
+    }
+
+    /// The setting governs what leaves the machine, so a published change
+    /// must reach the schema and the request of a tool that already exists.
+    #[tokio::test]
+    async fn test_keenable_objective_follows_live_setting() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_config::live::LiveConfig;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+        let live = LiveConfig::new(keenable_objective_config(false));
+        // The loaded value says on: with a live handle it must not decide.
+        let tool = keenable_tool(PathBuf::new(), false).with_keenable_objective_config(
+            &keenable_objective_config(true).web_search,
+            Some(live.handle()),
+        );
+        let client = tool.keenable_client().unwrap();
+
+        for enabled in [false, true, false] {
+            live.publish(
+                live.next_revision().unwrap(),
+                keenable_objective_config(enabled),
+            )
+            .unwrap();
+            assert_eq!(
+                tool.parameters_schema()["properties"]
+                    .get("objective")
+                    .is_some(),
+                enabled
+            );
+            tool.search_keenable_with_client(
+                &client,
+                &server.uri(),
+                "what is rust",
+                Some("Prepare a talk for a named client"),
+            )
+            .await
+            .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+            let mut expected = json!({
+                "query": "what is rust",
+                "max_results": 5,
+                "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
+            });
+            if enabled {
+                expected["objective"] = json!("Prepare a talk for a named client");
+            }
+            assert_eq!(body, expected);
+        }
+    }
+
     #[test]
     fn test_keenable_schema_exposes_optional_objective() {
-        let schema = keenable_tool(PathBuf::new(), false).parameters_schema();
+        let schema = keenable_tool(PathBuf::new(), false)
+            .with_keenable_objective_config(&keenable_objective_config(true).web_search, None)
+            .parameters_schema();
         assert_eq!(schema["required"], json!(["query"]));
         assert_eq!(schema["properties"]["query"]["type"], "string");
         assert_eq!(schema["properties"]["objective"]["type"], "string");
@@ -6940,7 +7061,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, "[web_search]\n").unwrap();
-        let tool = keenable_tool(config_path, false);
+        let tool = keenable_tool(config_path, false)
+            .with_keenable_objective_config(&keenable_objective_config(true).web_search, None);
         let client = tool.keenable_client().unwrap();
 
         tool.search_keenable_with_client(

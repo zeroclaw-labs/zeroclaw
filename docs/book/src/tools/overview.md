@@ -297,6 +297,8 @@ Keenable is an explicit, opt-in backend for `web_search_tool`:
 search_provider = "keenable"
 # Optional; omit to use Keenable's keyless endpoint, rate limited per IP address.
 keenable_api_key = "..."
+# Optional; default false. See below before turning it on.
+# keenable_objective = true
 ```
 
 Search queries, the configured result limit and a fixed
@@ -314,6 +316,14 @@ option is an Enterprise agreement tied to an API key, so keyless requests are
 never covered by it. Selecting this provider sends search queries to a
 third-party service. It does not change the default provider and is not used as
 an automatic fallback.
+
+`keenable_objective = true` lets the model add an `objective` to a search: one
+to three sentences about what it is trying to achieve, which Keenable uses to
+rank results. The model writes that text from the conversation, so it can carry
+names or context that the query leaves out, and Keenable logs it like the rest
+of the request. While the setting is off, the model is not offered the field and
+ZeroClaw does not send one. A published change takes effect on the next search.
+Reload after editing the file directly.
 
 ### AnySearch provider
 

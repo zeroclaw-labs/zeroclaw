@@ -11134,6 +11134,9 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub keenable_api_key: Option<String>,
+    /// Let the model send Keenable an `objective`: one to three sentences about what it is trying to achieve, used to rank results. That text is written from the conversation, so it can carry details the query does not. Off by default; used only when search_provider is `"keenable"`.
+    #[serde(default)]
+    pub keenable_objective: bool,
     /// Firecrawl API key (required if search_provider is `"firecrawl"`). Obtain at <https://www.firecrawl.dev/app/api-keys?utm_source=zeroclaw&utm_medium=integration>.
     #[serde(default)]
     #[secret]
@@ -11247,6 +11250,7 @@ impl Default for WebSearchConfig {
             anysearch_api_key: None,
             serply_api_key: None,
             keenable_api_key: None,
+            keenable_objective: false,
             firecrawl_api_key: None,
             specstream_api_key: None,
             autom_api_key: None,
