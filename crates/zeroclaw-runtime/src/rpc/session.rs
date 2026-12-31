@@ -393,7 +393,13 @@ impl RpcSession {
         };
         let mut selection = self.overrides.clone();
         let update = match turn_choice {
-            Some(choice) => {
+            Some(mut choice) => {
+                // Promotion can make a fallback's temperature effective without
+                // a receipt for that field. Keep the prepared value (including
+                // a clear) only when the turn chose that same profile.
+                if choice.model_provider_name == next.update.model_provider_name {
+                    choice.temperature = next.update.temperature;
+                }
                 selection.model_provider = Some(choice.model_provider_name.clone());
                 selection.model = Some(choice.model_name.clone());
                 choice

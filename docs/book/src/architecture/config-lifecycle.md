@@ -282,6 +282,9 @@ Status can also miss a setting that is in use. A fallback's `temperature` has no
 session record, because each session takes its temperature from its own profile.
 If another edit during the same turn makes that fallback the session's own
 profile, the session then uses the saved temperature without a record.
+This also applies when the turn chooses a model on the newly promoted
+profile. A session temperature override still wins. Repeating an unchanged
+profile setting leaves a turn's model choice in place.
 
 Other profile fields, route changes and batches can still return
 `SESSION_BUSY`. An edit to another field does not reach a session that only

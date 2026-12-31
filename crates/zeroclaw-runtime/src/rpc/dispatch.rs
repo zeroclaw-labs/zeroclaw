@@ -13040,7 +13040,10 @@ impl RpcDispatcher {
             return Ok(prepared);
         }
         let previous = ctx.config.snapshot();
-        let changed_paths = Config::semantic_changed_paths(&previous, config).unwrap_or_default();
+        let changed_paths = Config::semantic_changed_paths(&previous, config);
+        let unchanged_profile = matches!(scope, LiveSessionRefreshScope::DirectProfile(_))
+            && changed_paths.as_ref().is_ok_and(Vec::is_empty);
+        let changed_paths = changed_paths.unwrap_or_default();
         let application_paths: Vec<_> = if changed_paths.is_empty() {
             Vec::new()
         } else if let LiveSessionRefreshScope::DirectProfile(requested) = scope {
@@ -13127,6 +13130,12 @@ impl RpcDispatcher {
                 scope,
                 LiveSessionRefreshScope::DirectAgent(_) | LiveSessionRefreshScope::DirectProfile(_)
             ) && !ctx.sessions.generation_is_pending(&session_id).await;
+            // Replaying the same value must not replace a turn's explicit
+            // model with its configured default. A restored session can still
+            // need its first confirmed binding even without a config change.
+            if unchanged_profile && between_turns {
+                continue;
+            }
             let guard = if between_turns {
                 ctx.sessions
                     .lock_provider_admission(&session_id, SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT)
@@ -50568,6 +50577,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_choice_uses_promoted_temperature_without_a_receipt() {
+        for (choice, session_temperature, expected) in [
+            ("test-provider", None, 0.3),
+            ("test-provider", Some(0.4), 0.4),
+            ("green", None, 0.7),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let endpoint = refusing_endpoint().await;
+            let mut config = direct_edit_config(&tmp, &endpoint.uri());
+            config
+                .providers
+                .models
+                .ensure("openai", "blue")
+                .unwrap()
+                .fallback = vec!["openai.test-provider".into()];
+            let dispatcher = make_config_set_test_dispatcher(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            edit_agent(&dispatcher, "openai.blue").await.unwrap();
+            if let Some(temperature) = session_temperature {
+                dispatcher
+                    .handle_session_configure(&json!({
+                        "session_id": sid, "overrides": {"temperature": temperature}
+                    }))
+                    .await
+                    .unwrap();
+            }
+
+            let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+            edit_profile(&dispatcher, "test-provider.temperature", json!(0.3)).await;
+            edit_agent(&dispatcher, "openai.test-provider")
+                .await
+                .unwrap();
+            prompt
+                .switch(&format!("openai.{choice}"), "chosen-model")
+                .await;
+            prompt.finish().await;
+
+            assert_outcome(&dispatcher, &sid, "test-provider.temperature", None).await;
+            let sent = next_turn_requests(&dispatcher, &sid, &endpoint).await;
+            assert_eq!(sent[0].0["model"], "chosen-model");
+            assert_eq!(sent[0].0["temperature"], json!(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_choice_clears_temperature_when_promoted_profile_has_none() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = refusing_endpoint().await;
+        let mut config = direct_edit_config(&tmp, &endpoint.uri());
+        let models = &mut config.providers.models;
+        models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .temperature = None;
+        models.ensure("openai", "blue").unwrap().fallback = vec!["openai.test-provider".into()];
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.7));
+        let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+        edit_agent(&dispatcher, "openai.test-provider")
+            .await
+            .unwrap();
+        prompt.switch("openai.test-provider", "chosen-model").await;
+        prompt.finish().await;
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, None);
+        let sent = next_turn_requests(&dispatcher, &sid, &endpoint).await;
+        assert_eq!(sent[0].0["model"], "chosen-model");
+    }
+
+    #[tokio::test]
     async fn turn_choice_takes_edits_its_queued_binding_missed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (retired, current) = (refusing_endpoint().await, refusing_endpoint().await);
@@ -51016,6 +51096,7 @@ mod tests {
         let models = &mut config.providers.models;
         let profile = models.ensure("openai", "test-provider").unwrap();
         profile.fallback = vec!["openai.blue".into()];
+        models.ensure("openai", "blue").unwrap().max_tokens = Some(128);
         let dispatcher = make_config_set_test_dispatcher(config);
         let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
         let prompt = HeldPrompt::start(&dispatcher, &sid).await;
@@ -51023,6 +51104,9 @@ mod tests {
         prompt.finish().await;
         edit_profile(&dispatcher, "blue.temperature", json!(0.4)).await;
         assert_outcome(&dispatcher, &sid, "blue.temperature", None).await;
+        // A retry of the installed fallback limit must not reset the chosen model.
+        edit_profile(&dispatcher, "blue.max_tokens", json!(128)).await;
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", None).await;
         let sent = next_turn_requests(&dispatcher, &sid, &endpoint).await;
         assert_eq!(sent[0].0["model"], "chosen-model");
     }
