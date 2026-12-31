@@ -2777,28 +2777,35 @@ mod run_model_query_tests {
         let mut summaries = Vec::new();
         let timeout = std::time::Duration::from_millis(200);
         let query = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
-            ResolvedModelAccess {
+            let access = ResolvedModelAccess {
                 model_provider: &reliable,
                 provider_name: "reliable",
                 model: "test-model",
                 dispatch_model: "test-model",
                 temperature: None,
+            };
+            let request = ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking_level: None,
+                thinking: None,
+            };
+            if controlled {
+                access
+                    .run_model_query_controlled(
+                        request,
+                        &mut summaries,
+                        super::ModelQueryControl {
+                            deadline: Some(tokio::time::Instant::now() + timeout),
+                            cancellation_token: None,
+                        },
+                    )
+                    .await
+            } else {
+                access.run_model_query(request, &mut summaries).await
             }
-            .run_model_query_controlled(
-                ChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking_level: None,
-                    thinking: None,
-                },
-                &mut summaries,
-                super::ModelQueryControl {
-                    deadline: controlled.then(|| tokio::time::Instant::now() + timeout),
-                    cancellation_token: None,
-                },
-            )
-            .await
         });
+        // The outer timeout drops the query only in the uncontrolled case.
         let outcome =
             tokio::time::timeout(if controlled { 10 * timeout } else { timeout }, query).await;
 
@@ -3837,61 +3844,6 @@ mod run_model_query_tests {
             10,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn prerequisite_dropped_run_model_query_still_bills_its_finished_attempts() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "reliable",
-            vec![(
-                "primary".to_string(),
-                Box::new(EmptyThenHangProvider {
-                    calls: Arc::clone(&calls),
-                }) as Box<dyn ModelProvider>,
-            )],
-            1,
-            1,
-        );
-        let messages = [ChatMessage::user("hi")];
-        let ctx = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = Arc::clone(&ctx.turn_usage);
-
-        let mut summaries = Vec::new();
-        // The timeout sits outside the cost scope, as a caller's own timeout does.
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
-                ResolvedModelAccess {
-                    model_provider: &reliable,
-                    provider_name: "reliable",
-                    model: "test-model",
-                    dispatch_model: "test-model",
-                    temperature: None,
-                }
-                .run_model_query(
-                    ChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking_level: None,
-                        thinking: None,
-                    },
-                    &mut summaries,
-                )
-                .await
-            }),
-        )
-        .await;
-
-        assert!(
-            outcome.is_err(),
-            "the retry never answers, so the call times out"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 80);
-        assert_eq!(recorded.output_tokens, 5);
-        assert_eq!(recorded.last_input_tokens, 0);
     }
 
     #[tokio::test]
