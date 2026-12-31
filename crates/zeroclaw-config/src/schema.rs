@@ -17981,10 +17981,10 @@ pub struct RuntimeProfileConfig {
     /// Parent-subset enforced for subagents.
     pub shell_timeout_secs: u64,
     /// Opt-in native shell/skill subprocess memory threshold in MiB. `0` disables
-    /// monitoring. Linux applies a cgroup v2 `memory.max` ceiling when the
-    /// current cgroup can delegate a memory child; Windows applies a Job Object
-    /// job-memory limit. The sampled watchdog still measures the command and its
-    /// visible descendants.
+    /// monitoring. Linux requires delegated cgroup v2 memory control. Windows
+    /// requires a Job Object and may deny allocations without notifying the
+    /// watchdog. Both refuse launch if setup fails and also sample the command
+    /// and its visible descendants. Native cron shell jobs refuse finite limits.
     /// macOS has no unprivileged tree-wide hard limit, so it samples physical
     /// footprint, including compressed memory, and can overshoot between samples.
     /// Shared resident pages may be counted more than once. Container runtimes

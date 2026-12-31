@@ -578,7 +578,7 @@ impl Tool for ShellTool {
                 self.timeout_secs,
                 self.security.shell_max_memory_mb,
                 Some((command, target.dialect)),
-                Some(memory_ceiling),
+                memory_ceiling,
             )
             .await
         };
@@ -659,7 +659,7 @@ async fn capture_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
     command: Option<(&str, ShellDialect)>,
-    prepared_ceiling: Option<Option<super::memory_ceiling::MemoryCeiling>>,
+    prepared_ceiling: Option<super::memory_ceiling::MemoryCeiling>,
 ) -> ToolResult {
     prepare_shell_command(&mut cmd);
 
@@ -712,8 +712,8 @@ async fn capture_shell_command(
         }
         Err(_) => format!("Command timed out after {timeout_secs}s and was killed"),
     };
-    // Kill the still-owned group before reaping its leader. The Windows child
-    // wrapper terminates its owned Job Object through start_kill.
+    // Kill the still-owned group before reaping its leader. On Windows,
+    // start_kill closes the command's kill-on-close Job Object.
     #[cfg(unix)]
     drop(group_guard);
     let _ = child.start_kill();
@@ -1749,9 +1749,119 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "resident");
+        #[cfg(windows)]
+        let result = {
+            // Exercise the real port and live wait without depending on Windows
+            // delivering a best-effort packet for a particular allocation.
+            command.env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "lingering");
+            let ceiling = super::super::memory_ceiling::MemoryCeiling::prepare(128)
+                .unwrap()
+                .unwrap();
+            ceiling.post_windows_limit();
+            capture_shell_command(command, 10, 128, None, Some(ceiling)).await
+        };
+        #[cfg(not(windows))]
         let result = run_shell_command(command, 10, 128).await;
         assert!(!result.success);
-        assert!(result.error.unwrap().contains("memory limit"));
+        let error = result.error.unwrap();
+        #[cfg(target_os = "linux")]
+        if error.contains("cgroup v2 memory delegation required") {
+            return;
+        }
+        assert!(
+            error.contains("128") && error.contains("memory limit"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn limited_native_shell(workspace: &std::path::Path) -> ShellTool {
+        let security = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.to_owned(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            shell_max_memory_mb: 128,
+            ..SecurityPolicy::default()
+        };
+        ShellTool::new(
+            Arc::new(security),
+            Arc::new(crate::platform::NativeRuntime::new()),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shell_memory_requires_delegation_before_payload() {
+        let workspace = tempfile::tempdir().unwrap();
+        let tool = limited_native_shell(workspace.path());
+        let result = tool
+            .execute(json!({"command":"echo started > marker"}))
+            .await;
+        let marker = workspace.path().join("marker");
+        match result {
+            Err(error) => {
+                eprintln!("{error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cgroup v2 memory delegation required")
+                );
+                assert!(!marker.exists(), "payload ran before setup failed");
+            }
+            Ok(result) => {
+                assert!(result.success, "{:?}", result.error);
+                assert!(marker.exists());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    #[ignore = "run under systemd-run -p Delegate=yes as the sole service process"]
+    async fn delegated_shell_memory_limits_burst_but_allows_reservation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let workspace = tempfile::tempdir().unwrap();
+        let tool = limited_native_shell(workspace.path());
+        symlink(
+            std::env::current_exe().unwrap(),
+            workspace.path().join("fixture"),
+        )
+        .unwrap();
+        let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let service = membership
+            .lines()
+            .find(|l| l.starts_with("0::"))
+            .unwrap()
+            .split("/zeroclaw-daemon-")
+            .next()
+            .unwrap()
+            .trim_end_matches('/');
+        for case in ["virtual", "burst"] {
+            let script = workspace.path().join(case);
+            std::fs::write(&script, format!(
+                "#!/bin/sh\ncat /proc/self/cgroup\nexport ZEROCLAW_RESIDENT_MEMORY_FIXTURE={case}\nexec ./fixture --exact tools::subprocess_memory::tests::memory_fixture --nocapture --test-threads=1\n"
+            )).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let result = tool
+                .execute(json!({"command":format!("./{case}")}))
+                .await
+                .unwrap();
+            eprintln!("{case}: {} {:?}", result.output.as_str(), result.error);
+            assert!(
+                result
+                    .output
+                    .as_str()
+                    .contains(&format!("{service}/zeroclaw-shell-"))
+            );
+            assert!(result.output.as_str().contains("MEMORY_FIXTURE_READY"));
+            if case == "virtual" {
+                assert!(result.success);
+            } else {
+                assert!(!result.success);
+                assert!(result.error.unwrap().contains("memory limit"));
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "sandbox-landlock"))]
@@ -1778,10 +1888,21 @@ mod tests {
             Arc::new(NativeRuntime::new()),
             Arc::new(sandbox),
         );
-        let result = tool
+        let result = match tool
             .execute(json!({"command": "echo landlock-memory"}))
             .await
-            .unwrap();
+        {
+            Ok(result) => result,
+            Err(error) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cgroup v2 memory delegation required"),
+                    "{error}"
+                );
+                return;
+            }
+        };
         assert!(
             result.success,
             "landlock command failed to start under a memory limit: {:?}",
@@ -1831,14 +1952,6 @@ mod tests {
         let Ok(launcher) = zeroclaw_config::platform::resolve_executable(OsStr::new("env")) else {
             return;
         };
-        let ceiling_available = matches!(
-            super::super::memory_ceiling::MemoryCeiling::prepare(128),
-            Ok(Some(ceiling)) if ceiling.linux_installed()
-        );
-        if !ceiling_available {
-            return;
-        }
-
         let workspace = tempfile::tempdir().unwrap();
         let printer = workspace.path().join("print-cgroup");
         std::fs::write(&printer, "#!/bin/sh\ncat /proc/self/cgroup\n").unwrap();
@@ -1860,10 +1973,18 @@ mod tests {
             Arc::new(NativeRuntime::new()),
             Arc::new(ReplacingSandbox { launcher }),
         );
-        let result = tool
-            .execute(json!({"command": "./print-cgroup"}))
-            .await
-            .unwrap();
+        let result = match tool.execute(json!({"command": "./print-cgroup"})).await {
+            Ok(result) => result,
+            Err(error) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cgroup v2 memory delegation required"),
+                    "{error}"
+                );
+                return;
+            }
+        };
         assert!(
             result.success,
             "replacing sandbox command failed under a memory limit: {:?}",

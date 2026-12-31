@@ -18,28 +18,8 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 /// The caller owns Unix process-group cleanup, including cancellation and monitor failures.
 /// Windows supervision owns a Job Object; disabled supervision keeps ordinary child waiting.
 pub(super) struct ManagedChild {
-    #[cfg(not(windows))]
     child: Child,
-    #[cfg(windows)]
-    child: WindowsChild,
     ceiling: Option<super::memory_ceiling::MemoryCeiling>,
-}
-
-#[cfg(windows)]
-enum WindowsChild {
-    Ordinary(Child),
-    Job(Box<dyn process_wrap::tokio::ChildWrapper>),
-}
-
-#[cfg(windows)]
-impl Drop for ManagedChild {
-    fn drop(&mut self) {
-        if let WindowsChild::Job(child) = &mut self.child {
-            // process-wrap 9.0 cannot see KillOnDrop during JobObject setup.
-            // Terminate the owned job explicitly, even after the root is reaped.
-            let _ = child.start_kill();
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -65,23 +45,11 @@ impl ManagedChild {
     pub(super) fn spawn_prepared(
         mut command: Command,
         memory_mb: u64,
-        prepared: Option<Option<super::memory_ceiling::MemoryCeiling>>,
+        prepared: Option<super::memory_ceiling::MemoryCeiling>,
     ) -> io::Result<Self> {
         command.kill_on_drop(true);
-        #[cfg(windows)]
-        let mut ceiling = match prepared {
-            Some(ceiling) => ceiling,
-            None => {
-                let ceiling = super::memory_ceiling::MemoryCeiling::prepare(memory_mb)?;
-                if let Some(ceiling) = ceiling.as_ref() {
-                    ceiling.attach_pre_exec(&mut command)?;
-                }
-                ceiling
-            }
-        };
-        #[cfg(not(windows))]
         let ceiling = match prepared {
-            Some(ceiling) => ceiling,
+            Some(ceiling) => Some(ceiling),
             None => {
                 let ceiling = super::memory_ceiling::MemoryCeiling::prepare(memory_mb)?;
                 if let Some(ceiling) = ceiling.as_ref() {
@@ -91,127 +59,48 @@ impl ManagedChild {
             }
         };
         #[cfg(windows)]
-        {
-            use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
-            use windows::Win32::System::Threading::CREATE_SUSPENDED;
-            let child = if memory_mb == 0 {
-                WindowsChild::Ordinary(command.spawn()?)
-            } else {
-                let mut command = CommandWrap::from(command);
-                command
-                    .wrap(CreationFlags(CREATE_SUSPENDED))
-                    .wrap(KillOnDrop)
-                    .wrap(crate::service::WindowsSpawnFailureGuard)
-                    .wrap(JobObject);
-                WindowsChild::Job(command.spawn()?)
-            };
-            if memory_mb != 0 {
-                let pid = child_id(&child)
-                    .ok_or_else(|| io::Error::other("spawned Windows command has no process id"))?;
-                if let Some(ceiling) = ceiling.as_mut() {
-                    if let Err(error) = ceiling.bind_windows_process(pid) {
-                        let mut child = child;
-                        let _ = match &mut child {
-                            WindowsChild::Ordinary(child) => child.start_kill(),
-                            WindowsChild::Job(child) => child.start_kill(),
-                        };
-                        return Err(error);
-                    }
-                }
-                if let Err(error) = super::memory_ceiling::resume_suspended_process(pid) {
-                    let mut child = child;
-                    let _ = match &mut child {
-                        WindowsChild::Ordinary(child) => child.start_kill(),
-                        WindowsChild::Job(child) => child.start_kill(),
-                    };
-                    return Err(error);
-                }
-            }
-            Ok(Self { child, ceiling })
-        }
+        let child = if memory_mb == 0 {
+            command.spawn()?
+        } else {
+            ceiling
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing Windows memory job"))?
+                .spawn_windows(&mut command)?
+        };
         #[cfg(not(windows))]
-        {
-            let _ = memory_mb;
-            Ok(Self {
-                child: command.spawn()?,
-                ceiling,
-            })
-        }
+        let child = command.spawn()?;
+        Ok(Self { child, ceiling })
     }
 
     pub(super) fn id(&self) -> Option<u32> {
-        #[cfg(not(windows))]
-        {
-            self.child.id()
-        }
-        #[cfg(windows)]
-        match &self.child {
-            WindowsChild::Ordinary(child) => child.id(),
-            WindowsChild::Job(child) => child.id(),
-        }
+        self.child.id()
     }
 
     pub(super) fn stdout(&mut self) -> &mut Option<ChildStdout> {
-        #[cfg(not(windows))]
-        {
-            &mut self.child.stdout
-        }
-        #[cfg(windows)]
-        match &mut self.child {
-            WindowsChild::Ordinary(child) => &mut child.stdout,
-            WindowsChild::Job(child) => child.stdout(),
-        }
+        &mut self.child.stdout
     }
 
     pub(super) fn stderr(&mut self) -> &mut Option<ChildStderr> {
-        #[cfg(not(windows))]
-        {
-            &mut self.child.stderr
-        }
-        #[cfg(windows)]
-        match &mut self.child {
-            WindowsChild::Ordinary(child) => &mut child.stderr,
-            WindowsChild::Job(child) => child.stderr(),
-        }
+        &mut self.child.stderr
     }
 
     pub(super) fn start_kill(&mut self) -> io::Result<()> {
-        #[cfg(not(windows))]
-        {
-            self.child.start_kill()
-        }
         #[cfg(windows)]
-        match &mut self.child {
-            WindowsChild::Ordinary(child) => child.start_kill(),
-            WindowsChild::Job(child) => child.start_kill(),
+        if let Some(ceiling) = self.ceiling.take() {
+            // Closing our sole job handle kills the entire tree, including on
+            // timeout. Normal return and cancellation also drop this handle.
+            drop(ceiling);
+            return Ok(());
         }
+        self.child.start_kill()
     }
 
     pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(not(windows))]
-        {
-            self.child.wait().await
-        }
-        #[cfg(windows)]
-        match &mut self.child {
-            WindowsChild::Ordinary(child) => child.wait().await,
-            // The watchdog covers the root lifetime on every platform. Keep
-            // the Job Object for containment, but do not use its wait-for-all
-            // completion-port wrapper. Dropping ManagedChild stops leftovers.
-            WindowsChild::Job(child) => child.inner_mut().wait().await,
-        }
+        self.child.wait().await
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        #[cfg(not(windows))]
-        {
-            self.child.try_wait()
-        }
-        #[cfg(windows)]
-        match &mut self.child {
-            WindowsChild::Ordinary(child) => child.try_wait(),
-            WindowsChild::Job(child) => child.inner_mut().try_wait(),
-        }
+        self.child.try_wait()
     }
 
     /// Monitor failure leaves the root unreaped so the caller can kill its owned group/job
@@ -227,7 +116,7 @@ impl ManagedChild {
             return self.wait().await.map_err(MemoryWaitError::Io);
         };
         #[cfg(windows)]
-        if matches!(self.child, WindowsChild::Ordinary(_)) {
+        if self.ceiling.is_none() {
             return Err(MemoryWaitError::Unavailable {
                 diagnostic: "memory supervision requires an owned Job Object".into(),
             });
@@ -240,8 +129,16 @@ impl ManagedChild {
                 return self.finish_memory_wait(memory_mb).await;
             }
             #[cfg(windows)]
-            if let Some(ceiling) = self.ceiling.as_ref() {
-                ceiling.poll_windows_limit();
+            if let Some(rss_bytes) = self
+                .ceiling
+                .as_ref()
+                .and_then(super::memory_ceiling::MemoryCeiling::exceeded_rss_bytes)
+            {
+                return Err(MemoryWaitError::Exceeded {
+                    limit_mb: memory_mb,
+                    rss_bytes,
+                    reaped: false,
+                });
             }
             let cancelled = Arc::clone(&cancellation.0);
             // Do not poll/reap the root while sampling. On Unix its unreaped PID cannot
@@ -305,10 +202,6 @@ impl ManagedChild {
 
     async fn finish_memory_wait(&mut self, memory_mb: u64) -> Result<ExitStatus, MemoryWaitError> {
         let status = self.wait().await.map_err(MemoryWaitError::Io)?;
-        #[cfg(windows)]
-        if let Some(ceiling) = self.ceiling.as_ref() {
-            ceiling.poll_windows_limit();
-        }
         if let Some(rss_bytes) = self
             .ceiling
             .as_ref()
@@ -321,14 +214,6 @@ impl ManagedChild {
             });
         }
         Ok(status)
-    }
-}
-
-#[cfg(windows)]
-fn child_id(child: &WindowsChild) -> Option<u32> {
-    match child {
-        WindowsChild::Ordinary(child) => child.id(),
-        WindowsChild::Job(child) => child.id(),
     }
 }
 
@@ -997,8 +882,15 @@ mod tests {
 
     async fn run_fixture(case: &str, memory_mb: u64) -> Result<ExitStatus, MemoryWaitError> {
         let _fixture_lock = FIXTURE_LOCK.lock().await;
+        // Exercise RSS sampling independently of delegation. The Linux shell
+        // integration tests exercise the kernel ceiling and refusal paths.
+        let spawn_limit = if cfg!(target_os = "linux") {
+            0
+        } else {
+            memory_mb
+        };
         let mut child =
-            ManagedChild::spawn_prepared(fixture_command(case), memory_mb, None).unwrap();
+            ManagedChild::spawn_prepared(fixture_command(case), spawn_limit, None).unwrap();
         #[cfg(unix)]
         let mut group = OwnedFixtureGroup(child.id());
         let stdout = child.stdout().take().unwrap();
@@ -1035,6 +927,9 @@ mod tests {
     #[tokio::test]
     async fn touched_resident_allocation_exceeds_threshold() {
         let result = run_fixture("resident", 128).await;
+        #[cfg(windows)]
+        assert_windows_allocation_denied(result, 128);
+        #[cfg(not(windows))]
         assert!(matches!(
             result,
             Err(MemoryWaitError::Exceeded {
@@ -1048,6 +943,9 @@ mod tests {
     #[tokio::test]
     async fn descendant_resident_allocation_counts_toward_threshold() {
         let result = run_fixture("descendant", 224).await;
+        #[cfg(windows)]
+        assert_windows_allocation_denied(result, 224);
+        #[cfg(not(windows))]
         assert!(matches!(
             result,
             Err(MemoryWaitError::Exceeded {
@@ -1074,59 +972,18 @@ mod tests {
         assert!(run_fixture("ordinary", 128).await.unwrap().success());
     }
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn hard_ceiling_stops_burst_allocation_without_waiting_for_sample() {
-        let result = run_fixture("burst", 128).await;
-        if linux_cgroup_ceiling_available() {
-            assert!(
-                matches!(result, Err(MemoryWaitError::Exceeded { limit_mb: 128, .. })),
-                "delegated memory cgroup did not stop the burst: {result:?}"
-            );
-            return;
-        }
+    #[cfg(windows)]
+    const ALLOCATION_DENIED: i32 = 86;
+
+    #[cfg(windows)]
+    fn assert_windows_allocation_denied(result: Result<ExitStatus, MemoryWaitError>, limit: u64) {
+        // Windows may deny the commit without delivering a job notification.
+        // In that case the fixture must have observed the allocation failure.
         match result {
-            Err(MemoryWaitError::Exceeded { limit_mb: 128, .. }) => {}
-            Ok(status) if status.success() => {}
-            other => panic!("burst allocation was not bounded: {other:?}"),
+            Err(MemoryWaitError::Exceeded { limit_mb, .. }) => assert_eq!(limit_mb, limit),
+            Ok(status) => assert_eq!(status.code(), Some(ALLOCATION_DENIED)),
+            Err(error) => panic!("unexpected memory error: {error:?}"),
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn linux_cgroup_ceiling_available() -> bool {
-        matches!(
-            super::super::memory_ceiling::MemoryCeiling::prepare(128),
-            Ok(Some(ceiling)) if ceiling.linux_installed()
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn installed_ceiling_stays_inside_the_current_cgroup() {
-        let Ok(Some(ceiling)) = super::super::memory_ceiling::MemoryCeiling::prepare(128) else {
-            return;
-        };
-        if !ceiling.linux_installed() {
-            return;
-        }
-        let path = ceiling.linux_path().expect("installed ceiling has a path");
-        let current = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|content| {
-                content.lines().find_map(|line| {
-                    line.strip_prefix("0::").map(|relative| {
-                        std::path::Path::new("/sys/fs/cgroup")
-                            .join(relative.trim_start_matches('/'))
-                    })
-                })
-            })
-            .expect("current unified cgroup");
-        assert!(
-            path.starts_with(&current),
-            "command cgroup {} left the current subtree {}",
-            path.display(),
-            current.display()
-        );
     }
 
     #[cfg(windows)]
@@ -1168,6 +1025,17 @@ mod tests {
 
     fn hold_resident_memory(memory_mb: usize) {
         println!("MEMORY_FIXTURE_READY");
+        #[cfg(windows)]
+        let mut allocation = {
+            let len = memory_mb * BYTES_PER_MB as usize;
+            let mut bytes = Vec::<u8>::new();
+            if bytes.try_reserve_exact(len).is_err() {
+                std::process::exit(ALLOCATION_DENIED);
+            }
+            bytes.resize(len, 0);
+            bytes
+        };
+        #[cfg(not(windows))]
         let mut allocation = vec![0_u8; memory_mb * BYTES_PER_MB as usize];
         for page in allocation.chunks_mut(4096) {
             // SAFETY: every chunk is nonempty and belongs to the live allocation.
@@ -1211,7 +1079,12 @@ mod tests {
                     );
                 }
                 for mut descendant in descendants {
-                    assert!(descendant.wait().unwrap().success());
+                    let status = descendant.wait().unwrap();
+                    #[cfg(windows)]
+                    if status.code() == Some(ALLOCATION_DENIED) {
+                        std::process::exit(ALLOCATION_DENIED);
+                    }
+                    assert!(status.success());
                 }
             }
             #[cfg(all(unix, target_pointer_width = "64"))]

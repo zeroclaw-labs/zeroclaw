@@ -13,12 +13,10 @@ use tokio::process::Command;
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
 pub(super) struct MemoryCeiling {
-    #[cfg(windows)]
-    limit_bytes: u64,
     #[cfg(target_os = "linux")]
-    linux: Option<linux::LinuxCgroup>,
+    linux: linux::LinuxCgroup,
     #[cfg(windows)]
-    windows: Option<windows::WindowsJobMemory>,
+    windows: windows::WindowsJobMemory,
 }
 
 impl MemoryCeiling {
@@ -29,14 +27,18 @@ impl MemoryCeiling {
         #[cfg(target_os = "linux")]
         {
             let limit_bytes = memory_mb.saturating_mul(BYTES_PER_MB);
-            let linux = linux::LinuxCgroup::create(limit_bytes)?;
+            let linux = linux::LinuxCgroup::create(limit_bytes).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cgroup v2 memory delegation required: {error}"),
+                )
+            })?;
             Ok(Some(Self { linux }))
         }
         #[cfg(windows)]
         {
             Ok(Some(Self {
-                limit_bytes: memory_mb.saturating_mul(BYTES_PER_MB),
-                windows: None,
+                windows: windows::WindowsJobMemory::create(memory_mb.saturating_mul(BYTES_PER_MB))?,
             }))
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -49,9 +51,7 @@ impl MemoryCeiling {
     pub(super) fn attach_pre_exec(&self, command: &mut Command) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            if let Some(cgroup) = self.linux.as_ref() {
-                cgroup.attach_pre_exec(command)?;
-            }
+            self.linux.attach_pre_exec(command)?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -61,40 +61,23 @@ impl MemoryCeiling {
     }
 
     #[cfg(windows)]
-    pub(super) fn bind_windows_process(&mut self, pid: u32) -> io::Result<()> {
-        self.windows = Some(windows::WindowsJobMemory::assign(pid, self.limit_bytes)?);
-        Ok(())
+    pub(super) fn spawn_windows(&self, command: &mut Command) -> io::Result<tokio::process::Child> {
+        windows::spawn_suspended(command, |child| self.windows.assign(child))
     }
 
-    #[cfg(windows)]
-    pub(super) fn poll_windows_limit(&self) {
-        if let Some(job) = self.windows.as_ref() {
-            job.poll_limit_notification();
-        }
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn linux_installed(&self) -> bool {
-        self.linux.is_some()
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn linux_path(&self) -> Option<&std::path::Path> {
-        self.linux.as_ref().map(linux::LinuxCgroup::path)
+    #[cfg(all(test, windows))]
+    pub(super) fn post_windows_limit(&self) {
+        self.windows.post_limit_notification();
     }
 
     pub(super) fn exceeded_rss_bytes(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
-            self.linux
-                .as_ref()
-                .and_then(linux::LinuxCgroup::oom_rss_bytes)
+            self.linux.oom_rss_bytes()
         }
         #[cfg(windows)]
         {
-            self.windows
-                .as_ref()
-                .and_then(|job| job.exceeded_rss_bytes(self.limit_bytes))
+            self.windows.exceeded_rss_bytes()
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -125,20 +108,17 @@ mod linux {
     }
 
     impl LinuxCgroup {
-        pub(super) fn create(limit_bytes: u64) -> io::Result<Option<Self>> {
-            let Some(parent) = delegated_memory_parent()? else {
-                return Ok(None);
-            };
+        pub(super) fn create(limit_bytes: u64) -> io::Result<Self> {
+            let parent = delegated_memory_parent()?;
             let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("zeroclaw-shell-{}-{}", std::process::id(), seq));
+            let procs_path = cstring_path(&path.join("cgroup.procs"))?;
             fs::create_dir(&path)?;
-            let cgroup = Self {
-                procs_path: cstring_path(&path.join("cgroup.procs"))?,
-                path,
-            };
+            // Take ownership before either controller write can fail.
+            let cgroup = Self { procs_path, path };
             fs::write(cgroup.path.join("memory.max"), limit_bytes.to_string())?;
-            let _ = fs::write(cgroup.path.join("memory.oom.group"), "1");
-            Ok(Some(cgroup))
+            fs::write(cgroup.path.join("memory.oom.group"), "1")?;
+            Ok(cgroup)
         }
 
         pub(super) fn attach_pre_exec(&self, command: &mut Command) -> io::Result<()> {
@@ -172,11 +152,6 @@ mod linux {
                 .and_then(|peak| peak.trim().parse().ok())
                 .or(Some(1))
         }
-
-        #[cfg(test)]
-        pub(super) fn path(&self) -> &Path {
-            &self.path
-        }
     }
 
     impl Drop for LinuxCgroup {
@@ -200,52 +175,69 @@ mod linux {
             || error.raw_os_error() == Some(libc::ENOTEMPTY)
     }
 
-    fn delegated_memory_parent() -> io::Result<Option<PathBuf>> {
-        let Some(dir) = current_cgroup_dir()? else {
-            return Ok(None);
+    fn delegated_memory_parent() -> io::Result<PathBuf> {
+        // cgroup v2 forbids internal processes in a domain with child
+        // controllers. Serialize our one move and remember only the leaf we
+        // created. Never infer authority to move up from a directory name.
+        static DAEMON_LEAF: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        let mut owned = DAEMON_LEAF
+            .lock()
+            .map_err(|_| io::Error::other("cgroup setup lock poisoned"))?;
+        let current = unified_cgroup_dir(&fs::read_to_string("/proc/self/cgroup")?)
+            .ok_or_else(|| io::Error::other("no usable unified cgroup membership"))?;
+        let parent = match owned.as_ref() {
+            Some(leaf) if *leaf == current => leaf
+                .parent()
+                .ok_or_else(|| io::Error::other("missing service cgroup"))?,
+            Some(_) => return Err(io::Error::other("daemon cgroup membership changed")),
+            None => &current,
         };
-        if memory_leaf_supported(&dir) {
-            Ok(Some(dir))
-        } else {
-            Ok(None)
+        let control = parent.join("cgroup.subtree_control");
+        if fs::read_to_string(&control)?
+            .split_whitespace()
+            .any(|c| c == "memory")
+        {
+            return Ok(parent.to_owned());
         }
-    }
-
-    fn current_cgroup_dir() -> io::Result<Option<PathBuf>> {
-        let content = match fs::read_to_string("/proc/self/cgroup") {
-            Ok(content) => content,
-            Err(_) => return Ok(None),
-        };
-        Ok(unified_cgroup_dir(&content))
-    }
-
-    pub(super) fn unified_cgroup_dir(content: &str) -> Option<PathBuf> {
-        for line in content.lines() {
-            if let Some(path) = line.strip_prefix("0::") {
-                let relative = path.trim_start_matches('/');
-                return Some(Path::new("/sys/fs/cgroup").join(relative));
+        if !fs::read_to_string(parent.join("cgroup.controllers"))?
+            .split_whitespace()
+            .any(|c| c == "memory")
+        {
+            return Err(io::Error::other("memory controller unavailable"));
+        }
+        let mut subtree = fs::OpenOptions::new().write(true).open(control)?;
+        let parent = parent.to_owned();
+        if owned.is_none() {
+            let pid = std::process::id().to_string();
+            if parent == Path::new("/sys/fs/cgroup")
+                || fs::read_to_string(parent.join("cgroup.procs"))?.trim() != pid
+            {
+                return Err(io::Error::other("expected a dedicated service cgroup"));
             }
+            let leaf = parent.join(format!("zeroclaw-daemon-{pid}"));
+            fs::create_dir(&leaf)?;
+            if let Err(error) = fs::write(leaf.join("cgroup.procs"), pid) {
+                let _ = fs::remove_dir(&leaf);
+                return Err(error);
+            }
+            // Keep this identity even on a transient +memory failure so a
+            // retry cannot recursively nest daemon leaves.
+            *owned = Some(leaf);
         }
-        None
+        std::io::Write::write_all(&mut subtree, b"+memory")?;
+        Ok(parent)
     }
 
-    fn memory_leaf_supported(parent: &Path) -> bool {
-        let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let probe = parent.join(format!(
-            "zeroclaw-shell-probe-{}-{}",
-            std::process::id(),
-            seq
-        ));
-        if fs::create_dir(&probe).is_err() {
-            return false;
+    fn unified_cgroup_dir(content: &str) -> Option<PathBuf> {
+        let path = content.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        // A cgroup namespace can expose paths above its root as "../".
+        if !Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return None;
         }
-        let supported = probe.join("memory.max").exists()
-            && fs::OpenOptions::new()
-                .write(true)
-                .open(probe.join("memory.max"))
-                .is_ok();
-        let _ = fs::remove_dir(&probe);
-        supported
+        Some(Path::new("/sys/fs/cgroup").join(path))
     }
 
     fn cstring_path(path: &Path) -> io::Result<CString> {
@@ -290,7 +282,9 @@ mod linux {
         use std::path::Path;
 
         #[test]
-        fn missing_unified_cgroup_line_is_unavailable() {
+        fn missing_or_outside_unified_cgroup_is_unavailable() {
+            assert!(unified_cgroup_dir("0::/../other.service").is_none());
+            assert!(unified_cgroup_dir("0:://other.service").is_none());
             assert_eq!(
                 unified_cgroup_dir("2:cpu:/legacy\n1:memory:/legacy\n"),
                 None
@@ -309,16 +303,11 @@ mod linux {
 }
 
 #[cfg(windows)]
-pub(super) fn resume_suspended_process(pid: u32) -> io::Result<()> {
-    windows::resume_suspended_process(pid)
-}
-
-#[cfg(windows)]
 mod windows {
     use super::io;
     use std::mem::size_of;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::process::{Child, Command};
     use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::System::IO::OVERLAPPED;
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
@@ -331,15 +320,41 @@ mod windows {
     use windows::Win32::System::SystemServices::{
         JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
     };
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{CREATE_SUSPENDED, ResumeThread};
 
     const COMPLETION_KEY: usize = 1;
 
-    pub(super) fn resume_suspended_process(pid: u32) -> io::Result<()> {
+    // The process-wrap JobObject wrapper resumes the child inside spawn. Keep
+    // one kill-on-close job instead, and never resume if assignment fails.
+    pub(super) fn spawn_suspended(
+        command: &mut Command,
+        assign: impl FnOnce(&Child) -> io::Result<()>,
+    ) -> io::Result<Child> {
+        let child = command
+            .creation_flags(CREATE_SUSPENDED.0)
+            .kill_on_drop(true)
+            .spawn()?;
+        assign(&child)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("suspended process has no id"))?;
+        let thread = primary_thread(pid)?;
+        // SAFETY: thread belongs to the suspended child now in our job.
+        match unsafe { ResumeThread(handle(&thread)) } {
+            1 => Ok(child),
+            u32::MAX => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("unexpected child thread suspend count")),
+        }
+    }
+
+    fn primary_thread(pid: u32) -> io::Result<OwnedHandle> {
         use windows::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         };
-        use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+        use windows::Win32::System::Threading::{
+            GetProcessIdOfThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME,
+        };
 
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }
             .map_err(|error| io::Error::other(format!("CreateToolhelp32Snapshot: {error}")))?;
@@ -349,42 +364,38 @@ mod windows {
             dwSize: size_of::<THREADENTRY32>() as u32,
             ..THREADENTRY32::default()
         };
-        let mut resumed = 0_u32;
         let mut walk = unsafe { Thread32First(handle(&snapshot), &mut entry) };
         while walk.is_ok() {
             if entry.th32OwnerProcessID == pid {
-                let thread =
-                    unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
-                        .map_err(|error| io::Error::other(format!("OpenThread: {error}")))?;
-                // SAFETY: OpenThread returned an owned, valid handle.
-                let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
-                if unsafe { ResumeThread(handle(&thread)) } == u32::MAX {
-                    return Err(io::Error::last_os_error());
+                let thread = unsafe {
+                    OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                        false,
+                        entry.th32ThreadID,
+                    )
                 }
-                resumed = resumed.saturating_add(1);
+                .map_err(|error| io::Error::other(format!("OpenThread: {error}")))?;
+                // SAFETY: OpenThread returned an owned, valid handle. Verify the
+                // snapshot's thread ID wasn't recycled before opening it.
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
+                if unsafe { GetProcessIdOfThread(handle(&thread)) } == pid {
+                    return Ok(thread);
+                }
             }
             walk = unsafe { Thread32Next(handle(&snapshot), &mut entry) };
         }
-        if resumed == 0 {
-            return Err(io::Error::other(
-                "suspended process had no resumable threads",
-            ));
-        }
-        Ok(())
+        Err(io::Error::other("suspended process has no primary thread"))
     }
 
     pub(super) struct WindowsJobMemory {
         job: OwnedHandle,
         completion_port: OwnedHandle,
-        limit_hit: AtomicBool,
     }
 
     impl WindowsJobMemory {
-        pub(super) fn assign(pid: u32, limit_bytes: u64) -> io::Result<Self> {
-            let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
-                .map_err(|error| io::Error::other(format!("OpenProcess: {error}")))?;
-            // SAFETY: OpenProcess returned an owned, valid handle.
-            let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+        pub(super) fn create(limit_bytes: u64) -> io::Result<Self> {
+            let limit = usize::try_from(limit_bytes)
+                .map_err(|_| io::Error::other("job memory limit exceeds platform range"))?;
             let job = unsafe { CreateJobObjectW(None, None) }
                 .map_err(|error| io::Error::other(format!("CreateJobObjectW: {error}")))?;
             // SAFETY: CreateJobObjectW returned an owned, valid handle.
@@ -413,7 +424,7 @@ mod windows {
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
-            limits.JobMemoryLimit = limit_bytes as usize;
+            limits.JobMemoryLimit = limit;
             unsafe {
                 SetInformationJobObject(
                     handle(&job),
@@ -423,16 +434,36 @@ mod windows {
                 )
             }
             .map_err(|error| io::Error::other(format!("SetInformationJobObject: {error}")))?;
-            unsafe { AssignProcessToJobObject(handle(&job), handle(&process)) }
-                .map_err(|error| io::Error::other(format!("AssignProcessToJobObject: {error}")))?;
             Ok(Self {
                 job,
                 completion_port,
-                limit_hit: AtomicBool::new(false),
             })
         }
 
-        pub(super) fn poll_limit_notification(&self) {
+        pub(super) fn assign(&self, child: &Child) -> io::Result<()> {
+            let process = child
+                .raw_handle()
+                .ok_or_else(|| io::Error::other("suspended process has no handle"))?;
+            // SAFETY: the child and job own both handles for this call.
+            unsafe { AssignProcessToJobObject(handle(&self.job), HANDLE(process)) }
+                .map_err(|error| io::Error::other(format!("AssignProcessToJobObject: {error}")))
+        }
+
+        #[cfg(test)]
+        pub(super) fn post_limit_notification(&self) {
+            use windows::Win32::System::IO::PostQueuedCompletionStatus;
+            unsafe {
+                PostQueuedCompletionStatus(
+                    handle(&self.completion_port),
+                    JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
+                    COMPLETION_KEY,
+                    None,
+                )
+            }
+            .unwrap();
+        }
+
+        fn poll_limit_notification(&self) -> bool {
             loop {
                 let mut message = 0_u32;
                 let mut key = 0_usize;
@@ -448,19 +479,24 @@ mod windows {
                     )
                 };
                 if result.is_err() {
-                    break;
+                    return false;
                 }
                 if matches!(
                     message,
                     JOB_OBJECT_MSG_JOB_MEMORY_LIMIT | JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT
                 ) {
-                    self.limit_hit.store(true, Ordering::Release);
+                    return true;
                 }
             }
         }
 
-        pub(super) fn exceeded_rss_bytes(&self, limit_bytes: u64) -> Option<u64> {
-            self.poll_limit_notification();
+        pub(super) fn exceeded_rss_bytes(&self) -> Option<u64> {
+            // A denied commit can leave the peak below the limit. Windows does
+            // not guarantee notification delivery, so a missing packet alone
+            // cannot distinguish a denied allocation from normal execution.
+            if !self.poll_limit_notification() {
+                return None;
+            }
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             let peak = unsafe {
                 QueryInformationJobObject(
@@ -473,14 +509,44 @@ mod windows {
             }
             .ok()
             .map(|()| info.PeakJobMemoryUsed as u64);
-            if self.limit_hit.load(Ordering::Acquire) {
-                return Some(peak.unwrap_or(limit_bytes).max(limit_bytes));
-            }
-            peak.filter(|peak| *peak >= limit_bytes)
+            Some(peak.unwrap_or_default())
         }
     }
 
     fn handle(owned: &OwnedHandle) -> HANDLE {
         HANDLE(owned.as_raw_handle())
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn failed_job_assignment_never_runs_the_payload() {
+        use std::os::windows::io::BorrowedHandle;
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{SuspendThread, WaitForSingleObject};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("cmd.exe");
+        command
+            .current_dir(dir.path())
+            .args(["/D", "/C", "echo ran>marker"]);
+        let mut process = None;
+        let error = spawn_suspended(&mut command, |child| {
+            // SAFETY: duplicate the live child's handle to observe its cleanup.
+            let raw = unsafe { BorrowedHandle::borrow_raw(child.raw_handle().unwrap()) };
+            process = Some(raw.try_clone_to_owned().unwrap());
+            let thread = primary_thread(child.id().unwrap()).unwrap();
+            // Inspect and restore the previous count at the assignment boundary.
+            assert_eq!(unsafe { SuspendThread(handle(&thread)) }, 1);
+            assert_eq!(unsafe { ResumeThread(handle(&thread)) }, 2);
+            Err(io::Error::other("injected assignment failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected assignment failure");
+        let process = process.unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle(&process), 5_000) },
+            WAIT_OBJECT_0
+        );
+        assert!(!dir.path().join("marker").exists());
     }
 }
