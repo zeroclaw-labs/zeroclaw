@@ -645,26 +645,26 @@ use zeroclaw_config::schema::{
     FireworksModelProviderConfig, FriendliModelProviderConfig, GeminiCliModelProviderConfig,
     GeminiModelProviderConfig, GithubModelsModelProviderConfig, GlmModelProviderConfig,
     GmiCloudModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
-    HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
-    HopscotchModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
-    HyperbolicModelProviderConfig, InceptionModelProviderConfig, InferenceNetModelProviderConfig,
-    KiloCliModelProviderConfig, KiloModelProviderConfig, LambdaAiModelProviderConfig,
-    LeptonModelProviderConfig, LitellmModelProviderConfig, LlamacppModelProviderConfig,
-    LlmtrModelProviderConfig, LmstudioModelProviderConfig, LowRefusalModelProviderConfig,
-    ManifestModelProviderConfig, MartllmModelProviderConfig, MinimaxModelProviderConfig,
-    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
-    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
-    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
-    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
-    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OpperModelProviderConfig,
-    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
-    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
-    SambanovaModelProviderConfig, SglangModelProviderConfig, SidehopModelProviderConfig,
-    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
-    Synap402ModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
-    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    GutsverseModelProviderConfig, HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint,
+    HailoOllamaModelProviderConfig, HopscotchModelProviderConfig, HuggingfaceModelProviderConfig,
+    HunyuanModelProviderConfig, HyperbolicModelProviderConfig, InceptionModelProviderConfig,
+    InferenceNetModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
+    LlamacppModelProviderConfig, LlmtrModelProviderConfig, LmstudioModelProviderConfig,
+    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MartllmModelProviderConfig,
+    MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
+    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
+    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
+    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    OpperModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
+    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
+    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
+    SidehopModelProviderConfig, SiliconflowModelProviderConfig, StandardComputeModelProviderConfig,
+    StepfunModelProviderConfig, Synap402ModelProviderConfig, SyntheticModelProviderConfig,
+    TelnyxModelProviderConfig, TogetherModelProviderConfig, TrustedRouterModelProviderConfig,
+    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
+    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
 };
 
@@ -836,6 +836,13 @@ impl CompatFamilySpec for CommentLlmModelProviderConfig {
 impl CompatFamilySpec for DropRouterModelProviderConfig {
     const DISPLAY: &'static str = "DropRouter";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::DropRouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for GutsverseModelProviderConfig {
+    const DISPLAY: &'static str = "Guts Verse";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::GutsverseEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -3519,6 +3526,20 @@ mod tests {
         assert_eq!(
             DropRouterEndpoint::default().uri(),
             "https://droprouter.com/v1"
+        );
+    }
+
+    #[test]
+    fn gutsverse_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{GutsverseEndpoint, ModelEndpoint};
+        assert_eq!(
+            <GutsverseModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            GutsverseEndpoint::default().uri(),
+            "schema GutsverseEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            GutsverseEndpoint::default().uri(),
+            "https://api.gutsverse.com/v1"
         );
     }
 
