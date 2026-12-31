@@ -4274,8 +4274,12 @@ mod tests {
         {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = calls.clone();
+            // Ollama's native endpoint is `/api/chat`; the provider appends
+            // this path to the configured base URL. Keep the fixture on the
+            // same wire contract as production so a failed cron request is
+            // actually observed and persisted.
             let app = Router::new().route(
-                "/v1/chat/completions",
+                "/api/chat",
                 post(move || {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     async { (StatusCode::BAD_REQUEST, "fixture_cron_invalid_request") }
