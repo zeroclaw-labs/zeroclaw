@@ -2165,10 +2165,8 @@ async fn process_chat_message(
     use futures_util::StreamExt as _;
     use zeroclaw_runtime::agent::TurnEvent;
 
-    // The socket was admitted and its history port was opened once at
-    // connection time. Reusing that bound port preserves the master gateway
-    // contract: revoking a token affects new admissions, while an already
-    // admitted socket may finish its in-flight/chat turn.
+    // Reuse the session port bound to this socket. The port still checks live
+    // authority before it reads history or starts a new effect.
     let native = audit_port.clone();
     let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
     register_cancel_token(
@@ -4563,13 +4561,12 @@ data: {\"type\":\"message_stop\"}\n\n",
                 fixture.request_seen.is_empty(),
                 "usage frames must never initiate inference"
             );
-            // The same socket, no longer an operator, gets no route fields.
+            // The revoked socket cannot start another durable turn or see its route.
             send_chat(&mut paired, "after revocation").await;
-            let _ = fixture.next_provider_request().await;
-            fixture.release_next();
-            let done = next_frame_of(&mut paired, "done").await;
-            assert!(done.get("codex_usage_available").is_none());
-            assert!(done.get("active_route").is_none());
+            let refused = next_frame_of(&mut paired, "error").await;
+            assert!(refused.get("codex_usage_available").is_none());
+            assert!(refused.get("active_route").is_none());
+            assert!(fixture.request_seen.is_empty());
             fixture.shutdown();
         });
     }

@@ -546,18 +546,26 @@ async fn handshake(
             }
         });
     }
-    let options = ConnectOptions {
-        auth_token: Some(credential.bearer.to_string()),
-        auth_provider: Some(format!("oidc.{provider}")),
-        tui_id: identity.map(|identity| identity.id.clone()),
-        tui_sig: identity.map(|identity| identity.sig.clone()),
-        ..ConnectOptions::default()
-    };
+    let options = connect_options(provider, credential, identity);
     let outcome = RpcClient::connect_over(stream, options).await;
     if outcome.is_ok() {
         succeeded.cancel();
     }
     Ok((outcome, served))
+}
+
+fn connect_options(
+    provider: &str,
+    credential: &CoreCredential,
+    identity: Option<&TuiIdentity>,
+) -> ConnectOptions {
+    ConnectOptions {
+        auth_token: Some(credential.bearer.to_string()),
+        auth_provider: Some(format!("oidc.{provider}")),
+        tui_id: identity.map(|identity| identity.id.clone()),
+        tui_sig: identity.map(|identity| identity.sig.clone()),
+        ..ConnectOptions::default()
+    }
 }
 
 /// Until the core is done with a connection, or its handshake succeeded.
@@ -808,6 +816,38 @@ impl CoreChat {
     /// ([`Redial`]), not through this.
     pub(crate) async fn renew(&mut self) -> Result<(), CoreFailure> {
         let ended = self.ended();
+        if self.client.state() == ConnectionState::Connected {
+            let options = connect_options(
+                &self.caller.session.alias,
+                &self.credential,
+                Some(&self.identity),
+            );
+            let params = serde_json::to_value(options.initialize_params())
+                .map_err(|error| CoreFailure::Lost(error.to_string()))?;
+            let result = tokio::select! {
+                biased;
+                () = ended.cancelled() => return Err(CoreFailure::SessionEnded),
+                result = self.client.request_with_timeout(
+                    Method::Initialize.wire_name(),
+                    params,
+                    zeroclaw_rpc_client::DEFAULT_HANDSHAKE_TIMEOUT,
+                ) => result,
+            };
+            match result {
+                Ok(_) => {
+                    self.renewals += 1;
+                    return Ok(());
+                }
+                Err(ClientError::Disconnected(_)) => {}
+                Err(ClientError::Rpc(error))
+                    if error.code == AUTH_REQUIRED || error.code == FORBIDDEN =>
+                {
+                    self.caller.end_session();
+                    return Err(CoreFailure::SessionEnded);
+                }
+                Err(error) => return Err(CoreFailure::Lost(error.to_string())),
+            }
+        }
         let kept = self
             .closing
             .as_ref()
@@ -7396,12 +7436,14 @@ mod tests {
 
     /// Start a turn on `chat` that asks to read the note, without waiting for
     /// its end, and return the approval request it raises.
-    async fn ask_for_approval_on(chat: &CoreChat) -> String {
+    async fn ask_for_approval_on(
+        chat: &CoreChat,
+    ) -> (String, tokio::task::JoinHandle<Result<Value, ClientError>>) {
         let client = chat.bound();
         let mut updates = client.notifications();
         let session_id = chat.core_id.clone();
-        zeroclaw_spawn::spawn!(async move {
-            let _ = client
+        let prompt = zeroclaw_spawn::spawn!(async move {
+            client
                 .request_with_timeout(
                     Method::SessionPrompt.wire_name(),
                     json!({
@@ -7411,9 +7453,9 @@ mod tests {
                     }),
                     Duration::from_secs(60),
                 )
-                .await;
+                .await
         });
-        tokio::time::timeout(Duration::from_secs(15), async {
+        let request_id = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let note = match updates.recv().await {
                     Ok(note) => note,
@@ -7433,7 +7475,8 @@ mod tests {
             }
         })
         .await
-        .expect("the turn asks for approval")
+        .expect("the turn asks for approval");
+        (request_id, prompt)
     }
 
     #[tokio::test]
@@ -7456,19 +7499,22 @@ mod tests {
             .open_chat("support", None, || true)
             .await
             .expect("opens");
-        let request_id = ask_for_approval_on(&first).await;
+        let (request_id, prompt) = ask_for_approval_on(&first).await;
         let params = approve(&first, &request_id);
-        let _: Value = first
+        let response: Value = first
             .call(Method::SessionApprove, params)
             .await
             .expect("the approval is taken");
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while model_requests_with(&fixture._model, "the first note's text").await == 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("an approved read reaches the model");
+        assert_eq!(response["acknowledged"], true, "{response}");
+        let result = tokio::time::timeout(Duration::from_secs(15), prompt)
+            .await
+            .expect("the approved turn reaches a terminal result")
+            .expect("the prompt task does not panic")
+            .expect("the approved prompt succeeds");
+        assert!(
+            model_requests_with(&fixture._model, "the first note's text").await > 0,
+            "an approved read reaches the model: {result}"
+        );
         first.close().await;
 
         // Past its connection's deadline the core refuses the next approval,
@@ -7479,7 +7525,7 @@ mod tests {
             .open_chat("support", None, || true)
             .await
             .expect("opens");
-        let request_id = ask_for_approval_on(&chat).await;
+        let (request_id, _prompt) = ask_for_approval_on(&chat).await;
         tokio::time::sleep(PAST_THE_REVALIDATION).await;
         slow_introspections(&fixture, "alice", "chatters", HELD_HANDSHAKE, (1, 1)).await;
         let before = introspections_of(&fixture._idp, "tok-alice").await;
