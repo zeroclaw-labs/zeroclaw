@@ -27,7 +27,7 @@ impl Tool for ReadSkillTool {
     }
 
     fn description(&self) -> &str {
-        crate::i18n::get_tool_description(self.name()).unwrap_or(
+        zeroclaw_i18n::get_tool_description(self.name()).unwrap_or(
             "Read the full source file for an available skill by name. Use this when its prompt entry says the instructions load on demand.",
         )
     }
@@ -65,8 +65,7 @@ impl Tool for ReadSkillTool {
 
         // Resolve from config on each call so the prompt and read path cannot
         // drift through caller-supplied workspace snapshots.
-        let skills =
-            crate::skills::load_skills_for_agent_from_config(&self.config, &self.agent_alias);
+        let skills = crate::load_skills_for_agent_from_config(&self.config, &self.agent_alias);
 
         let Some(skill) = skills
             .iter()
@@ -89,7 +88,7 @@ impl Tool for ReadSkillTool {
             });
         };
 
-        if let Some(source) = crate::skills::builtin_skill_source(skill) {
+        if let Some(source) = crate::builtin_skill_source(skill) {
             return Ok(ToolResult {
                 success: true,
                 output: source.into(),
