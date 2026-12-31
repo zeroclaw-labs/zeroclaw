@@ -1,16 +1,11 @@
 use crate::compatible::sse_bytes_to_events;
 use crate::multimodal;
-use crate::output::chat_completions::{
-    FunctionCall as NativeFunctionCall, Response as NativeChatResponse, ToolCall as NativeToolCall,
-};
-#[cfg(test)]
-use crate::output::chat_completions::{Message as NativeResponseMessage, UsageInfo};
 #[cfg(test)]
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelInfo, ModelProvider, ProviderCapabilities, StreamError, StreamEvent, StreamOptions,
-    StreamResult, ToolCall as ProviderToolCall,
+    StreamResult, TokenUsage, ToolCall as ProviderToolCall,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
