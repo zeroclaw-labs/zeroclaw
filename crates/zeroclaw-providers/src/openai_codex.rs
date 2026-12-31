@@ -1850,7 +1850,7 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
             );
             anyhow::Error::new(super::stream_read_error(
                 &err,
-                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                crate::stream_idle_timeout(0),
             ))
             .context("error reading OpenAI Codex response stream")
         })?;

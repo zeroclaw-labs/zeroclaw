@@ -3860,7 +3860,7 @@ async fn native_http_header_and_error_frame_evidence_survives_protocol_adapters(
                     request,
                     &tx,
                     false,
-                    crate::StreamIdleBound::Fixed(std::time::Duration::from_secs(5)),
+                    crate::StreamIdleBound::from_duration(std::time::Duration::from_secs(5)),
                 )
                 .await;
                 anyhow::Error::new(

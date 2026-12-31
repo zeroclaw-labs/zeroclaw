@@ -1331,6 +1331,12 @@ pub(crate) const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration:
 pub(crate) struct StreamIdleBound(std::time::Duration);
 
 impl StreamIdleBound {
+    /// Construct a bound for a caller that owns an explicit duration, such as
+    /// a deterministic stream failure fixture.
+    pub(crate) const fn from_duration(duration: std::time::Duration) -> Self {
+        Self(duration)
+    }
+
     /// The bound's duration.
     pub(crate) fn duration(self) -> std::time::Duration {
         self.0
