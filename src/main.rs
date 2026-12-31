@@ -9521,6 +9521,15 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 cmd
             })
         });
+        let cmd = cmd.mut_subcommand("service", |cmd| {
+            cmd.mut_subcommand("install", |cmd| {
+                cmd.mut_arg("pass_env", |arg| {
+                    arg.help(crate::i18n::get_required_cli_string(
+                        "cli-service-install-pass-env-help",
+                    ))
+                })
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -20416,6 +20425,36 @@ mod tests {
                 json: false,
                 standard: true,
             } if version == "0.9.0"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn service_install_cli_parses_comma_delimited_pass_env() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "service",
+            "install",
+            "--pass-env",
+            "PATH,HOME,ZEROCLAW_CUSTOM",
+        ])
+        .expect("service install --pass-env should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Service {
+                service_command: ServiceCommands::Install { pass_env },
+                ..
+            } if pass_env == vec!["PATH", "HOME", "ZEROCLAW_CUSTOM"]
+        ));
+
+        let cli = Cli::try_parse_from(["zeroclaw", "service", "install"])
+            .expect("service install without --pass-env should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Service {
+                service_command: ServiceCommands::Install { pass_env },
+                ..
+            } if pass_env.is_empty()
         ));
     }
 
