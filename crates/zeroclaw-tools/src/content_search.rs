@@ -159,32 +159,30 @@ impl Tool for ContentSearchTool {
 
         let include = args.get("include").and_then(|v| v.as_str());
 
-        let case_sensitive = args
-            .get("case_sensitive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        let context_before = args
-            .get("context_before")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-
-        let context_after = args
-            .get("context_after")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-
-        let multiline = args
-            .get("multiline")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let max_results = args
-            .get("max_results")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(MAX_RESULTS)
-            .min(MAX_RESULTS);
+        // A mistyped value such as "false" or "20" must not silently fall back
+        // to the default, or the search runs with options the caller did not ask for.
+        let parsed = (|| {
+            Ok::<_, String>((
+                optional_bool_arg(&args, "case_sensitive")?.unwrap_or(true),
+                optional_u64_arg(&args, "context_before")?.unwrap_or(0) as usize,
+                optional_u64_arg(&args, "context_after")?.unwrap_or(0) as usize,
+                optional_bool_arg(&args, "multiline")?.unwrap_or(false),
+                optional_u64_arg(&args, "max_results")?
+                    .map(|v| v as usize)
+                    .unwrap_or(MAX_RESULTS)
+                    .min(MAX_RESULTS),
+            ))
+        })();
+        let (case_sensitive, context_before, context_after, multiline, max_results) = match parsed {
+            Ok(values) => values,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error),
+                });
+            }
+        };
 
         // Rate limiting and path-allowlist checks are applied by the
         // RateLimitedTool + PathGuardedTool wrappers at registration time
@@ -1223,6 +1221,35 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     input.split_at_checked(end).map_or("", |(head, _)| head)
 }
 
+/// Reads an optional boolean argument. Absent or `null` means "use the
+/// default"; any other non-boolean value is an error.
+fn optional_bool_arg(args: &serde_json::Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => raw.as_bool().map(Some).ok_or_else(|| {
+            crate::i18n::get_required_tool_string_with_args(
+                "tool-content-search-bool-argument",
+                &[("param", key)],
+            )
+        }),
+    }
+}
+
+/// Reads an optional non-negative integer argument. Absent or `null` means
+/// "use the default"; any other value that is not a JSON unsigned integer
+/// is an error.
+fn optional_u64_arg(args: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => raw.as_u64().map(Some).ok_or_else(|| {
+            crate::i18n::get_required_tool_string_with_args(
+                "tool-content-search-integer-argument",
+                &[("param", key)],
+            )
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,6 +1288,40 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("readme.txt"), "This is a readme file.\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_search_rejects_mistyped_flag_and_count_arguments() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("test.txt"), "Hello World\nhello world\n").unwrap();
+        let tool = ContentSearchTool::new(test_security(dir.path().to_path_buf()));
+
+        // These used to be dropped in favour of the default: "false" ran a
+        // case-sensitive search and "1" returned up to 1000 results.
+        for (param, value) in [
+            ("case_sensitive", json!("false")),
+            ("multiline", json!("true")),
+            ("context_before", json!("2")),
+            ("context_after", json!(-1)),
+            ("max_results", json!("1")),
+            ("max_results", json!(1.5)),
+        ] {
+            let mut args = json!({"pattern": "hello"});
+            args[param] = value.clone();
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success, "{param} = {value} was accepted");
+            let error = result.error.unwrap_or_default();
+            assert!(error.contains(param), "{param}: unexpected error {error:?}");
+        }
+
+        // Absent or null still means the default.
+        let result = tool
+            .execute(json!({"pattern": "hello", "case_sensitive": null, "max_results": null}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(result.output.contains("hello world"));
+        assert!(!result.output.contains("Hello World"));
     }
 
     #[test]

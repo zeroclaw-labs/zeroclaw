@@ -1,12 +1,11 @@
-import { useId, useSyncExternalStore } from 'react';
+import { useId } from 'react';
 import {
-  type CodexUsageChecker,
+  type CodexUsageState,
   formatPercent,
   type CodexUsageOk,
   type CodexUsageWindow,
 } from '@/lib/codexUsage.logic';
 import { t } from '@/lib/i18n';
-import { Button } from '@/components/ui';
 
 function localTime(iso: string): string {
   const date = new Date(iso);
@@ -50,15 +49,10 @@ function Windows({ usage }: { usage: CodexUsageOk }) {
   );
 }
 
-export default function CodexUsage({ checker, busy, onRefresh }: {
-  checker: CodexUsageChecker;
+export default function CodexUsage({ state, busy }: {
+  state: CodexUsageState;
   busy: boolean;
-  onRefresh: () => void;
 }) {
-  const state = useSyncExternalStore(
-    (listener) => checker.subscribe(listener),
-    () => checker.state,
-  );
   const headingId = useId();
 
   const loading = state.kind === 'loading';
@@ -69,15 +63,11 @@ export default function CodexUsage({ checker, busy, onRefresh }: {
       <h2 id={headingId} className="text-sm font-semibold text-pc-text">
         {t('agent.codex_usage_heading')}
       </h2>
-      <Button
-        size="sm"
-        variant="ghost"
-        disabled={busy || loading}
-        onClick={onRefresh}
-      >
-        {loading ? t('agent.codex_usage_checking') : t('agent.codex_usage_refresh')}
-      </Button>
       <div role="status" aria-live="polite" className="flex flex-col gap-2">
+        {!busy && state.kind === 'idle' && (
+          <p className="text-pc-text-secondary">{t('agent.codex_usage_idle')}</p>
+        )}
+        {loading && <p className="text-pc-text-secondary">{t('agent.codex_usage_checking')}</p>}
         {busy && <p className="text-pc-text-secondary">{t('agent.codex_usage_busy')}</p>}
         {state.kind === 'problem' && (
           <p className="text-status-error">{t(`agent.codex_usage_p_${state.problem}`)}</p>

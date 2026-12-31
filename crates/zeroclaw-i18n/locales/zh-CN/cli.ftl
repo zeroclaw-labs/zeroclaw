@@ -723,6 +723,7 @@ cli-quickstart-error-no-profile = 未配置 `{$alias}` 配置文件
 cli-quickstart-error-unknown-risk-preset = 未知风险预设 `{$preset}`
 cli-quickstart-error-unknown-runtime-preset = 未知运行时预设 `{$preset}`
 cli-quickstart-error-channel-bound = 通道 `{$reference}` 已绑定到 agent `{$owner}`
+cli-quickstart-error-channel-not-compiled = 此二进制文件未包含通道类型 `{$kind}`
 cli-quickstart-error-channel-required = 必须填写通道类型和别名
 cli-quickstart-error-channel-field-not-advertised = Quickstart 中不支持通道字段 `{$field}`
 cli-quickstart-error-channel-token-required = 必须填写 Telegram Bot 令牌

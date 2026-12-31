@@ -68,6 +68,8 @@ tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHu
 tool-composio-params-argument = 'params' must be a JSON object keyed by the action's parameter names
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
+tool-content-search-bool-argument = '{ $param }' must be a boolean (true or false)
+tool-content-search-integer-argument = '{ $param }' must be a non-negative whole number
 
 tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', use schedule={"{"}"kind":"after","after_seconds":...{"}"}; the runtime resolves it with the live clock when the tool executes. To deliver output to a configured channel, set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. For webhook deliveries that must thread through the originating conversation, also set delivery.thread_id="<reply_target>". Omitted delivery defaults to the current conversation only in supported channel turns with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is recorded in run history and no channel delivery is attempted. Do not say a reminder has a delivery destination unless the created job output has delivery_configured=true. This is the preferred tool for sending scheduled/delayed messages to users via channels.
 tool-cron-add-param-delivery = Optional delivery config to send job output to a channel after each run. When created from a supported channel turn with a reply target, omitted fields default to announcing back to that conversation. Otherwise omitted delivery keeps mode 'none': output is recorded in run history but no channel delivery is attempted.
@@ -431,6 +433,15 @@ tool-web-search-tool-error-perplexity-config-parse = Failed to parse config file
 tool-web-search-tool-error-perplexity-config-parse-line = , line={ $line }
 tool-web-search-tool-error-perplexity-invalid-response = Invalid Perplexity API response
 tool-web-search-tool-perplexity-no-title = No title
+tool-web-search-tool-error-aimlapi-api-key-not-configured = AI/ML API key not configured. Set [web_search] aimlapi_api_key in config.toml (or ZEROCLAW_web_search__aimlapi_api_key). Obtain one at https://aimlapi.com/app/keys
+tool-web-search-tool-error-aimlapi-api-key-decrypted-empty = AI/ML API key not configured (decrypted value is empty)
+tool-web-search-tool-error-aimlapi-config-read = Failed to read config file { $path } for AI/ML API key: { $error }
+tool-web-search-tool-error-aimlapi-config-parse = Failed to parse config file { $path } for AI/ML API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-aimlapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-aimlapi-invalid-response = Invalid AI/ML API Toolbox response
+tool-web-search-tool-error-aimlapi-api = AI/ML API web search returned an error: { $message }
+tool-web-search-tool-aimlapi-no-title = No title
+tool-web-search-tool-aimlapi-no-error-details = (no message)
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 
