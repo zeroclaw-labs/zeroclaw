@@ -921,7 +921,7 @@ impl DiscordChannel {
             .action_row(row);
         let outgoing = DiscordOutgoing::with_v2_components(vec![card]);
         let client = self.http_client();
-        send_discord_outgoing(&client, &self.bot_token, channel_id, &outgoing)
+        send_discord_message_payload(&client, &self.bot_token, channel_id, &outgoing)
             .await
             .map(|_id| ())
     }
@@ -4384,7 +4384,7 @@ impl Channel for DiscordChannel {
             components: vec![components::action_row(buttons)],
             ..Default::default()
         };
-        let message_id = rest::send_discord_outgoing(
+        let message_id = rest::send_discord_message_payload(
             &self.http_client(),
             &self.bot_token,
             channel_id,
@@ -7495,11 +7495,11 @@ mod tests {
     fn split_chunks_always_within_discord_limit() {
         let msg = "x".repeat(12_345);
         let chunks = split_message_for_discord(&msg);
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH)
-        );
+        assert_eq!(chunks.concat(), msg);
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH);
+        }
     }
 
     #[test]
@@ -7858,17 +7858,9 @@ mod tests {
 
     #[test]
     fn split_message_emoji_at_boundary() {
-        // Emoji are multi-byte; ensure we don't split mid-emoji
-        let mut msg = "a".repeat(1998);
-        msg.push_str("🎉🎊"); // 2 emoji at the boundary (2000 chars total)
+        let msg = format!("{}🎉🎊", "a".repeat(DISCORD_MAX_MESSAGE_LENGTH - 2));
         let parts = split_message_for_discord(&msg);
-        for part in &parts {
-            // The function splits on character count, not byte count
-            assert!(
-                part.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH,
-                "emoji boundary split must respect limit"
-            );
-        }
+        assert_eq!(parts, [msg]);
     }
 
     #[test]
@@ -7877,7 +7869,9 @@ mod tests {
         msg.push_str("\n\n\n\n\n");
         msg.push_str(&"b".repeat(100));
         let parts = split_message_for_discord(&msg);
+        assert_eq!(parts.concat(), msg);
         for part in &parts {
+            assert!(!part.is_empty());
             assert!(part.len() <= DISCORD_MAX_MESSAGE_LENGTH);
         }
     }

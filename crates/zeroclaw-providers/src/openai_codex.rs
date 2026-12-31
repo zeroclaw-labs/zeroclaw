@@ -5145,6 +5145,32 @@ data: [DONE]
     }
 
     #[test]
+    fn stream_idle_bound_follows_configured_timeout_secs() {
+        let bound_for = |provider_timeout_secs| {
+            let options = ModelProviderRuntimeOptions {
+                provider_timeout_secs,
+                secrets_encrypt: false,
+                ..ModelProviderRuntimeOptions::default()
+            };
+            OpenAiCodexModelProvider::new("test", &options, None)
+                .expect("provider should initialize")
+                .stream_idle_bound()
+        };
+        let secs = |s| std::time::Duration::from_secs(s);
+
+        assert_eq!(bound_for(Some(3600)), crate::StreamIdleBound(secs(3600)));
+        // Unset or below the floor keeps the 300 s default.
+        assert_eq!(
+            bound_for(None),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            bound_for(Some(120)),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT)
+        );
+    }
+
+    #[test]
     fn capabilities_includes_vision() {
         let options = ModelProviderRuntimeOptions {
             secrets_encrypt: false,

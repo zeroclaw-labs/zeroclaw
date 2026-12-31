@@ -3336,7 +3336,7 @@ fn decode_sse_line<'a>(
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
-/// body-read timeout errors, including whether `timeout_secs` can raise it.
+/// body-read timeout errors.
 fn sse_bytes_to_chunks(
     response: reqwest::Response,
     count_tokens: bool,
@@ -3408,17 +3408,15 @@ fn sse_bytes_to_chunks(
     crate::stream_guard::parser_stream(parser, rx)
 }
 
-/// Convert SSE byte stream to structured streaming events.
+/// Convert SSE byte stream to structured streaming events. `idle_timeout` is
+/// the streaming client's read-idle bound; it names the bound that fired in
+/// body-read timeout errors.
 pub(crate) fn sse_bytes_to_events(
     response: reqwest::Response,
     count_tokens: bool,
+    idle_timeout: super::StreamIdleBound,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-    sse_bytes_to_events_for_contract(
-        response,
-        count_tokens,
-        false,
-        super::StreamIdleBound::Fixed(super::STREAM_IDLE_TIMEOUT),
-    )
+    sse_bytes_to_events_for_contract(response, count_tokens, false, idle_timeout)
 }
 
 fn sse_bytes_to_events_for_contract(
@@ -11070,7 +11068,11 @@ mod tests {
     }
 
     async fn collect_stream_events(body: &'static str) -> Vec<StreamResult<StreamEvent>> {
-        let mut stream = sse_bytes_to_events(sse_response(body), false);
+        let mut stream = sse_bytes_to_events(
+            sse_response(body),
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut events = Vec::new();
         while let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
@@ -11123,7 +11125,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
         );
 
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
@@ -11147,7 +11149,11 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
         )
         .await;
-        let mut stream = sse_bytes_to_events(response, false);
+        let mut stream = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut saw_final = false;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -11204,7 +11210,13 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .expect("test response should build"),
         );
-        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        let events: Vec<_> = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        )
+        .collect()
+        .await;
         assert!(
             !events
                 .iter()
@@ -17828,11 +17840,11 @@ mod tests {
     fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
         assert_eq!(
             crate::stream_idle_timeout(120),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
         assert_eq!(
             crate::stream_idle_timeout(300),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
     }
 
@@ -17840,11 +17852,11 @@ mod tests {
     fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
         assert_eq!(
             crate::stream_idle_timeout(301),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(301))
+            crate::StreamIdleBound(std::time::Duration::from_secs(301))
         );
         assert_eq!(
             crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(3600))
+            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 
@@ -17877,7 +17889,7 @@ mod tests {
         assert!(!err.is_connect(), "the connection itself succeeded: {err}");
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert!(
             message.contains("no data from provider for 300s"),
@@ -17910,7 +17922,7 @@ mod tests {
         );
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert_eq!(
             message,
@@ -17958,7 +17970,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
@@ -17985,8 +17997,8 @@ mod tests {
             "idle message must name the idle timeout: {message}"
         );
         assert!(
-            !message.contains("timeout_secs"),
-            "a fixed idle bound has no knob advice: {message}"
+            message.contains("raise timeout_secs above 300s"),
+            "idle message must name the knob that raises the bound: {message}"
         );
     }
 
@@ -19750,7 +19762,7 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+        let bound = crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT);
 
         // 1. Verify sse_bytes_to_chunks
         let resp = client
@@ -19800,7 +19812,7 @@ mod tests {
                 let chunks: Vec<_> = sse_bytes_to_chunks(
                     response(),
                     false,
-                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
                 )
                 .try_collect()
                 .await
@@ -19811,10 +19823,14 @@ mod tests {
                             && tail.delta == "tail" && !tail.is_final && end.is_final),
                     "width {width}: {chunks:?}"
                 );
-                let events: Vec<_> = sse_bytes_to_events(response(), false)
-                    .try_collect()
-                    .await
-                    .unwrap();
+                let events: Vec<_> = sse_bytes_to_events(
+                    response(),
+                    false,
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
                 let text_events: Vec<_> = events
                     .iter()
                     .filter_map(|event| match event {
