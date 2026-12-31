@@ -280,6 +280,8 @@ Daemon RPC also provides `session/kill`, which records a durable tombstone so th
 
 Only one gateway WebSocket can own a live ACP session at a time. If another connection still owns it, an authorized `session/load` or `session/resume` returns `-32602` (`Session already active`).
 
+When another connected operator owns the session, the gateway includes `error.data.code = "SESSION_ALREADY_ACTIVE"` in this error. The same signal applies to `session/new` with a WebChat ID already open in another operator tab. The dashboard pauses automatic reconnects for that conversation. Close the other tab, then select **Retry** to open the same conversation here.
+
 After a disconnect, the gateway releases each session as soon as its own requests finish. You can resume an idle session while a prompt in another session from the same socket is still running.
 
 If the socket disconnects during a prompt, an authorized connection for the same principal can use either method to take over the live session while the prompt is still running. The gateway checks access to the session and its agent before transferring ownership. The new connection keeps the same agent. To answer a pending approval, call `_zeroclaw/session/reattach` after taking over the session. `session/load` also replays saved history. Use `session/resume` if the client already has that history.

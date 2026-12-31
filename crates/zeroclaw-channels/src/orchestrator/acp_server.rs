@@ -1391,10 +1391,12 @@ impl AcpServer {
                 || loading.contains(&session_id)
                 || self.session_owned_by_other(&session_id)
             {
+                drop(loading);
+                drop(sessions);
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!("Session already active: {session_id}"),
-                    data: None,
+                    data: self.operator_session_conflict_data(&session_id).await,
                 });
             }
             if sessions.len() + loading.len() >= self.acp_config.max_sessions {
@@ -1420,10 +1422,12 @@ impl AcpServer {
                 });
             }
             if !self.claim_session(&session_id) {
+                drop(loading);
+                drop(sessions);
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!("Session already active: {session_id}"),
-                    data: None,
+                    data: self.operator_session_conflict_data(&session_id).await,
                 });
             }
             loading.insert(session_id.clone());
@@ -1825,7 +1829,7 @@ impl AcpServer {
             }
             if sessions.contains_key(&session_id)
                 || loading.contains(&session_id)
-                || self.session_owned_by_other(&session_id)
+                || !self.claim_session(&session_id)
             {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -1835,22 +1839,12 @@ impl AcpServer {
                         .with_attrs(::serde_json::json!({"session_id": session_id})),
                     "ACP session/load rejected: session already active"
                 );
-                return Err(RpcError {
-                    code: INVALID_PARAMS,
-                    message: format!(
-                        "Session already active: {session_id}. Call session/close first."
-                    ),
-                    data: None,
-                });
-            }
-            if !self.claim_session(&session_id) {
-                return Err(RpcError {
-                    code: INVALID_PARAMS,
-                    message: format!(
-                        "Session already active: {session_id}. Call session/close first."
-                    ),
-                    data: None,
-                });
+                drop(loading);
+                drop(sessions);
+                return Err(RpcError::active_restore(
+                    &session_id,
+                    self.operator_session_conflict_data(&session_id).await,
+                ));
             }
             loading.insert(session_id.clone());
         }
@@ -2144,6 +2138,12 @@ impl AcpServer {
         // learn that a session is active.
         self.load_session_for_restore(store, &session_id)?;
 
+        // A second tab must see Retry even if the owner's prompt outlasts
+        // the client's RPC timeout. Only a refusal can bypass finalization.
+        if let Some(data) = self.operator_session_conflict_data(&session_id).await {
+            return Err(RpcError::active_restore(&session_id, Some(data)));
+        }
+
         // Wait out any in-flight prompt on this session before reading the store
         // (same finalization barrier as `session/load`; see `session_gates`).
         let mut restore_gate = self.restore_gate(&session_id);
@@ -2179,7 +2179,7 @@ impl AcpServer {
             }
             if sessions.contains_key(&session_id)
                 || loading.contains(&session_id)
-                || self.session_owned_by_other(&session_id)
+                || !self.claim_session(&session_id)
             {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -2189,22 +2189,12 @@ impl AcpServer {
                         .with_attrs(::serde_json::json!({"session_id": session_id})),
                     "ACP session/resume rejected: session already active"
                 );
-                return Err(RpcError {
-                    code: INVALID_PARAMS,
-                    message: format!(
-                        "Session already active: {session_id}. Call session/close first."
-                    ),
-                    data: None,
-                });
-            }
-            if !self.claim_session(&session_id) {
-                return Err(RpcError {
-                    code: INVALID_PARAMS,
-                    message: format!(
-                        "Session already active: {session_id}. Call session/close first."
-                    ),
-                    data: None,
-                });
+                drop(loading);
+                drop(sessions);
+                return Err(RpcError::active_restore(
+                    &session_id,
+                    self.operator_session_conflict_data(&session_id).await,
+                ));
             }
             loading.insert(session_id.clone());
         }
@@ -3908,6 +3898,29 @@ impl AcpServer {
     async fn release_loading_reservation(&self, session_id: &str) {
         self.loading_sessions.lock().await.remove(session_id);
         self.release_session_claim(session_id);
+    }
+
+    // The dashboard shares operator session ids across tabs. Only stop retries
+    // for a published session on another connected operator socket. A claim
+    // alone can still be a transient reservation during setup or handoff.
+    async fn operator_session_conflict_data(&self, session_id: &str) -> Option<Value> {
+        if self.principal_id.is_some() || self.scoped_grants.is_some() {
+            return None;
+        }
+        let holder = self.live_holder(session_id)?;
+        if holder.owner_id == self.owner_id
+            || holder.principal_id.is_some()
+            || holder.scoped_grants.is_some()
+        {
+            return None;
+        }
+        // Callers release their own maps first. Wait only for membership,
+        // never the prompt's session lock or finalization gate.
+        let sessions = holder.sessions.lock().await;
+        (sessions.contains_key(session_id)
+            && holder.connection_live.load(Ordering::SeqCst)
+            && self.session_owner(session_id) == Some(holder.owner_id))
+        .then(|| serde_json::json!({"code": "SESSION_ALREADY_ACTIVE"}))
     }
 
     fn session_owned_by_other(&self, session_id: &str) -> bool {
@@ -5628,6 +5641,14 @@ struct RpcError {
 }
 
 impl RpcError {
+    fn active_restore(session_id: &str, data: Option<Value>) -> Self {
+        Self {
+            code: INVALID_PARAMS,
+            message: format!("Session already active: {session_id}. Call session/close first."),
+            data,
+        }
+    }
+
     fn diagnostic(&self) -> &str {
         self.data
             .as_ref()
@@ -11903,12 +11924,63 @@ mod tests {
             }))
             .await
             .expect_err("a second connection must not restore a live session");
+        let busy = Some(serde_json::json!({"code": "SESSION_ALREADY_ACTIVE"}));
+        assert_eq!(err.wire_data(), busy);
+        let params = serde_json::json!({"sessionId": session_id});
+        let resume = other.handle_session_resume(&params).await.unwrap_err();
+        assert_eq!(resume.code, INVALID_PARAMS);
+        assert_eq!(resume.wire_data(), busy);
+        let duplicate = owner.handle_session_resume(&params).await.unwrap_err();
+        assert_eq!(duplicate.wire_data(), None);
+
+        owner.mark_disconnected();
+        let draining = other.handle_session_resume(&params).await.unwrap_err();
+        assert_eq!(draining.wire_data(), None);
         assert_eq!(err.code, INVALID_PARAMS);
         assert!(
             err.message.contains("already active"),
             "cross-connection restore must use the already-active rejection: {}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn webchat_conflict_only_identifies_a_live_operator_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let server = |principal: Option<String>| {
+            let server = Arc::new(
+                AcpServer::new(make_test_config(cwd.path()), AcpServerConfig::default())
+                    .with_lifecycle_domain(Arc::clone(&domain))
+                    .with_allow_webchat_policy(true)
+                    .with_principal_id(principal),
+            );
+            server.arm_live_holder();
+            server
+        };
+        let owner = server(None);
+        let other = server(None);
+        let scoped = server(Some("scoped-user".into()));
+        let id = Uuid::new_v4().to_string();
+        let params = serde_json::json!({
+            "agentAlias": "test-agent",
+            "interactionSurface": "webchat",
+            "_meta": {"zeroclaw": {"sessionId": id}},
+        });
+        assert!(owner.claim_session(&id));
+        let pending = other.handle_session_new(&params).await.unwrap_err();
+        assert_eq!(pending.wire_data(), None);
+        owner.release_session_claim(&id);
+
+        owner.handle_session_new(&params).await.unwrap();
+        let conflict = other.handle_session_new(&params).await.unwrap_err();
+        assert_eq!(conflict.code, INVALID_PARAMS);
+        assert_eq!(
+            conflict.wire_data(),
+            Some(serde_json::json!({"code": "SESSION_ALREADY_ACTIVE"}))
+        );
+        let denied = scoped.handle_session_new(&params).await.unwrap_err();
+        assert_eq!(denied.wire_data(), None);
     }
 
     #[tokio::test]
@@ -12025,6 +12097,20 @@ mod tests {
             tokio::task::yield_now().await;
         }
         drop(gate);
+
+        let params = serde_json::json!({"sessionId": session_id});
+        let membership = owner.sessions.lock().await;
+        let mut resume = Box::pin(other.handle_session_resume(&params));
+        assert!(futures_util::poll!(&mut resume).is_pending());
+        drop(membership);
+        let busy = tokio::time::timeout(Duration::from_secs(1), resume)
+            .await
+            .expect("a second tab must learn the session is busy while the prompt holds the gate")
+            .unwrap_err();
+        assert_eq!(
+            busy.wire_data(),
+            Some(serde_json::json!({"code": "SESSION_ALREADY_ACTIVE"}))
+        );
 
         let load_server = Arc::clone(&other);
         let load_sid = session_id.clone();
