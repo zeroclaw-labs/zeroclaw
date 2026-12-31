@@ -1,20 +1,22 @@
 //! Cross-subsystem tests verifying kernel prompt and turn-prompt rendering
 //! against the default skills runtime port.
 
-use crate::agent::prompt::{PromptContext, PromptSection, SkillsSection, SystemPromptBuilder};
-use crate::agent::system_prompt::{
-    build_system_prompt_with_mode_and_autonomy, build_system_prompt_with_mode_and_effective_tools,
-};
-use crate::ports::skills::{Skill, SkillTool};
-use crate::security::{AutonomyLevel, SecurityPolicy};
-use crate::tools::Tool;
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
 use zeroclaw_config::schema::{RiskProfileConfig, SkillsPromptInjectionMode};
+use zeroclaw_kernel::agent::prompt::{
+    PromptContext, PromptSection, SkillsSection, SystemPromptBuilder,
+};
+use zeroclaw_kernel::agent::system_prompt::{
+    build_system_prompt_with_mode_and_autonomy, build_system_prompt_with_mode_and_effective_tools,
+};
+use zeroclaw_kernel::ports::skills::{Skill, SkillTool};
+use zeroclaw_kernel::tools::Tool;
 use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider};
+use zeroclaw_security::security::{AutonomyLevel, SecurityPolicy};
 
 zeroclaw_api::mock_tool_attribution!(NamedStubTool);
 
@@ -34,8 +36,11 @@ impl Tool for NamedStubTool {
         serde_json::json!({"type": "object"})
     }
 
-    async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
-        Ok(crate::tools::ToolResult {
+    async fn execute(
+        &self,
+        _args: serde_json::Value,
+    ) -> anyhow::Result<zeroclaw_kernel::tools::ToolResult> {
+        Ok(zeroclaw_kernel::tools::ToolResult {
             success: true,
             output: "ok".into(),
             error: None,
@@ -552,8 +557,9 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
         ..SecurityPolicy::default()
     });
     let risk_profile = RiskProfileConfig::default();
-    let built =
-        crate::tools::AllToolsResult::with_tools_for_test(vec![Box::new(NamedStubTool("shell"))]);
+    let built = zeroclaw_kernel::tools::AllToolsResult::with_tools_for_test(vec![Box::new(
+        NamedStubTool("shell"),
+    )]);
     let skill = Skill {
         name: "ops".into(),
         description: "Operations helpers".into(),
@@ -588,15 +594,15 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
         always: false,
         location: None,
     };
-    let assembled =
-        crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+    let assembled = zeroclaw_kernel::tools::scoped::ScopedToolRegistry::assemble(
+        zeroclaw_kernel::tools::scoped::ScopedAssembly {
             interactive: false,
             config: &config,
             agent_alias: "test",
             security: &security,
             built,
             skills: std::slice::from_ref(&skill),
-            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            runtime: Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
             caller_allowed: None,
             connect_mcp: false,
             connect_peripherals: false,
@@ -605,15 +611,16 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
             list_deferred_mcp_specs: false,
             emit_assembly_logs: false,
             mcp_registry: None,
-        })
-        .await;
+        },
+    )
+    .await;
     let assembled_names: HashSet<&str> =
         assembled.registry.iter().map(|tool| tool.name()).collect();
     assert!(assembled_names.contains("ops__run"));
     assert!(!assembled_names.contains("ops__fetch"));
 
     let provider = NonNativeStubProvider;
-    let prompt = crate::agent::loop_::build_system_prompt_for_turn(
+    let prompt = zeroclaw_kernel::agent::loop_::build_system_prompt_for_turn(
         workspace.path(),
         "test-model",
         &[],
@@ -669,7 +676,7 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
     assert!(descriptive_tools.contains("<name>fetch</name>"));
     assert!(descriptive_tools.contains("<kind>http</kind>"));
 
-    let strict_prompt = crate::agent::loop_::build_system_prompt_for_turn(
+    let strict_prompt = zeroclaw_kernel::agent::loop_::build_system_prompt_for_turn(
         workspace.path(),
         "test-model",
         &[],
@@ -724,7 +731,7 @@ fn compact_text_prompt_advertises_read_skill_and_omits_inlined_instructions() {
     }];
     let risk_profile = RiskProfileConfig::default();
 
-    let system_prompt = crate::agent::loop_::build_system_prompt_for_turn(
+    let system_prompt = zeroclaw_kernel::agent::loop_::build_system_prompt_for_turn(
         workspace.path(),
         "test-model",
         &tool_descs,

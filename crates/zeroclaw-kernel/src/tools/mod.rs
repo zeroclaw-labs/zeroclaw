@@ -2790,7 +2790,9 @@ fn all_tools_with_runtime_on_thread(
             web_fetch_config.firecrawl.clone(),
             web_fetch_config.allowed_private_hosts.clone(),
             root_config.security.nat64_prefixes.clone(),
-        ) {
+        )
+        .and_then(|tool| tool.with_user_agent_config(web_fetch_config, live_config.clone()))
+        {
             Ok(tool) => {
                 let tool = tool.with_provenance(
                     web_fetch_config.provenance,
@@ -7786,6 +7788,93 @@ permissions = ["http_client"]
              openai.codex (requires_openai_auth=true), producing an \
              openai-codex credential error; got: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_user_agent_reaches_every_hop_and_follows_live_updates() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        use zeroclaw_config::live::LiveConfig;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.web_fetch = toml::from_str(
+            r#"allowed_private_hosts = ["127.0.0.1"]
+               user_agent = "DocsBot/2.0 (public index)""#,
+        )
+        .unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        for use_live in [false, true] {
+            let live = use_live.then(|| LiveConfig::new(config.clone()));
+            let update = live.clone();
+            let server = MockServer::start().await;
+            Mock::given(path("/start"))
+                .respond_with(move |_: &wiremock::Request| {
+                    // Clearing the override between hops takes effect on the next fetch.
+                    if let Some(live) = &update {
+                        let mut updated = live.snapshot();
+                        updated.web_fetch.user_agent = None;
+                        live.publish(live.next_revision().unwrap(), updated)
+                            .unwrap();
+                    }
+                    ResponseTemplate::new(302).insert_header("location", "/page")
+                })
+                .mount(&server)
+                .await;
+            Mock::given(path("/page"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+                .mount(&server)
+                .await;
+            let tools = all_tools_with_runtime(
+                Arc::new(config.clone()),
+                &security,
+                &Default::default(),
+                "test-agent",
+                Arc::new(NativeRuntime::new()),
+                Arc::new(zeroclaw_memory::NoneMemory::new("test-agent")),
+                None,
+                None,
+                &config.browser,
+                &config.http_request,
+                &config.web_fetch,
+                tmp.path(),
+                &config.agents,
+                None,
+                &config,
+                None,
+                false,
+                None,
+                None,
+                None,
+                live.as_ref().map(LiveConfig::handle),
+            )
+            .unwrap()
+            .tools;
+            let fetch = tools
+                .iter()
+                .find(|tool| tool.name() == "web_fetch")
+                .unwrap();
+            let args = serde_json::json!({
+                "url": format!("{}/start", server.uri()),
+                "user_agent": "IgnoredPerCall/1.0"
+            });
+            let first = fetch.execute(args.clone()).await.unwrap();
+            assert!(first.success, "{:?}", first.error);
+            let mut expected = vec!["DocsBot/2.0 (public index)"; 2];
+            if use_live {
+                let next = fetch.execute(args).await.unwrap();
+                assert!(next.success, "{:?}", next.error);
+                expected.extend(["ZeroClaw/0.1 (web_fetch)"; 2]);
+            }
+            let requests = server.received_requests().await.unwrap();
+            let actual: Vec<_> = requests
+                .iter()
+                .map(|r| r.headers["user-agent"].to_str().unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[tokio::test]
