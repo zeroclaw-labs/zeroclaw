@@ -149,7 +149,14 @@ pub fn response_references_for_read(bytes: &[u8]) -> Result<ResponseReadReferenc
             if matches!(kind, "text" | "reasoning" | "tool_call" | "media" | "other") {
                 let known: ResponseBlock =
                     serde_json::from_value(block.clone()).map_err(invalid)?;
-                let protected = matches!(known, ResponseBlock::Reasoning { .. });
+                // Opaque provider extensions carry arbitrary bytes and must
+                // follow the same disclosure boundary as reasoning.  They
+                // are structurally known as `other`, but their semantic type
+                // is deliberately not interpreted by the core.
+                let protected = matches!(
+                    known,
+                    ResponseBlock::Reasoning { .. } | ResponseBlock::Other { .. }
+                );
                 let refs = refs_in_value(&serde_json::to_value(known).map_err(invalid)?)?;
                 slots(block, &refs, protected, &mut references);
             } else {

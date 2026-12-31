@@ -651,11 +651,6 @@ impl Recorder {
                     | crate::acp_cli::protocol::AcpError::SessionPolicy { .. }
             )
         });
-        let definite = http.is_some()
-            || stream_http.is_some()
-            || protocol.is_some()
-            || refusal
-            || acp_rejection;
         let connect = transport.is_some_and(reqwest::Error::is_connect)
             || matches!(
                 stream_error,
@@ -674,6 +669,17 @@ impl Recorder {
                         | zeroclaw_api::model_provider::StreamError::InvalidSse(_)
                 )
             );
+        // A syntactically invalid stream and an EOF before its terminal frame
+        // are terminal provider failures.  Keeping them as a progress
+        // observation would make the next turn appear recoverable even though
+        // the provider response is already unusable.
+        let definite = http.is_some()
+            || stream_http.is_some()
+            || protocol.is_some()
+            || refusal
+            || acp_rejection
+            || decode
+            || missing_final;
         let detail = if let Some(http) = http {
             DiagnosticDetail::Available {
                 detail_ref: self.leaf(

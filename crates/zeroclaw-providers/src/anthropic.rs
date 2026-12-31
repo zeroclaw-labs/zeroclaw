@@ -99,16 +99,6 @@ use crate::multimodal::MAX_ENCODED_IMAGE_PAYLOAD_BYTES;
 use crate::safeguard_notice::{
     SafeguardFallbackKind, SafeguardFallbackNotice, commit_safeguard_fallback,
 };
-/// Replaces a raw `data:<media type>;base64,<payload>` run that survived marker
-/// parsing and would otherwise sit in a text position. See
-/// [`AnthropicModelProvider::sweep_residual_image_data`].
-///
-/// Worded without "image" on purpose. The sweep matches any media type, because
-/// any base64 blob in a text position is the token blowup it exists to stop, so
-/// a note claiming an image was removed would be false for
-/// `data:application/json;base64,…`. Like the omission note, this is prompt text
-/// the model reads as fact.
-const TRUNCATED_DATA_NOTE: &str = "[truncated inline data removed]";
 /// Stand-in prose for a user message whose only content is an image, so the
 /// message never ends on an `image` block. The turn then carries a block that
 /// `apply_cache_to_last_message` can mark, which keeps the rolling breakpoint
@@ -142,14 +132,7 @@ const UNDELIVERED_TOOL_RESULT_STUB: &str = "[tool result missing from history �
 /// prose does not restore the structural boundary. See
 /// [`AnthropicModelProvider::absorb_duplicate_tool_result`].
 const DUPLICATE_TOOL_RESULT_PREFIX: &str = "[duplicate result for tool call";
-/// Narrowest line width the residual sweep will read as line-wrapped base64. No
-/// encoder wraps this narrow — MIME uses 76, PEM and `base64` use 64, Ruby uses
-/// 60 — so below it a column of equal-length short tokens is far likelier than a
-/// wrapped payload. See [`AnthropicModelProvider::residual_payload_end`].
-const WRAPPED_BASE64_WIDTH_MIN: usize = 16;
-
 use crate::stream_guard::AbortOnDrop;
-use std::borrow::Cow;
 
 /// Maximum silence between body reads for Anthropic SSE streams.
 const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -1606,285 +1589,6 @@ impl AnthropicModelProvider {
         }
     }
 
-    /// Replaces every residual `data:<media type>;base64,<payload>` run in
-    /// `text` with [`TRUNCATED_DATA_NOTE`].
-    ///
-    /// `crate::multimodal::parse_image_markers` does not extract an
-    /// **unterminated** marker: with no closing `]` it copies the rest of the
-    /// string verbatim into the cleaned text and returns no reference at all. A
-    /// history truncated mid-marker would otherwise still put raw base64 in a
-    /// text position, which is what this adapter must not do.
-    ///
-    /// The scan starts at the `data:` prefix, never at a bare payload — a
-    /// payload whose header was already truncated away is indistinguishable from
-    /// prose and is left alone. A run ends at the first character outside the
-    /// base64 alphabet and its padding, except that it continues into the next
-    /// line when the lines are uniformly wide (see
-    /// [`Self::residual_payload_end`]). The whole run including its header is
-    /// replaced.
-    ///
-    /// A swept run is deliberately **not** added to the omission count: the
-    /// count means "references that were recognised and could not be sent", and
-    /// a truncated marker was never a reference. Keeping it out of the count is
-    /// what stops the sweep from double-reporting.
-    ///
-    /// This runs in exactly one place: the user arm, on marker-carrying text
-    /// that is not a tool-result carrier at all. Channel media pipelines
-    /// write data-URI markers into ordinary user text, and a truncated or
-    /// undeliverable marker can leave its payload behind as residue; that is
-    /// the residue this sweep exists to remove. No tool-result carrier body
-    /// — declared or legacy — is ever swept: a carrier's images are exactly
-    /// its declared attachments, and its body is delivered as the tool wrote
-    /// it, quoted data URIs included.
-    ///
-    /// **What this does not cover**, stated so a reader does not credit it with
-    /// more than it does:
-    ///
-    /// - A header whose media type holds a non-ASCII or otherwise implausible
-    ///   character, such as `data:imagé/png;base64,…`. Such a header cannot come
-    ///   from this crate's preparation code, and loosening the header rule would
-    ///   let any `data:` in prose claim a `;base64,` further down the string.
-    /// - Assistant message text. This runs only on the user arm, for
-    ///   marker-carrying messages that are not tool-result carriers.
-    ///   Assistant content is copied to the wire verbatim, so a data URI the
-    ///   model itself wrote is left as the model wrote it.
-    /// - A bare data URI a user typed with no image marker anywhere in the
-    ///   message. Nothing normalized it, so nothing is residual; it is the
-    ///   author's own text and is delivered as written.
-    /// - The last, shorter line of a wrapped payload, and the tail of a run that
-    ///   is not uniformly wrapped. See [`Self::residual_payload_end`].
-    ///
-    /// The whole pass is linear in the length of `text`, and deliberately so:
-    /// tool output is untrusted, and an earlier version that restarted a search
-    /// for `;base64,` from every rejected `data:` cost minutes of CPU on a
-    /// one-megabyte input that repeats `data:`.
-    fn sweep_residual_image_data(text: &str) -> Cow<'_, str> {
-        const SCHEME: &str = "data:";
-
-        let mut out: Option<String> = None;
-        // Everything before `copied` is already in `out`, and `uncopied` is the
-        // text from `copied` on; `scan` is where the next search for `data:`
-        // starts. They differ whenever a `data:` was examined and left alone.
-        //
-        // Every position the sweep slices at sits just past an ASCII byte (or
-        // at either end of `text`), so the `get` and `split_at_checked` calls
-        // below always succeed. Were one ever to fail, that `data:` is left
-        // alone like one with an implausible header.
-        let mut copied = 0usize;
-        let mut uncopied = text;
-        let mut scan = 0usize;
-
-        while let Some((skipped, after_scheme)) =
-            text.get(scan..).and_then(|rest| rest.split_once(SCHEME))
-        {
-            let start = scan + skipped.len();
-            let header_start = start + SCHEME.len();
-            // Walk the header forward rather than searching ahead for
-            // `;base64,`: a real header holds only media-type and parameter
-            // characters, so it either ends at `;base64,` or this `data:` is
-            // prose. Walking keeps the pass linear.
-            let header_len = Self::run_len(after_scheme, is_data_uri_header_char);
-            let header_end = header_start + header_len;
-            let (header, after_header) = after_scheme
-                .split_at_checked(header_len)
-                .unwrap_or_default();
-            // `base64` may sit anywhere in the parameter list, which is what
-            // `crate::multimodal::split_base64_image_data_uri` accepts. Requiring
-            // it last would leave `data:image/png;base64;charset=x,<payload>`
-            // unswept while the same header is delivered as an image elsewhere.
-            let mut header_parts = header.split(';');
-            let plausible_header = header_parts
-                .next()
-                .is_some_and(|media_type| !media_type.is_empty())
-                && header_parts.any(|parameter| parameter == "base64")
-                && after_header.starts_with(',');
-            if !plausible_header {
-                // Resume at the character after `data:`, not at `header_end`: the
-                // four letters of `data` are header-legal, so a second `data:`
-                // can start inside the header run just walked and jumping past it
-                // would let `data:data:image/png;base64,<payload>` through
-                // untouched. `data:` has no proper prefix that is also a suffix,
-                // so occurrences are at least five bytes apart and resuming here
-                // skips nothing.
-                //
-                // This stays linear. A header walk can only reach the `:` of the
-                // next `data:`, so the walks starting inside one another sum to
-                // at most the length of `text`.
-                scan = header_start;
-                continue;
-            }
-
-            let payload_start = header_end + 1;
-            let end = Self::residual_payload_end(text, payload_start);
-            let (Some(kept), Some(after_payload)) = (text.get(copied..start), text.get(end..))
-            else {
-                scan = header_start;
-                continue;
-            };
-
-            let buffer = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buffer.push_str(kept);
-            buffer.push_str(TRUNCATED_DATA_NOTE);
-            copied = end;
-            uncopied = after_payload;
-            scan = end;
-        }
-
-        match out {
-            Some(mut buffer) => {
-                buffer.push_str(uncopied);
-                Cow::Owned(buffer)
-            }
-            None => Cow::Borrowed(text),
-        }
-    }
-
-    /// Byte length of the leading run of characters satisfying `allowed`.
-    fn run_len(text: &str, allowed: fn(char) -> bool) -> usize {
-        text.find(|ch: char| !allowed(ch)).unwrap_or(text.len())
-    }
-
-    /// End of a residual base64 run that starts at `payload_start`.
-    ///
-    /// A run normally ends at the first character outside the base64 alphabet.
-    /// It continues into the next line only when the text is **uniformly
-    /// line-wrapped**, which is what a wrapped payload looks like and what a list
-    /// of long tokens does not. `crate::multimodal::parse_image_markers` only
-    /// collapses a wrapped marker when it is terminated, so a payload that was
-    /// line-wrapped and then truncated arrives with its newlines intact, and
-    /// stopping at the first newline would leave every line but the first sitting
-    /// in a text position — tens of thousands of prose tokens, which is the
-    /// original bug.
-    ///
-    /// The continuation rule, in full. The gap between two segments must be
-    /// exactly one line terminator — `\n`, `\r\n` or `\r` — so a space, an
-    /// indent or a blank line ends the run. The width of the first continued
-    /// line becomes the wrap width, and it is only accepted as a wrap width when
-    /// either the payload's own first line is exactly that wide (a payload
-    /// pre-wrapped by an encoder and then prefixed with a marker) or the whole
-    /// line the header sits on is exactly that wide (text wrapped as a whole).
-    /// Every later line must then match the same width, and the width itself must
-    /// be at least [`WRAPPED_BASE64_WIDTH_MIN`].
-    ///
-    /// That is what keeps real tool output out of the run. A `sha256sum` listing
-    /// after a quoted data URI has 64-character lines, but the header's line is
-    /// not 64 characters wide and the payload's own first line is not either, so
-    /// the run stops at the first newline and the digests survive. An earlier
-    /// version continued across any whitespace into any segment of 64 or more
-    /// base64 characters, which both ate such listings and missed every wrap
-    /// width below 64.
-    ///
-    /// Two residues are accepted. The last line of a wrapped payload is shorter
-    /// than the wrap width, so it stays in the text — at most a wrap width of
-    /// base64 characters, sitting next to the note that says data was removed.
-    /// Absorbing it would mean deleting whatever short word happens to follow a
-    /// quoted data URI. And a payload wrapped with an indent on its continuation
-    /// lines is not rejoined.
-    fn residual_payload_end(text: &str, payload_start: usize) -> usize {
-        let end = Self::residual_payload_run_end(text, payload_start);
-        Self::without_trailing_scheme_prefix(text, payload_start, end)
-    }
-
-    /// Backs `end` off a trailing `data` when the byte at `end` is the `:` of
-    /// another `data:`, so the overlapping occurrence is still examined.
-    ///
-    /// Every letter of `data` is in the base64 alphabet, so a payload run
-    /// swallows the scheme name of a following data URI and stops at its colon.
-    /// Resuming the scan there skipped the overlap entirely and left
-    /// `:<media type>;base64,<payload>` in a text position. Ending the run before
-    /// the scheme name instead moves the cursor *forward* from the run's start,
-    /// so the sweep still advances and stays linear.
-    fn without_trailing_scheme_prefix(text: &str, payload_start: usize, end: usize) -> usize {
-        const SCHEME_NAME: &str = "data";
-
-        if text.as_bytes().get(end) != Some(&b':') {
-            return end;
-        }
-        let Some(candidate) = end.checked_sub(SCHEME_NAME.len()) else {
-            return end;
-        };
-        // Never reach back into the header: only payload bytes may be given up.
-        if candidate < payload_start || text.get(candidate..end) != Some(SCHEME_NAME) {
-            return end;
-        }
-        candidate
-    }
-
-    /// End of the base64 run itself, before the overlap adjustment in
-    /// [`Self::residual_payload_end`].
-    fn residual_payload_run_end(text: &str, payload_start: usize) -> usize {
-        // `payload_start` follows the header's `,` and every later `end`
-        // follows a base64 character or a line terminator, all ASCII, so each
-        // `get` below succeeds. Were one to fail, the run would end there.
-        let first_len = text
-            .get(payload_start..)
-            .map_or(0, |payload| Self::run_len(payload, is_base64_payload_char));
-        let first_end = payload_start + first_len;
-        let mut end = first_end;
-        let mut wrap_width: Option<usize> = None;
-
-        loop {
-            let Some(rest) = text.get(end..) else {
-                return end;
-            };
-            let Some(gap) = Self::line_terminator_len(rest) else {
-                // The run ended at punctuation, at a space, or at the end of the
-                // string — not at a line break.
-                return end;
-            };
-            let Some(next_line) = rest.get(gap..) else {
-                return end;
-            };
-            let segment = Self::run_len(next_line, is_base64_payload_char);
-            match wrap_width {
-                Some(width) if segment == width => {}
-                Some(_) => return end,
-                None => {
-                    // First continuation: decide whether this is wrapping at all.
-                    if segment < WRAPPED_BASE64_WIDTH_MIN
-                        || (segment != first_len
-                            && !Self::line_ends_at_with_width(text, end, segment))
-                    {
-                        return end;
-                    }
-                    wrap_width = Some(segment);
-                }
-            }
-            end += gap + segment;
-        }
-    }
-
-    /// Length of the single line terminator at the start of `text`, or `None`
-    /// when `text` does not start with exactly one.
-    fn line_terminator_len(text: &str) -> Option<usize> {
-        if let Some(rest) = text.strip_prefix('\r') {
-            return Some(if rest.starts_with('\n') { 2 } else { 1 });
-        }
-        if text.starts_with('\n') {
-            return Some(1);
-        }
-        None
-    }
-
-    /// True when the line ending at byte index `line_end` is exactly `width`
-    /// bytes long.
-    ///
-    /// Byte length, not character count: a line holding a multi-byte character
-    /// is simply not recognised as a wrapped line, which costs nothing but a
-    /// sweep this function was never able to justify.
-    fn line_ends_at_with_width(text: &str, line_end: usize, width: usize) -> bool {
-        if line_end < width {
-            return false;
-        }
-        let line_start = line_end - width;
-        if line_start > 0 && !matches!(text.as_bytes()[line_start - 1], b'\n' | b'\r') {
-            return false;
-        }
-        // `get` rejects a boundary that falls inside a multi-byte character.
-        text.get(line_start..line_end)
-            .is_some_and(|line| !line.contains(['\n', '\r']))
-    }
-
     /// Splits a native tool-result envelope into its `tool_use_id` and result
     /// text. `None` when the message is not such an envelope, which sends the
     /// caller down the non-JSON carrier path with the raw message.
@@ -2078,13 +1782,6 @@ impl AnthropicModelProvider {
                     // turn before it.
                     run.end();
 
-                    // Carrier-aware user parsing, the same helper every other
-                    // adapter uses: a declared prompt carrier contributes only
-                    // its declared image attachments and its body survives
-                    // verbatim; a legacy carrier contributes nothing; ordinary
-                    // user text keeps its marker behavior. The raw
-                    // `parse_image_markers` call this replaced let a carrier
-                    // body quoting a marker attach the file it named.
                     let (text, image_refs) = crate::multimodal::parse_user_message(msg);
                     let mut content_blocks: Vec<NativeContentOut> = Vec::new();
                     let mut omitted = 0usize;
@@ -2161,52 +1858,20 @@ impl AnthropicModelProvider {
                         });
                     }
 
-                    // The sweep runs only on marker-carrying text that is
-                    // not a tool-result carrier at all — ordinary user text.
-                    // Residual base64 in a user message can only come from
-                    // this crate's own
-                    // marker normalization, so a message with no marker at
-                    // all has nothing residual in it — and sweeping anyway
-                    // deleted a data URI the author quoted on purpose ("what
-                    // does this data:application/json;base64,… decode to?").
-                    // A prompt carrier quoting marker syntax in its body is
-                    // a tool reading source text — the ordinary shape of a
-                    // file-reading result — so its body is delivered
-                    // verbatim whether it declared its attachments or not,
-                    // the same rule the native arm applies.
-                    //
-                    // The test is on `text`, the *cleaned* content, not on
-                    // `msg.content`. For ordinary user text,
-                    // `parse_image_markers` lifts a loadable marker out
-                    // whole, so its payload is already gone from `text` and
-                    // its prefix with it; only the two shapes that can leave
-                    // residue — an unterminated marker, and a terminated one
-                    // whose reference will not load — are copied through
-                    // verbatim, and both keep the `[IMAGE:` prefix. Testing
-                    // the raw message instead opened the gate for the entire
-                    // text of any message that merely attached an image, so
-                    // a quoted data URI sitting beside a working attachment
-                    // was swept — the exact case this gate exists to
-                    // prevent, one message shape over.
-                    let swept = if zeroclaw_api::tool_carrier::classify(&msg.role, &msg.content)
-                        .is_none()
-                        && crate::multimodal::carries_image_marker(&text)
-                    {
-                        Self::sweep_residual_image_data(&text)
-                    } else {
-                        Cow::Borrowed(text.as_str())
-                    };
                     // Every reference that produced no block is counted, so a
                     // message whose images were all rejected says so instead of
                     // serializing as empty content.
-                    let text = Self::text_with_note(&swept, omitted);
+                    // Marker-looking text remains literal. Attachments are
+                    // supplied only by the typed message field above; this
+                    // provider boundary must not infer media by scanning prose.
+                    let text = Self::text_with_note(&text, omitted);
 
                     // The `[image]` placeholder is gated on a block having been
                     // built, not on references existing: after the stricter
                     // validation above a reference can be present and produce
                     // nothing, and telling the model an image is attached with
                     // none on the wire is worse than saying nothing.
-                    if text.is_empty() && !content_blocks.is_empty() {
+                    if text.trim().is_empty() && !content_blocks.is_empty() {
                         content_blocks.push(NativeContentOut::Text {
                             text: IMAGE_ONLY_TEXT_PLACEHOLDER.to_string(),
                             cache_control: None,
@@ -8543,7 +8208,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             .expect("delivered text is still a carrier");
         assert_eq!(parsed.text, body, "the body is byte-identical");
         assert!(
-            !text.contains(TRUNCATED_DATA_NOTE),
+            !text.contains("[truncated inline data removed]"),
             "a declared carrier's body is never swept: {text}"
         );
         assert!(
@@ -8612,7 +8277,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
         let wire = serde_json::to_string(&native_msgs).expect("serialize");
         assert!(
-            !wire.contains(TRUNCATED_DATA_NOTE),
+            !wire.contains("[truncated inline data removed]"),
             "a declared carrier's body is never swept: {wire}"
         );
     }
@@ -8646,11 +8311,13 @@ data: {\"type\":\"message_stop\"}\n\n";
             "the declared body is byte-identical, data URI included"
         );
         assert!(
-            !body.contains(TRUNCATED_DATA_NOTE),
+            !body.contains("[truncated inline data removed]"),
             "the fixture must not name the note itself"
         );
         assert!(
-            !tool_result.to_string().contains(TRUNCATED_DATA_NOTE),
+            !tool_result
+                .to_string()
+                .contains("[truncated inline data removed]"),
             "no truncation note may be appended to a declared body: {tool_result}"
         );
     }
@@ -8725,7 +8392,9 @@ data: {\"type\":\"message_stop\"}\n\n";
             "a legacy carrier's body is delivered byte for byte, data URI included"
         );
         assert!(
-            !tool_result.to_string().contains(TRUNCATED_DATA_NOTE),
+            !tool_result
+                .to_string()
+                .contains("[truncated inline data removed]"),
             "no residual sweep runs on a legacy carrier: {tool_result}"
         );
     }
@@ -9791,46 +9460,6 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    /// The residual sweep makes one pass over its input, and says so by the
-    /// clock rather than by hanging.
-    ///
-    /// Tool output is untrusted. An earlier version restarted a search for
-    /// `;base64,` from every rejected `data:`, which is quadratic: this input took
-    /// tens of seconds of CPU inside `convert_messages`, on every turn for as long
-    /// as the message stayed in history.
-    ///
-    /// Two things are pinned deliberately. The repeat count is **odd**, so the
-    /// examined `data:` positions do not land on the real header by arithmetic
-    /// accident — with an even count they do, and the earlier version of this test
-    /// passed even while the sweep could be bypassed entirely. And the elapsed
-    /// time is asserted, so a quadratic regression names itself instead of
-    /// stalling the whole suite with no attribution. The bound is three orders of
-    /// magnitude above the measured cost (tens of milliseconds) and three orders
-    /// below the quadratic version, so a loaded CI machine cannot flake it.
-    #[test]
-    fn residual_sweep_stays_linear_on_repeated_data_prefixes() {
-        let mut text = "data:".repeat(100_001);
-        text.push_str("data:image/png;base64,AAAA");
-
-        let started = std::time::Instant::now();
-        let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-        let elapsed = started.elapsed();
-
-        assert!(
-            swept.ends_with(TRUNCATED_DATA_NOTE),
-            "the real run at the end must still be swept"
-        );
-        assert!(
-            !swept.contains(";base64,"),
-            "no header may survive the sweep"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "the sweep must stay linear; took {elapsed:?} on {} bytes",
-            text.len()
-        );
-    }
-
     /// A data URI a user typed on purpose survives, because nothing normalized
     /// it and so nothing about it is residual.
     ///
@@ -9886,7 +9515,7 @@ data: {\"type\":\"message_stop\"}\n\n";
              unanswerable: {text}"
         );
         assert!(
-            !text.contains(TRUNCATED_DATA_NOTE),
+            !text.contains("[truncated inline data removed]"),
             "nothing in the prose was residue, so nothing may claim it was: {text}"
         );
         // The attachment itself still arrives as an image block, not as text.
@@ -9900,67 +9529,15 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    /// The user arm still sweeps when the message carries a marker, which is the
-    /// only way residual base64 gets into user text in the first place.
     #[test]
-    fn user_text_with_an_unterminated_marker_is_still_swept() {
-        let truncated = format!("here it is [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}");
-        let messages = vec![ChatMessage::user(&truncated)];
-
+    fn unterminated_image_marker_is_literal_prose() {
+        let body = format!("here it is [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}");
+        let messages = [ChatMessage::user(&body)];
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
-        let wire = serde_json::to_string(&native_msgs).expect("serialize");
-
-        assert!(
-            !wire.contains(CANONICAL_PNG_B64),
-            "marker residue must still be swept out of user text: {wire}"
-        );
-        assert!(
-            wire.contains("[truncated inline data removed]"),
-            "the replacement literal must say what happened: {wire}"
-        );
-    }
-
-    /// A `data:` that starts inside the *payload* of the run being swept is
-    /// still examined.
-    ///
-    /// The letters of `data` are all in the base64 alphabet, so a payload run
-    /// swallowed them and stopped at the `:` of the next scheme. Resuming the
-    /// scan at that colon meant the overlapping `data:` was never seen, and
-    /// `[IMAGE:data:image/png;base64,AAAAdata:image/png;base64,<payload>` came
-    /// back with `:image/png;base64,<payload>` still in a text position. Same
-    /// class of hole as [`Self::nested_data_prefix_does_not_bypass_the_sweep`],
-    /// at the other boundary of the run.
-    #[test]
-    fn payload_boundary_data_prefix_does_not_bypass_the_sweep() {
-        for (label, text) in [
-            (
-                "overlap after base64-legal payload bytes",
-                format!(
-                    "[IMAGE:data:image/png;base64,AAAAdata:image/png;base64,{CANONICAL_PNG_B64}"
-                ),
-            ),
-            (
-                "overlap with an empty payload before it",
-                format!("data:image/png;base64,data:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-            (
-                "two overlaps in a row",
-                format!(
-                    "data:image/png;base64,AAdata:image/png;base64,AAdata:image/png;base64,{CANONICAL_PNG_B64}"
-                ),
-            ),
-        ] {
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-            assert!(
-                !swept.contains(CANONICAL_PNG_B64),
-                "{label}: the payload must not survive: {swept}"
-            );
-            assert!(
-                !swept.contains(";base64,"),
-                "{label}: no header may survive either: {swept}"
-            );
-        }
+        let blocks = last_user_blocks(&native_msgs);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["text"], body);
     }
 
     /// A near-miss `base64` parameter is refused by the splitter, so it cannot
@@ -9990,175 +9567,6 @@ data: {\"type\":\"message_stop\"}\n\n";
                 "{header}: an exact base64 parameter must still be accepted"
             );
         }
-    }
-
-    /// A `data:` that starts inside another `data:` header is still examined.
-    ///
-    /// The four letters of `data` are legal header characters and only the `:`
-    /// stops the header walk, so resuming the search at the end of a rejected
-    /// header jumped straight over the nested occurrence. That let
-    /// `data:data:image/png;base64,<payload>` through with the payload intact —
-    /// the one thing the sweep exists to prevent, defeated by five extra
-    /// characters of untrusted tool output.
-    #[test]
-    fn nested_data_prefix_does_not_bypass_the_sweep() {
-        for (label, text) in [
-            (
-                "nested scheme",
-                format!("data:data:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-            (
-                "rejected header holding the real one",
-                format!("xdata:image/pngdata:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-            (
-                "three deep",
-                format!("data:data:data:image/png;base64,{CANONICAL_PNG_B64}"),
-            ),
-        ] {
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-            assert!(
-                !swept.contains(CANONICAL_PNG_B64),
-                "{label}: the payload must not survive: {swept}"
-            );
-            assert!(
-                swept.contains(TRUNCATED_DATA_NOTE),
-                "{label}: the replacement literal must say what happened: {swept}"
-            );
-        }
-    }
-
-    /// A truncated wrapped payload is swept at every wrap width, not only at 64
-    /// columns and wider.
-    ///
-    /// The rule keys on uniform line width, so it does not care what the width
-    /// is. An earlier version needed each continued line to hold at least 64
-    /// base64 characters, which left a payload wrapped at 40, 56, 60 or 63
-    /// columns almost entirely in a text position — the bug it was written to
-    /// fix. Ruby's `Base64.encode64` wraps at 60.
-    #[test]
-    fn wrapped_payload_is_swept_at_every_wrap_width() {
-        for width in [40usize, 56, 60, 63, 64, 76] {
-            // The whole marker text wrapped at `width`, the shape a producer that
-            // hard-wraps its output emits: every line is exactly `width` wide.
-            // `Z` appears in neither the marker prefix nor the replacement
-            // literal, so counting it counts payload characters only.
-            let mut raw = format!("[IMAGE:data:image/png;base64,{}", "Z".repeat(4_000));
-            let mut wrapped = String::new();
-            while raw.len() > width {
-                let line: String = raw.drain(..width).collect();
-                wrapped.push_str(&line);
-                wrapped.push('\n');
-            }
-            let tail_len = raw.len();
-            wrapped.push_str(&raw);
-
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&wrapped);
-
-            // Only the last, shorter line may survive: it is not a wrap-width
-            // line, and absorbing it would mean deleting whatever short word
-            // follows a quoted data URI.
-            let left = swept.chars().filter(|ch| *ch == 'Z').count();
-            assert!(
-                left <= tail_len,
-                "width {width}: {left} base64 characters left in text, at most {tail_len} allowed: {swept}"
-            );
-            assert!(
-                swept.contains(TRUNCATED_DATA_NOTE),
-                "width {width}: the replacement literal must be present: {swept}"
-            );
-        }
-    }
-
-    /// Real tool output after a quoted data URI is not swallowed by the
-    /// continuation rule.
-    ///
-    /// A sha256 digest is exactly 64 characters of base64-alphabet text, so an
-    /// earlier rule that continued a run across any whitespace into any segment
-    /// of 64 or more such characters silently deleted digest listings, hex id
-    /// columns and PEM bodies that happened to follow a data URI. The
-    /// continuation now needs uniform line width, and none of these has it.
-    #[test]
-    fn output_after_a_quoted_data_uri_survives_the_sweep() {
-        let digest_a = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let digest_b = "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26";
-        for (label, text, must_survive) in [
-            (
-                "sha256sum listing",
-                format!("data:image/png;base64,AAAA\n{digest_a}  a.png\n{digest_b}  b.png"),
-                vec![digest_a, digest_b, "a.png", "b.png"],
-            ),
-            (
-                "single digest then prose",
-                format!("icon: data:image/png;base64,AAAA\n{digest_a}\nDone."),
-                vec![digest_a, "Done."],
-            ),
-            (
-                "a long token after one space",
-                format!("data:image/png;base64,AAAA {digest_a}"),
-                vec![digest_a],
-            ),
-            (
-                "uniform id column",
-                format!("data:image/png;base64,AAAA\n{digest_a}\n{digest_b}\n{digest_a}\nsummary"),
-                vec![digest_a, digest_b, "summary"],
-            ),
-            (
-                // Equal-length lines, but four characters is not a wrap width.
-                "uniform column of short codes",
-                "data:image/png;base64,AAAA\nQ4XZ\nP7KM\nR2VB\ndone".to_string(),
-                vec!["Q4XZ", "P7KM", "R2VB", "done"],
-            ),
-        ] {
-            let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-            for expected in must_survive {
-                assert!(
-                    swept.contains(expected),
-                    "{label}: {expected} was real tool output and must survive: {swept}"
-                );
-            }
-            assert!(
-                swept.contains(TRUNCATED_DATA_NOTE),
-                "{label}: the data URI itself is still swept: {swept}"
-            );
-        }
-    }
-
-    /// The sweep's replacement literal does not claim an image was removed.
-    ///
-    /// The header rule accepts any media type, deliberately: any base64 blob in a
-    /// text position is the token blowup the sweep exists to stop. Saying "image"
-    /// would then be false for a JSON or text data URI — the same class of defect
-    /// as the old omission note that told the model Anthropic cannot carry images.
-    #[test]
-    fn sweep_note_does_not_claim_an_image_for_other_media_types() {
-        let swept = AnthropicModelProvider::sweep_residual_image_data(
-            "config blob: data:application/json;base64,eyJhIjoxfQ== (decode it)",
-        );
-
-        assert_eq!(
-            swept, "config blob: [truncated inline data removed] (decode it)",
-            "the note must not name a media type it did not see"
-        );
-    }
-
-    /// `;base64` is recognised anywhere in the header's parameter list.
-    ///
-    /// `crate::multimodal::split_base64_image_data_uri` accepts it in any
-    /// position, so a terminated `data:image/png;base64;charset=x,<payload>`
-    /// marker is delivered as an image. Requiring it last here left the same
-    /// header unswept when the marker was truncated, so the payload was billed as
-    /// prose.
-    #[test]
-    fn sweep_accepts_base64_before_other_header_parameters() {
-        let text = format!("data:image/png;base64;charset=utf-8,{CANONICAL_PNG_B64} tail");
-        let swept = AnthropicModelProvider::sweep_residual_image_data(&text);
-
-        assert!(
-            !swept.contains(CANONICAL_PNG_B64),
-            "the payload must not survive: {swept}"
-        );
-        assert!(swept.ends_with(" tail"), "prose must survive: {swept}");
     }
 
     /// A tool result whose `content` is structured JSON still reaches the model.
@@ -10341,38 +9749,6 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    #[test]
-    fn unterminated_marker_leaves_no_base64_in_text() {
-        // The sweep's remaining scope is ordinary user text: channel media
-        // pipelines write data-URI markers into user messages, and a
-        // truncated one can leave its payload behind as residue. (A tool
-        // result carrying the same shape is a legacy carrier: its body is
-        // delivered as its bytes, payload included.)
-        let unterminated = format!(
-            "[{}data:image/png;{}{CANONICAL_PNG_B64}",
-            "IMAGE:", "base64,"
-        );
-        let messages = vec![ChatMessage::user(format!("look at {unterminated}"))];
-
-        let (_, native_msgs) =
-            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
-        // The whole serialized request, not just `text` fields.
-        let wire = serde_json::to_string(&native_msgs).expect("serialize");
-
-        assert!(
-            !wire.contains(CANONICAL_PNG_B64),
-            "raw base64 must not survive anywhere on the wire: {wire}"
-        );
-        assert!(
-            wire.contains("[truncated inline data removed]"),
-            "the replacement literal must say what happened: {wire}"
-        );
-        // A truncated marker was never a reference, so it is not counted.
-        assert!(
-            !wire.contains("image(s) omitted"),
-            "a swept run must not be double-reported as an omission: {wire}"
-        );
-    }
     /// The user arm now runs its data URIs through the same structural check the
     /// tool arm uses. Each rejection class carries a deliverable PNG alongside
     /// it, and the all-rejected case must not claim an image is attached.
@@ -10451,9 +9827,9 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // A user message whose only reference is rejected must not tell the
         // model an image is attached with nothing on the wire.
-        let only_rejected = vec![ChatMessage::user(
-            "[IMAGE:data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=]",
-        )];
+        let only_rejected = vec![ChatMessage::user("prose").with_attachments(vec![
+            crate::test_util::image_attachment("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
+        ])];
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&only_rejected, CacheTtl::default());
         let blocks = last_user_blocks(&native_msgs);
@@ -10576,28 +9952,27 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![
             ChatMessage::user("take a screenshot"),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "toolu_shot", "name": "screenshot", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_shot".into(),
+                    name: "screenshot".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "toolu_shot",
-                    // Drive-letter paths are loadable references, so this works
-                    // on Windows as well as Unix.
-                    "content": "saved",
-                    "attachments": [{
-                        "kind": "image",
-                        "target": image_path.display().to_string()
-                    }],
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "toolu_shot".into(),
+                tool_name: "screenshot".into(),
+                content: "saved".into(),
+                success: Some(true),
+                session_prompt_tool_result: false,
+                attachments: vec![zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: image_path.display().to_string(),
+                }],
+            }),
         ];
 
         let prepared = crate::multimodal::prepare_messages_for_provider(

@@ -962,9 +962,14 @@ impl HailoOllamaModelProvider {
         let http_failure = (!status.is_success()).then(|| {
             crate::dispatch::ProviderHttpFailure::from_response("Hailo-Ollama", &response)
         });
-        let body = response.bytes().await?;
-
         if let Some(mut http_failure) = http_failure {
+            let body = match response.bytes().await {
+                Ok(body) => body,
+                Err(error) => {
+                    http_failure.detail = format!("Could not read the HTTP error body: {error}");
+                    return Err(http_failure.into());
+                }
+            };
             let raw = String::from_utf8_lossy(&body);
             http_failure = http_failure.with_body_code(&raw);
             let sanitized = self.sanitize_response_body(&raw);
@@ -985,6 +990,7 @@ impl HailoOllamaModelProvider {
             return Err(http_failure.into());
         }
 
+        let body = response.bytes().await?;
         let parsed: ApiChatResponse = serde_json::from_slice(&body).map_err(|error| {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);

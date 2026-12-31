@@ -2276,7 +2276,10 @@ data: [DONE]
 
     #[test]
     fn message_content_converts_image_attachments_to_openai_parts() {
-        let message = crate::test_util::user_image("Describe this", "data:image/png;base64,abcd");
+        let message = crate::test_util::user_image(
+            "Describe this",
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGMAAQAABQAB",
+        );
         let value =
             serde_json::to_value(OpenRouterModelProvider::message_content(&message)).unwrap();
         let parts = value
@@ -2286,7 +2289,10 @@ data: [DONE]
         assert_eq!(parts[0]["type"], "text");
         assert_eq!(parts[0]["text"], "Describe this");
         assert_eq!(parts[1]["type"], "image_url");
-        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,abcd");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGMAAQAABQAB"
+        );
     }
 
     #[test]
