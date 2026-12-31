@@ -15666,6 +15666,7 @@ fn build_channel_by_id(
                 .with_per_user_session(tg.per_user_session)
                 .with_approval_timeout_secs(tg.approval_timeout_secs)
                 .with_rich_messages(tg.rich_messages)
+                .with_register_commands(tg.register_commands)
                 .with_send_transcript(tg.send_transcript),
             ))
         }
@@ -17477,6 +17478,7 @@ fn collect_configured_channels_with_authority(
                     .with_per_user_session(tg.per_user_session)
                     .with_approval_timeout_secs(tg.approval_timeout_secs)
                     .with_rich_messages(tg.rich_messages)
+                    .with_register_commands(tg.register_commands)
                     .with_send_transcript(tg.send_transcript),
                 ),
                 tg,
@@ -32455,9 +32457,9 @@ api_key = "anthropic-key"
     }
 
     // BEGIN ISOLATED NATIVE CHANNEL DISPATCH HELPER
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     struct RewriteFixtureMessageId;
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     #[async_trait::async_trait]
     impl zeroclaw_runtime::hooks::HookHandler for RewriteFixtureMessageId {
         fn name(&self) -> &str {
@@ -32471,7 +32473,7 @@ api_key = "anthropic-key"
             zeroclaw_runtime::hooks::HookResult::Continue(msg)
         }
     }
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     pub(crate) async fn dispatch_native_channel_fixture(
         channel: Arc<dyn Channel>,
         msg: zeroclaw_api::channel::ChannelMessage,
@@ -66598,6 +66600,7 @@ This is an example JSON object for profile settings."#;
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -66637,6 +66640,7 @@ This is an example JSON object for profile settings."#;
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         config
