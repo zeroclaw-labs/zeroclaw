@@ -11,6 +11,15 @@ pub(super) fn supports_installed(agent: &Agent) -> bool {
     installed(agent).is_some_and(|(config, route)| is_native_codex_usage_route(config, route))
 }
 
+/// Same route check for sessions whose provider was admitted through the
+/// owning ingress capability graph. ACP sessions retain the canonical route
+/// even when the provider was not constructed by the gateway's default
+/// runtime factory.
+pub(super) fn supports_installed_for_session(agent: &Agent) -> bool {
+    installed_for_session(agent)
+        .is_some_and(|(config, route)| is_native_codex_usage_route(config, route))
+}
+
 /// Return whether a cold socket's configured route supports Codex usage checks.
 pub(super) fn supports_configured(config: &Config, alias: &str) -> bool {
     configured(config, alias).is_some_and(|route| is_native_codex_usage_route(config, route))
@@ -52,6 +61,14 @@ pub(super) fn active_route_configured(config: &Config, alias: &str) -> ActiveRou
 /// A warm socket uses the installed provider and the generation it belongs to.
 pub(super) fn installed(agent: &Agent) -> Option<(&Config, &str)> {
     let facts = installed_facts(agent, false)?;
+    facts
+        .is_fixed_primary()
+        .then_some((facts.config, facts.provider_ref))
+}
+
+/// Return a fixed installed route while allowing capability-backed sessions.
+pub(super) fn installed_for_session(agent: &Agent) -> Option<(&Config, &str)> {
+    let facts = installed_facts(agent, true)?;
     facts
         .is_fixed_primary()
         .then_some((facts.config, facts.provider_ref))

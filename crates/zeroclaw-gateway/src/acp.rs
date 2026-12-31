@@ -185,7 +185,8 @@ async fn handle_socket(
                 .then(|| {
                     let route = crate::codex_usage_route::active_route_installed_for_session(agent);
                     OperatorRouteMeta {
-                        codex_usage_available: crate::codex_usage_route::supports_installed(agent),
+                        codex_usage_available:
+                            crate::codex_usage_route::supports_installed_for_session(agent),
                         active_route: serde_json::json!({
                             "primaryProviderRef": route.primary_provider_ref,
                             "primaryModel": route.primary_model,
@@ -407,7 +408,7 @@ async fn handle_codex_usage_request(
         };
         let snapshot = server
             .inspect_idle_gateway_session(session_id, |agent, alias, revision, generation| {
-                crate::codex_usage_route::installed(agent).map(|(config, route)| {
+                crate::codex_usage_route::installed_for_session(agent).map(|(config, route)| {
                     (
                         config.clone(),
                         route.to_owned(),
