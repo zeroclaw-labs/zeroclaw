@@ -948,7 +948,7 @@ fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
 }
 
 /// `envelope` with a `daemon` member saying what the running daemon did with
-/// an authorization edit, or unchanged when the daemon had no part in it.
+/// an edit it has to know about, or unchanged when the daemon had no part in it.
 #[cfg(feature = "agent-runtime")]
 fn with_daemon_member(
     mut envelope: serde_json::Value,
@@ -3412,22 +3412,6 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
             config.mark_dirty(&path);
         }
     }
-}
-
-// Single-property writes only. These consumers already read the daemon's
-// published config or receive its commit effects. A whole section can also
-// contain settings that require reconstruction.
-#[cfg(feature = "agent-runtime")]
-fn supervised_config_set(path: &str) -> bool {
-    zeroclaw_config::alias_refs::agent_alias_for_prop_path(path).is_some()
-        || matches!(
-            path,
-            "pacing.step_timeout_secs" | "cost.daily_limit_usd" | "cost.monthly_limit_usd"
-        )
-        || path
-            .strip_prefix("runtime_profiles.")
-            .and_then(|suffix| suffix.strip_suffix(".max_history_messages"))
-            .is_some_and(|alias| !alias.is_empty() && !alias.contains('.'))
 }
 
 #[cfg(any(feature = "agent-runtime", test))]
@@ -14081,8 +14065,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let offline_ownership = if supervised_config_set(&path) {
-                    match crate::alias_cli::route_config_mutation(
+                let offline_ownership = if zeroclaw_config::alias_refs::agent_alias_for_prop_path(
+                    &path,
+                )
+                .is_some()
+                {
+                    match crate::alias_cli::route_agent_mutation(
                         &mut config,
                         "config/set",
                         serde_json::json!({
@@ -14093,7 +14081,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     )
                     .await?
                     {
-                        crate::alias_cli::ConfigMutationRoute::Daemon(result) => {
+                        crate::alias_cli::AgentMutationRoute::Daemon(result) => {
                             if let Some(warning) = result
                                 .get("pre_existing_validation_error")
                                 .and_then(serde_json::Value::as_str)
@@ -14122,7 +14110,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             }
                             return Ok(());
                         }
-                        crate::alias_cli::ConfigMutationRoute::Offline(ownership) => {
+                        crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
                             // The route reloaded `config` from disk once it
                             // held ownership, so the snapshot is retaken from
                             // that config before the edit is staged on it again.
@@ -14139,6 +14127,18 @@ Add pricing to the active provider profile or supply a catalog entry."
                     let known_paths: Vec<String> =
                         config.prop_fields().into_iter().map(|f| f.name).collect();
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                }
+                if zeroclaw_config::live::is_live_limit(&config, &path)
+                    && config.prop_is_env_overridden(&path)
+                {
+                    anyhow::bail!(
+                        "{}",
+                        ta(
+                            "cli-config-live-env-owned",
+                            &[("path", &path)],
+                            "An environment variable sets {$path}. Nothing was saved.",
+                        )
+                    );
                 }
                 let pre_existing = config.set_prop_persistent_validated(&path, &selected_value)?;
                 // An offline agent route already holds the configuration's
@@ -14173,12 +14173,18 @@ Add pricing to the active provider profile or supply a catalog entry."
                     .collect();
                 Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
                 publication.report(json);
-                if let Some(warning) = pre_existing {
+                let warning = match &publication {
+                    config_publication::Publication::Applied(_, Some(warning)) => {
+                        Some(warning.clone())
+                    }
+                    _ => pre_existing.map(|warning| warning.to_string()),
+                };
+                if let Some(warning) = warning {
                     eprintln!(
                         "{}",
                         ta(
                             "cli-config-pre-existing-validation-warning",
-                            &[("error", &warning.to_string())],
+                            &[("error", &warning)],
                             "warning: config still has a pre-existing validation error: {$error}",
                         )
                     );
@@ -14206,14 +14212,14 @@ Add pricing to the active provider profile or supply a catalog entry."
                     .as_deref()
                     .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg, false))
                 {
-                    match crate::alias_cli::route_config_mutation(
+                    match crate::alias_cli::route_agent_mutation(
                         &mut config,
                         "config/map-key-create",
                         serde_json::json!({ "path": "agents", "key": alias }),
                     )
                     .await?
                     {
-                        crate::alias_cli::ConfigMutationRoute::Daemon(value) => {
+                        crate::alias_cli::AgentMutationRoute::Daemon(value) => {
                             let result: zeroclaw_runtime::rpc::types::ConfigMapKeyCreateResult =
                                 serde_json::from_value(value)
                                     .context("decode daemon config-init response")?;
@@ -14250,9 +14256,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             }
                             return Ok(());
                         }
-                        crate::alias_cli::ConfigMutationRoute::Offline(ownership) => {
-                            Some(ownership)
-                        }
+                        crate::alias_cli::AgentMutationRoute::Offline(ownership) => Some(ownership),
                     }
                 } else {
                     None
@@ -14522,19 +14526,17 @@ Add pricing to the active provider profile or supply a catalog entry."
                             zeroclaw_config::alias_refs::agent_alias_for_prop_path(path).is_some()
                         })
                 }) {
-                    match crate::alias_cli::route_config_mutation(
+                    match crate::alias_cli::route_agent_mutation(
                         &mut config,
                         "config/get",
                         serde_json::json!({}),
                     )
                     .await?
                     {
-                        crate::alias_cli::ConfigMutationRoute::Daemon(_) => anyhow::bail!(
+                        crate::alias_cli::AgentMutationRoute::Daemon(_) => anyhow::bail!(
                             "refusing agent-targeting config patch while the daemon owns config; use the daemon-backed config API"
                         ),
-                        crate::alias_cli::ConfigMutationRoute::Offline(ownership) => {
-                            Some(ownership)
-                        }
+                        crate::alias_cli::AgentMutationRoute::Offline(ownership) => Some(ownership),
                     }
                 } else {
                     None
@@ -22252,34 +22254,6 @@ mod tests {
         });
 
         assert!((final_temperature - 1.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    #[cfg(feature = "agent-runtime")]
-    fn config_set_routes_only_supported_single_properties_to_the_daemon() {
-        for path in [
-            "agents.research.model_provider",
-            "agents.support.runtime_profile",
-            "runtime_profiles.morning-shift.max_history_messages",
-            "pacing.step_timeout_secs",
-            "cost.daily_limit_usd",
-            "cost.monthly_limit_usd",
-        ] {
-            assert!(supervised_config_set(path), "{path}");
-        }
-        for path in [
-            "runtime_profiles..max_history_messages",
-            "runtime_profiles.a.b.max_history_messages",
-            "runtime_profiles.a.max_history_messages.extra",
-            "runtime_profiles.default.max_tool_iterations",
-            "cost.enabled",
-            "cost.daily_limit_usd.extra",
-            "pacing",
-            "pacing.loop_detection_enabled",
-            "plugins.entries.a.config.step_timeout_secs",
-        ] {
-            assert!(!supervised_config_set(path), "{path}");
-        }
     }
 
     #[test]

@@ -81,12 +81,9 @@ fn status_runtime_context(
     config: &Config,
     config_kind: RuntimeConfigKind,
 ) -> Result<StatusRuntimeContext, JsonRpcError> {
-    // Resolve a relative selection in the daemon's working directory. A CLI
-    // connecting from another directory cannot interpret a relative answer.
-    let config_path =
-        std::path::absolute(&config.config_path).unwrap_or_else(|_| config.config_path.clone());
-    let config_file = config_path.display().to_string();
-    let config_dir = config_path
+    let config_file = config.config_path.display().to_string();
+    let config_dir = config
+        .config_path
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
@@ -12769,6 +12766,20 @@ impl RpcDispatcher {
             return Err(rpc_err(INVALID_PARAMS, refusal));
         }
         if validate {
+            // The daemon can have different overrides from the invoking CLI.
+            // Saving masks these values on a copy, but publication keeps the
+            // staged snapshot. Reject before either can take effect.
+            if zeroclaw_config::live::is_live_limit(config, prop)
+                && config.prop_is_env_overridden(prop)
+            {
+                return Err(rpc_err(
+                    INVALID_PARAMS,
+                    crate::i18n::get_required_cli_string_with_args(
+                        "cli-config-live-env-owned",
+                        &[("path", prop)],
+                    ),
+                ));
+            }
             config
                 .set_prop_persistent_validated(prop, &value_str)
                 .map_err(|e| {
@@ -37523,15 +37534,6 @@ mod tests {
             Some(expected_default_shell_name())
         );
 
-        config.config_path = std::path::PathBuf::from("./relative/config.toml");
-        let relative = status_runtime_context(&config, RuntimeConfigKind::Custom).unwrap();
-        let root = std::env::current_dir().unwrap().join("relative");
-        assert_eq!(std::path::Path::new(&relative.config_dir), root);
-        assert_eq!(
-            std::path::Path::new(&relative.config_file),
-            root.join("config.toml")
-        );
-
         config.config_path = std::path::PathBuf::from("/opt/zeroclaw/config.toml");
         assert_eq!(
             status_runtime_context(&config, RuntimeConfigKind::Custom)
@@ -51897,6 +51899,50 @@ mod tests {
         let (mut dispatcher, rx, _sessions) = make_dispatcher_with_capture(config);
         dispatcher.set_authenticated_for_test();
         (dispatcher, rx)
+    }
+
+    #[tokio::test]
+    async fn config_set_env_owned_limit_cannot_update_tracker_or_publish() {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        };
+        config.cost.enabled = true;
+        config.cost.daily_limit_usd = 12.0;
+        config.save().await.unwrap();
+        let path = "cost.daily_limit_usd";
+        config.cost.daily_limit_usd = 5.0;
+        config.env_overridden_paths.insert(path.to_owned());
+        config
+            .pre_override_snapshots
+            .insert(path.to_owned(), "12".into());
+        let tracker = Arc::new(
+            zeroclaw_config::cost::tracker::CostTracker::new(config.cost.clone(), tmp.path())
+                .unwrap(),
+        );
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(
+            16,
+            Arc::new(SessionActorQueue::new(4, 10, 60)),
+        ));
+        let ctx = RpcContext::minimal_with_cost_tracker(config, sessions, Arc::clone(&tracker));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-cap:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+        let before = dispatcher.ctx.config_authority.published_revision();
+        let response = rpc_roundtrip(
+            &mut dispatcher,
+            &mut rx,
+            "config/set",
+            json!({"prop": path, "value": 17.5}),
+        )
+        .await;
+        assert_eq!(response["error"]["code"], INVALID_PARAMS, "{response}");
+        assert_eq!(dispatcher.ctx.config_authority.published_revision(), before);
+        assert_eq!(tracker.config().daily_limit_usd, 5.0);
     }
 
     /// A limit raised through `config/set` must bind the daemon's cost
