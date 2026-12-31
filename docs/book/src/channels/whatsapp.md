@@ -74,6 +74,24 @@ notice a business-mode deployment gets.
 
 `passive_group_context = true` is opt-in and applies only to WhatsApp Web group chats. Allowed unaddressed group messages are stored in the room-scoped conversation history without starting an agent turn, sending reactions, downloading media, or calling the model. Later addressed messages in the same group can use that passive context.
 
+## Quoted replies (`quote_replies`)
+
+In WhatsApp Web chats, `quote_replies` (default `true`) attaches the inbound
+message that triggered the turn as a quoted reply on the agent's answer. The
+quote carries the triggering message's id, author, and quoted content, so group
+members can tell whose message was answered even when outbound mentions do not
+render. Quoting applies to text replies and to media or location messages sent
+for the same turn.
+
+```toml
+[channels.whatsapp.myaccount]
+quote_replies = false   # default: true
+```
+
+Set `quote_replies = false` to send standalone replies. Cloud API mode ignores
+this setting. Replies that are not tied to an inbound message, such as
+scheduled or operator-initiated sends, remain standalone.
+
 ## PDF previews (`document_thumbnails`)
 
 When the agent sends a PDF through a `[DOCUMENT:...]` marker, WhatsApp phones

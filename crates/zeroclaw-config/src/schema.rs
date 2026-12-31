@@ -22667,6 +22667,13 @@ pub struct WhatsAppConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub passive_group_context: bool,
+    /// When true, WhatsApp Web replies quote the inbound message that
+    /// triggered the turn so group members can see who was answered. The
+    /// channel attaches the inbound message id, author, and quoted content;
+    /// set false to send standalone messages. Default: `true`.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub quote_replies: bool,
     /// Attach a first-page preview and page count to PDF documents sent over
     /// WhatsApp Web, so phones show the page on the document card. Rendered
     /// with `pdftoppm` and `pdfinfo` (poppler-utils) found on `PATH`; the
@@ -47769,6 +47776,7 @@ bot_token = "xoxb-tok"
             push_name: None,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: true,
             document_thumbnails: false,
             interrupt_on_new_message: false,
             mode: WhatsAppWebMode::default(),
@@ -47806,6 +47814,7 @@ bot_token = "xoxb-tok"
             push_name: None,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: true,
             document_thumbnails: false,
             interrupt_on_new_message: false,
             mode: WhatsAppWebMode::default(),
@@ -47903,6 +47912,7 @@ allowed_numbers = ["+1", "+2"]
             push_name: None,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: true,
             document_thumbnails: false,
             interrupt_on_new_message: false,
             mode: WhatsAppWebMode::default(),
@@ -47937,6 +47947,7 @@ allowed_numbers = ["+1", "+2"]
             push_name: None,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: true,
             document_thumbnails: false,
             interrupt_on_new_message: false,
             mode: WhatsAppWebMode::default(),
@@ -48023,6 +48034,7 @@ allowed_numbers = ["+1", "+2"]
                     push_name: None,
                     mention_only: false,
                     passive_group_context: false,
+                    quote_replies: true,
                     document_thumbnails: false,
                     interrupt_on_new_message: false,
                     mode: WhatsAppWebMode::default(),
