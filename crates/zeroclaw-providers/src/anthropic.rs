@@ -2764,11 +2764,7 @@ impl AnthropicModelProvider {
         entry: Option<&TokenUsage>,
     ) -> Option<TokenUsage> {
         let complete_and_coherent = |usage: &TokenUsage| {
-            usage.input_tokens.is_some_and(|input| {
-                let cached = usage.cached_input_tokens.unwrap_or(0);
-                let written = usage.cache_creation_input_tokens.unwrap_or(0);
-                cached <= input && written <= input.saturating_sub(cached)
-            }) && usage.output_tokens.is_some()
+            crate::dispatch::cache_partition_input(usage).is_some() && usage.output_tokens.is_some()
         };
         if top.is_none() && entry.is_none() {
             return None;
@@ -2844,10 +2840,7 @@ impl AnthropicModelProvider {
             .and_then(|usage| usage.output_tokens)
             .max(entry.and_then(|usage| usage.output_tokens));
         let eligible_input = |usage: &TokenUsage| {
-            let input = usage.input_tokens?;
-            input
-                .checked_sub(usage.cached_input_tokens.unwrap_or(0))?
-                .checked_sub(usage.cache_creation_input_tokens.unwrap_or(0))?;
+            let input = crate::dispatch::cache_partition_input(usage)?;
             input.checked_add(output.unwrap_or(0))?;
             Some(input)
         };

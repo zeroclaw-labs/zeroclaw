@@ -101,6 +101,15 @@ pub enum AttemptChargeability {
     Unknown,
 }
 
+/// Return the measured input only when its cache partitions fit within it.
+pub(crate) fn cache_partition_input(usage: &crate::traits::TokenUsage) -> Option<u64> {
+    let input = usage.input_tokens?;
+    input
+        .checked_sub(usage.cached_input_tokens.unwrap_or(0))?
+        .checked_sub(usage.cache_creation_input_tokens.unwrap_or(0))?;
+    Some(input)
+}
+
 /// One provider/model attempt, in dispatch order. A provider may report more
 /// than one attempt within a single physical request.
 #[derive(Debug, Clone)]
@@ -110,6 +119,7 @@ pub struct AccountedAttempt {
     model_attributed: bool,
     outcome: AttemptUsageOutcome,
     chargeability: AttemptChargeability,
+    decoded_terminal: bool,
 }
 
 impl AccountedAttempt {
@@ -119,6 +129,7 @@ impl AccountedAttempt {
         model_attributed: bool,
         outcome: AttemptUsageOutcome,
         chargeability: AttemptChargeability,
+        decoded_terminal: bool,
     ) -> Self {
         Self {
             provider_ref,
@@ -126,6 +137,7 @@ impl AccountedAttempt {
             model_attributed,
             outcome,
             chargeability,
+            decoded_terminal,
         }
     }
 
@@ -155,6 +167,68 @@ impl AccountedAttempt {
     #[must_use]
     pub fn chargeability(&self) -> AttemptChargeability {
         self.chargeability
+    }
+
+    /// Select the coherent decoded terminal observation for an accepted
+    /// response when it safely preserves the raw response's known usage.
+    /// Other attempts, including native stream snapshots, keep the raw view.
+    /// This does not change the attempt's completeness or chargeability.
+    #[must_use]
+    pub fn accepted_usage<'a>(
+        attempt: Option<&'a Self>,
+        raw: Option<&'a crate::traits::TokenUsage>,
+    ) -> Option<&'a crate::traits::TokenUsage> {
+        let Some(attempt) = attempt.filter(|attempt| attempt.decoded_terminal) else {
+            return raw;
+        };
+        let observed = match &attempt.outcome {
+            AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(usage),
+            } => usage,
+            AttemptUsageOutcome::Invalid {
+                observed,
+                reason: InvalidUsageReason::MissingInput | InvalidUsageReason::MissingOutput,
+            } => observed,
+            _ => return raw,
+        };
+        let input = observed.input_tokens;
+        let output = observed.output_tokens;
+        if input.is_none() && output.is_none() {
+            return raw;
+        }
+        if let (Some(input), Some(output)) = (input, output)
+            && input.checked_add(output).is_none()
+        {
+            return raw;
+        }
+        let cached = observed.cached_input_tokens.unwrap_or(0);
+        let written = observed.cache_creation_input_tokens.unwrap_or(0);
+        if (input.is_some() || cached != 0 || written != 0)
+            && cache_partition_input(observed).is_none()
+        {
+            return raw;
+        }
+        if let Some(raw) = raw {
+            let overflow = raw
+                .input_tokens
+                .zip(raw.output_tokens)
+                .is_some_and(|(input, output)| input.checked_add(output).is_none());
+            let preserves = |old: Option<u64>, new: Option<u64>| {
+                old.is_none_or(|old| new.is_some_and(|new| new >= old))
+            };
+            if !overflow
+                && (!preserves(raw.input_tokens, input)
+                    || !preserves(raw.output_tokens, output)
+                    || !preserves(raw.cached_input_tokens, observed.cached_input_tokens)
+                    || !preserves(
+                        raw.cache_creation_input_tokens,
+                        observed.cache_creation_input_tokens,
+                    ))
+            {
+                return Some(raw);
+            }
+        }
+        Some(observed)
     }
 }
 
@@ -1221,6 +1295,107 @@ mod tests {
         ChatRequest, ChatResponse, ModelProvider, StreamChunk, StreamEvent, StreamOptions,
         StreamResult, ToolRoundPolicy,
     };
+
+    #[test]
+    fn accepted_usage_requires_terminal_provenance_and_coherent_observation() {
+        let usage = |input, output, cached, written| crate::traits::TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            cache_creation_input_tokens: written,
+            ..Default::default()
+        };
+        let raw = usage(Some(50), None, None, None);
+        let observed = usage(Some(50), Some(5), None, None);
+        let make_attempt = |outcome, decoded_terminal| {
+            AccountedAttempt::new(
+                "provider".into(),
+                "model".into(),
+                true,
+                outcome,
+                AttemptChargeability::Billable,
+                decoded_terminal,
+            )
+        };
+        let attempt = |observed, decoded_terminal| {
+            make_attempt(
+                AttemptUsageOutcome::OutcomeUnknown {
+                    observed: Some(observed),
+                },
+                decoded_terminal,
+            )
+        };
+        let marked = attempt(observed.clone(), true);
+        assert_eq!(
+            AccountedAttempt::accepted_usage(Some(&marked), Some(&raw))
+                .unwrap()
+                .output_tokens,
+            Some(5)
+        );
+        let unmarked = attempt(observed, false);
+        assert!(std::ptr::eq(
+            AccountedAttempt::accepted_usage(Some(&unmarked), Some(&raw)).unwrap(),
+            &raw
+        ));
+        for invalid in [
+            usage(Some(49), Some(5), None, None),
+            usage(Some(50), Some(5), Some(40), Some(11)),
+            usage(Some(u64::MAX), Some(5), None, None),
+        ] {
+            let marked = attempt(invalid, true);
+            assert!(std::ptr::eq(
+                AccountedAttempt::accepted_usage(Some(&marked), Some(&raw)).unwrap(),
+                &raw
+            ));
+        }
+        let zero = usage(Some(50), Some(0), None, None);
+        let marked = attempt(zero.clone(), true);
+        assert_eq!(
+            AccountedAttempt::accepted_usage(Some(&marked), Some(&zero))
+                .unwrap()
+                .output_tokens,
+            Some(0)
+        );
+
+        let cache_only_top = usage(Some(4), Some(5), Some(4), None);
+        let fuller = attempt(usage(Some(54), Some(5), Some(4), None), true);
+        assert_eq!(
+            AccountedAttempt::accepted_usage(Some(&fuller), Some(&cache_only_top))
+                .unwrap()
+                .input_tokens,
+            Some(54)
+        );
+        let partial = make_attempt(
+            AttemptUsageOutcome::Invalid {
+                observed: usage(Some(42), None, None, None),
+                reason: InvalidUsageReason::MissingOutput,
+            },
+            true,
+        );
+        let top_partial = usage(Some(10), None, None, None);
+        let selected =
+            AccountedAttempt::accepted_usage(Some(&partial), Some(&top_partial)).unwrap();
+        assert_eq!(
+            (selected.input_tokens, selected.output_tokens),
+            (Some(42), None)
+        );
+        let cache_without_total = make_attempt(
+            AttemptUsageOutcome::Invalid {
+                observed: usage(None, Some(5), Some(4), None),
+                reason: InvalidUsageReason::MissingInput,
+            },
+            true,
+        );
+        assert!(AccountedAttempt::accepted_usage(Some(&cache_without_total), None).is_none());
+        let complete = make_attempt(
+            AttemptUsageOutcome::Complete(usage(Some(50), Some(5), None, None)),
+            true,
+        );
+        assert!(std::ptr::eq(
+            AccountedAttempt::accepted_usage(Some(&complete), Some(&raw)).unwrap(),
+            &raw
+        ));
+    }
 
     struct FakeAnthropic {
         alias: String,

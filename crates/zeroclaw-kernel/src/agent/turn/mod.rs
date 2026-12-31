@@ -7930,6 +7930,7 @@ mod active_route_context_tests {
     #[derive(Default)]
     struct RouteObserver {
         responses: Mutex<Vec<(String, String)>>,
+        usage: Mutex<Vec<(Option<u64>, Option<u64>)>>,
     }
 
     impl crate::observability::Observer for RouteObserver {
@@ -7937,6 +7938,8 @@ mod active_route_context_tests {
             if let ObserverEvent::LlmResponse {
                 model_provider,
                 model,
+                input_tokens,
+                output_tokens,
                 ..
             } = event
             {
@@ -7944,6 +7947,10 @@ mod active_route_context_tests {
                     .lock()
                     .expect("response lock")
                     .push((model_provider.clone(), model.clone()));
+                self.usage
+                    .lock()
+                    .expect("usage lock")
+                    .push((*input_tokens, *output_tokens));
             }
         }
 
@@ -8639,7 +8646,7 @@ vision_model_provider = "custom.vision"
             }
         }
 
-        #[derive(Debug)]
+        #[derive(Clone, Debug)]
         struct Case {
             requested: &'static str,
             terminal_model: Option<&'static str>,
@@ -8752,11 +8759,13 @@ vision_model_provider = "custom.vision"
             expected_route: "model-b",
             expected_cost: 170.0 / 1_000_000.0,
         };
-        for (case, semantic_empty, stream_recovery) in cases
+        let partial_case = cases[0].clone();
+        for (case, semantic_empty, stream_recovery, partial) in cases
             .into_iter()
-            .map(|case| (case, false, false))
-            .chain(std::iter::once((semantic_empty_case, true, false)))
-            .chain(std::iter::once((stream_recovery_case, false, true)))
+            .map(|case| (case, false, false, false))
+            .chain(std::iter::once((semantic_empty_case, true, false, false)))
+            .chain(std::iter::once((stream_recovery_case, false, true, false)))
+            .chain(std::iter::once((partial_case, false, false, true)))
         {
             let server = MockServer::start().await;
             let route = Arc::new(Mutex::new(None));
@@ -8775,6 +8784,12 @@ vision_model_provider = "custom.vision"
                 body["usage"]["iterations"] = serde_json::json!([
                     {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10}, terminal
                 ]);
+            }
+            if partial {
+                body["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("output_tokens");
             }
             if case.handoff {
                 body["content"] =
@@ -9031,6 +9046,12 @@ vision_model_provider = "custom.vision"
                 observer.responses.lock().unwrap().last().unwrap().1,
                 case.expected_model
             );
+            if partial {
+                assert_eq!(
+                    observer.usage.lock().unwrap().last(),
+                    Some(&(Some(50), None))
+                );
+            }
             if !case.poison_sink {
                 let route = route.lock().unwrap();
                 let route = route.as_ref().unwrap();

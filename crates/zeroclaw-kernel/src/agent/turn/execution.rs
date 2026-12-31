@@ -238,7 +238,11 @@ impl ResolvedModelAccess<'_> {
                 );
                 // Only a semantically valid result controls accepted context
                 // usage and successful response telemetry.
-                let accepted_cost_usd = response.usage.as_ref().and_then(|usage| {
+                let usage = zeroclaw_providers::dispatch::AccountedAttempt::accepted_usage(
+                    accepted_attempt,
+                    response.usage.as_ref(),
+                );
+                let accepted_cost_usd = usage.and_then(|usage| {
                     crate::agent::cost::record_accepted_attempt_cost_usage(
                         accounted_provider,
                         accounted_model,
@@ -254,15 +258,9 @@ impl ResolvedModelAccess<'_> {
                     provider_ref: accounted_provider.to_string(),
                     model: accounted_model.to_string(),
                     accepted_route_model,
-                    input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
-                    cached_input_tokens: response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.cached_input_tokens),
-                    output_tokens: response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.output_tokens),
+                    input_tokens: usage.and_then(|usage| usage.input_tokens),
+                    cached_input_tokens: usage.and_then(|usage| usage.cached_input_tokens),
+                    output_tokens: usage.and_then(|usage| usage.output_tokens),
                     cost_usd: accepted_cost_usd,
                     accepted: true,
                     // The caller (max_iter) fills this from the summary
@@ -1041,7 +1039,13 @@ mod run_model_query_tests {
         }
 
         use std::collections::HashMap;
-        for (attributed, overflow) in [(true, false), (false, false), (true, true)] {
+        for (attributed, overflow, partial, explicit_zero) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
             let (prior_input, prior_output, input, read, output) = if overflow {
                 (7, 0, u64::MAX - 1, 1, 0)
             } else {
@@ -1063,6 +1067,12 @@ mod run_model_query_tests {
                 {"type": "message", "model": "model-a", "input_tokens": prior_input, "output_tokens": prior_output},
                 terminal
             ]);
+            if partial {
+                usage.as_object_mut().unwrap().remove("output_tokens");
+            }
+            if explicit_zero {
+                usage["output_tokens"] = serde_json::json!(0);
+            }
             let mut content = Vec::new();
             if overflow {
                 // Zero output needs an aligned, explicitly billable handoff.
@@ -1098,7 +1108,7 @@ mod run_model_query_tests {
             let turn_usage = Arc::clone(&ctx.turn_usage);
             let messages = [ChatMessage::user("hello")];
             let mut summaries = Vec::new();
-            run_anthropic_fixture_query(
+            let response = run_anthropic_fixture_query(
                 &provider,
                 ctx,
                 ChatRequest {
@@ -1111,6 +1121,13 @@ mod run_model_query_tests {
             )
             .await
             .expect("fallback response");
+            if partial {
+                assert_eq!(response.usage.as_ref().unwrap().output_tokens, None);
+            }
+            if explicit_zero {
+                assert_eq!(response.usage.as_ref().unwrap().output_tokens, Some(0));
+                assert_eq!(summaries[1].output_tokens, Some(0));
+            }
             assert_eq!(summaries.len(), 2);
             assert_eq!(summaries[0].model, "model-a");
             assert!(!summaries[0].accepted);
@@ -1143,6 +1160,8 @@ mod run_model_query_tests {
             }
             let expected = if overflow {
                 (input as f64 * 3.0 + 0.5) / 1_000_000.0
+            } else if explicit_zero {
+                150.0 / 1_000_000.0
             } else if attributed {
                 170.0 / 1_000_000.0
             } else {
@@ -1158,6 +1177,8 @@ mod run_model_query_tests {
                 ),
                 if overflow {
                     (u64::MAX, 0, u64::MAX)
+                } else if explicit_zero {
+                    (150, 10, 50)
                 } else {
                     (150, 15, 50)
                 }
@@ -1181,7 +1202,10 @@ mod run_model_query_tests {
                     "(unattributed)"
                 }
             );
-            assert_eq!(rows[1].usage.total_tokens, input + read + output);
+            assert_eq!(
+                rows[1].usage.total_tokens,
+                input + read + if explicit_zero { 0 } else { output }
+            );
             assert_eq!(rows[1].usage.cached_input_tokens, read);
             assert_eq!(rows[0].usage.cost_usd, summaries[0].cost_usd.unwrap());
             assert_eq!(rows[1].usage.cost_usd, summaries[1].cost_usd.unwrap());
@@ -1190,6 +1214,85 @@ mod run_model_query_tests {
                 rows[1].usage.unpriced_tokens,
                 if attributed { 0 } else { 55 }
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_terminal_usage_reaches_persisted_budget_limits() {
+        use std::collections::HashMap;
+        use zeroclaw_config::cost::types::BudgetCheck;
+        use zeroclaw_config::schema::CostConfig;
+
+        for daily in [true, false] {
+            for explicit_zero in [false, true] {
+                let mut body = serde_json::json!({
+                    "model": "model-b", "content": [{"type":"text", "text":"done"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 50, "iterations": [
+                        {"type":"fallback_message", "model":"model-b", "input_tokens":50, "output_tokens":5}
+                    ]}
+                });
+                if explicit_zero {
+                    body["usage"]["output_tokens"] = serde_json::json!(0);
+                }
+                let config = CostConfig {
+                    enabled: true,
+                    daily_limit_usd: if daily { 0.000160 } else { 1.0 },
+                    monthly_limit_usd: if daily { 1.0 } else { 0.000160 },
+                    ..Default::default()
+                };
+                let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+                    body,
+                    config.clone(),
+                    HashMap::from([
+                        ("model-b.input".to_string(), 3.0),
+                        ("model-b.output".to_string(), 4.0),
+                    ]),
+                )
+                .await;
+                let messages = [ChatMessage::user("hello")];
+                let mut summaries = Vec::new();
+                let response = run_anthropic_fixture_query(
+                    &provider,
+                    ctx,
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    &mut summaries,
+                )
+                .await
+                .expect("accepted response");
+                assert_eq!(
+                    response.usage.unwrap().output_tokens,
+                    explicit_zero.then_some(0)
+                );
+                assert_eq!(summaries.len(), 1);
+                let reopened = crate::cost::CostTracker::new(config, workspace.path()).unwrap();
+                assert_eq!(
+                    matches!(
+                        reopened.check_budget(0.0).unwrap(),
+                        BudgetCheck::Exceeded { .. }
+                    ),
+                    !explicit_zero
+                );
+                let ledger =
+                    std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+                let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].usage.model, "model-b");
+                assert_eq!(
+                    rows[0].usage.total_tokens,
+                    if explicit_zero { 50 } else { 55 }
+                );
+                let expected = if explicit_zero { 0.000150 } else { 0.000170 };
+                assert!((rows[0].usage.cost_usd - expected).abs() < 1e-12);
+            }
         }
     }
 

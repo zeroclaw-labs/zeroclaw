@@ -494,10 +494,10 @@ pub(crate) async fn finish_after_max_iterations(
             // summary, carry a display-only estimate of the summary request
             // so the context meter keeps its numerator after the final-summary
             // event. Rejected attempts and accounting stay provider-reported.
-            let accepted_estimate = resp
-                .usage
-                .as_ref()
-                .and_then(|u| u.input_tokens)
+            let accepted_estimate = summary_attempts
+                .iter()
+                .find(|summary| summary.accepted)
+                .and_then(|summary| summary.input_tokens)
                 .is_none()
                 .then_some(dispatched_estimate)
                 .filter(|&est| est > 0);
@@ -669,12 +669,11 @@ mod graceful_summary_metering_tests {
         }
     }
 
-    /// Provider that omits `usage` entirely, like llama.cpp and other
-    /// local OpenAI-compatible servers.
-    struct UsageOmittingProvider;
+    /// Exercise omitted and measured summary input counts.
+    struct SummaryUsageProvider(Option<u64>);
 
     #[async_trait]
-    impl ModelProvider for UsageOmittingProvider {
+    impl ModelProvider for SummaryUsageProvider {
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -694,13 +693,17 @@ mod graceful_summary_metering_tests {
             Ok(ChatResponse {
                 text: Some("wrap-up summary".to_string()),
                 tool_calls: Vec::new(),
-                usage: None,
+                usage: self.0.map(|input| TokenUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(0),
+                    ..Default::default()
+                }),
                 reasoning_content: None,
             })
         }
     }
 
-    impl Attributable for UsageOmittingProvider {
+    impl Attributable for SummaryUsageProvider {
         fn role(&self) -> Role {
             Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
         }
@@ -972,47 +975,46 @@ mod graceful_summary_metering_tests {
         assert_eq!(usage_events, vec![(Some(100), Some(20), true)]);
     }
 
-    // The graceful summary now fails closed on budget exhaustion: it was the one
-    // tool-loop provider call that skipped the budget check. A tripped budget
-    // (negative limit) makes the seam bail BEFORE spending, so the provider is
-    // never called and the cap is surfaced as an error.
+    // An estimate is appropriate only when the accepted input count is missing.
     #[tokio::test]
     async fn graceful_summary_carries_estimate_when_provider_omits_input_tokens() {
-        let provider = UsageOmittingProvider;
-        let ctx = ToolLoopCostTrackingContext::usage_only();
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        for measured in [None, Some(0), Some(42)] {
+            let provider = SummaryUsageProvider(measured);
+            let ctx = ToolLoopCostTrackingContext::usage_only();
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
 
-        let out = TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(
-                Some(ctx),
-                run_summary_with_events(&provider, String::new(), Some(&event_tx), None),
-            )
-            .await
-            .expect("graceful summary should succeed");
+            let out = TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(ctx),
+                    run_summary_with_events(&provider, String::new(), Some(&event_tx), None),
+                )
+                .await
+                .expect("graceful summary should succeed");
 
-        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
-        let mut usage_events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            if let TurnEvent::Usage {
-                input_tokens,
-                estimated_input_tokens,
-                accepted,
-                ..
-            } = event
-            {
-                usage_events.push((input_tokens, estimated_input_tokens, accepted));
+            assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+            let mut usage_events = Vec::new();
+            while let Ok(event) = event_rx.try_recv() {
+                if let TurnEvent::Usage {
+                    input_tokens,
+                    estimated_input_tokens,
+                    accepted,
+                    ..
+                } = event
+                {
+                    usage_events.push((input_tokens, estimated_input_tokens, accepted));
+                }
             }
+            // Measured zero must remain distinct from an omitted count.
+            assert_eq!(usage_events.len(), 1, "expected exactly one usage event");
+            let (input_tokens, estimated, accepted) = usage_events[0];
+            assert_eq!(input_tokens, measured);
+            if measured.is_none() {
+                assert!(estimated.is_some_and(|est| est > 0));
+            } else {
+                assert_eq!(estimated, None, "measured input excludes the estimate");
+            }
+            assert!(accepted, "summary attempt must be accepted");
         }
-        // The provider omitted input_tokens; the accepted summary carries a
-        // display-only estimate, not a measured count.
-        assert_eq!(usage_events.len(), 1, "expected exactly one usage event");
-        let (input_tokens, estimated, accepted) = usage_events[0];
-        assert_eq!(input_tokens, None, "measured input_tokens must stay None");
-        assert!(
-            estimated.is_some_and(|est| est > 0),
-            "accepted summary must carry a positive estimate, got {estimated:?}"
-        );
-        assert!(accepted, "summary attempt must be accepted");
     }
 
     // The graceful summary now fails closed on budget exhaustion: it was the one

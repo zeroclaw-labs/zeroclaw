@@ -1099,16 +1099,16 @@ Because its cost is unknown, that usage does not increase the ordinary daily
 or monthly dollar totals used by cost limits.
 The ordinary ledger retains a declined attempt's usable input and output
 lower bounds even when its usage is incomplete. Attempts without both usable
-counts are omitted; the accepted row uses the response's top-level usage. In
-an otherwise decodable, recognized breakdown, a malformed counter
+counts are omitted. For an accepted response, a coherent terminal iteration
+can supply a stronger usage observation without changing the raw response or
+making incomplete accounting complete. Otherwise the accepted row uses the
+top-level observation. In an otherwise decodable, recognized breakdown, a malformed counter
 or model value in one entry does not discard valid entries. A structurally
 malformed response can fail to decode without retaining its usage. If a response
 shows a handoff without a per-attempt breakdown, only the returned attempt's
 usage is known. If there are more handoffs than earlier entries, the
 reported usage is a lower bound. Missing usage remains unknown in both
 cases. Consumers requiring complete accounting must stop on such reports.
-If a returned attempt's top-level usage omits a counter present only in
-its iteration, an ordinary accepted cost row can omit that counter.
 Context limits remain those of the configured route, and
 reported tokens are not an invoice. When neither an iteration
 breakdown nor a handoff block is present, accounting retains the requested

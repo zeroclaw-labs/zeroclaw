@@ -602,14 +602,23 @@ impl CallAccountingCollector {
             })
             .flat_map(|node| {
                 let provider_ref = node.provider_ref.clone();
+                let decoded_terminal = node
+                    .chain
+                    .as_ref()
+                    .filter(|_| node.finalized && !node.native_incomplete)
+                    .map(|chain| chain.prior.len());
                 expanded_outcomes(&node)
                     .into_iter()
+                    .enumerate()
                     .map(
-                        move |ExpandedOutcome {
-                                  model,
-                                  outcome,
-                                  chargeability,
-                              }| {
+                        move |(
+                            index,
+                            ExpandedOutcome {
+                                model,
+                                outcome,
+                                chargeability,
+                            },
+                        )| {
                             let model_attributed = model.is_some();
                             AccountedAttempt::new(
                                 provider_ref.clone(),
@@ -617,6 +626,7 @@ impl CallAccountingCollector {
                                 model_attributed,
                                 outcome,
                                 chargeability,
+                                decoded_terminal == Some(index),
                             )
                         },
                     )
@@ -1621,6 +1631,13 @@ mod tests {
         let (attempts, route) = collector.close();
         assert_eq!(route, Some(("provider".into(), "route".into())));
         assert_eq!(attempts.len(), 3);
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|attempt| attempt.decoded_terminal)
+                .collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
         assert_eq!(
             attempts.iter().map(|a| a.model()).collect::<Vec<_>>(),
             vec![UNATTRIBUTED_MODEL; 3]
