@@ -57,7 +57,7 @@ pub async fn handle_ws_acp(
     // upgrade can be queued behind a policy change. Re-resolve the same
     // session against the current authority before deciding whether this
     // socket may receive operator-only route metadata.
-    let caller = match (dashboard, session.as_ref()) {
+    let caller = match (dashboard.as_ref(), session.as_ref()) {
         (Some(Extension(auth)), Some(session)) => Some(auth.recheck(&state, session).await),
         _ => caller,
     };
@@ -246,13 +246,12 @@ async fn handle_socket(
         let message = tokio::select! {
             biased;
             code = crate::dashboard_session::session_lost(&mut session_watch, &state) => {
-                crate::ws::close_with(
-                    &mut sender,
-                    &mut receiver,
-                    code,
-                    "dashboard session ended",
-                )
-                .await;
+                let _ = code;
+                // The output bridge owns the sink. Dropping the input side
+                // and aborting that bridge closes the socket without leaving
+                // a second concurrent writer or moving the sink twice.
+                drop(input_tx);
+                output_task.abort();
                 break;
             }
             message = receiver.next() => message,
