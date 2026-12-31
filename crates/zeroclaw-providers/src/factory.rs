@@ -809,17 +809,17 @@ use zeroclaw_config::schema::{
     MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
     MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
     NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
-    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
-    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
-    OpperModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
-    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
-    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
-    SidehopModelProviderConfig, SiliconflowModelProviderConfig, StandardComputeModelProviderConfig,
-    StepfunModelProviderConfig, Synap402ModelProviderConfig, SyntheticModelProviderConfig,
-    TelnyxModelProviderConfig, TogetherModelProviderConfig, TrustedRouterModelProviderConfig,
-    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
-    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
-    ZerorouterModelProviderConfig,
+    NvidiaModelProviderConfig, OaklmModelProviderConfig, ObscurifyModelProviderConfig,
+    OllamaModelProviderConfig, OpenAIModelProviderConfig, OpenRouterModelProviderConfig,
+    OpencodeModelProviderConfig, OpperModelProviderConfig, OsaurusModelProviderConfig,
+    OvhModelProviderConfig, PerplexityModelProviderConfig, QianfanModelProviderConfig,
+    QwenModelProviderConfig, RekaModelProviderConfig, SambanovaModelProviderConfig,
+    SglangModelProviderConfig, SidehopModelProviderConfig, SiliconflowModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
+    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
+    TrustedRouterModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
+    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
+    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -1007,6 +1007,11 @@ impl CompatFamilySpec for Synap402ModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for OaklmModelProviderConfig {
+    const DISPLAY: &'static str = "OakLM";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::OAKLM_DEFAULT_URL;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for GmiCloudModelProviderConfig {
     const DISPLAY: &'static str = "GMI Cloud";
