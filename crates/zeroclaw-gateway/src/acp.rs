@@ -85,6 +85,7 @@ pub async fn handle_ws_acp(
         )),
         _ => None,
     };
+    let dashboard_operator = session.as_ref().is_some_and(|session| session.is_admin());
     if state.pairing.require_pairing() {
         let token = extract_ws_token(&headers, params.token.as_deref()).unwrap_or("");
         if !state.pairing.is_authenticated(token) && dashboard_subject.is_none() {
@@ -119,6 +120,7 @@ pub async fn handle_ws_acp(
             subject,
             pairing_subject,
             session_watch,
+            dashboard_operator,
             codex_usage_lookup.map(|Extension(lookup)| lookup),
         )
     })
@@ -132,6 +134,7 @@ async fn handle_socket(
     subject: Option<String>,
     pairing_subject: Option<String>,
     mut session_watch: Option<crate::dashboard_session::SessionWatch>,
+    dashboard_operator: bool,
     codex_usage_lookup: Option<Arc<dyn crate::api_codex_usage::CodexUsageLookup>>,
 ) {
     let (mut sender, mut receiver) = socket.split();
@@ -171,11 +174,14 @@ async fn handle_socket(
             let pairing = Arc::clone(&state.pairing);
             let operator_check = operator_check.clone();
             let pairing_subject = pairing_subject.clone();
+            let dashboard_operator = dashboard_operator;
             Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
                 crate::api_codex_usage::operator(
                     &pairing,
                     pairing_subject.as_deref(),
-                    operator_check.as_ref().is_some_and(|check| check()),
+                    operator_check
+                        .as_ref()
+                        .map_or(dashboard_operator, |check| check()),
                 )
                 .then(|| {
                     let route = crate::codex_usage_route::active_route_installed_for_session(agent);
