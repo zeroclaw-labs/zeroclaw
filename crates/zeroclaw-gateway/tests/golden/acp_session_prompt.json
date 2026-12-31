@@ -109,6 +109,13 @@
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
+          "_meta": {
+            "zeroclawTurn": {
+              "seq": 1,
+              "sessionId": "<uuid:1>",
+              "turnId": "<uuid:2>"
+            }
+          },
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
@@ -127,6 +134,13 @@
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
+          "_meta": {
+            "zeroclawTurn": {
+              "seq": 2,
+              "sessionId": "<uuid:1>",
+              "turnId": "<uuid:2>"
+            }
+          },
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
@@ -145,6 +159,13 @@
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
+          "_meta": {
+            "zeroclawTurn": {
+              "seq": 3,
+              "sessionId": "<uuid:1>",
+              "turnId": "<uuid:2>"
+            }
+          },
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
@@ -163,6 +184,13 @@
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
+          "_meta": {
+            "zeroclawTurn": {
+              "seq": 4,
+              "sessionId": "<uuid:1>",
+              "turnId": "<uuid:2>"
+            }
+          },
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
@@ -181,6 +209,13 @@
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
+          "_meta": {
+            "zeroclawTurn": {
+              "seq": 5,
+              "sessionId": "<uuid:1>",
+              "turnId": "<uuid:2>"
+            }
+          },
           "sessionId": "<uuid:1>",
           "update": {
             "content": {
@@ -223,6 +258,11 @@
                   "providerRef": "custom.fixture"
                 }
               ]
+            },
+            "zeroclawTurn": {
+              "seq": 6,
+              "sessionId": "<uuid:1>",
+              "turnId": "<uuid:2>"
             }
           },
           "content": "ACP reply from the fixture.",
