@@ -72,34 +72,63 @@ pub(crate) async fn answer_through_request(
     timeout_secs: u64,
     dismissed: String,
 ) -> ToolResult {
+    request_channel_answer(
+        channel,
+        channel_name,
+        question,
+        choices,
+        timeout_secs,
+        dismissed,
+    )
+    .await
+    .1
+}
+
+async fn request_channel_answer(
+    channel: &dyn Channel,
+    channel_name: &str,
+    question: &str,
+    choices: &[String],
+    timeout_secs: u64,
+    dismissed: String,
+) -> (&'static str, ToolResult) {
     let timeout = std::time::Duration::from_secs(timeout_secs);
-    let answer = match channel.request_answer(question, choices, timeout).await {
-        Ok(AskOutcome::Answered(text)) => text,
-        Ok(AskOutcome::Dismissed) => dismissed,
+    let (state, answer) = match channel.request_answer(question, choices, timeout).await {
+        Ok(AskOutcome::Answered(text)) => ("answered", text),
+        Ok(AskOutcome::Dismissed) => ("dismissed", dismissed),
         Err(error) if error.is::<tokio::time::error::Elapsed>() => {
-            return ToolResult {
-                success: false,
-                output: "TIMEOUT".to_string().into(),
-                error: Some(format!(
-                    "No response received within {timeout_secs} seconds"
-                )),
-            };
+            return (
+                "timed_out",
+                ToolResult {
+                    success: false,
+                    output: "TIMEOUT".to_string().into(),
+                    error: Some(format!(
+                        "No response received within {timeout_secs} seconds"
+                    )),
+                },
+            );
         }
         Err(error) => {
-            return ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
-                    "Failed to ask question on channel '{channel_name}': {error}"
-                )),
-            };
+            return (
+                "failed",
+                ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "Failed to ask question on channel '{channel_name}': {error}"
+                    )),
+                },
+            );
         }
     };
-    ToolResult {
-        success: true,
-        output: answer.into(),
-        error: None,
-    }
+    (
+        state,
+        ToolResult {
+            success: true,
+            output: answer.into(),
+            error: None,
+        },
+    )
 }
 
 #[async_trait]
@@ -266,6 +295,19 @@ impl Tool for AskUserTool {
         let mut resolution_state = "unanswered";
         let mut resolution_error_kind = None;
         let result: anyhow::Result<ToolResult> = async {
+            if channel.supports_request_answer() {
+                let (state, answer) = request_channel_answer(
+                    channel.as_ref(),
+                    &channel_name,
+                    &question,
+                    choices.as_deref().unwrap_or_default(),
+                    timeout_secs,
+                    crate::i18n::get_required_tool_string("tool-ask-user-result-dismissed"),
+                )
+                .await;
+                resolution_state = state;
+                return Ok(answer);
+            }
             let timeout = std::time::Duration::from_secs(timeout_secs);
 
             // Prefer the channel's native structured-choice flow when choices are
@@ -432,7 +474,7 @@ impl Tool for AskUserTool {
         .await;
         if let Some(port) = &history {
             let mut resolution = match &result {
-                Ok(value) if value.success => {
+                Ok(value) if value.success && resolution_state != "dismissed" => {
                     json!({"state":"answered","answer":value.output.as_str()})
                 }
                 Ok(value) => json!({"state":resolution_state,"diagnostic":value.error}),
