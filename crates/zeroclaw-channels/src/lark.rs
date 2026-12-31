@@ -635,6 +635,63 @@ fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
     chunks
 }
 
+/// Room kept free in each chunk of a fenced message for the fence that closes
+/// a code block at the end of one card and the one that reopens it at the
+/// start of the next.
+const LARK_FENCE_RESERVE: usize = 32;
+/// Longest opening fence line (with its language tag) repeated when a code
+/// block is reopened; a longer one is reopened as a bare fence.
+const LARK_MAX_REOPEN_FENCE_BYTES: usize = 24;
+
+/// Split card markdown like [`split_markdown_chunks`], but keep fenced code
+/// blocks intact per card. Every chunk is rendered as its own card, so a code
+/// block cut across chunks is closed at the end of each one and reopened
+/// (with its language tag) at the start of the next.
+fn split_card_markdown(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.len() <= max_bytes || !text.contains("```") || max_bytes <= LARK_FENCE_RESERVE * 2 {
+        return split_markdown_chunks(text, max_bytes)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+
+    let mut chunks = Vec::new();
+    let mut open_fence: Option<String> = None;
+    for piece in split_markdown_chunks(text, max_bytes - LARK_FENCE_RESERVE) {
+        let mut chunk = String::with_capacity(piece.len() + LARK_FENCE_RESERVE);
+        if let Some(fence) = &open_fence {
+            chunk.push_str(fence);
+            chunk.push('\n');
+        }
+        for line in piece.lines() {
+            // A line with an even number of fences (e.g. "```x```") opens and
+            // closes a block on the same line, so it leaves the state as is.
+            if line.matches("```").count() % 2 == 0 {
+                continue;
+            }
+            let trimmed = line.trim();
+            open_fence = match open_fence {
+                Some(_) => None,
+                None if trimmed.starts_with("```")
+                    && trimmed.len() <= LARK_MAX_REOPEN_FENCE_BYTES =>
+                {
+                    Some(trimmed.to_string())
+                }
+                None => Some("```".to_string()),
+            };
+        }
+        chunk.push_str(piece);
+        if open_fence.is_some() {
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
+            chunk.push_str("```");
+        }
+        chunks.push(chunk);
+    }
+    chunks
+}
+
 #[derive(Debug, Clone)]
 struct CachedTenantToken {
     value: String,
@@ -3775,7 +3832,7 @@ impl Channel for LarkChannel {
         }
 
         if !text_content.is_empty() || markers.is_empty() {
-            let chunks = split_markdown_chunks(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
+            let chunks = split_card_markdown(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
             for chunk in &chunks {
                 let body = build_interactive_card_body(&message.recipient, chunk);
                 self.send_json_with_token_refresh(&url, &mut token, &body, "text send")
@@ -4269,8 +4326,8 @@ impl Channel for LarkChannel {
             prepared_media.push(self.prepare_lark_media_marker(&mut token, marker).await?);
         }
 
-        let chunks = split_markdown_chunks(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
-        let first = chunks.first().copied().unwrap_or("");
+        let chunks = split_card_markdown(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
+        let first = chunks.first().map(String::as_str).unwrap_or("");
         self.patch_card_content(message_id, first).await?;
 
         if chunks.len() > 1 {
@@ -8843,6 +8900,38 @@ mod tests {
     fn split_markdown_chunks_zero_budget_returns_whole_text() {
         let text = "好好好";
         assert_eq!(split_markdown_chunks(text, 0), vec![text]);
+    }
+
+    #[test]
+    fn split_card_markdown_keeps_code_fence_balanced_per_card() {
+        let code: String = (0..3_000).map(|i| format!("let x{i} = {i};\n")).collect();
+        let text = format!("Here is the file:\n\n```rust\n{code}```\n\nDone.");
+        assert!(text.len() > LARK_CARD_MARKDOWN_MAX_BYTES);
+
+        let chunks = split_card_markdown(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert!(chunks.len() > 1);
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert!(
+                chunk.len() <= LARK_CARD_MARKDOWN_MAX_BYTES,
+                "card {index} exceeded the budget"
+            );
+            assert_eq!(
+                chunk.matches("```").count() % 2,
+                0,
+                "unbalanced fence in card {index}"
+            );
+        }
+        assert!(chunks[1].starts_with("```rust\n"));
+        assert!(chunks.last().unwrap().ends_with("```\n\nDone."));
+    }
+
+    #[test]
+    fn split_card_markdown_leaves_unfenced_text_unchanged() {
+        let text = "abcdefghij\n".repeat(10);
+        assert_eq!(
+            split_card_markdown(&text, 33),
+            split_markdown_chunks(&text, 33)
+        );
     }
 
     #[test]

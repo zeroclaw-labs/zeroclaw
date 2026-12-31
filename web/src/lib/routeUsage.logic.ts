@@ -92,6 +92,20 @@ export function computeCacheHitPercent(inputTokens: number, cachedInputTokens: n
   return Math.min(100, Math.max(0, (cachedInputTokens * 100) / inputTokens));
 }
 
+/** Coverage is weighted by input tokens, not by the number of requests.
+ * An older gateway or a page-only total has no coverage denominator. */
+export function cacheMetrics(input: number, cached: number, reported?: number) {
+  if (!Number.isSafeInteger(input) || input <= 0 || !Number.isSafeInteger(cached)
+    || cached < 0 || cached > input || reported === undefined || !Number.isSafeInteger(reported)
+    || reported < cached || reported > input) {
+    return { hit: null, coverage: null };
+  }
+  return {
+    hit: computeCacheHitPercent(reported, cached),
+    coverage: computeCacheHitPercent(input, reported),
+  };
+}
+
 /** Sub-cent amounts keep four decimals so they don't read as zero. */
 export function formatUsd(usd: number): string {
   return `$${usd.toFixed(usd > 0 && usd < 0.01 ? 4 : 2)}`;

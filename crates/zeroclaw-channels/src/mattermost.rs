@@ -2454,8 +2454,12 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
             let end = index + mention_len;
             // The matched bytes equal the mention's up to ASCII case, so `end`
             // is a character boundary; a miss counts as no boundary.
+            // Mattermost peels trailing `.`, `-` and `_` off a word before it
+            // matches mentions, so `@bot.` closing a sentence still names the
+            // bot while `@bot.ops` names a different user.
             let at_boundary = text.get(end..).is_some_and(|after| {
                 after
+                    .trim_start_matches(['.', '-', '_'])
                     .chars()
                     .next()
                     .is_none_or(|next| !is_mattermost_username_char(next))
@@ -3258,6 +3262,29 @@ mod tests {
             "mybot",
             &post
         ));
+    }
+
+    #[test]
+    fn mention_followed_by_trailing_sentence_punctuation() {
+        let post = json!({});
+        for text in [
+            "thanks @mybot.",
+            "@mybot. what is the status?",
+            "ping @mybot...",
+            "ask @mybot- or someone",
+            "@mybot_",
+        ] {
+            assert!(
+                contains_bot_mention_mm(text, "bot123", "mybot", &post),
+                "{text:?} should mention the bot"
+            );
+        }
+        for text in ["@mybot.ops hello", "@mybot_two hello", "@mybot-x hi"] {
+            assert!(
+                !contains_bot_mention_mm(text, "bot123", "mybot", &post),
+                "{text:?} names a different user"
+            );
+        }
     }
 
     #[test]

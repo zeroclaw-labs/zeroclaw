@@ -21,7 +21,9 @@ pub fn handle_command(
         crate::ServiceCommands::RunOpenrcLogWriter { .. } => {
             anyhow::bail!("internal OpenRC logger must dispatch before config loading")
         }
-        crate::ServiceCommands::Install => install(config, init_system),
+        crate::ServiceCommands::Install { pass_env } => {
+            install_with_pass_env(config, init_system, pass_env)
+        }
         crate::ServiceCommands::Start => start(config, init_system),
         crate::ServiceCommands::Stop => stop(config, init_system),
         crate::ServiceCommands::Restart => restart(config, init_system),

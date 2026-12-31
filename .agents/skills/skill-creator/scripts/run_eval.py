@@ -21,14 +21,10 @@ from scripts.utils import parse_skill_md
 
 
 def find_project_root() -> Path:
-    """Find the project root by walking up from cwd looking for .claude/.
-
-    Mimics how Claude Code discovers its project root, so the command file
-    we create ends up where claude -p will look for it.
-    """
+    """Find the nearest project with .agents/ or Claude Code's .claude/."""
     current = Path.cwd()
     for parent in [current, *current.parents]:
-        if (parent / ".claude").is_dir():
+        if (parent / ".agents").is_dir() or (parent / ".claude").is_dir():
             return parent
     return current
 
@@ -65,8 +61,8 @@ def run_single_query(
 ) -> bool:
     """Run a single query and return whether the skill was triggered.
 
-    Creates a command file in .claude/commands/ so it appears in Claude's
-    available_skills list, then runs `claude -p` with the raw query.
+    Even when repository skills live in .agents/skills/, write the temporary
+    command to .claude/commands/ for `claude -p` to discover.
     A complete first tool choice ends the trial early. Without a tool choice,
     a negative observation requires a successful final result and process exit.
     """
