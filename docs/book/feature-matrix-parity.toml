@@ -696,7 +696,7 @@ hermes = "supported"
 # or AssemblyAI plan on Hermes, and no AssemblyAI plan on OpenClaw.
 #
 # OpenClaw STT
-#   groq: supported. Official @openclaw/groq-provider registers transcribeAudio.
+#   groq: partial. docs/nodes/audio.md lists the Groq plugin as a separate install.
 #   openai, deepgram: supported. Included plugins.
 #   assemblyai: none. No module.
 #   google: partial. Gemini batch/realtime transcription.
@@ -710,7 +710,7 @@ hermes = "supported"
 #   custom: partial. local_command and user command STT providers.
 
 [transcription.groq]
-openclaw = "supported"
+openclaw = "partial"
 hermes = "supported"
 
 [transcription.openai]
@@ -743,8 +743,10 @@ hermes = "partial"
 # and edit (src/agents/core-tool-facts.ts) but no glob or content-search tool,
 # so those two run through exec. Hermes ships terminal, read_file, write_file,
 # patch and search_files with files and content modes (tools/toolsets.py).
-# deliver_file is in the current default_tools set; OpenClaw file-transfer is
-# node file I/O, and Hermes has no equivalent delivery tool.
+# Compare file delivery to the client. OpenClaw offers node file I/O
+# (extensions/file-transfer/index.ts). Hermes delivers chat attachments
+# (apps/docs/content/en/user-guide/features/deliverable-mode.md). Both
+# cover part of the use case without the ACP embedded resource contract.
 
 [tools.shell]
 openclaw = "supported"
@@ -756,7 +758,7 @@ hermes = "supported"
 
 [tools.deliver_file]
 openclaw = "partial"
-hermes = "none"
+hermes = "partial"
 
 [tools.file_write]
 openclaw = "supported"
@@ -846,7 +848,9 @@ hermes = "supported"
 
 [builtin_tools.send_message_to_peer]
 openclaw = "supported"
-hermes = "none"
+# tools/message_agent_tool.py injects message_agent only in managed Bot Chats
+# with the protocol enabled. It can reach local teammates and peer gateways.
+hermes = "partial"
 
 [builtin_tools.model_switch]
 # session_status sets a session override via src/agents/tools/session-status-tool.ts.

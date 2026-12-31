@@ -66,7 +66,15 @@ and live-stream configuration.
 
 ## Default tool support
 
-Generated from the minimal default tool registry (`default_tools`). Conditional and full-runtime tools are outside this table; their canonical inventory and gating rules live in the [Tools overview](../tools/overview.md) and [built-in tool inventory](../developing/tool-inventory.md).
+This table lists tools registered by `default_tools`. A session can use a
+smaller set. See the [Tools overview](../tools/overview.md) and
+[built-in tool inventory](../developing/tool-inventory.md) for gating rules.
+
+**`deliver_file` is ACP-only.** ZeroClaw exposes it only on turns that can
+deliver a file to the client as an ACP embedded resource. The comparison
+covers file delivery to the client. OpenClaw transfers files to a node and
+Hermes sends chat attachments. Both provide partial coverage through other
+transports.
 
 {{#include ../_snippets/feature-matrix-tools.md}}
 
