@@ -38,6 +38,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::grants::ResolvedGrants;
+use zeroclaw_api::jsonrpc::error_codes::FORBIDDEN;
 use zeroclaw_api::principal::{ActorKind, Principal};
 use zeroclaw_runtime::rpc::auth::{ConnectionAuth, RpcInboundAuth};
 use zeroize::Zeroizing;
@@ -1008,7 +1009,7 @@ impl DashboardAuth {
         };
         let grants = match self.inbound.current_grants(&auth) {
             Ok(grants) => grants,
-            Err(denied) if denied.code == zeroclaw_runtime::rpc::auth::FORBIDDEN => {
+            Err(denied) if denied.code == FORBIDDEN => {
                 // The credential is still valid, but the live policy no
                 // longer grants this principal anything. Keep the session
                 // identity so long-lived sockets can report access-lost
@@ -1022,9 +1023,7 @@ impl DashboardAuth {
             Err(_) => match self.reverify(&key, &alias, &pinned, &bearer, &auth).await {
                 Some(fresh) => match self.inbound.current_grants(&fresh) {
                     Ok(grants) => grants,
-                    Err(denied) if denied.code == zeroclaw_runtime::rpc::auth::FORBIDDEN => {
-                        ResolvedGrants::none()
-                    }
+                    Err(denied) if denied.code == FORBIDDEN => ResolvedGrants::none(),
                     Err(denied) => {
                         ::zeroclaw_log::record!(
                             WARN,
