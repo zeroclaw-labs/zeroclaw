@@ -2221,7 +2221,9 @@ fn parse_xml_tool_calls(xml_content: &str) -> Option<Vec<ParsedToolCall>> {
 
         let mut args = serde_json::Map::new();
 
-        if let Some(first_json) = extract_json_values(inner_content).into_iter().next() {
+        // Only a body that is JSON as a whole carries the arguments; a JSON
+        // fragment inside a child tag's text (a shell command) stays text.
+        if let Ok(first_json) = serde_json::from_str::<serde_json::Value>(inner_content.trim()) {
             match first_json {
                 serde_json::Value::Object(object_args) => {
                     args = object_args;
@@ -2305,7 +2307,9 @@ fn parse_minimax_invoke_calls(response: &str) -> Option<(String, Vec<ParsedToolC
                 continue;
             }
 
-            let parsed = extract_json_values(value).into_iter().next();
+            // Only a value that is JSON as a whole is typed; a JSON fragment
+            // inside plain text (a shell command, a sentence) stays text.
+            let parsed = serde_json::from_str::<serde_json::Value>(value).ok();
             args.insert(
                 key.to_string(),
                 parsed.unwrap_or_else(|| serde_json::Value::String(value.to_string())),
@@ -7207,6 +7211,23 @@ I will now call the tool with this payload:
     }
 
     #[test]
+    fn parse_tool_calls_xml_child_tags_keep_text_with_embedded_json() {
+        let response = r#"<tool_call>
+<shell><command>curl -s -d '{"q":"rust"}' https://example.com/search</command></shell>
+</tool_call>"#;
+
+        let (_, calls) = parse_tool_calls(response);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({
+                "command": r#"curl -s -d '{"q":"rust"}' https://example.com/search"#,
+            })
+        );
+    }
+
+    #[test]
     fn parse_tool_calls_handles_markdown_tool_call_fence() {
         let response = r#"I'll check that.
 ```tool_call
@@ -7706,6 +7727,28 @@ Use them when appropriate."#;
         assert_eq!(
             calls[0].arguments.get("command").unwrap().as_str().unwrap(),
             r#"sqlite3 /tmp/test.db ".tables""#
+        );
+    }
+
+    #[test]
+    fn parse_tool_calls_minimax_parameter_keeps_text_with_embedded_json() {
+        let response = r#"<minimax:tool_call>
+<invoke name="shell">
+<parameter name="command">curl -s -d '{"q":"rust"}' https://example.com/search</parameter>
+<parameter name="note">see items [1, 2] first</parameter>
+<parameter name="limit">5</parameter>
+</invoke>
+</minimax:tool_call>"#;
+
+        let (_, calls) = parse_tool_calls(response);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({
+                "command": r#"curl -s -d '{"q":"rust"}' https://example.com/search"#,
+                "note": "see items [1, 2] first",
+                "limit": 5,
+            })
         );
     }
 
