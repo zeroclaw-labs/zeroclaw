@@ -1100,14 +1100,15 @@ mod tests {
 
     #[test]
     fn seatbelt_wrap_command_ignores_workspace_launcher_on_relative_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("test.sb");
         std::fs::write(&policy_path, "(version 1)").unwrap();
         let fake_launcher = dir.path().join("sandbox-exec");
-        std::fs::write(&fake_launcher, "#!/bin/sh\nexit 99\n").unwrap();
-        std::fs::set_permissions(&fake_launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/exit-99.sh"),
+            &fake_launcher,
+        )
+        .unwrap();
 
         let sandbox = SeatbeltSandbox {
             policy_dir: dir.path().to_path_buf(),
@@ -1321,9 +1322,16 @@ mod tests {
             std::fs::write(home.join(".ssh/id_fixture"), "fixture-secret").unwrap();
             std::fs::write(root.join("other-home/.cargo/config.toml"), "fixture-secret").unwrap();
             let tool = home.join(".cargo/bin/config-probe");
-            std::fs::write(&tool, "#!/bin/sh\ncat \"$HOME/.cargo/config.toml\"\n").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let copied = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"cp "$1" "$2" && chmod 700 "$2""#, "sh"])
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/config-probe.sh"
+                ))
+                .arg(&tool)
+                .status()
+                .unwrap();
+            assert!(copied.success(), "copy seatbelt config probe fixture");
             std::os::unix::fs::symlink(".private-secrets", home.join("vault-link")).unwrap();
             std::fs::write(home.join(".cargo/private-netrc"), "fixture-secret").unwrap();
             std::os::unix::fs::symlink(".cargo/private-netrc", home.join(".netrc")).unwrap();
@@ -1756,15 +1764,18 @@ mod tests {
         let private_file = write("Documents/private.txt", "private");
         // A toolchain helper inside an allowlisted dotfile must still run, so
         // narrowing the grant does not break `~/.cargo/bin` tooling.
-        let toolchain_probe = write(
-            ".cargo/bin/toolchain-probe",
-            "#!/bin/sh\necho toolchain-ok\n",
-        );
-        std::fs::set_permissions(
-            &toolchain_probe,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        let toolchain_probe = home.join(".cargo/bin/toolchain-probe");
+        std::fs::create_dir_all(toolchain_probe.parent().unwrap()).unwrap();
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/toolchain-probe.sh"
+            ))
+            .arg(&toolchain_probe)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy seatbelt toolchain probe fixture");
         let credential_files = [
             write(".ssh/id_test", "secret"),
             write(".aws/credentials", "secret"),
