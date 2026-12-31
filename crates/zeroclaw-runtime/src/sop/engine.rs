@@ -203,11 +203,19 @@ pub enum OrphanedRunSettlement {
     ExecutionRejected,
 }
 
+#[derive(Clone)]
+enum PendingSettlement {
+    Driver(OrphanedRunSettlement),
+    /// Retry exactly the cancellation based on our activation. Reloading and
+    /// advancing a newer revision could cancel another writer's work.
+    ActivationRollback(Arc<PersistedRun>),
+}
+
 /// Canonical pending terminal writes, retained across daemon generations.
 /// Handles may be handed off, but only an engine mutates or retries entries.
 #[derive(Clone, Default)]
 pub struct OrphanedRunSettlementQueue {
-    pending: Arc<parking_lot::Mutex<std::collections::HashMap<String, OrphanedRunSettlement>>>,
+    pending: Arc<parking_lot::Mutex<HashMap<String, PendingSettlement>>>,
     settlement: Arc<parking_lot::Mutex<()>>,
 }
 
@@ -216,14 +224,6 @@ impl OrphanedRunSettlementQueue {
     #[cfg(any(test, feature = "test-util"))]
     pub fn settlement_in_progress_for_test(&self) -> bool {
         self.settlement.is_locked()
-    }
-
-    fn snapshot(&self) -> Vec<(String, OrphanedRunSettlement)> {
-        self.pending
-            .lock()
-            .iter()
-            .map(|(run_id, kind)| (run_id.clone(), *kind))
-            .collect()
     }
 }
 
@@ -978,8 +978,13 @@ impl SopEngine {
     /// The record this engine writes for `run`: stamped one past the revision
     /// it last read or wrote, and carrying this engine as its writer.
     fn persisted_run(&self, run: &SopRun) -> PersistedRun {
-        let mut pr = PersistedRun::new(run.clone(), now_iso8601(), run.trigger_event.source);
-        pr.revision = self.next_run_revision(&run.run_id);
+        self.run_record(run.clone(), self.next_run_revision(&run.run_id))
+    }
+
+    fn run_record(&self, run: SopRun, revision: u64) -> PersistedRun {
+        let source = run.trigger_event.source;
+        let mut pr = PersistedRun::new(run, now_iso8601(), source);
+        pr.revision = revision;
         pr.writer = Some(self.writer_id.clone());
         pr
     }
@@ -1191,6 +1196,11 @@ impl SopEngine {
     /// revision), only its revision moved (an escalation re-stamp, say), so the
     /// decision goes ahead against the adopted record instead of being refused.
     fn refuse_stale_gate_copy(&mut self, run_id: &str) -> Result<()> {
+        if self.activation_rollback_pending(run_id) {
+            bail!(crate::i18n::get_required_cli_string(
+                "cli-sop-run-unavailable"
+            ));
+        }
         let gate = |run: &SopRun| (run.status, run.current_step, run.revision);
         let Some(before) = self.active_runs.get(run_id).map(gate) else {
             return Ok(());
@@ -1838,8 +1848,12 @@ impl SopEngine {
     fn persist_terminal(&self, run: &SopRun) -> Result<()> {
         // The terminal write is the run's final revision; advance past the last
         // active snapshot so the store's revision guard accepts it.
-        let pr = self.persisted_run(run);
-        self.store.finish_run(&run.run_id, &pr).map_err(|e| {
+        self.persist_terminal_record(&self.persisted_run(run))
+    }
+
+    fn persist_terminal_record(&self, pr: &PersistedRun) -> Result<()> {
+        let run = &pr.run;
+        self.store.finish_run(&run.run_id, pr).map_err(|e| {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -2105,6 +2119,15 @@ impl SopEngine {
             };
         }
 
+        // A redelivery must not coalesce into a withdrawn sibling or start
+        // a replacement until maintenance commits its cancellation.
+        if self.pending_orphan_settlements.pending.lock().values().any(|pending| {
+            matches!(pending, PendingSettlement::ActivationRollback(row) if row.run.sop_name == sop_name)
+        }) {
+            return SopAdmission::Defer {
+                reason: format!("SOP '{sop_name}' awaiting AMQP activation rollback"),
+            };
+        }
         let (exec_for_sop, exec_total) = self.exec_counts(sop_name);
         let pending_for_sop = self.pending_count_for_sop(sop_name);
         let exec_slot_free = exec_for_sop < sop.max_concurrent as usize
@@ -2324,47 +2347,54 @@ impl SopEngine {
         err
     }
 
-    /// Undo a SUCCESSFUL `activate_reserved_run` that must be reversed because a LATER
-    /// sibling in the same all-or-nothing AMQP multi-match batch failed to activate.
-    /// Activation runs no irreversible side effect (deterministic execution and the LLM
-    /// agent loop both run LATER, in `record_started_run` / the driver), so the run is
-    /// safe to reverse. Two cases:
-    /// - A still-EXECUTING sibling (`holds_exec_claim` true) never durably persisted during
-    ///   activation: drop it in-memory and release its exec claim.
-    /// - A sibling that PARKED at a step-1 approval/checkpoint gate DID durably persist its
-    ///   parked snapshot (and already released its claim). Dropping it only in-memory would
-    ///   ORPHAN that durable row: after a restart, `restore_runs` would reconstruct it,
-    ///   duplicating a run whose whole delivery was deferred + requeued. Durably supersede it
-    ///   with a terminal `Cancelled` (a higher revision the store's guard accepts) so restore
-    ///   skips it. Best-effort: a store failure here only leaves the bounded orphan back
-    ///   (logged), never a double execution — the sibling never ran.
-    pub(crate) fn rollback_activated_run(&mut self, run_id: &str) {
+    /// Activation can persist both executing and parked siblings before
+    /// any driver runs. Withdraw the action locally and supersede its snapshot
+    /// with a cancellation in the same transaction that releases the claim.
+    pub(crate) fn rollback_activated_run(&mut self, run_id: &str) -> Result<()> {
         let Some(mut run) = self.active_runs.remove(run_id) else {
-            return;
+            return Ok(());
         };
-        if holds_exec_claim(run.status) {
-            self.forget_run_revision(run_id);
-            self.release_claim_best_effort(&Self::claim_handle_for_run(&run));
-            return;
-        }
-        // Parked sibling: its durable snapshot must not survive the rollback.
+        self.claims_pending_persist.remove(run_id);
         run.status = SopRunStatus::Cancelled;
         run.completed_at = Some(now_iso8601());
-        if let Err(e) = self.persist_terminal(&run) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "run_id": run.run_id.as_str(),
-                        "error": e.to_string(),
-                    })),
-                "SOP dispatch: could not durably cancel a rolled-back parked AMQP sibling; a stale parked row may be reconstructed on restart"
-            );
+        // A failed first snapshot gives us no revision to supersede. In that
+        // case write only to an empty slot, never past an unseen writer.
+        let revision = self
+            .run_revisions
+            .lock()
+            .remove(run_id)
+            .map_or(0, |seen| seen.saturating_add(1));
+        let terminal = self.run_record(run, revision);
+        self.settle_pending_run(
+            run_id,
+            Some(PendingSettlement::ActivationRollback(Arc::new(terminal))),
+        )?;
+        Ok(())
+    }
+
+    fn settle_activation_rollback(
+        &mut self,
+        terminal: &PersistedRun,
+    ) -> Result<Option<SopRunStatus>> {
+        let run_id = terminal.run_id();
+        match self.persist_terminal_record(terminal) {
+            Ok(()) => {
+                self.remove_deterministic_state_file(&terminal.run);
+                // A replacement generation may have restored the active row
+                // before it inherited this retry.
+                if self.active_runs.contains_key(run_id) {
+                    self.adopt_terminal_record(run_id, terminal.run.clone());
+                }
+                Ok(Some(SopRunStatus::Cancelled))
+            }
+            // The store refused our revision. Leave the winning row and its
+            // claim alone, including on later maintenance ticks.
+            Err(e) if err_is_stale_terminal_write(&e) => Ok(None),
+            Err(e) => {
+                self.heartbeat_claim_for_run(&terminal.run);
+                Err(e)
+            }
         }
-        // `persist_terminal` stamps its write from this entry and clears the entry only
-        // on success. Nothing retries a failed write and the run is already gone.
-        self.forget_run_revision(run_id);
     }
 
     pub fn start_run(&mut self, sop_name: &str, event: SopEvent) -> Result<SopRunAction> {
@@ -3972,44 +4002,45 @@ impl SopEngine {
         run_id: &str,
         kind: OrphanedRunSettlement,
     ) -> Result<Option<SopRunStatus>> {
+        self.settle_pending_run(run_id, Some(PendingSettlement::Driver(kind)))
+    }
+
+    fn settle_pending_run(
+        &mut self,
+        run_id: &str,
+        initial: Option<PendingSettlement>,
+    ) -> Result<Option<SopRunStatus>> {
         // Old drivers can outlive reload. Serialize the durable read and write
         // across engines, without holding the pending map through persistence.
         let queue = self.pending_orphan_settlements.clone();
         let _settlement = queue.settlement.lock();
-        let kind = self
-            .pending_orphan_settlements
-            .pending
-            .lock()
-            .get(run_id)
-            .copied()
-            .unwrap_or(kind);
-        let result = self
-            .load_orphaned_run_for_settlement(run_id, kind)
-            .and_then(|needs_settlement| match (needs_settlement, kind) {
-                (false, _) => Ok(None),
-                (true, OrphanedRunSettlement::DrainedBeforeAdmission) => {
-                    self.settle_run_for_drained_generation(run_id)
-                }
-                (true, OrphanedRunSettlement::DriverAborted) => {
-                    self.settle_run_for_aborted_driver(run_id)
-                }
-                (true, OrphanedRunSettlement::ExecutionRejected) => {
-                    self.settle_run_for_rejected_execution(run_id)
-                }
-            });
-        match &result {
-            Ok(_) => {
-                self.pending_orphan_settlements
-                    .pending
-                    .lock()
-                    .remove(run_id);
+        let Some(kind) = queue.pending.lock().get(run_id).cloned().or(initial) else {
+            // Another generation already consumed this maintenance retry.
+            return Ok(None);
+        };
+        let result = match &kind {
+            PendingSettlement::ActivationRollback(terminal) => {
+                self.settle_activation_rollback(terminal)
             }
-            Err(_) => {
-                self.pending_orphan_settlements
-                    .pending
-                    .lock()
-                    .insert(run_id.to_string(), kind);
-            }
+            PendingSettlement::Driver(driver) => self
+                .load_orphaned_run_for_settlement(run_id, *driver)
+                .and_then(|needs_settlement| match (needs_settlement, driver) {
+                    (false, _) => Ok(None),
+                    (true, OrphanedRunSettlement::DrainedBeforeAdmission) => {
+                        self.settle_run_for_drained_generation(run_id)
+                    }
+                    (true, OrphanedRunSettlement::DriverAborted) => {
+                        self.settle_run_for_aborted_driver(run_id)
+                    }
+                    (true, OrphanedRunSettlement::ExecutionRejected) => {
+                        self.settle_run_for_rejected_execution(run_id)
+                    }
+                }),
+        };
+        if result.is_ok() {
+            queue.pending.lock().remove(run_id);
+        } else {
+            queue.pending.lock().insert(run_id.to_string(), kind);
         }
         result
     }
@@ -4055,7 +4086,9 @@ impl SopEngine {
     ) {
         let mut pending = self.pending_orphan_settlements.pending.lock();
         for (run_id, kind) in runs {
-            pending.entry(run_id).or_insert(kind);
+            pending
+                .entry(run_id)
+                .or_insert(PendingSettlement::Driver(kind));
         }
     }
 
@@ -4067,9 +4100,12 @@ impl SopEngine {
 
     /// Transfer retry ownership without losing writes from late old producers.
     pub fn adopt_orphaned_run_settlement_queue(&mut self, queue: OrphanedRunSettlementQueue) {
-        let pending = self.pending_orphan_settlements.snapshot();
+        let pending = self.pending_orphan_settlements.pending.lock().clone();
         self.pending_orphan_settlements = queue;
-        self.adopt_orphaned_run_settlements(pending);
+        let mut shared = self.pending_orphan_settlements.pending.lock();
+        for (run_id, kind) in pending {
+            shared.entry(run_id).or_insert(kind);
+        }
     }
 
     /// Runs awaiting a retried terminal write, for callers and tests that need
@@ -4082,11 +4118,26 @@ impl SopEngine {
             .contains_key(run_id)
     }
 
+    // Reload restores the parked snapshot before inheriting the retry queue.
+    // Until cancellation settles, that snapshot cannot authorize a transition.
+    fn activation_rollback_pending(&self, run_id: &str) -> bool {
+        matches!(
+            self.pending_orphan_settlements.pending.lock().get(run_id),
+            Some(PendingSettlement::ActivationRollback(_))
+        )
+    }
+
     fn retry_pending_orphan_settlements(&mut self) -> usize {
-        let pending = self.pending_orphan_settlements.snapshot();
+        let pending: Vec<_> = self
+            .pending_orphan_settlements
+            .pending
+            .lock()
+            .keys()
+            .cloned()
+            .collect();
         let mut settled = 0;
-        for (run_id, kind) in pending {
-            match self.settle_orphaned_run(&run_id, kind) {
+        for run_id in pending {
+            match self.settle_pending_run(&run_id, None) {
                 Ok(Some(_)) => settled += 1,
                 Ok(None) => {}
                 Err(error) => {
@@ -6221,6 +6272,7 @@ impl SopEngine {
             .values()
             .filter(|r| r.status == SopRunStatus::WaitingApproval)
             .filter(|r| !self.is_park_persist_pending(&r.run_id))
+            .filter(|r| !self.activation_rollback_pending(&r.run_id))
             .filter(|r| {
                 r.waiting_since
                     .as_deref()
@@ -6739,6 +6791,9 @@ impl SopEngine {
     /// (e.g. a deterministic `PausedCheckpoint`, which `approve_step` owns) is
     /// `NotApplicable`.
     pub(crate) fn gate_state(&self, run_id: &str) -> GateState {
+        if self.activation_rollback_pending(run_id) {
+            return GateState::NotApplicable;
+        }
         if let Some(run) = self.active_runs.get(run_id) {
             match run.status {
                 SopRunStatus::WaitingApproval => GateState::Waiting {
@@ -6889,9 +6944,8 @@ impl SopEngine {
             actor: Some(voter_key),
             reason: None,
             // `policy` scopes the vote to the policy in effect when it was cast, and
-            // `source`/`identity` capture enough to REVALIDATE the voter against the
-            // current required group at count time - so a mid-flight policy or group
-            // change cannot let a stale vote count toward the new quorum.
+            // the broker revalidates membership using source, identity and, for
+            // channel votes, the channel key in the canonical actor.
             payload,
         };
         self.store.append_event(&ev).map(|_| ())
@@ -6901,8 +6955,8 @@ impl SopEngine {
     /// from the append-only `gate_vote` ledger rows. Each row carries the canonical
     /// `voter_key` (source-qualified, `Http`/`Ws` collapsed - see
     /// [`super::approval::ApprovalPrincipal::voter_key`]) plus the `policy` in effect
-    /// when the vote was cast and the `source`/`identity` needed to REVALIDATE the
-    /// voter against the current required group. The broker owns the tally (scope to
+    /// when the vote was cast and the voter's source and identity. The voter key
+    /// also carries the channel scope. The broker owns the tally (scope to
     /// the current policy, revalidate membership, then dedup by `voter_key`) because
     /// the policy/group/resolver live there; the engine only surfaces the durable rows.
     ///
@@ -6993,7 +7047,7 @@ impl SopEngine {
 
 /// A recorded approval vote on a waiting gate (one `gate_vote` ledger row), as
 /// surfaced by [`SopEngine::gate_votes_for_step`]. The broker scopes the tally to
-/// the current `policy`, revalidates each voter (`source` + `identity`) against the
+/// the current `policy`, revalidates each voter against the
 /// current required group, then dedups by `voter_key`.
 pub(crate) struct GateVote {
     /// Canonical quorum-distinctness key (`Http`/`Ws` collapsed to `gateway`).
@@ -7002,8 +7056,7 @@ pub(crate) struct GateVote {
     /// `None` for a vote recorded before this field existed (never counts toward a
     /// named current policy).
     pub policy: Option<String>,
-    /// The voter's transport source label (`http`/`ws`/`cli`/`agent`), for membership
-    /// revalidation.
+    /// The voter's transport source label for membership revalidation.
     pub source: Option<String>,
     /// The voter's recorded identity (paired-token subject / agent alias / OS user),
     /// for membership revalidation. Recorded, not trusted.
@@ -14077,7 +14130,7 @@ mod tests {
         );
 
         // Roll it back, as the atomic batch does when a later sibling's activation fails.
-        engine.rollback_activated_run(&run_id);
+        engine.rollback_activated_run(&run_id).unwrap();
         assert!(
             engine.get_run(&run_id).is_none(),
             "the rolled-back sibling is dropped in memory"
@@ -14127,7 +14180,7 @@ mod tests {
             "the sibling's first dispatch noted a revision"
         );
 
-        engine.rollback_activated_run(&run_id);
+        engine.rollback_activated_run(&run_id).unwrap();
 
         assert!(engine.get_run(&run_id).is_none());
         assert_eq!(
@@ -14137,9 +14190,8 @@ mod tests {
         );
     }
 
-    /// A parked sibling's cancel write can fail, and nothing retries it. The run
-    /// is gone afterwards, so its entry must go too; a run the engine still holds
-    /// keeps its own.
+    /// The retry owns the original cancellation record, so a failed write
+    /// must not leave a revision or an actionable approval in the engine.
     #[test]
     fn rollback_activated_run_forgets_a_parked_siblings_revision_on_a_failed_cancel() {
         let store = Arc::new(FailFirstFinishStore::new());
@@ -14166,7 +14218,7 @@ mod tests {
             "the sibling's park snapshot noted a revision"
         );
 
-        engine.rollback_activated_run(&run_id);
+        engine.rollback_activated_run(&run_id).unwrap_err();
 
         assert!(engine.get_run(&run_id).is_none());
         assert!(
@@ -14182,6 +14234,123 @@ mod tests {
             vec![&held_run_id],
             "only the run the engine still holds may keep a revision"
         );
+        assert_eq!(engine.run_maintenance_tick().settled_orphaned_runs, 1);
+        assert_eq!(
+            store.load_run(&run_id).unwrap().unwrap().run.status,
+            SopRunStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn rollback_activated_run_blocks_restored_approvals_until_cancellation_settles() {
+        use zeroclaw_config::schema::ApprovalTimeoutAction;
+
+        for action in [
+            ApprovalTimeoutAction::Escalate,
+            ApprovalTimeoutAction::AutoApprove,
+        ] {
+            let store = Arc::new(FailFirstFinishStore::new());
+            let sop = test_sop("s1", SopExecutionMode::Supervised, SopPriority::Normal);
+            let mut engine = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+            let parked = engine.start_run("s1", manual_event()).unwrap();
+            let run_id = extract_run_id(&parked);
+            engine.active_runs.get_mut(run_id).unwrap().waiting_since =
+                Some("2020-01-01T00:00:00Z".into());
+            engine.persist_active(run_id);
+            engine.rollback_activated_run(run_id).unwrap_err();
+
+            // Reload restores the expired gate before it inherits the failed write.
+            let queue = engine.orphaned_run_settlement_queue();
+            let mut fresh = engine_with_config_sops(
+                SopConfig {
+                    approval_timeout_secs: 1,
+                    approval_timeout_action: action,
+                    ..SopConfig::default()
+                },
+                vec![sop],
+            )
+            .with_store(store.clone());
+            fresh.restore_runs();
+            assert_eq!(fresh.overdue_waiting_run_ids(), [run_id]);
+            fresh.adopt_orphaned_run_settlement_queue(queue);
+
+            store
+                .fail_next_finish
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let tick = fresh.run_maintenance_tick();
+            assert_eq!(tick.timed_out, 0);
+            assert!(tick.timeout_actions.is_empty());
+            assert!(fresh.has_pending_orphan_settlement(run_id));
+            assert!(matches!(fresh.gate_state(run_id), GateState::NotApplicable));
+            assert!(
+                fresh
+                    .resolve_via_broker(
+                        run_id,
+                        ApprovalDecision::Approve,
+                        ApprovalPrincipal::cli(None),
+                    )
+                    .is_err()
+            );
+
+            assert_eq!(fresh.run_maintenance_tick().settled_orphaned_runs, 1);
+            assert_eq!(
+                store.load_run(run_id).unwrap().unwrap().run.status,
+                SopRunStatus::Cancelled
+            );
+            assert!(fresh.active_runs().is_empty());
+        }
+    }
+
+    #[test]
+    fn rollback_activated_run_retries_only_its_own_revision() {
+        for advance in [false, true] {
+            let store = Arc::new(FailFirstFinishStore::new());
+            let mut sop = test_sop("s1", SopExecutionMode::Auto, SopPriority::Normal);
+            sop.admission_policy = SopAdmissionPolicy::Coalesce;
+            let mut engine = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+            let action = engine.start_run("s1", manual_event()).unwrap();
+            let run_id = extract_run_id(&action);
+            let mut row = store.load_run(run_id).unwrap().unwrap();
+
+            engine.rollback_activated_run(run_id).unwrap_err();
+            assert!(engine.get_run(run_id).is_none());
+            assert!(engine.has_pending_orphan_settlement(run_id));
+            assert_eq!(store.claim_counts("s1").unwrap(), (1, 1));
+            assert!(matches!(
+                engine.evaluate_admission("s1"),
+                SopAdmission::Defer { .. }
+            ));
+
+            if advance {
+                row.revision += 1;
+                row.writer = Some("other".into());
+                store.save_run(&row).unwrap();
+            } else {
+                // Reload restores the row before inheriting the retry queue.
+                let queue = engine.orphaned_run_settlement_queue();
+                engine = engine_with_sops(vec![sop]).with_store(store.clone());
+                engine.restore_runs();
+                engine.adopt_orphaned_run_settlement_queue(queue);
+            }
+            let tick = engine.run_maintenance_tick();
+            assert!(!engine.has_pending_orphan_settlement(run_id));
+            let stored = store.load_run(run_id).unwrap().unwrap();
+            if advance {
+                assert_eq!(tick.settled_orphaned_runs, 0);
+                assert_eq!(stored.run.status, SopRunStatus::Running);
+                assert_eq!(stored.writer, row.writer);
+                assert_eq!(store.claim_counts("s1").unwrap(), (1, 1));
+            } else {
+                assert_eq!(tick.settled_orphaned_runs, 1);
+                assert!(engine.active_runs().is_empty());
+                assert_eq!(stored.run.status, SopRunStatus::Cancelled);
+                assert_eq!(store.claim_counts("s1").unwrap(), (0, 0));
+                assert!(matches!(
+                    engine.evaluate_admission("s1"),
+                    SopAdmission::Admit
+                ));
+            }
+        }
     }
 
     /// The first write of a start is refused because the store holds a newer

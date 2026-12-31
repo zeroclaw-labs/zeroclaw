@@ -2429,6 +2429,7 @@ impl GitOperationsTool {
                     "--ignore-submodules=dirty",
                     "--porcelain=2",
                     "--branch",
+                    "-z",
                 ],
                 working_dir,
             )
@@ -2441,25 +2442,27 @@ impl GitOperationsTool {
         let mut unstaged = Vec::new();
         let mut untracked = Vec::new();
 
-        for line in output.lines() {
-            if line.starts_with("# branch.head ") {
-                branch = line.trim_start_matches("# branch.head ").to_string();
-            } else if let Some(rest) = line.strip_prefix("1 ") {
-                // Ordinary changed entry
-                let mut parts = rest.splitn(3, ' ');
-                if let (Some(staging), Some(path)) = (parts.next(), parts.next())
-                    && !staging.is_empty()
-                {
-                    let status_char = staging.chars().next().unwrap_or(' ');
-                    if status_char != '.' && status_char != ' ' {
-                        staged.push(json!({"path": path, "status": status_char}));
-                    }
-                    let status_char = staging.chars().nth(1).unwrap_or(' ');
-                    if status_char != '.' && status_char != ' ' {
-                        unstaged.push(json!({"path": path, "status": status_char}));
-                    }
+        // With `-z`, every record is NUL-terminated and paths are emitted
+        // verbatim instead of C-quoted; a rename's original path follows as
+        // its own record.
+        let mut records = output.split('\0');
+        while let Some(record) = records.next() {
+            if let Some(head) = record.strip_prefix("# branch.head ") {
+                branch = head.to_string();
+            } else if let Some((staging, path)) = porcelain_v2_changed_entry(record) {
+                if record.starts_with("2 ") {
+                    // Skip the rename/copy source path.
+                    records.next();
                 }
-            } else if let Some(rest) = line.strip_prefix("? ") {
+                let status_char = staging.chars().next().unwrap_or(' ');
+                if status_char != '.' && status_char != ' ' {
+                    staged.push(json!({"path": path, "status": status_char}));
+                }
+                let status_char = staging.chars().nth(1).unwrap_or(' ');
+                if status_char != '.' && status_char != ' ' {
+                    unstaged.push(json!({"path": path, "status": status_char}));
+                }
+            } else if let Some(rest) = record.strip_prefix("? ") {
                 untracked.push(rest.to_string());
             }
         }
@@ -2608,8 +2611,10 @@ impl GitOperationsTool {
         let mut commits = Vec::new();
 
         for line in output.lines() {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() >= 5 {
+            // The subject is the last field and may itself contain `|`, so
+            // only split off the leading fields.
+            let parts: Vec<&str> = line.splitn(5, '|').collect();
+            if parts.len() == 5 {
                 commits.push(json!({
                     "hash": parts[0],
                     "author": parts[1],
@@ -3801,6 +3806,24 @@ impl Tool for GitOperationsTool {
             }),
         }
     }
+}
+
+/// Split a `--porcelain=2 -z` ordinary (`1`) or renamed/copied (`2`) record
+/// into its `XY` status and path. The path is the last field and may contain
+/// spaces; for renames the original path is the next NUL-separated record.
+fn porcelain_v2_changed_entry(line: &str) -> Option<(&str, &str)> {
+    // Fields between the `XY` status and the path:
+    // `1 XY sub mH mI mW hH hI path`
+    // `2 XY sub mH mI mW hH hI Xscore path`
+    let (rest, skip) = if let Some(rest) = line.strip_prefix("1 ") {
+        (rest, 6)
+    } else {
+        (line.strip_prefix("2 ")?, 7)
+    };
+    let mut parts = rest.splitn(skip + 2, ' ');
+    let staging = parts.next().filter(|s| !s.is_empty())?;
+    let path = parts.nth(skip)?;
+    Some((staging, path))
 }
 
 #[cfg(test)]
@@ -7000,6 +7023,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_log_keeps_pipe_characters_in_commit_subject() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &[]).await;
+        std::fs::write(tmp.path().join("README.md"), "changed").unwrap();
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-am", "feat: accept a|b in filters"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "test commit must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool
+            .execute(json!({"operation": "log", "limit": 1}))
+            .await
+            .unwrap();
+        assert!(result.success, "log failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(
+            parsed["commits"][0]["message"], "feat: accept a|b in filters",
+            "commit subject must not be cut at the first '|': {parsed}"
+        );
+    }
+
+    #[tokio::test]
     async fn git_stash_list_reads_from_configured_read_only_root() {
         let workspace = TempDir::new().unwrap();
         let read_only_root = TempDir::new().unwrap();
@@ -7039,6 +7088,72 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_status_reports_changed_and_renamed_paths() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["tracked.txt", "old name.txt"]).await;
+        std::fs::write(tmp.path().join("tracked.txt"), "modified").unwrap();
+        let mv = std::process::Command::new("git")
+            .args(["mv", "old name.txt", "new name.txt"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(mv.status.success(), "test rename must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "status"})).await.unwrap();
+        assert!(result.success, "status failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(
+            parsed["unstaged"],
+            json!([{"path": "tracked.txt", "status": "M"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["staged"],
+            json!([{"path": "new name.txt", "status": "R"}]),
+            "{parsed}"
+        );
+        assert_eq!(parsed["clean"], json!(false), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn git_status_reports_non_ascii_paths_unquoted() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["caf\u{e9}.txt", "old name.txt"]).await;
+        std::fs::write(tmp.path().join("caf\u{e9}.txt"), "modified").unwrap();
+        std::fs::write(tmp.path().join("new \u{fc}ber.txt"), "new").unwrap();
+        let mv = std::process::Command::new("git")
+            .args(["mv", "old name.txt", "r\u{e9}sum\u{e9} final.txt"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(mv.status.success(), "test rename must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "status"})).await.unwrap();
+        assert!(result.success, "status failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(parsed["branch"], json!("master"), "{parsed}");
+        assert_eq!(
+            parsed["unstaged"],
+            json!([{"path": "caf\u{e9}.txt", "status": "M"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["staged"],
+            json!([{"path": "r\u{e9}sum\u{e9} final.txt", "status": "R"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["untracked"],
+            json!(["new \u{fc}ber.txt"]),
+            "{parsed}"
+        );
     }
 
     #[tokio::test]

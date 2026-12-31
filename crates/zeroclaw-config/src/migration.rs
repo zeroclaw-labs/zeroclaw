@@ -963,6 +963,9 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
     (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
@@ -2744,11 +2747,11 @@ fn sync_directory(path: &Path) -> Result<()> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
-        if let Err(e) = dir.sync_all() {
-            if e.raw_os_error() != Some(5) {
-                return Err(e)
-                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
-            }
+        if let Err(e) = dir.sync_all()
+            && e.raw_os_error() != Some(5)
+        {
+            return Err(e)
+                .with_context(|| format!("failed to fsync directory: {}", path.display()));
         }
     }
     #[cfg(not(any(unix, windows)))]
