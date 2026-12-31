@@ -72,6 +72,7 @@ pub mod linkedin;
 #[cfg(feature = "tool-linkedin")]
 pub mod linkedin_client;
 pub mod llm_task;
+mod managed_child;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;

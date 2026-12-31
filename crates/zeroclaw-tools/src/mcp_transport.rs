@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex as ParkingMutex;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::time::{Duration, timeout};
 use tokio_stream::StreamExt;
 
 #[cfg(not(target_os = "windows"))]
 use crate::coding_cli::SAFE_ENV_VARS as STDIO_ENV_VARS;
+use crate::managed_child::ManagedChild;
 use crate::mcp_oauth::TransportOAuth;
 use crate::mcp_oauth::challenge::pick_bearer_challenge;
 use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
@@ -490,7 +491,7 @@ pub(crate) trait SharedMcpTransportConn: Send + Sync {
     /// Check whether the underlying transport is still alive without sending a
     /// real request.  The HTTP and SSE transports always return `Ok(true)` —
     /// connection drops surface through `send_and_recv` errors.  The stdio
-    /// transport verifies the child process is still running via `try_wait()`.
+    /// transport independently monitors the direct child for exit.
     fn health_check(&self) -> bool {
         true
     }
@@ -540,55 +541,11 @@ impl Drop for StdioPendingGuard {
     }
 }
 
-/// Drop guard that SIGKILLs an MCP stdio child's process group if the
-/// connection is dropped without going through [`StdioTransport::reap_conn`]
-/// or if graceful EOF shutdown times out. Disarmed once `child.wait()` reaps
-/// the leader so it can never signal a recycled PID.
-#[cfg(unix)]
-struct StdioGroupGuard {
-    pgid: std::sync::atomic::AtomicI32,
-}
-
-#[cfg(unix)]
-impl StdioGroupGuard {
-    fn new(child_pid: Option<u32>) -> Self {
-        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
-        Self {
-            pgid: std::sync::atomic::AtomicI32::new(pgid),
-        }
-    }
-
-    fn kill_now(&self) {
-        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
-        if pgid <= 0 {
-            return;
-        }
-        // SAFETY: `pgid` was published only after the child spawned in its own
-        // process group (`process_group(0)`); a negative PID targets that
-        // process group and passes no pointers.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-
-    fn disarm(&self) {
-        self.pgid.store(0, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(unix)]
-impl Drop for StdioGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 struct StdioConn {
     generation: u64,
-    /// Shared so both the child-exit watcher (nonblocking `try_wait`) and the
-    /// reaper (`start_kill` + `wait`) can access the direct child without a
-    /// second `Child` handle.
-    child: Arc<tokio::sync::Mutex<Child>>,
+    /// One owner of both the process group and the direct child's wait status,
+    /// shared by the exit watcher and the graceful close path.
+    child: Arc<Mutex<ManagedChild>>,
     stdin: tokio::process::ChildStdin,
     reader: tokio::task::JoinHandle<()>,
     /// Set to `true` by the child-exit watcher when the *direct* child process
@@ -598,16 +555,13 @@ struct StdioConn {
     child_exited: Arc<AtomicBool>,
     /// Background task that watches the direct child for exit.
     exit_watcher: tokio::task::JoinHandle<()>,
-    #[cfg(unix)]
-    group_guard: Option<StdioGroupGuard>,
 }
 
 impl Drop for StdioConn {
     fn drop(&mut self) {
         // Abort the background tasks so their `Arc<Mutex<Child>>` clone is
-        // released. This lets the last `Child` owner drop, which — combined
-        // with `kill_on_drop(true)` — reaps the direct child when a connection
-        // is dropped without going through `reap_conn` (e.g. registry teardown).
+        // released. The last owner then cleans up the group and reaps the
+        // leader, even on registry teardown without a graceful close.
         self.reader.abort();
         self.exit_watcher.abort();
     }
@@ -745,19 +699,13 @@ impl StdioTransport {
         {
             cmd.current_dir(dir);
         }
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .stdin(std::process::Stdio::piped())
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
+            .stderr(std::process::Stdio::inherit());
+        let mut child = ManagedChild::spawn(&mut cmd)
             .with_context(|| format!("failed to spawn MCP server `{}`", config.name))?;
-        #[cfg(unix)]
-        let group_guard = StdioGroupGuard::new(child.id());
 
-        let stdin = child.stdin.take().ok_or_else(|| {
+        let stdin = child.take_stdin().ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -770,7 +718,7 @@ impl StdioTransport {
             );
             anyhow::Error::msg(format!("no stdin on MCP server `{}`", config.name))
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let stdout = child.take_stdout().ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -796,7 +744,7 @@ impl StdioTransport {
             active_generation,
         ));
 
-        let child = Arc::new(tokio::sync::Mutex::new(child));
+        let child = Arc::new(Mutex::new(child));
         let watcher_child = Arc::clone(&child);
         let watcher_flag = Arc::clone(&child_exited);
         let exit_watcher =
@@ -809,8 +757,6 @@ impl StdioTransport {
             reader,
             child_exited,
             exit_watcher,
-            #[cfg(unix)]
-            group_guard: Some(group_guard),
         })
     }
 
@@ -837,15 +783,6 @@ impl StdioTransport {
         // Clone the shared handles needed after the connection is gone.
         let child = Arc::clone(&conn.child);
         let child_exited = Arc::clone(&conn.child_exited);
-        // Take the process-group guard before dropping `conn` so dropping
-        // `conn` delivers EOF without immediately SIGKILLing the group ahead
-        // of the graceful shutdown window.
-        #[cfg(unix)]
-        let (conn, group_guard) = {
-            let mut conn = conn;
-            let guard = conn.group_guard.take();
-            (conn, guard)
-        };
         // Dropping the connection runs `StdioConn::Drop`, which aborts the
         // background tasks (releasing their `Arc<Mutex<Child>>` clones so they
         // cannot race the reaping `wait`) AND drops the sole `ChildStdin`. That
@@ -860,23 +797,16 @@ impl StdioTransport {
         // saw. A server that honors EOF exits near-instantly, so this only adds
         // latency when a server ignores EOF and must be signalled regardless.
         // Escalate to a signal only if the child is still running afterward.
-        if timeout(STDIO_CLOSE_GRACE, child.wait()).await.is_err() {
-            #[cfg(unix)]
-            if let Some(ref guard) = group_guard {
-                guard.kill_now();
+        let status = match timeout(STDIO_CLOSE_GRACE, child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                child
+                    .start_kill()
+                    .with_context(|| format!("failed to kill MCP server `{server_name}` child"))?;
+                child.wait().await
             }
-            child
-                .start_kill()
-                .with_context(|| format!("failed to kill MCP server `{server_name}` child"))?;
-            child
-                .wait()
-                .await
-                .with_context(|| format!("failed to reap MCP server `{server_name}` child"))?;
-        }
-        #[cfg(unix)]
-        if let Some(ref guard) = group_guard {
-            guard.disarm();
-        }
+        };
+        status.with_context(|| format!("failed to reap MCP server `{server_name}` child"))?;
         // The direct child is now gone regardless of stdout pipe state.
         child_exited.store(true, Ordering::Release);
         Ok(())
@@ -890,10 +820,7 @@ impl StdioTransport {
 /// then never see EOF. This nonblocking watcher polls `try_wait` so a dead
 /// direct child is observed and surfaced through `health_check` even while the
 /// inherited pipe stays open.
-async fn stdio_child_exit_watcher(
-    child: Arc<tokio::sync::Mutex<Child>>,
-    child_exited: Arc<AtomicBool>,
-) {
+async fn stdio_child_exit_watcher(child: Arc<Mutex<ManagedChild>>, child_exited: Arc<AtomicBool>) {
     loop {
         {
             let mut guard = child.lock().await;
@@ -1183,8 +1110,7 @@ impl SharedMcpTransportConn for StdioTransport {
             .conn
             .as_mut()
             .ok_or(McpTransportError::TransportClosed)?;
-        if !self.alive.load(Ordering::Acquire)
-            || self.active_generation.load(Ordering::Acquire) != conn.generation
+        if !self.health_check() || self.active_generation.load(Ordering::Acquire) != conn.generation
         {
             return Err(McpTransportError::TransportClosed.into());
         }
@@ -3058,34 +2984,35 @@ mod tests {
             name: "stdio-orphan-stdout".into(),
             transport: McpTransport::Stdio,
             command: "/bin/sh".into(),
-            // Background a bounded process that inherits stdout, then the
-            // direct shell child exits immediately. stdout stays open long
-            // enough to prove the direct-child watcher wins over EOF.
-            args: vec!["-c".into(), "sleep 2 & exit 0".into()],
+            // Keep stdout open through a descendant after the leader exits.
+            // The owner must kill that group before the watcher reaps it.
+            args: vec!["-c".into(), "sleep 60 & exit 7".into()],
             ..Default::default()
         };
         let transport = StdioTransport::new(&config).expect("build transport");
 
-        // Once the direct child exits, the watcher must flip health to false
-        // even though stdout (held by the descendant) never reached EOF.
-        let became_unhealthy = timeout(Duration::from_secs(5), async {
-            loop {
-                if !SharedMcpTransportConn::health_check(&transport) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        timeout(Duration::from_secs(5), async {
+            // Health comes from the watcher, and EOF proves the descendant's
+            // inherited pipe was closed before we dropped the transport.
+            while !transport.child_exited.load(Ordering::Acquire)
+                || transport.alive.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await;
-        assert!(
-            became_unhealthy.is_ok(),
-            "health_check kept reporting healthy after the direct child exited \
-             (inherited stdout stayed open, so EOF alone is insufficient)"
+        .await
+        .expect("watcher must reap the exited leader and close inherited stdout");
+        assert!(!transport.health_check());
+        let child = {
+            let state = transport.state.lock().await;
+            Arc::clone(&state.conn.as_ref().unwrap().child)
+        };
+        assert_eq!(
+            child.lock().await.try_wait().unwrap().unwrap().code(),
+            Some(7)
         );
-
-        SharedMcpTransportConn::close(&transport)
-            .await
-            .expect("close transport");
+        drop(child);
+        drop(transport);
     }
 
     #[tokio::test]

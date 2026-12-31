@@ -125,64 +125,45 @@ impl CodingCliExecutor for DirectCodingCliExecutor {
             process.env(key, value);
         }
         process.current_dir(command.working_dir);
-        #[cfg(unix)]
-        process.process_group(0);
-        process
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        capture_coding_cli_output(process, Duration::from_secs(command.timeout_secs)).await
+    }
+}
 
-        let child = process.spawn().map_err(CodingCliExecutionError::Io)?;
-        #[cfg(unix)]
-        let group_guard = DirectCodingCliGroupGuard::new(child.id());
+/// Run the prepared command with one child owner for output, cancellation and
+/// reaping, regardless of whether a runtime/sandbox wrapped the command.
+pub async fn capture_coding_cli_output(
+    mut process: Command,
+    timeout: Duration,
+) -> Result<Output, CodingCliExecutionError> {
+    use tokio::io::AsyncReadExt as _;
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(command.timeout_secs),
-            child.wait_with_output(),
+    process
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = crate::managed_child::ManagedChild::spawn(&mut process)?;
+    let mut stdout = child
+        .take_stdout()
+        .ok_or_else(|| std::io::Error::other("missing coding CLI stdout"))?;
+    let mut stderr = child
+        .take_stderr()
+        .ok_or_else(|| std::io::Error::other("missing coding CLI stderr"))?;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let (status, _, _) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut stdout_bytes),
+            stderr.read_to_end(&mut stderr_bytes),
         )
-        .await
-        .map_err(|_| CodingCliExecutionError::Timeout)?
-        .map_err(CodingCliExecutionError::Io);
-        #[cfg(unix)]
-        group_guard.disarm();
-        result
-    }
-}
-
-#[cfg(unix)]
-struct DirectCodingCliGroupGuard {
-    pgid: std::sync::atomic::AtomicI32,
-}
-
-#[cfg(unix)]
-impl DirectCodingCliGroupGuard {
-    fn new(child_pid: Option<u32>) -> Self {
-        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
-        Self {
-            pgid: std::sync::atomic::AtomicI32::new(pgid),
-        }
-    }
-
-    fn disarm(&self) {
-        self.pgid.store(0, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(unix)]
-impl Drop for DirectCodingCliGroupGuard {
-    fn drop(&mut self) {
-        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
-        if pgid <= 0 {
-            return;
-        }
-        // SAFETY: `pgid` was published only after the child spawned in its own
-        // process group (`process_group(0)`); a negative PID targets that
-        // process group and passes no pointers.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
+    })
+    .await
+    .map_err(|_| CodingCliExecutionError::Timeout)??;
+    Ok(Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
 }
 
 pub fn host_native_program(program: &OsStr) -> Result<OsString, CodingCliExecutionError> {
@@ -384,6 +365,18 @@ mod tests {
             expected.push(0);
         }
         assert_eq!(output.stdout, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_executor_reaps_leader_even_with_descendant_holding_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = CodingCliCommand::new("/bin/sh", dir.path().to_path_buf(), 5);
+        command.args(["-c", "printf out; printf err >&2; /bin/sleep 60 & exit 7"]);
+        let output = DirectCodingCliExecutor.output(command).await.unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
     }
 
     #[test]

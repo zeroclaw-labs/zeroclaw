@@ -8,7 +8,8 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_tools::coding_cli::{
-    CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, host_native_program_for_command,
+    CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, capture_coding_cli_output,
+    host_native_program_for_command,
 };
 
 pub(crate) struct RuntimeCodingCliExecutor {
@@ -80,64 +81,7 @@ impl CodingCliExecutor for RuntimeCodingCliExecutor {
         for (key, value) in command.env {
             process.env(key, value);
         }
-        #[cfg(unix)]
-        process.process_group(0);
-        process
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-
-        let child = process.spawn().map_err(CodingCliExecutionError::Io)?;
-        #[cfg(unix)]
-        let group_guard = CodingCliGroupGuard::new(child.id());
-
-        let result =
-            tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-                .await
-                .map_err(|_| CodingCliExecutionError::Timeout)?
-                .map_err(CodingCliExecutionError::Io);
-        #[cfg(unix)]
-        group_guard.disarm();
-        result
-    }
-}
-
-/// Drop guard that SIGKILLs a coding-CLI child's process group on timeout or
-/// cancellation. Disarmed after `wait_with_output` reaps the leader so it
-/// never signals a recycled PID.
-#[cfg(unix)]
-struct CodingCliGroupGuard {
-    pgid: std::sync::atomic::AtomicI32,
-}
-
-#[cfg(unix)]
-impl CodingCliGroupGuard {
-    fn new(child_pid: Option<u32>) -> Self {
-        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
-        Self {
-            pgid: std::sync::atomic::AtomicI32::new(pgid),
-        }
-    }
-
-    fn disarm(&self) {
-        self.pgid.store(0, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(unix)]
-impl Drop for CodingCliGroupGuard {
-    fn drop(&mut self) {
-        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
-        if pgid <= 0 {
-            return;
-        }
-        // SAFETY: `pgid` was published only after the child spawned in its own
-        // process group (`process_group(0)`); a negative PID targets that
-        // process group and passes no pointers.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
+        capture_coding_cli_output(process, Duration::from_secs(timeout_secs)).await
     }
 }
 
@@ -458,6 +402,21 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).trim(),
             "hello; exit 7 sandboxed"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn runtime_executor_reaps_leader_even_with_descendant_holding_output() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(FakeRuntime {
+            seen_command: Arc::new(Mutex::new(None)),
+        });
+        let executor = RuntimeCodingCliExecutor::shared(runtime, Arc::new(NoopSandbox), true);
+        let mut command = CodingCliCommand::new("/bin/sh", workspace.path().to_path_buf(), 5);
+        command.args(["-c", "printf output; /bin/sleep 60 & exit 7"]);
+        let output = executor.output(command).await.unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"output");
     }
 
     #[tokio::test]
