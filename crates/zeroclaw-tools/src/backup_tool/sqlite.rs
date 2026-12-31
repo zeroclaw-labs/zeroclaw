@@ -23,11 +23,14 @@ const HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const READ_VERSION_OFFSET: usize = 19;
 const JOURNAL_MAGIC: [u8; 4] = [0xd9, 0xd5, 0x05, 0xf9];
 const WAL_MAGIC: [[u8; 4]; 2] = [[0x37, 0x7f, 0x06, 0x82], [0x37, 0x7f, 0x06, 0x83]];
+/// The start of a shared-memory file, which SQLite writes in native byte order.
+const SHM_MAGIC: [[u8; 4]; 1] = [3_007_000_u32.to_ne_bytes()];
 /// The smallest page size, and so the smallest database.
 const MIN_DATABASE_LEN: u64 = 512;
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const BUSY: &str = "tool-backup-error-database-busy";
 const DAMAGED: &str = "tool-backup-error-database-damaged";
+const NEIGHBOUR: &str = "tool-backup-error-database-neighbour";
 const LOCK_WAIT: Duration = if cfg!(test) {
     Duration::from_millis(200)
 } else {
@@ -43,16 +46,8 @@ pub(super) fn is_database(
     target: WriteTarget,
 ) -> anyhow::Result<bool> {
     // Opening a shared-memory file would drop the locks on it, see above.
-    if let Some((owner, _)) = sidecar_owner(name)
-        && src.try_exists(owner)?
-    {
+    if is_sidecar(src, src_path, name, target)? || !can_hold_database(src, Path::new(name))? {
         return Ok(false);
-    }
-    match src.symlink_metadata(name) {
-        Ok(metadata) if metadata.is_file() && metadata.len() >= MIN_DATABASE_LEN => {}
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
     }
     match target {
         WriteTarget::Archive => is_live_database(src, src_path, name),
@@ -76,14 +71,27 @@ pub(super) fn is_sidecar(
     if !is_database(src, src_path, database, target)? {
         return Ok(false);
     }
-    match (target, suffix) {
-        (WriteTarget::Archive, "-shm") => is_in_wal_mode(&src_path.join(database)),
-        // `is_live_database` looked at the content of these.
-        (WriteTarget::Archive, _) => Ok(true),
-        (WriteTarget::Live, "-journal") => may_be_sidecar(src, Path::new(name), &[JOURNAL_MAGIC]),
-        (WriteTarget::Live, "-wal") => may_be_sidecar(src, Path::new(name), &WAL_MAGIC),
-        (WriteTarget::Live, _) => Ok(archived_header(src, database)?.is_some_and(is_wal_header)),
+    let magic = match (target, suffix) {
+        (WriteTarget::Archive, "-shm") => {
+            refuse_ordinary_neighbour(src, src_path, database)?;
+            return is_in_wal_mode(&src_path.join(database), "NORMAL");
+        }
+        (WriteTarget::Live, "-shm") => {
+            return Ok(archived_header(src, database)?.is_some_and(is_wal_header));
+        }
+        (_, "-wal") => &WAL_MAGIC[..],
+        _ => &[JOURNAL_MAGIC][..],
+    };
+    match target {
+        WriteTarget::Archive => may_be_live_sidecar(src, src_path, Path::new(name), magic),
+        WriteTarget::Live => may_be_sidecar(src, Path::new(name), magic),
     }
+}
+
+/// Whether `name` is a regular file that is large enough for a database.
+fn can_hold_database(dir: &Dir, name: &Path) -> std::io::Result<bool> {
+    Ok(metadata_if_present(dir, name)?
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() >= MIN_DATABASE_LEN))
 }
 
 /// The database that `name` would belong to, and the suffix after its name.
@@ -95,10 +103,13 @@ fn sidecar_owner(name: &OsStr) -> Option<(&str, &'static str)> {
 }
 
 /// Whether the live database uses a shared-memory file. The file itself cannot
-/// be read to find out, because closing it would drop the locks on it.
-fn is_in_wal_mode(database: &Path) -> anyhow::Result<bool> {
+/// be read to find out, because closing it would drop the locks on it. With the
+/// locking mode `EXCLUSIVE`, SQLite does not open the shared-memory file, but
+/// other connections to a WAL database make it fail.
+fn is_in_wal_mode(database: &Path, locking_mode: &str) -> anyhow::Result<bool> {
     let mode = open(database, OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|connection| {
         connection.busy_timeout(LOCK_WAIT)?;
+        connection.pragma_update_and_check(None, "locking_mode", locking_mode, |_| Ok(()))?;
         connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
     });
     match mode {
@@ -119,16 +130,19 @@ fn is_wal_header(header: [u8; 20]) -> bool {
     header[READ_VERSION_OFFSET] == 2
 }
 
-/// Write a consistent snapshot of the live database `source` into the archive.
+/// Write a consistent snapshot of the live database `name` into the archive.
 /// The snapshot is a single file without a WAL.
 pub(super) fn snapshot(
-    source: &Path,
+    live: &Dir,
+    live_path: &Path,
     archive: &Dir,
     archive_path: &Path,
     name: &OsStr,
     permissions: Permissions,
     checkpoint: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    refuse_ordinary_neighbour(live, live_path, name)?;
+    let source = &live_path.join(name);
     let destination = archive_path.join(name);
     // Overlapping include directories reach the same database twice.
     remove_if_present(archive, Path::new(name))?;
@@ -203,20 +217,52 @@ pub(super) fn refuse_ordinary_neighbours(
     live: &Dir,
     live_path: &Path,
 ) -> anyhow::Result<()> {
-    let [wal, _, journal] = sidecar_names(name);
-    for (file, magic) in [(wal, &WAL_MAGIC[..]), (journal, &[JOURNAL_MAGIC][..])] {
-        let put_back = || -> anyhow::Result<bool> {
-            Ok(archive.try_exists(&file)?
-                && !is_sidecar(archive, archive_path, file.as_os_str(), WriteTarget::Live)?)
-        };
-        if !may_be_sidecar(live, &file, magic)? && !put_back()? {
-            return Err(refusal(
-                "tool-backup-error-database-neighbour",
-                &live_path.join(&file),
-            ));
+    for file in ordinary_neighbours(live, live_path, name)? {
+        // A connection can hold a neighbour that is a database itself, so
+        // putting that file back does not help.
+        let put_back = !has_database_header(live, live_path, &file)?
+            && archive.try_exists(&file)?
+            && !is_sidecar(archive, archive_path, file.as_os_str(), WriteTarget::Live)?;
+        if !put_back {
+            return Err(refusal(NEIGHBOUR, &live_path.join(&file)));
         }
     }
     Ok(())
+}
+
+/// Fail if SQLite would delete or overwrite an ordinary live file, because of
+/// its name, when it opens the live database `name`.
+fn refuse_ordinary_neighbour(live: &Dir, live_path: &Path, name: &OsStr) -> anyhow::Result<()> {
+    match ordinary_neighbours(live, live_path, name)?.first() {
+        Some(file) => Err(refusal(NEIGHBOUR, &live_path.join(file))),
+        None => Ok(()),
+    }
+}
+
+/// The live files that SQLite would take for its own when it opens the database
+/// `name`, but that it did not write.
+fn ordinary_neighbours(live: &Dir, live_path: &Path, name: &OsStr) -> anyhow::Result<Vec<PathBuf>> {
+    let [wal, shm, journal] = sidecar_names(name);
+    let mut ordinary = Vec::new();
+    for (file, magic) in [(&wal, &WAL_MAGIC[..]), (&journal, &[JOURNAL_MAGIC][..])] {
+        if !may_be_live_sidecar(live, live_path, file, magic)? {
+            ordinary.push(file.clone());
+        }
+    }
+    // Without a WAL file, no connection uses the shared-memory file, so it can
+    // be read. SQLite creates the WAL first and removes it last, so the order
+    // of the first two checks matters. Only a database in WAL mode would
+    // overwrite the file.
+    if ordinary.is_empty()
+        && live.try_exists(&shm)?
+        && !live.try_exists(&wal)?
+        && !may_be_live_sidecar(live, live_path, &shm, &SHM_MAGIC)?
+        && has_database_header(live, live_path, Path::new(name))?
+        && is_in_wal_mode(&live_path.join(name), "EXCLUSIVE")?
+    {
+        ordinary.push(shm);
+    }
+    Ok(ordinary)
 }
 
 /// Fail if `name` is a file that a live database uses. An ordinary file must
@@ -478,14 +524,40 @@ fn open(path: &Path, access: OpenFlags) -> rusqlite::Result<Connection> {
 fn is_live_database(dir: &Dir, dir_path: &Path, name: &OsStr) -> anyhow::Result<bool> {
     // SQLite takes any neighbour with a journal or WAL name for its own, and
     // can delete it, before it looks at the file itself.
-    let [wal, _, journal] = sidecar_names(name);
-    if !may_be_sidecar(dir, &journal, &[JOURNAL_MAGIC])? || !may_be_sidecar(dir, &wal, &WAL_MAGIC)?
-    {
-        return Ok(false);
+    if !ordinary_neighbours(dir, dir_path, name)?.is_empty() {
+        return has_database_header(dir, dir_path, Path::new(name));
     }
     let probe = open(&dir_path.join(name), OpenFlags::SQLITE_OPEN_READ_WRITE)
         .and_then(|connection| connection.query_row("PRAGMA schema_version", [], |_| Ok(())));
     Ok(!matches!(probe, Err(error) if error.sqlite_error_code() == Some(ErrorCode::NotADatabase)))
+}
+
+/// Whether the live file `name` starts like a database. SQLite reads only this
+/// file, not its neighbours, and keeps the locks that this process holds on it.
+fn has_database_header(dir: &Dir, dir_path: &Path, name: &Path) -> anyhow::Result<bool> {
+    if !can_hold_database(dir, name)? {
+        return Ok(false);
+    }
+    let path = dir_path.join(name);
+    let encoded = urlencoding::encode_binary(path.as_os_str().as_encoded_bytes());
+    let uri = format!("file:{encoded}?immutable=1");
+    let probe = open(
+        Path::new(&uri),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .and_then(|connection| connection.query_row("PRAGMA schema_version", [], |_| Ok(())));
+    Ok(!matches!(probe, Err(error) if error.sqlite_error_code() == Some(ErrorCode::NotADatabase)))
+}
+
+/// `may_be_sidecar` for a live file. That file can be an open database, which
+/// must not be read directly.
+fn may_be_live_sidecar(
+    dir: &Dir,
+    dir_path: &Path,
+    name: &Path,
+    magic: &[[u8; 4]],
+) -> anyhow::Result<bool> {
+    Ok(!has_database_header(dir, dir_path, name)? && may_be_sidecar(dir, name, magic)?)
 }
 
 /// Whether SQLite could have written the file `name`, if it exists. SQLite

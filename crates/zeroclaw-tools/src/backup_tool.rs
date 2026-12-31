@@ -1186,7 +1186,8 @@ fn copy_dir_recursive(
                 let checkpoint = || cancellation.checkpoint();
                 match target {
                     WriteTarget::Archive => sqlite::snapshot(
-                        &source_child_path,
+                        src,
+                        src_path,
                         dst,
                         dst_path,
                         &name,
@@ -3031,6 +3032,128 @@ mod tests {
         let restored = restore(&tool, &name).await;
         assert!(restored.success, "{:?}", restored.error);
         assert_eq!(notes(&open_live_db(tmp.path())), ["kept"]);
+    }
+
+    #[tokio::test]
+    async fn a_database_named_like_a_sidecar_of_an_ordinary_file_is_copied_through_sqlite() {
+        let long_text = "plain text ".repeat(100);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            for text in ["short", long_text.as_str()] {
+                let tmp = TempDir::new().unwrap();
+                let memory = tmp.path().join("memory");
+                std::fs::create_dir_all(&memory).unwrap();
+                let ordinary = memory.join("notes");
+                std::fs::write(&ordinary, text).unwrap();
+                let path = memory.join(format!("notes{suffix}"));
+                let live = rusqlite::Connection::open(&path).unwrap();
+                live.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE notes (body TEXT);")
+                    .unwrap();
+                add_note(&live, "before backup");
+                let tool = make_tool(&tmp);
+                let name = create(&tool).await;
+                let archived = tmp.path().join("backups").join(&name).join("memory");
+                assert_eq!(
+                    file_names(&archived),
+                    ["notes".to_owned(), format!("notes{suffix}")]
+                );
+                add_note(&live, "after backup");
+                std::fs::write(&ordinary, "changed").unwrap();
+
+                let restored = restore(&tool, &name).await;
+
+                assert!(restored.success, "{suffix}: {:?}", restored.error);
+                assert_eq!(std::fs::read_to_string(&ordinary).unwrap(), text);
+                assert_eq!(notes(&live), ["before backup"]);
+                add_note(&live, "after restore");
+                drop(live);
+                let reopened = rusqlite::Connection::open(&path).unwrap();
+                assert_eq!(notes(&reopened), ["before backup", "after restore"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_refuses_an_open_database_with_an_ordinary_journal_neighbour() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        add_note(&live, "only in the WAL");
+        let ordinary = tmp.path().join(format!("{DB}-journal"));
+        std::fs::write(&ordinary, "ordinary").unwrap();
+        let tool = make_tool(&tmp);
+
+        let refused = run(&tool, json!({"command": "create"})).await;
+
+        assert!(refused.error.unwrap().contains("Move it first"));
+        assert_eq!(std::fs::read_to_string(&ordinary).unwrap(), "ordinary");
+        std::fs::rename(&ordinary, tmp.path().join("memory/moved")).unwrap();
+        // Windows keeps the directory of the refused backup, which can have the
+        // name of the next one.
+        std::fs::remove_dir_all(tmp.path().join("backups")).unwrap();
+        let name = create(&tool).await;
+        let archived = tmp.path().join("backups").join(&name);
+        assert_eq!(file_names(&archived.join("memory")), ["moved", "notes.db"]);
+        let copy = rusqlite::Connection::open(archived.join(DB)).unwrap();
+        assert_eq!(notes(&copy), ["only in the WAL"]);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_file_with_the_shared_memory_name_of_a_wal_database_is_not_overwritten() {
+        for is_database in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            add_note(&open_live_db(tmp.path()), "in the backup");
+            create_rollback_db(&tmp.path().join("backups/backup-old"));
+            let neighbour = tmp.path().join(format!("{DB}-shm"));
+            let other = is_database.then(|| {
+                let other = rusqlite::Connection::open(&neighbour).unwrap();
+                other
+                    .execute_batch("CREATE TABLE notes (body TEXT)")
+                    .unwrap();
+                other
+            });
+            if other.is_none() {
+                std::fs::write(&neighbour, "text").unwrap();
+            }
+            let content = std::fs::read(&neighbour).unwrap();
+            let tool = make_tool(&tmp);
+
+            for refused in [
+                restore(&tool, "backup-old").await,
+                run(&tool, json!({"command": "create"})).await,
+            ] {
+                assert!(refused.error.unwrap().contains("Move it first"));
+                assert_eq!(std::fs::read(&neighbour).unwrap(), content);
+            }
+
+            if let Some(other) = other {
+                add_note(&other, "kept");
+                drop(other);
+                let reopened = rusqlite::Connection::open(&neighbour).unwrap();
+                assert_eq!(notes(&reopened), ["kept"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_to_lose_a_database_with_a_journal_name() {
+        let tmp = TempDir::new().unwrap();
+        let live = open_live_db(tmp.path());
+        let archived = tmp.path().join("backups/backup-old/memory");
+        create_rollback_db(&tmp.path().join("backups/backup-old"));
+        std::fs::copy(archived.join("notes.db"), archived.join("notes.db-journal")).unwrap();
+        let neighbour = tmp.path().join(format!("{DB}-journal"));
+        let other = rusqlite::Connection::open(&neighbour).unwrap();
+        other
+            .execute_batch("CREATE TABLE notes (body TEXT)")
+            .unwrap();
+
+        let refused = restore(&make_tool(&tmp), "backup-old").await;
+
+        assert!(refused.error.unwrap().contains("Move it first"));
+        add_note(&other, "kept");
+        drop(other);
+        let reopened = rusqlite::Connection::open(&neighbour).unwrap();
+        assert_eq!(notes(&reopened), ["kept"]);
+        assert!(notes(&live).is_empty());
     }
 
     /// A database in rollback-journal mode, which never uses a `-shm` file.
