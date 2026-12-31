@@ -566,6 +566,14 @@ impl Chat {
                 TurnEnd::AuthRequired if !renewed => {
                     renewed = true;
                     if let Err(failure) = self.core.renew().await {
+                        if let Err(code) = crate::dashboard_session::session_admits_now(
+                            &mut self.watch,
+                            &self.state,
+                        )
+                        .await
+                        {
+                            return Some(Stop::Close(code));
+                        }
                         return turn_failed(sender, failure).await;
                     }
                 }
@@ -911,6 +919,11 @@ impl Chat {
                 Ok(result)
             }
             Err(failure) => {
+                if let Err(code) =
+                    crate::dashboard_session::session_admits_now(&mut self.watch, &self.state).await
+                {
+                    return Err(code);
+                }
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)

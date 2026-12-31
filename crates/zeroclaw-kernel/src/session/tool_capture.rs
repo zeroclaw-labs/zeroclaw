@@ -76,6 +76,7 @@ impl ToolScope {
     fn approval_resolution_event(
         &self,
         expected_request_id: &str,
+        expected_invocation: &InvocationId,
     ) -> anyhow::Result<Option<SessionEvent>> {
         let mut through = self.owner.store.head(&self.stream)?;
         while through.sequence > 0 {
@@ -92,6 +93,7 @@ impl ToolScope {
                     &event.body.data,
                     EventData::ApprovalResolved { request_id, .. }
                         if request_id == expected_request_id
+                            || event.invocation_id.as_ref() == Some(expected_invocation)
                 )
             }) {
                 return Ok(Some(event));
@@ -540,7 +542,7 @@ impl PreparedToolPort for PreparedTool {
                             // may retain the event while rebuilding that index.
                             Some(
                                 scope
-                                    .approval_resolution_event(&request_id)?
+                                    .approval_resolution_event(&request_id, &invocation)?
                                     .ok_or_else(|| {
                                         anyhow::Error::msg("approval_resolution_absent")
                                     })?
