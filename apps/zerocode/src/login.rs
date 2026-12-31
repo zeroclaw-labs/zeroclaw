@@ -564,7 +564,7 @@ pub(crate) async fn renew_expired(
     let mut gateway_section = login.gateway_tls.clone();
     eprintln!("{}", i18n::t("zc-login-expired"));
     let reissue_managed =
-        force && should_reissue_managed_certificate(config_dir, &uri, &section, cli)?;
+        force && should_reissue_managed_certificate(config_dir, uri, &section, cli)?;
     let mut renewed = authenticate(
         uri,
         &login.enroll_url,

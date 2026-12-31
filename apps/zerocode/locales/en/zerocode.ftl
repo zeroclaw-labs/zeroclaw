@@ -64,10 +64,10 @@ zc-app-quit-prompt = Quit zerocode?
 zc-app-quit-explainer = The TUI closes. The daemon keeps running; reconnect anytime.
 zc-app-relogin-title = OIDC session ended
 zc-app-relogin-body = The daemon requires authentication again ({ $reason }). Log in again to reconnect, or exit zerocode.
-zc-app-relogin-login = log in again
-zc-app-relogin-exit = exit
-zc-app-relogin-controls = { $login_chords } = { $login }   { $exit_chords } = { $exit }
-zc-app-relogin-status = Authentication required — log in again or exit ({ $reason })
+zc-app-relogin-login = { $chords } = log in again
+zc-app-relogin-exit = { $chords } = exit
+zc-app-relogin-retry = Sign-in or reconnect failed. Your drafts and queued messages are still here. Try again or exit.
+zc-app-relogin-status = Authentication required
 zc-app-auth-required-status = Daemon unavailable — restart required ({ $reason })
 zc-app-reload-status-signalled = Daemon reload signalled — reconnecting…
 zc-app-reload-confirm-row = { $confirm_chord } = reload   { $cancel_chord } = cancel

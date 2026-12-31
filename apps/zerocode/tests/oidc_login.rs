@@ -26,6 +26,15 @@ use wiremock::{
 const TOKEN: &str = "synthetic-oidc-access-token-never-print";
 const REFRESHED_TOKEN: &str = "synthetic-oidc-refreshed-token-never-print";
 
+#[derive(Default)]
+struct TuiScenario {
+    refuse_health: std::sync::atomic::AtomicBool,
+    deny_device_poll: std::sync::atomic::AtomicBool,
+    drop_reconnect: AtomicUsize,
+    resume_count: AtomicUsize,
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     target: String,
@@ -49,6 +58,10 @@ impl Fixture {
     }
 
     async fn with_certificate(reject: bool, expired: bool) -> Self {
+        Self::build(reject, expired, None).await
+    }
+
+    async fn build(reject: bool, expired: bool, scenario: Option<Arc<TuiScenario>>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -99,6 +112,7 @@ impl Fixture {
         let reject_counter = auth_rejections.clone();
         let grant_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let grant_refresh_flag = grant_refresh.clone();
+        let tui_scenario = scenario.clone();
         let tls_task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -107,6 +121,7 @@ impl Fixture {
                 let refresh_counter = refresh_counter.clone();
                 let reject_counter = reject_counter.clone();
                 let grant_refresh_flag = grant_refresh_flag.clone();
+                let scenario = tui_scenario.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(stream).await else {
                         return;
@@ -145,6 +160,21 @@ impl Fixture {
                                 }
                             }
                             Some("initialize") => {
+                                if let Some(scenario) = &scenario
+                                    && request["params"]["tui_id"] == "tui_fixture"
+                                {
+                                    assert_eq!(request["params"]["tui_sig"], "fixture-signature");
+                                    if scenario
+                                        .drop_reconnect
+                                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                            n.checked_sub(1)
+                                        })
+                                        .is_ok()
+                                    {
+                                        break;
+                                    }
+                                    scenario.resume_count.fetch_add(1, Ordering::SeqCst);
+                                }
                                 let expected_token = if grant_refresh_flag.load(Ordering::SeqCst) {
                                     REFRESHED_TOKEN
                                 } else {
@@ -161,8 +191,77 @@ impl Fixture {
                                 if reject || reject_once {
                                     json!({"jsonrpc":"2.0", "id":request["id"], "error":{"code":-32010,"message":"authentication refused"}})
                                 } else {
-                                    json!({"jsonrpc":"2.0", "id":request["id"], "result":{"server_version":env!("CARGO_PKG_VERSION"),"commands":[]}})
+                                    json!({"jsonrpc":"2.0", "id":request["id"], "result":{"server_version":env!("CARGO_PKG_VERSION"),"commands":[],"tui_id":"tui_fixture","tui_sig":"fixture-signature"}})
                                 }
+                            }
+                            Some(method) if scenario.is_some() => {
+                                let scenario = scenario.as_ref().unwrap();
+                                let id = &request["id"];
+                                let mut response = json!({"jsonrpc":"2.0", "id":id});
+                                let result = match method {
+                                    "config/sections" => json!({"sections":[]}),
+                                    "config/templates" => json!({"templates":[]}),
+                                    "logs/subscribe" => Value::Null,
+                                    "agents/status" => {
+                                        json!({"agents":[{"alias":"fixture-agent","enabled":true}]})
+                                    }
+                                    "session/list" | "session/list-acp" => json!({"sessions":[]}),
+                                    "tui/list" => json!({"tuis":[]}),
+                                    "session/new" => {
+                                        if !request["params"]["session_id"].is_null() {
+                                            assert_eq!(
+                                                request["params"]["session_id"],
+                                                "session-fixture"
+                                            );
+                                            assert_eq!(request["params"]["tui_id"], "tui_fixture");
+                                        }
+                                        json!({"session_id":"session-fixture"})
+                                    }
+                                    "session/messages" => {
+                                        json!({"total":1,"messages":[{"role":"assistant","content":"Restored fixture history"}]})
+                                    }
+                                    "session/prompt" => {
+                                        let prompt = request["params"]["prompt"].as_str().unwrap();
+                                        scenario.prompts.lock().unwrap().push(prompt.to_owned());
+                                        if prompt == "running-turn" {
+                                            continue;
+                                        }
+                                        let terminal_update = json!({
+                                            "jsonrpc":"2.0", "method":"session/update",
+                                            "params":{
+                                                "type":"turn_complete", "session_id":"session-fixture",
+                                                "outcome":"completed", "content":"Fixture turn complete",
+                                                "client_turn_generation":request["params"]["client_turn_generation"],
+                                            },
+                                        });
+                                        ws.send(Message::Text(terminal_update.to_string().into()))
+                                            .await
+                                            .unwrap();
+                                        json!({"stop_reason":"end_turn"})
+                                    }
+                                    "session/cancel" => json!({}),
+                                    "session/state" => json!({"state":"idle"}),
+                                    "health" if scenario.refuse_health.load(Ordering::SeqCst) => {
+                                        response["error"] = json!({"code":-32010,"message":"fixture session expired"});
+                                        ws.send(Message::Text(response.to_string().into()))
+                                            .await
+                                            .unwrap();
+                                        continue;
+                                    }
+                                    "health" => json!({"status":"ok"}),
+                                    _ => {
+                                        if id.is_null() {
+                                            continue;
+                                        }
+                                        response["error"] = json!({"code":-32601,"message":"unavailable in fixture"});
+                                        ws.send(Message::Text(response.to_string().into()))
+                                            .await
+                                            .unwrap();
+                                        continue;
+                                    }
+                                };
+                                response["result"] = result;
+                                response
                             }
                             other => panic!("unexpected RPC method: {other:?}"),
                         };
@@ -188,9 +287,15 @@ impl Fixture {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/oidc/corp/device/poll"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"status":"granted","token":{"access_token":TOKEN,"expires_in":3600}}),
-            ))
+            .respond_with(move |_: &wiremock::Request| {
+                if scenario.as_ref().is_some_and(|scenario| scenario.deny_device_poll.load(Ordering::SeqCst)) {
+                    ResponseTemplate::new(403).set_body_json(json!({"error":"access_denied"}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        json!({"status":"granted","token":{"access_token":TOKEN,"expires_in":3600}}),
+                    )
+                }
+            })
             .mount(&gateway)
             .await;
         Mock::given(method("POST"))
@@ -1008,4 +1113,216 @@ async fn external_certificate_relogin_and_cli_override_do_not_reissue_certificat
         1,
         "CLI client certificate override must not request a managed certificate"
     );
+}
+
+#[cfg(unix)]
+mod interactive {
+    use super::*;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    struct Terminal {
+        master: File,
+        child: tokio::process::Child,
+        output: Vec<u8>,
+    }
+
+    impl Terminal {
+        fn spawn(mut cmd: tokio::process::Command, width: u16) -> Self {
+            let (mut master, mut slave) = (-1, -1);
+            let size = libc::winsize {
+                ws_row: 24,
+                ws_col: width,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty initializes both descriptors, each owned once below.
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &size,
+                    )
+                },
+                0
+            );
+            let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+            // SAFETY: these descriptors are live. The child inherits only its
+            // slave stdio, not a second copy of the master.
+            unsafe {
+                for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+                    assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+                }
+                assert_eq!(
+                    libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                    0
+                );
+            }
+            let child = cmd
+                .env("TERM", "xterm-256color")
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave))
+                .spawn()
+                .unwrap();
+            Self {
+                master,
+                child,
+                output: Vec::new(),
+            }
+        }
+
+        fn input(&mut self, bytes: &[u8]) {
+            self.master.write_all(bytes).unwrap();
+        }
+
+        fn drain(&mut self) {
+            let mut buf = [0; 8192];
+            loop {
+                match self.master.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => self.output.extend_from_slice(&buf[..n]),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.raw_os_error() == Some(libc::EIO) =>
+                    {
+                        break;
+                    }
+                    Err(e) => panic!("read test terminal: {e}"),
+                }
+            }
+        }
+
+        async fn wait_for(&mut self, from: usize, text: &str) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    self.drain();
+                    if self.output[from..]
+                        .windows(text.len())
+                        .any(|window| window == text.as_bytes())
+                    {
+                        break;
+                    }
+                    assert!(
+                        self.child.try_wait().unwrap().is_none(),
+                        "zerocode exited while waiting for {text:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "did not render {text:?}: {}",
+                    String::from_utf8_lossy(&self.output[from..])
+                )
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_relogin_retries_without_losing_draft_or_replaying_queue() {
+        let scenario = Arc::new(TuiScenario::default());
+        let f = Fixture::build(false, false, Some(scenario.clone())).await;
+        let output = f.first_contact().output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(f.config()).unwrap()).unwrap();
+        // Force --connect to select a saved login other than the default.
+        config["connection"]["wss"] =
+            toml::from_str("uri = 'wss://unused.example/rpc'\ndirect_attempts = 1\n").unwrap();
+        std::fs::write(f.config(), toml::to_string(&config).unwrap()).unwrap();
+
+        let mut cmd = f.plain_startup();
+        cmd.args(["--connect", &f.target, "--agent", "fixture-agent"]);
+        let capture = std::env::var_os("ZC_TEST_RELOGIN_MODAL_CAPTURE");
+        let width = capture.as_ref().map_or(50, |_| {
+            std::env::var("ZC_TEST_RELOGIN_MODAL_WIDTH")
+                .ok()
+                .map_or(50, |width| width.parse::<u16>().expect("terminal width"))
+        });
+        let mut term = Terminal::spawn(cmd, width);
+        term.wait_for(0, "Type to chat").await;
+        // Hold one prompt open. The fixture declines steering, so later
+        // submissions queue behind that turn instead of reaching the daemon.
+        term.input(b"\x1b[200~running-turn\x1b[201~\r");
+        term.wait_for(0, "(working)").await;
+        term.input(b"\x1b[200~queued-one\x1b[201~\r\x1b[200~queued-two\x1b[201~\r\x1bp");
+        term.input(b"\x1b[200~keep-my-draft\x1b[201~");
+        term.wait_for(0, "keep-my-draft").await;
+        assert_eq!(&*scenario.prompts.lock().unwrap(), &["running-turn"]);
+
+        scenario.refuse_health.store(true, Ordering::SeqCst);
+        term.wait_for(0, "Esc/q/Q = exit").await;
+        assert!(
+            term.output
+                .windows(b"Enter/l/L = log in again".len())
+                .any(|part| part == b"Enter/l/L = log in again")
+        );
+        scenario.refuse_health.store(false, Ordering::SeqCst);
+        if let Some(path) = &capture {
+            std::fs::write(path, &term.output).unwrap();
+        }
+        let mut from = term.output.len();
+        scenario.deny_device_poll.store(true, Ordering::SeqCst);
+        term.input(b"\r");
+        term.wait_for(from, "Sign-in or reconnect failed").await;
+        assert_eq!(&*scenario.prompts.lock().unwrap(), &["running-turn"]);
+
+        scenario.deny_device_poll.store(false, Ordering::SeqCst);
+        scenario.drop_reconnect.store(1, Ordering::SeqCst);
+        from = term.output.len();
+        term.input(b"\r");
+        term.wait_for(from, "Sign-in or reconnect failed").await;
+        assert_eq!(scenario.drop_reconnect.load(Ordering::SeqCst), 0);
+        assert_eq!(&*scenario.prompts.lock().unwrap(), &["running-turn"]);
+
+        from = term.output.len();
+        term.input(b"\r");
+        term.wait_for(from, "keep-my-draft").await;
+        term.wait_for(from, "Restored fixture history").await;
+        assert_eq!(scenario.resume_count.load(Ordering::SeqCst), 1);
+        assert_eq!(f.cert_requests().await, 3);
+        assert_eq!(&*scenario.prompts.lock().unwrap(), &["running-turn"]);
+
+        // Release the paused queue once, then let the daemon's normal
+        // completion notification drive the second item.
+        term.input(b"\x1bp");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                term.drain();
+                if scenario.prompts.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both queued messages should dispatch");
+        term.input(b"\r");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                term.drain();
+                if scenario.prompts.lock().unwrap().len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the restored draft should still be editable and sendable");
+        assert_eq!(
+            &*scenario.prompts.lock().unwrap(),
+            &["running-turn", "queued-one", "queued-two", "keep-my-draft"]
+        );
+        term.child.kill().await.unwrap();
+    }
 }

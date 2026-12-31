@@ -1408,81 +1408,46 @@ async fn run() -> anyhow::Result<()> {
         enroll::maybe_renew(&rpc, &active_credentials).await;
     }
 
-    let mut rpc = Arc::new(rpc);
-    let mut initial_leg = initial_leg;
-    let reconnect_state = cli.initial_reconnect_state();
+    let relogin_available = selected_uri
+        .as_deref()
+        .is_some_and(|uri| loaded_config.connection.logins.contains_key(uri))
+        && matches!(&target, ConnectTarget::Wss(route)
+        if route.auth.can_refresh(
+            route.tls.client_cert_path.is_some() && route.tls.client_key_path.is_some()
+        ));
     let open_sessions =
         app::OpenSessionsLaunch::new(loaded_config.sidebar.restore_sessions, cli.fresh);
-
     let mut term = config_manager::init_terminal()?;
     TERMINAL_ACTIVE.store(true, Ordering::Relaxed);
 
-    let mut relogin_carryover: Option<Box<app::ReloginCarryover>> = None;
-
-    loop {
-        let relogin_available = selected_uri
-            .as_deref()
-            .is_some_and(|uri| loaded_config.connection.logins.contains_key(uri))
-            && matches!(&target, ConnectTarget::Wss(route)
-            if route.auth.can_refresh(
-                route.tls.client_cert_path.is_some() && route.tls.client_key_path.is_some()
-            ));
-        let result = run_until_exit(
-            Arc::clone(&rpc),
-            &mut term,
-            &target,
-            app::AppReconnectOptions::new(Arc::clone(&reconnect_state), relogin_available)
-                .with_relogin_carryover(relogin_carryover.take()),
-            &local_config_dir,
-            owned_daemon_pid,
-            initial_leg,
-            open_sessions,
-            #[cfg(unix)]
-            shutdown_signals
-                .as_mut()
-                .expect("Unix connection path installs shutdown signal handlers"),
-        )
-        .await;
-
-        TERMINAL_ACTIVE.store(false, Ordering::Relaxed);
-        config_manager::restore_terminal(&mut term)?;
-
-        if let Ok(app::RunOutcome::Relogin(carryover)) = result {
-            // The app asked for renewal. The terminal is back in cooked mode,
-            // so the existing device/browser flow can print its prompts before
-            // we reconnect and enter the alternate screen again.
-            rpc.shutdown();
-            #[cfg(unix)]
-            let renewed = tokio::select! {
-                result = login::renew_expired(
-                    &local_config_dir,
-                    &mut loaded_config,
-                    selected_uri.as_deref(),
-                    true,
-                    &cli,
-                ) => result,
-                _ = shutdown_signals
-                    .as_mut()
-                    .expect("Unix connection path installs shutdown signal handlers")
-                    .recv() => return Ok(()),
+    let result = run_until_exit(
+        Arc::new(rpc),
+        &mut term,
+        &mut target,
+        app::AppReconnectOptions {
+            state: cli.initial_reconnect_state(),
+            relogin_available,
+        },
+        &local_config_dir,
+        owned_daemon_pid,
+        initial_leg,
+        open_sessions,
+        async |target: &mut ConnectTarget, prev_id: Option<&str>, prev_sig: Option<&str>| {
+            let ConnectTarget::Wss(route) = target else {
+                anyhow::bail!("interactive re-login requires a WSS route");
             };
-            #[cfg(not(unix))]
-            let renewed = login::renew_expired(
+            login::renew_expired(
                 &local_config_dir,
                 &mut loaded_config,
                 selected_uri.as_deref(),
                 true,
                 &cli,
             )
-            .await;
-            renewed?;
+            .await?;
             let renewed_expires_at = selected_uri
                 .as_deref()
                 .and_then(|uri| loaded_config.connection.logins.get(uri))
                 .and_then(|login| login.expires_at);
-            let ConnectTarget::Wss(route) = &mut target else {
-                anyhow::bail!("interactive re-login requires a WSS route");
-            };
             route.auth.replace_credentials(
                 loaded_config.connection.wss.auth_token.clone(),
                 loaded_config.connection.wss.auth_provider.clone(),
@@ -1491,72 +1456,57 @@ async fn run() -> anyhow::Result<()> {
                 false,
             );
             route.tls = login::tls_from(&loaded_config.connection.wss.tls);
-            let prev_tui_id = carryover.prev_tui_id.as_deref();
-            let prev_tui_sig = carryover.prev_tui_sig.as_deref();
-            #[cfg(unix)]
-            let connected = tokio::select! {
-                result = route.connect_preferred(prev_tui_id, prev_tui_sig) => result,
-                _ = shutdown_signals
-                    .as_mut()
-                    .expect("Unix connection path installs shutdown signal handlers")
-                    .recv() => return Ok(()),
-            };
-            #[cfg(not(unix))]
-            let connected = route.connect_preferred(prev_tui_id, prev_tui_sig).await;
-            let (new_rpc, leg) = connected?;
-            rpc = Arc::new(new_rpc);
-            initial_leg = leg;
-            relogin_carryover = Some(carryover);
-            term = config_manager::init_terminal()?;
-            TERMINAL_ACTIVE.store(true, Ordering::Relaxed);
-            continue;
-        }
+            route.connect_preferred(prev_id, prev_sig).await
+        },
+        #[cfg(unix)]
+        shutdown_signals
+            .as_mut()
+            .expect("Unix connection path installs shutdown signal handlers"),
+    )
+    .await;
 
-        break result.map(|_| ());
+    if TERMINAL_ACTIVE.swap(false, Ordering::Relaxed) {
+        config_manager::restore_terminal(&mut term)?;
     }
+    result
 }
 
-/// Runs the TUI under Unix shutdown handlers so the terminal is restored on
-/// SIGINT, SIGTERM, SIGHUP, or SIGQUIT instead of dying mid-draw. `app::run` owns the full session
-/// lifecycle — including in-loop reconnection and recovery — and returns
-/// when the user quits or requests interactive re-login.
+/// Runs the session lifecycle under Unix shutdown handlers, including when
+/// re-login temporarily releases the terminal for the device/browser flow.
 async fn run_until_exit(
     rpc: Arc<client::RpcClient>,
     term: &mut config_manager::Term,
-    target: &ConnectTarget,
+    target: &mut ConnectTarget,
     reconnect_options: app::AppReconnectOptions,
     config_dir: &std::path::Path,
     owned_daemon_pid: Option<u32>,
     initial_leg: ActiveLeg,
     open_sessions: app::OpenSessionsLaunch,
+    renew_login: impl AsyncFnMut(
+        &mut ConnectTarget,
+        Option<&str>,
+        Option<&str>,
+    ) -> anyhow::Result<(client::RpcClient, ActiveLeg)>,
     #[cfg(unix)] shutdown_signals: &mut ShutdownSignals,
-) -> anyhow::Result<app::RunOutcome> {
-    let label = target.label();
-    let insecure_tls = target.insecure_tls();
-
+) -> anyhow::Result<()> {
+    let app = app::run(
+        rpc,
+        term,
+        reconnect_options,
+        config_dir,
+        target,
+        owned_daemon_pid,
+        initial_leg,
+        open_sessions,
+        renew_login,
+    );
     #[cfg(unix)]
-    {
-        tokio::select! {
-            r = app::run(rpc, term, &label, insecure_tls, reconnect_options, config_dir, target, owned_daemon_pid, initial_leg, open_sessions) => r,
-            _ = shutdown_signals.recv() => Ok(app::RunOutcome::Quit),
-        }
-    }
+    return tokio::select! {
+        result = app => result,
+        _ = shutdown_signals.recv() => Ok(()),
+    };
     #[cfg(not(unix))]
-    {
-        app::run(
-            rpc,
-            term,
-            &label,
-            insecure_tls,
-            reconnect_options,
-            config_dir,
-            target,
-            owned_daemon_pid,
-            initial_leg,
-            open_sessions,
-        )
-        .await
-    }
+    app.await
 }
 
 pub(crate) fn spawn_owned_ephemeral_daemon(

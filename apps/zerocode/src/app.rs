@@ -731,51 +731,11 @@ pub struct CrossReconnectState {
 
 pub type SharedReconnectState = Arc<Mutex<CrossReconnectState>>;
 
-/// State carried across an interactive OIDC re-login so the reconnected
-/// client reclaims its TUI identity and reattaches to every open session
-/// with its daemon-retained history instead of starting blank and orphaning
-/// the previous sessions on the daemon.
-pub(crate) struct ReloginCarryover {
-    pub prev_tui_id: Option<String>,
-    pub prev_tui_sig: Option<String>,
-    pub resume_chat: Vec<chat::ResumeEntry>,
-    pub resume_acp: Vec<chat::ResumeEntry>,
-    pub sidebar_order: Vec<(chat::PaneKind, String)>,
-    pub mode: Mode,
-    pub last_session_pane: Option<chat::PaneKind>,
-}
-
-/// How [`run`] ended: normal user quit, or an interactive OIDC re-login
-/// request carrying the open sessions and TUI identity to reclaim.
-pub(crate) enum RunOutcome {
-    Quit,
-    Relogin(Box<ReloginCarryover>),
-}
-
 /// Reconnect state shared with the process owner, plus whether this route can
-/// offer an interactive OIDC renewal when authentication is rejected.
+/// offer interactive OIDC renewal when authentication is rejected.
 pub(crate) struct AppReconnectOptions {
-    state: SharedReconnectState,
-    relogin_available: bool,
-    relogin_carryover: Option<Box<ReloginCarryover>>,
-}
-
-impl AppReconnectOptions {
-    pub(crate) fn new(state: SharedReconnectState, relogin_available: bool) -> Self {
-        Self {
-            state,
-            relogin_available,
-            relogin_carryover: None,
-        }
-    }
-
-    pub(crate) fn with_relogin_carryover(
-        mut self,
-        carryover: Option<Box<ReloginCarryover>>,
-    ) -> Self {
-        self.relogin_carryover = carryover;
-        self
-    }
+    pub state: SharedReconnectState,
+    pub relogin_available: bool,
 }
 
 /// Whether this launch reopens the saved sidebar list and keeps it current.
@@ -1231,8 +1191,19 @@ fn relogin_reason(state: &ConnectionState) -> Option<&str> {
     }
 }
 
-fn relogin_modal_open(state: &ConnectionState, relogin_available: bool) -> bool {
-    relogin_available && relogin_reason(state).is_some()
+/// `None` routes to the panes. `Some(None)` consumes input without taking a
+/// modal action (including the event that arrived before its first draw).
+fn relogin_modal_dispatch(
+    drawn: bool,
+    live_state: &ConnectionState,
+    available: bool,
+    event: &Event,
+) -> Option<Option<ReloginAction>> {
+    let open = available && relogin_reason(live_state).is_some();
+    (drawn || open).then(|| match event {
+        Event::Key(key) if drawn && open => relogin_modal_action(key),
+        _ => None,
+    })
 }
 
 fn relogin_modal_action(key: &KeyEvent) -> Option<ReloginAction> {
@@ -1808,19 +1779,22 @@ fn ephemeral_daemon_pid_alive(_pid: u32) -> bool {
 pub async fn run(
     rpc: Arc<RpcClient>,
     term: &mut config_manager::Term,
-    connect_label: &str,
-    insecure_tls: bool,
     reconnect_options: AppReconnectOptions,
     config_dir: &std::path::Path,
-    target: &crate::ConnectTarget,
+    target: &mut crate::ConnectTarget,
     mut owned_daemon_pid: Option<u32>,
     initial_leg: crate::ActiveLeg,
     open_sessions: OpenSessionsLaunch,
-) -> Result<RunOutcome> {
+    mut renew_login: impl AsyncFnMut(
+        &mut crate::ConnectTarget,
+        Option<&str>,
+        Option<&str>,
+    ) -> Result<(RpcClient, crate::ActiveLeg)>,
+) -> Result<()> {
+    let connect_label = target.label();
     let AppReconnectOptions {
         state: reconnect_state,
         relogin_available,
-        relogin_carryover,
     } = reconnect_options;
     let mut mode = Mode::Dashboard;
     let max_tracked_sessions_per_pane =
@@ -1841,6 +1815,7 @@ pub async fn run(
     let mut ephemeral_respawn_done = false;
     let mut needs_intervention = false;
     let mut auth_reconnect_halted = false;
+    let mut relogin_failed = false;
     let mut disconnected_at: Option<Instant> = None;
     let mut pending_respawn: Option<crate::SpawnedDaemon> = None;
 
@@ -1856,10 +1831,10 @@ pub async fn run(
     let mut rpc = rpc;
 
     macro_rules! build_panes {
-        ($resume_chat:expr, $resume_acp:expr) => {
+        ($resume_chat:expr, $resume_acp:expr, $preparing:expr) => {
             async {
                 let mut dashboard_pane =
-                    dashboard::Dashboard::new(rpc.clone(), connect_label, insecure_tls);
+                    dashboard::Dashboard::new(rpc.clone(), &connect_label, target.insecure_tls());
                 dashboard_pane.init().await?;
                 let mut config_app = config_manager::App::new(rpc.clone(), config_dir);
                 config_app.init().await?;
@@ -1872,6 +1847,9 @@ pub async fn run(
                 // so the rebuilt pane reattaches every daemon-retained session
                 // (focused + sidebar backgrounds) instead of minting a fresh
                 // one. Empty on first build.
+                if $preparing {
+                    acp_pane.prepare_session_handoff();
+                }
                 acp_pane.set_resume_sessions($resume_acp);
                 acp_pane.init().await?;
                 let mut chat_pane = chat::Chat::new_with_max_tracked_sessions(
@@ -1879,22 +1857,17 @@ pub async fn run(
                     chat::PaneKind::Chat,
                     max_tracked_sessions_per_pane,
                 );
+                if $preparing {
+                    chat_pane.prepare_session_handoff();
+                }
                 chat_pane.set_resume_sessions($resume_chat);
                 chat_pane.init().await?;
-                let pending_start_chat = take_pending_quickstart_chat(
-                    &reconnect_state,
-                    QuickstartChatDrain::AfterReconnect,
-                );
                 let mut logs_pane = logs::Logs::new(rpc.clone());
                 logs_pane.init().await?;
                 let mut quickstart =
                     quickstart_pane::QuickstartPane::new(rpc.clone(), Arc::clone(&reconnect_state));
                 quickstart.init().await?;
                 let sop_pane = sop_pane::SopPane::new(rpc.clone());
-                if let Some(alias) = pending_start_chat {
-                    chat_pane.focus_agent(&alias).await;
-                    mode = Mode::Chat;
-                }
                 anyhow::Ok((
                     dashboard_pane,
                     config_app,
@@ -1920,7 +1893,7 @@ pub async fn run(
     // rebuild uses.
     let mut open_sessions_store = None;
     if open_sessions.save {
-        match crate::open_sessions::Store::for_launch(config_dir, connect_label, rpc.transport()) {
+        match crate::open_sessions::Store::for_launch(config_dir, &connect_label, rpc.transport()) {
             Ok(store) => open_sessions_store = store,
             Err(error) => {
                 reload_status = Some(crate::i18n::t_args(
@@ -1930,31 +1903,20 @@ pub async fn run(
             }
         }
     }
-    let mut restored = None;
-    let (resume_chat, resume_acp, carryover_last_session_pane) =
-        if let Some(carryover) = relogin_carryover {
-            mode = carryover.mode;
-            sidebar.restore_order(carryover.sidebar_order);
-            (
-                carryover.resume_chat,
-                carryover.resume_acp,
-                carryover.last_session_pane,
-            )
-        } else {
-            if let Some(store) = open_sessions_store.as_mut() {
-                let outcome = store.start(&rpc, open_sessions.restore).await;
-                reload_status = restore_status(&outcome);
-                restored = outcome.snapshot;
-            }
-            let (resume_chat, resume_acp) = restored
-                .as_ref()
-                .map(|snapshot| snapshot.resume_entries(max_tracked_sessions_per_pane))
-                .unwrap_or_default();
-            if let Some(snapshot) = &restored {
-                sidebar.restore_order(snapshot.sidebar_order());
-            }
-            (resume_chat, resume_acp, None)
-        };
+    let restored = if let Some(store) = open_sessions_store.as_mut() {
+        let outcome = store.start(&rpc, open_sessions.restore).await;
+        reload_status = restore_status(&outcome);
+        outcome.snapshot
+    } else {
+        None
+    };
+    let (resume_chat, resume_acp) = restored
+        .as_ref()
+        .map(|snapshot| snapshot.resume_entries(max_tracked_sessions_per_pane))
+        .unwrap_or_default();
+    if let Some(snapshot) = &restored {
+        sidebar.restore_order(snapshot.sidebar_order());
+    }
     let (
         mut dashboard_pane,
         mut config_app,
@@ -1964,10 +1926,13 @@ pub async fn run(
         mut logs_pane,
         mut quickstart,
         mut sop_pane,
-    ) = build_panes!(resume_chat, resume_acp)?;
-    // Open on the pane the user left, unless a Quickstart handoff already
-    // picked Chat.
-    if mode == Mode::Dashboard {
+    ) = build_panes!(resume_chat, resume_acp, false)?;
+    if let Some(alias) =
+        take_pending_quickstart_chat(&reconnect_state, QuickstartChatDrain::AfterReconnect)
+    {
+        chat_pane.focus_agent(&alias).await;
+        mode = Mode::Chat;
+    } else {
         match restored
             .as_ref()
             .and_then(crate::open_sessions::Snapshot::start_pane)
@@ -1982,11 +1947,9 @@ pub async fn run(
     let mut last_session_pane = match mode {
         Mode::Acp => Some(chat::PaneKind::Acp),
         Mode::Chat => Some(chat::PaneKind::Chat),
-        _ => carryover_last_session_pane.or_else(|| {
-            restored
-                .as_ref()
-                .and_then(crate::open_sessions::Snapshot::start_pane)
-        }),
+        _ => restored
+            .as_ref()
+            .and_then(crate::open_sessions::Snapshot::start_pane),
     };
 
     // Route one sidebar event: switch to the owning pane's mode and call
@@ -2121,8 +2084,8 @@ pub async fn run(
                 Ok(mut next_inbound_router) => {
                     let resume_chat = chat_pane.resume_entries();
                     let resume_acp = acp_pane.resume_entries();
-                    match build_panes!(resume_chat, resume_acp) {
-                        Ok(mut panes) => {
+                    match build_panes!(resume_chat, resume_acp, true) {
+                        Ok(mut panes) if rpc.connection_state().is_connected() => {
                             refresh_visible_sop_after_reconnect(mode, &mut panes.7).await;
                             // Resume snapshots are read-only. Commit the old
                             // panes' transport-bound interaction cleanup only
@@ -2146,6 +2109,15 @@ pub async fn run(
                                 sop_pane,
                             ) = panes;
                             inbound_router = next_inbound_router;
+                            chat_pane.adopt_session_handoff();
+                            acp_pane.adopt_session_handoff();
+                            if let Some(alias) = take_pending_quickstart_chat(
+                                &reconnect_state,
+                                QuickstartChatDrain::AfterReconnect,
+                            ) {
+                                chat_pane.focus_agent(&alias).await;
+                                mode = Mode::Chat;
+                            }
                             // No pane holds the replaced connection any more.
                             if previous_flushed {
                                 previous.shutdown();
@@ -2154,7 +2126,7 @@ pub async fn run(
                             }
                             true
                         }
-                        Err(_) => {
+                        Ok(_) | Err(_) => {
                             let abandoned_flushed = next_inbound_router.cancel_pending().await;
                             let abandoned = std::mem::replace(&mut rpc, previous);
                             if abandoned_flushed {
@@ -2185,6 +2157,7 @@ pub async fn run(
         clamp_mode_to_capabilities(&mut mode, sop_available);
         // Draw
         let conn_state = rpc.connection_state();
+        let relogin_drawn = relogin_available && relogin_reason(&conn_state).is_some();
         if conn_state.is_disconnected() {
             chrome_status.clear();
             // The picker's agent list would be stale by reconnect time.
@@ -2393,15 +2366,16 @@ pub async fn run(
             if quit_confirm {
                 draw_quit_confirm_modal(frame, frame.area());
             }
-            if relogin_available && let Some(reason) = relogin_reason(&conn_state) {
-                draw_relogin_modal(frame, frame.area(), reason);
-            }
             if let Some(msg) = &reload_status {
                 draw_reload_status_toast(frame, frame.area(), msg);
             }
+            if relogin_available && let Some(reason) = relogin_reason(&conn_state) {
+                draw_relogin_modal(frame, frame.area(), reason, relogin_failed);
+            }
         })?;
 
-        if mode == Mode::Config
+        if !relogin_drawn
+            && mode == Mode::Config
             && help_overlay.is_none()
             && !reload_confirm
             && !quit_confirm
@@ -2663,37 +2637,43 @@ pub async fn run(
             continue;
         };
 
-        if relogin_modal_open(&dispatch_state.0, relogin_available) {
-            // The authentication modal owns every event, including paste and
-            // mouse input, so hidden composers cannot mutate underneath it.
-            if let Event::Key(key) = input_event {
-                match relogin_modal_action(&key) {
-                    Some(ReloginAction::LogInAgain) => {
-                        let sidebar_rows = session_summaries_in_sidebar_order(
-                            &sidebar,
-                            acp_pane.session_summaries(),
-                            chat_pane.session_summaries(),
-                        );
-                        let carryover = ReloginCarryover {
-                            prev_tui_id: rpc.tui_id().map(String::from),
-                            prev_tui_sig: rpc.tui_sig(),
-                            resume_chat: chat_pane.resume_entries(),
-                            resume_acp: acp_pane.resume_entries(),
-                            sidebar_order: sidebar_rows
-                                .into_iter()
-                                .map(|row| (row.pane_kind, row.session_id))
-                                .collect(),
-                            mode,
-                            last_session_pane,
-                        };
-                        chat_pane.commit_reconnect_handoff();
-                        acp_pane.commit_reconnect_handoff();
-                        let _ = inbound_router.cancel_pending().await;
-                        return Ok(RunOutcome::Relogin(Box::new(carryover)));
-                    }
-                    Some(ReloginAction::Exit) => break,
-                    None => {}
+        if let Some(action) = relogin_modal_dispatch(
+            relogin_drawn,
+            &dispatch_state.0,
+            relogin_available,
+            &input_event,
+        ) {
+            match action {
+                Some(ReloginAction::LogInAgain) => {
+                    // Keep the old panes and all unsent input until a new
+                    // connection AND its replacement panes are ready.
+                    config_manager::restore_terminal(term)?;
+                    crate::TERMINAL_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let prev_id = rpc.tui_id().map(String::from);
+                    let prev_sig = rpc.tui_sig();
+                    let connected =
+                        renew_login(target, prev_id.as_deref(), prev_sig.as_deref()).await;
+                    *term = config_manager::init_terminal()?;
+                    crate::TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    input_decoder = SgrMouseEventDecoder::default();
+                    relogin_failed = match connected {
+                        Ok((new_client, leg)) => {
+                            let adopted = adopt_client!(new_client);
+                            if adopted {
+                                active_leg = leg;
+                                chrome_status.clear();
+                                reconnect_last_attempt = None;
+                                auth_reconnect_halted = false;
+                                needs_intervention = false;
+                                disconnected_at = None;
+                            }
+                            !adopted
+                        }
+                        Err(_) => true,
+                    };
                 }
+                Some(ReloginAction::Exit) => break,
+                None => {}
             }
             continue;
         }
@@ -3252,7 +3232,7 @@ pub async fn run(
     // by their input state and must never be treated as active turn files.
     chat_pane.cleanup_active_turn_on_shutdown();
     acp_pane.cleanup_active_turn_on_shutdown();
-    Ok(RunOutcome::Quit)
+    Ok(())
 }
 
 /// A reconnect rebuilds every pane around the new RPC client. The SOP list is
@@ -3633,12 +3613,9 @@ fn draw_status_bar(
             " Connected".to_string(),
             Style::default().fg(HEALTHY_GREEN),
         ),
-        ConnectionState::AuthenticationRequired { reason } if relogin_available => (
+        ConnectionState::AuthenticationRequired { .. } if relogin_available => (
             "\u{25cf}",
-            format!(
-                " {}",
-                crate::i18n::t_args("zc-app-relogin-status", &[("reason", reason)])
-            ),
+            format!(" {}", crate::i18n::t("zc-app-relogin-status")),
             Style::default().fg(DEAD_RED),
         ),
         ConnectionState::AuthenticationRequired { reason } => (
@@ -4110,66 +4087,50 @@ fn draw_reload_confirm_modal(frame: &mut ratatui::Frame, area: Rect) {
     );
 }
 
-fn draw_relogin_modal(frame: &mut ratatui::Frame, area: Rect, reason: &str) {
-    let login = crate::i18n::t("zc-app-relogin-login");
-    let exit = crate::i18n::t("zc-app-relogin-exit");
-    let login_chords = chords_for(
-        ReloginAction::resolved_bindings(),
-        ReloginAction::LogInAgain,
-    );
-    let exit_chords = chords_for(ReloginAction::resolved_bindings(), ReloginAction::Exit);
-    let body_lines = vec![
+fn draw_relogin_modal(frame: &mut ratatui::Frame, area: Rect, reason: &str, retry: bool) {
+    let bindings = ReloginAction::resolved_bindings();
+    let login_chords = chords_for(bindings.clone(), ReloginAction::LogInAgain);
+    let exit_chords = chords_for(bindings, ReloginAction::Exit);
+    let mut lines = vec![
         Line::from(Span::styled(
-            crate::i18n::t_args("zc-app-relogin-body", &[("reason", reason)]),
-            theme::body_style(),
+            crate::i18n::t_args("zc-app-relogin-login", &[("chords", &login_chords)]),
+            theme::accent_style(),
+        )),
+        Line::from(Span::styled(
+            crate::i18n::t_args("zc-app-relogin-exit", &[("chords", &exit_chords)]),
+            theme::dim_style(),
         )),
         Line::from(""),
     ];
-
-    let box_w = area.width.saturating_sub(8).min(72);
-    let box_h = (body_lines.len() as u16 + 5).min(area.height.saturating_sub(4));
-    let x = area.x + area.width.saturating_sub(box_w) / 2;
-    let y = area.y + area.height.saturating_sub(box_h) / 2;
-    let rect = Rect::new(x, y, box_w, box_h);
-
+    // Give the choices priority if the terminal is too short for the reason.
+    lines.push(Line::from(Span::styled(
+        if retry {
+            crate::i18n::t("zc-app-relogin-retry")
+        } else {
+            crate::i18n::t_args("zc-app-relogin-body", &[("reason", reason)])
+        },
+        theme::body_style(),
+    )));
+    let content = Paragraph::new(lines)
+        .style(theme::fill_style())
+        .wrap(Wrap { trim: true });
+    let width = area.width.saturating_sub(2).min(72);
+    let height = content
+        .line_count(width.saturating_sub(4))
+        .saturating_add(2)
+        .min(usize::from(area.height)) as u16;
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
     frame.render_widget(Clear, rect);
-    let block = theme::modal_block(&format!(" {} ", crate::i18n::t("zc-app-relogin-title")));
+    let block = theme::modal_block(&format!(" {} ", crate::i18n::t("zc-app-relogin-title")))
+        .padding(ratatui::widgets::Padding::horizontal(1));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-
-    let body = Paragraph::new(body_lines)
-        .style(theme::fill_style())
-        .wrap(ratatui::widgets::Wrap { trim: false });
-    let body_rect = Rect::new(
-        inner.x.saturating_add(1),
-        inner.y,
-        inner.width.saturating_sub(2),
-        inner.height.saturating_sub(2),
-    );
-    frame.render_widget(body, body_rect);
-
-    let footer_rect = Rect::new(
-        inner.x.saturating_add(1),
-        inner.y + inner.height.saturating_sub(1),
-        inner.width.saturating_sub(2),
-        1,
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            crate::i18n::t_args(
-                "zc-app-relogin-controls",
-                &[
-                    ("login_chords", &login_chords),
-                    ("login", &login),
-                    ("exit_chords", &exit_chords),
-                    ("exit", &exit),
-                ],
-            ),
-            theme::dim_style(),
-        ))
-        .style(theme::fill_style()),
-        footer_rect,
-    );
+    frame.render_widget(content, inner);
 }
 
 fn draw_quit_confirm_modal(frame: &mut ratatui::Frame, area: Rect) {
@@ -5834,64 +5795,35 @@ pub(crate) mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         overrides::reset();
-        let backend = TestBackend::new(100, 14);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|frame| draw_relogin_modal(frame, frame.area(), "token expired (-32010)"))
-            .expect("draw re-login modal");
-
-        let rendered: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(
-            rendered.contains("Enter/l/L = log in again"),
-            "{rendered:?}"
-        );
-        assert!(rendered.contains("Esc/q/Q = exit"), "{rendered:?}");
-        assert!(rendered.contains("token expired (-32010)"), "{rendered:?}");
+        for width in [100, 50] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).expect("test terminal");
+            for retry in [false, true] {
+                terminal
+                    .draw(|frame| {
+                        draw_relogin_modal(frame, frame.area(), "token expired (-32010)", retry)
+                    })
+                    .expect("draw re-login modal");
+                let rendered = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .chunks(usize::from(width))
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(rendered.contains("Enter/l/L = log in again"), "{rendered}");
+                assert!(rendered.contains("Esc/q/Q = exit"), "{rendered}");
+                if retry {
+                    assert!(
+                        rendered.contains("Sign-in or reconnect failed"),
+                        "{rendered}"
+                    );
+                } else {
+                    assert!(rendered.contains("(-32010)"), "{rendered}");
+                }
+            }
+        }
         overrides::reset();
-    }
-
-    #[test]
-    fn relogin_carryover_preserves_tui_identity_and_sessions() {
-        let carryover = ReloginCarryover {
-            prev_tui_id: Some("tui_deadbeef".to_string()),
-            prev_tui_sig: Some("sig_deadbeef".to_string()),
-            resume_chat: vec![chat::ResumeEntry::saved(
-                "chat-1".to_string(),
-                "default".to_string(),
-                true,
-            )],
-            resume_acp: vec![chat::ResumeEntry::saved(
-                "acp-1".to_string(),
-                "coder".to_string(),
-                false,
-            )],
-            sidebar_order: vec![
-                (chat::PaneKind::Chat, "chat-1".to_string()),
-                (chat::PaneKind::Acp, "acp-1".to_string()),
-            ],
-            mode: Mode::Chat,
-            last_session_pane: Some(chat::PaneKind::Chat),
-        };
-        let options = AppReconnectOptions::new(SharedReconnectState::default(), true)
-            .with_relogin_carryover(Some(Box::new(carryover)));
-        let carried = options
-            .relogin_carryover
-            .expect("relogin carryover should be retained on reconnect options");
-        assert_eq!(carried.prev_tui_id.as_deref(), Some("tui_deadbeef"));
-        assert_eq!(carried.prev_tui_sig.as_deref(), Some("sig_deadbeef"));
-        assert_eq!(carried.resume_chat.len(), 1);
-        assert_eq!(carried.resume_chat[0].session_id, "chat-1");
-        assert_eq!(carried.resume_acp.len(), 1);
-        assert_eq!(carried.resume_acp[0].session_id, "acp-1");
-        assert_eq!(carried.sidebar_order.len(), 2);
-        assert_eq!(carried.mode, Mode::Chat);
-        assert_eq!(carried.last_session_pane, Some(chat::PaneKind::Chat));
     }
 
     #[test]
@@ -5916,18 +5848,42 @@ pub(crate) mod tests {
             )),
             None
         );
+    }
 
-        let state = ConnectionState::AuthenticationRequired {
-            reason: "token expired (-32010)".to_string(),
-        };
-        assert!(relogin_modal_open(&state, true));
-        assert!(!relogin_modal_open(&state, false));
-        assert!(!relogin_modal_open(
-            &ConnectionState::Disconnected {
-                reason: "network lost".to_string(),
-            },
-            true
-        ));
+    #[test]
+    fn relogin_consumes_transition_input_before_accepting_modal_choices() {
+        for (code, expected) in [
+            (KeyCode::Char('q'), ReloginAction::Exit),
+            (KeyCode::Enter, ReloginAction::LogInAgain),
+        ] {
+            let state = std::cell::RefCell::new(ConnectionState::Connected);
+            let drawn = relogin_reason(&state.borrow()).is_some();
+            let (event, dispatch) = poll_input_event_and_snapshot(
+                &mut SgrMouseEventDecoder::default(),
+                |_| {
+                    *state.borrow_mut() = ConnectionState::AuthenticationRequired {
+                        reason: "token expired".into(),
+                    };
+                    Ok(true)
+                },
+                || Ok(Event::Key(KeyEvent::from(code))),
+                || state.borrow().clone(),
+            )
+            .unwrap();
+            let event = event.unwrap();
+            assert_eq!(
+                relogin_modal_dispatch(drawn, &dispatch.0, true, &event),
+                Some(None)
+            );
+            assert_eq!(
+                relogin_modal_dispatch(true, &dispatch.0, true, &event),
+                Some(Some(expected))
+            );
+            assert_eq!(
+                relogin_modal_dispatch(false, &dispatch.0, false, &event),
+                None
+            );
+        }
     }
 
     #[test]
