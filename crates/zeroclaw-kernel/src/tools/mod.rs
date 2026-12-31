@@ -1775,6 +1775,26 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
     }
 }
 
+/// Per-session resources that must survive native tool list reconstruction.
+/// The factory still selects tools and the scoped registry still filters them
+/// on each build. Only sessions eligible for live refresh supply this handle.
+#[doc(hidden)]
+pub struct SessionToolResources {
+    sandbox: Arc<dyn Sandbox>,
+    #[cfg(feature = "tools-external")]
+    browser: std::sync::OnceLock<Option<Arc<dyn Tool>>>,
+}
+
+impl SessionToolResources {
+    pub(crate) fn new(sandbox: Arc<dyn Sandbox>) -> Self {
+        Self {
+            sandbox,
+            #[cfg(feature = "tools-external")]
+            browser: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 /// Pair the canonical runtime kind with one shared sandbox instance for every
 /// runtime-backed executor assembled by the production tool registry.
 fn runtime_shell_assembly(
@@ -2025,7 +2045,7 @@ pub fn all_tools_with_runtime_context(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
-    held_sandbox: Option<Arc<dyn Sandbox>>,
+    session_tools: Option<Arc<SessionToolResources>>,
 ) -> anyhow::Result<AllToolsResult> {
     let owner = memory.principal_scope();
     #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -2065,7 +2085,7 @@ pub fn all_tools_with_runtime_context(
             live_config,
             execution_capability,
             acp_sessions,
-            held_sandbox,
+            session_tools,
         )
     };
     std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
@@ -2245,7 +2265,7 @@ fn all_tools_with_runtime_on_thread(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
-    held_sandbox: Option<Arc<dyn Sandbox>>,
+    session_tools: Option<Arc<SessionToolResources>>,
 ) -> anyhow::Result<AllToolsResult> {
     #[cfg(feature = "tools-external")]
     let browser_config = _browser_config;
@@ -2259,7 +2279,7 @@ fn all_tools_with_runtime_on_thread(
         runtime.clone(),
         risk_profile,
         root_config,
-        held_sandbox,
+        session_tools.as_ref().map(|held| held.sandbox.clone()),
     );
     sandbox.check_initialization().map_err(|error| {
         let context = format!("agents.{agent_alias}: {error}");
@@ -2641,7 +2661,9 @@ fn all_tools_with_runtime_on_thread(
     // already be logged in, so `[browser] enabled` alone must not grant it.
     #[cfg(feature = "tools-external")]
     if browser_config.automation_enabled && select_tool!("browser") {
-        match BrowserTool::new_with_backend(
+        // Reuse the actual browser before assembling delegates, pipelines
+        // and skills so every path retains the same open WebDriver session.
+        let build_browser = || match BrowserTool::new_with_backend(
             security.clone(),
             browser_config.allowed_domains.clone(),
             browser_config.session_name.clone(),
@@ -2663,7 +2685,7 @@ fn all_tools_with_runtime_on_thread(
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
+                Some(Arc::new(RateLimitedTool::new(tool, security.clone())) as Arc<dyn Tool>)
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -2673,8 +2695,14 @@ fn all_tools_with_runtime_on_thread(
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                     "browser: failed to construct tool, skipping registration"
                 );
+                None
             }
-        }
+        };
+        let browser = match &session_tools {
+            Some(held) => held.browser.get_or_init(build_browser).clone(),
+            None => build_browser(),
+        };
+        tool_arcs.extend(browser);
     }
 
     // Browser delegation tool (conditionally registered; requires shell access)
@@ -4325,8 +4353,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn registry_rejects_docker_git_writes_before_hook_execution() {
-        use std::os::unix::fs::PermissionsExt;
-
         const KEY: &str = "tool-git-operations-error-docker-runtime-write-unsupported";
 
         let tmp = TempDir::new().unwrap();
@@ -4357,21 +4383,39 @@ mod tests {
             "core.hooksPath",
             hook.parent().unwrap().to_str().unwrap(),
         ]);
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&hook, permissions).unwrap();
+        std::fs::write(
+            hook.parent().unwrap().join("post-checkout.marker"),
+            marker.to_str().unwrap(),
+        )
+        .unwrap();
+        // Git metadata authorization rejects hook symlinks, so install a
+        // regular executable copied from the checked-in fixture. Copy from a
+        // child process so this test process never holds the write descriptor.
+        let hook_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/git-hook-touch-marker.sh");
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2""#, "sh"])
+            .arg(&hook_fixture)
+            .arg(&hook)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy git hook fixture");
 
         let filter_marker = tmp.path().join("host-filter-ran");
         let filter = tmp.path().join("clean-filter");
         std::fs::write(
-            &filter,
-            format!("#!/bin/sh\ntouch {}\ncat\n", filter_marker.display()),
+            tmp.path().join("clean-filter.marker"),
+            filter_marker.to_str().unwrap(),
         )
         .unwrap();
-        let mut filter_permissions = std::fs::metadata(&filter).unwrap().permissions();
-        filter_permissions.set_mode(0o755);
-        std::fs::set_permissions(&filter, filter_permissions).unwrap();
+        // The clean filter lives outside Git metadata, so a symlink is enough
+        // to keep this process from writing a fresh executable.
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/git-clean-filter-touch-marker.sh"),
+            &filter,
+        )
+        .unwrap();
         run_git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
         std::fs::write(
             repository.join(".gitattributes"),
@@ -4783,12 +4827,11 @@ mod tests {
     #[test]
     fn all_tools_runtime_uses_canonical_configured_shell_from_tui_path() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
         let shell = tmp.path().join("all-tools-configured-shell");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
 
         let mut root_config = Config::default();
         root_config.runtime.shell = Some("all-tools-configured-shell".to_string());

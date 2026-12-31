@@ -12,7 +12,7 @@ use crate::composition::{
 };
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::platform::RuntimeAdapter;
-use crate::security::Sandbox;
+use crate::tools::SessionToolResources;
 use crate::tools::scoped::{ScopedAssembled, ScopedAssembly, ScopedToolRegistry};
 use crate::tools::{AcpSessionReadView, DelegateTool};
 use anyhow::{Context, Result, ensure};
@@ -108,9 +108,8 @@ pub(super) struct RegistryRecipe {
     capabilities: RuntimeCapabilities,
     execution: AgentExecutionCapability,
     acp_sessions: Option<AcpSessionReadView>,
-    // What the session's commands run in for as long as it is open. Another
-    // search could miss it, or resolve its paths to other places.
-    pub(super) sandbox: Arc<dyn Sandbox>,
+    // A different tool list must not replace a session's sandbox or browser.
+    pub(super) session_tools: Arc<SessionToolResources>,
 }
 
 #[derive(Clone)]
@@ -159,11 +158,11 @@ impl RegistryRecipe {
             capabilities: capabilities.clone(),
             execution: execution?.clone(),
             acp_sessions: acp_sessions.cloned(),
-            sandbox: crate::tools::agent_sandbox(
+            session_tools: Arc::new(SessionToolResources::new(crate::tools::agent_sandbox(
                 request.security,
                 config.risk_profile_for_agent(alias)?,
                 config,
-            ),
+            ))),
         })
     }
 
@@ -213,7 +212,9 @@ impl Agent {
                 .provider_switch_config
                 .as_ref()
                 .is_some_and(|s| s.live.is_some())
-            && self.tools.iter().any(|tool| tool.name() == "knowledge")
+            && self.tools.iter().any(|tool| {
+                tool.name() == "knowledge" || tool.wrapped_tool_name() == Some("knowledge")
+            })
     }
 
     #[cfg(all(any(test, feature = "test-util"), unix))]
@@ -452,7 +453,7 @@ impl Agent {
             live_config: Some(live.clone()),
             execution_capability: Some(source.execution.clone()),
             acp_sessions: source.acp_sessions.clone(),
-            sandbox: Some(source.sandbox.clone()),
+            session_tools: Some(source.session_tools.clone()),
         })?;
         let prepared = source.capabilities.prepare_registry(
             built,

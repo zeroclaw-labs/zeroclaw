@@ -15420,7 +15420,10 @@ impl RpcDispatcher {
 
     fn handle_quickstart_state(&self) -> RpcResult {
         let cfg = self.ctx.config.read().clone();
-        to_result(crate::quickstart::snapshot_state(&cfg))
+        to_result(crate::quickstart::snapshot_state(
+            &cfg,
+            self.ctx.channel_available,
+        ))
     }
 
     fn handle_quickstart_fields(&self, params: &Value) -> RpcResult {
@@ -15438,6 +15441,7 @@ impl RpcDispatcher {
             &req.submission,
             &cfg,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
         ) {
             Ok(()) => QuickstartValidateResult::Ok,
             Err(errors) => QuickstartValidateResult::Errors { errors },
@@ -16303,6 +16307,7 @@ impl RpcDispatcher {
             req.submission,
             &mut working,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
             &|staged| {
                 self.ctx
                     .auth
@@ -35275,6 +35280,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickstart_rpc_rejects_unavailable_matrix_without_publishing_or_reloading() {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(false);
+        let mut ctx =
+            RpcContext::minimal_with_reload_controls(config, sessions, None, Some(reload_tx));
+        Arc::get_mut(&mut ctx).unwrap().channel_available = |kind| kind == "telegram";
+        let revision = ctx.config.revision();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher =
+            RpcDispatcher::new(ctx, tx, "test-peer-quickstart-availability:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+        let state = dispatcher.handle_quickstart_state().unwrap();
+        assert_eq!(state["channel_types"].as_array().unwrap().len(), 1);
+        assert_eq!(state["channel_types"][0]["kind"], "telegram");
+        let mut submission = quickstart_apply_test_submission();
+        submission
+            .channels
+            .push(zeroclaw_config::presets::SelectorChoice::Fresh(
+                zeroclaw_config::presets::ChannelQuickStart {
+                    channel_type: "matrix".into(),
+                    alias: "room".into(),
+                    fields: Default::default(),
+                },
+            ));
+        let params = json!({ "submission": submission });
+        let validated = dispatcher.handle_quickstart_validate(&params).unwrap();
+        let applied = dispatcher.handle_quickstart_apply(&params).await.unwrap();
+        assert_eq!(validated["errors"][0]["field"], "channels[0].channel_type");
+        assert_eq!(validated["errors"], applied["errors"]);
+        assert_eq!(dispatcher.ctx.config.revision(), revision);
+        assert_eq!(
+            std::fs::read(&dispatcher.ctx.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(!*reload_rx.borrow());
+    }
+
+    #[tokio::test]
     async fn quickstart_apply_shuts_down_gateway_before_daemon_reload() {
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -47463,6 +47517,7 @@ mod tests {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: Some(control),
+            channel_available: |_| false,
             config_commit_pause: None,
             sessions,
             session_backend: None,
@@ -49731,6 +49786,81 @@ mod tests {
             .await;
     }
 
+    #[cfg(feature = "browser-native")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_knowledge_registry_preserves_an_open_browser_session() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let driver = MockServer::start().await;
+        let page = "https://example.com/";
+        for (verb, route, value) in [
+            (
+                "POST",
+                "/session",
+                json!({"sessionId":"kept", "capabilities":{"browserName":"chrome"}}),
+            ),
+            ("POST", "/session/kept/url", Value::Null),
+            ("GET", "/session/kept/url", json!(page)),
+            ("POST", "/session/kept/execute/sync", json!("kept page")),
+            ("DELETE", "/session/kept", Value::Null),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value":value})))
+                .mount(&driver)
+                .await;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), false);
+        config.tools.optional.push("browser".into());
+        config.browser.automation_enabled = true;
+        config.browser.allowed_domains = vec!["example.com".into()];
+        config.browser.backend = "rust_native".into();
+        config.browser.native_webdriver_url = driver.uri();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let result = handle
+            .lock()
+            .await
+            .execute_tool_for_test("browser", json!({"action":"open","url":page}))
+            .await
+            .expect("browser registered")
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        for enabled in [true, false] {
+            set_knowledge(&dispatcher, enabled).await;
+            answer(&dispatcher, &sid).await.unwrap();
+            let agent = handle.lock().await;
+            assert_eq!(agent.tool_names().contains(&"knowledge"), enabled);
+            let result = agent
+                .execute_tool_for_test("browser", json!({"action":"snapshot"}))
+                .await
+                .expect("browser still registered")
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+        }
+        let requests = driver.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/session")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/session/kept/execute/sync")
+                .count(),
+            2
+        );
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn live_store_revalidates_database_after_prepare_before_install() {
@@ -51284,6 +51414,57 @@ mod tests {
             |agent| agent.tool_names().contains(&"knowledge"),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_stops_a_skill_that_still_holds_disabled_knowledge() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+        let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+        risk.allowed_tools = vec!["ops__lookup".into()];
+        let bundle = tmp.path().join("skills");
+        std::fs::create_dir_all(bundle.join("ops")).unwrap();
+        std::fs::write(
+            bundle.join("ops/SKILL.toml"),
+            r#"
+[skill]
+name = "ops"
+description = "Knowledge lookup"
+[[tools]]
+name = "lookup"
+description = "Look up a graph node"
+kind = "builtin"
+command = ""
+target = "knowledge"
+"#,
+        )
+        .unwrap();
+        config.skill_bundles.insert(
+            "fixture".into(),
+            zeroclaw_config::schema::SkillBundleConfig {
+                directory: Some(bundle.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("test-agent").unwrap().skill_bundles = vec!["fixture".into()];
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        {
+            let agent = handle.lock().await;
+            assert!(agent.tool_names().contains(&"ops__lookup"));
+            assert!(!agent.tool_names().contains(&"knowledge"));
+        }
+        set_knowledge(&dispatcher, false).await;
+        let result = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"hello"}))
+            .await;
+        assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        set_knowledge(&dispatcher, true).await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(!server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -55910,6 +56091,7 @@ mod tests {
             config_authority: test_authority.clone(),
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions: Arc::clone(&sessions),
             session_backend: None,
             gateway_sessions: None,
@@ -55966,6 +56148,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            channel_available: |_| false,
             session_backend: None,
             gateway_sessions: None,
             memory: None,
@@ -56157,6 +56340,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            channel_available: |_| false,
             session_backend: None,
             gateway_sessions: None,
             memory: None,

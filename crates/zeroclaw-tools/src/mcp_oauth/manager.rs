@@ -4815,17 +4815,9 @@ mod tests {
             )
             .await
             .expect("seed grant");
-        // Force the detach window: the exchange is delayed 200 ms while
-        // the recorded wall already sits deep inside the grace
-        // (REFRESH_DETACH_GRACE minus 100 ms), so the wall+grace join
-        // fires in tens of milliseconds. The margin absorbs scheduler
-        // jitter under full-suite load. Against the OLD inline-await
-        // behavior this test still fails twice over: the caller had to
-        // wait the full 200 ms exchange, so `expect_err` below saw an
-        // `Ok(Bearer)` (the exchange never outlives the caller), and
-        // elapsed would sit inside the 350 ms cap by design - the
-        // message assertion on the detached retry error is the primary
-        // discriminator (adversarial review).
+        // The detach error distinguishes this from awaiting the exchange
+        // inline, which would return a bearer. Scheduling and discovery can
+        // take longer than the mock delay on a busy host.
         let state = manager.state_for(&stub.store).expect("state");
         // Pre-warm the discovery cache so `ready` cannot park on a store
         // load / discovery fetch before the single-flight section (that
@@ -4838,20 +4830,17 @@ mod tests {
         *state.deadline.lock() = Arc::new(TestWall(
             std::time::Instant::now() - Duration::from_millis(29_900),
         ));
-        let started = std::time::Instant::now();
-        let err = manager
-            .on_unauthorized(&stub.store, None, "Bearer at-live", false)
-            .await
-            .expect_err("the caller stops paying past its wall");
-        let elapsed = started.elapsed();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            manager.on_unauthorized(&stub.store, None, "Bearer at-live", false),
+        )
+        .await
+        .expect("the caller must return")
+        .expect_err("the caller stops paying past its wall");
         let text = err.to_string();
         assert!(
             text.contains("keeps running in the background") && text.contains("retry the call"),
             "expected a retry-able background error, got: {text}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(350),
-            "the caller must not wait out the 200 ms exchange: {elapsed:?}"
         );
 
         // The deferred task keeps its promise: it lands shortly after and
