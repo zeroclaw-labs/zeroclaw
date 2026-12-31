@@ -411,7 +411,14 @@ impl V2Config {
         }
 
         if let Some(cron_value) = cron {
-            let (new_cron, scheduler_extras) = restructure_cron(cron_value);
+            // The channels step above re-homed a V2 `[channels.feishu]` block
+            // as `[channels.lark.feishu]`; cron delivery must follow it.
+            let feishu_alias_migrated = passthrough
+                .get("channels")
+                .and_then(|c| c.get("lark"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|lark| lark.contains_key("feishu"));
+            let (new_cron, scheduler_extras) = restructure_cron(cron_value, feishu_alias_migrated);
             if !new_cron.is_empty() {
                 passthrough.insert("cron".to_string(), toml::Value::Table(new_cron));
             }
@@ -544,7 +551,10 @@ fn rename_subkey(table: &mut toml::Table, parent: &str, inner: &str, replacement
 }
 
 /// Split V2 `[cron]` into V3 `[cron.<alias>]` and `[scheduler]` extras.
-fn restructure_cron(cron_value: toml::Value) -> (toml::Table, toml::Table) {
+fn restructure_cron(
+    cron_value: toml::Value,
+    feishu_alias_migrated: bool,
+) -> (toml::Table, toml::Table) {
     let mut new_cron = toml::Table::new();
     let mut scheduler_extras = toml::Table::new();
     let mut cron_table = match cron_value {
@@ -571,7 +581,7 @@ fn restructure_cron(cron_value: toml::Value) -> (toml::Table, toml::Table) {
             let stripped = match job {
                 toml::Value::Table(mut t) => {
                     t.remove("id");
-                    dot_delivery_channel(&mut t);
+                    dot_delivery_channel(&mut t, feishu_alias_migrated);
                     toml::Value::Table(t)
                 }
                 other => other,
@@ -603,7 +613,7 @@ fn restructure_cron(cron_value: toml::Value) -> (toml::Table, toml::Table) {
     (new_cron, scheduler_extras)
 }
 
-fn dot_delivery_channel(job: &mut toml::Table) {
+fn dot_delivery_channel(job: &mut toml::Table, feishu_alias_migrated: bool) {
     let Some(toml::Value::Table(delivery)) = job.get_mut("delivery") else {
         return;
     };
@@ -611,7 +621,14 @@ fn dot_delivery_channel(job: &mut toml::Table) {
         return;
     };
     if !channel.contains('.') {
-        *channel = format!("{channel}.default");
+        // A V2 `[channels.feishu]` block lands at `[channels.lark.feishu]`,
+        // so `feishu.default` would resolve to the Lark block instead.
+        let alias = if channel == "feishu" && feishu_alias_migrated {
+            "feishu"
+        } else {
+            "default"
+        };
+        *channel = format!("{channel}.{alias}");
     }
 }
 
