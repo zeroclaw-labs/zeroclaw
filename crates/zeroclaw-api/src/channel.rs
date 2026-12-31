@@ -1195,8 +1195,14 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     }
 
     /// Would this receipt cover all output of the ordinary reply? Channels
-    /// with destination-specific voice policy must consult it here too.
-    fn matches_final_delivery(&self, delivery: SendDelivery, message: &SendMessage) -> bool {
+    /// with destination-specific voice or upload policies must consult them
+    /// for the actual send path. A failed or redirected draft is not finalized.
+    fn matches_final_delivery(
+        &self,
+        delivery: SendDelivery,
+        message: &SendMessage,
+        _finalizing_draft: bool,
+    ) -> bool {
         delivery == SendDelivery::Text && !message.force_voice
     }
 

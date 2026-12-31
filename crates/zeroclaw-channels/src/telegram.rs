@@ -11920,7 +11920,12 @@ impl Channel for TelegramChannel {
         sent.map(|_| SendDelivery::Text).map_err(|e| e.source)
     }
 
-    fn matches_final_delivery(&self, delivery: SendDelivery, message: &SendMessage) -> bool {
+    fn matches_final_delivery(
+        &self,
+        delivery: SendDelivery,
+        message: &SendMessage,
+        finalizing_draft: bool,
+    ) -> bool {
         if self.voice_only(message) {
             return delivery == SendDelivery::Voice;
         }
@@ -11931,14 +11936,14 @@ impl Channel for TelegramChannel {
         {
             return false;
         }
-        // Immediate send_via sends literal text. Use the same parsers as send()
-        // so a plain link is deduplicated but an actual upload is preserved.
+        // Immediate send_via sends literal text. Both draft finalizers upload
+        // explicit markers, but only send() infers uploads from bare paths.
         if !message.inline_attachments {
             return true;
         }
         let content = strip_tool_call_tags(&message.content);
         parse_attachment_markers(&content).1.is_empty()
-            && parse_path_only_attachment(&content).is_none()
+            && (finalizing_draft || parse_path_only_attachment(&content).is_none())
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {

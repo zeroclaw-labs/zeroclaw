@@ -475,8 +475,14 @@ impl Channel for PacedChannel {
             .await
     }
 
-    fn matches_final_delivery(&self, delivery: SendDelivery, message: &SendMessage) -> bool {
-        self.inner.matches_final_delivery(delivery, message)
+    fn matches_final_delivery(
+        &self,
+        delivery: SendDelivery,
+        message: &SendMessage,
+        finalizing_draft: bool,
+    ) -> bool {
+        self.inner
+            .matches_final_delivery(delivery, message, finalizing_draft)
     }
 
     async fn send_final(&self, message: &SendMessage) -> Result<()> {

@@ -13269,7 +13269,11 @@ async fn process_channel_message_body(
                         && s.in_reply_to == final_message.in_reply_to
                         && s.subject == final_message.subject
                         && s.references == final_message.references
-                        && channel.matches_final_delivery(s.delivery, &final_message)
+                        && channel.matches_final_delivery(
+                            s.delivery,
+                            &final_message,
+                            !is_redirect && draft_message_id.is_some(),
+                        )
                 });
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
@@ -34627,11 +34631,16 @@ runtime_profile = "hinted"
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         use zeroclaw_config::multi_agent::OutputModality::Text;
+        use zeroclaw_config::schema::StreamMode::{MultiMessage, Off};
 
-        for (body, uploads) in [
-            ("https://example.invalid/status", 0),
-            ("https://example.invalid/report.pdf?version=2", 1),
-            ("[DOCUMENT:https://example.invalid/report.pdf]", 1),
+        let pdf = "https://example.invalid/report.pdf?version=2";
+        let marker = "[DOCUMENT:https://example.invalid/report.pdf]";
+        for (mode, body, uploads) in [
+            (Off, "https://example.invalid/status", 0),
+            (Off, pdf, 1),
+            (Off, marker, 1),
+            (MultiMessage, pdf, 0),
+            (MultiMessage, marker, 1),
         ] {
             let server = MockServer::start().await;
             for (endpoint, count) in [("sendMessage", 1), ("sendDocument", uploads)] {
@@ -34652,7 +34661,8 @@ runtime_profile = "hinted"
                     Arc::new(|| vec!["*".into()]),
                     false,
                 )
-                .with_api_base(server.uri()),
+                .with_api_base(server.uri())
+                .with_streaming(mode, 0),
             );
             telegram_send_via_turn(channel, Text, body).await;
             server.verify().await;
