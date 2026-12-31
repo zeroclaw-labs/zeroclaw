@@ -28,7 +28,7 @@ on:
       # smoke guards them.
       - crates/zeroclaw-config/src/platform/**
       - crates/zeroclaw-runtime/src/tools/mod.rs
-      - crates/zeroclaw-runtime/src/skills/mod.rs
+      - crates/zeroclaw-skills/src/lib.rs
       - crates/zeroclaw-kernel/src/tools/mod.rs
       - crates/zeroclaw-runtime/src/cron/port.rs
       - crates/zeroclaw-api/src/runtime_traits.rs
@@ -73,10 +73,10 @@ jobs:
           # the release workflow therefore gains nothing from the source
           # matrix, and on long-lived PRs that edit it for unrelated release
           # steps it reran every push.
-          source_inputs='^(Dockerfile|Dockerfile\.debian|Dockerfile\.alpine|Dockerfile\.ci|Containerfile|dev/ci/(filter-emudhra-ca-bundle\.sh|test_filter_emudhra_ca_bundle\.py)|crates/zeroclaw-tls/tests/fixtures/emudhra/.*|docker-compose\.yml|docker-compose\.alpine\.yml|\.dockerignore|dev/config\.template\.toml|\.github/workflows/docker-image-pr\.yml|scripts/ci/prepare_docker_context\.sh|scripts/ci/dist_runner_memory\.sh|scripts/ci/smoke_docker_compose\.sh|scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'
+          source_inputs='^(Dockerfile|Dockerfile\.debian|Dockerfile\.alpine|Dockerfile\.ci|Containerfile|dev/ci/(filter-emudhra-ca-bundle\.sh|test_filter_emudhra_ca_bundle\.py)|crates/zeroclaw-tls/tests/fixtures/emudhra/.*|docker-compose\.yml|docker-compose\.alpine\.yml|\.dockerignore|dev/config\.template\.toml|\.github/workflows/docker-image-pr\.yml|scripts/ci/prepare_docker_context\.sh|scripts/ci/dist_runner_memory\.sh|scripts/ci/smoke_docker_compose\.sh|scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/tools/mod\.rs|crates/zeroclaw-skills/src/lib\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'
           # The subset of those inputs that only decides whether the native
           # runtime offers shell-dependent tools, plus the smoke that proves it.
-          shell_capability_inputs='^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'
+          shell_capability_inputs='^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/tools/mod\.rs|crates/zeroclaw-skills/src/lib\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'
           source_changed=$(printf '%s\n' "$changed_files" | grep -E "$source_inputs" || true)
           # The diff compares master's tip with the PR head, so it also lists
           # whatever master changed since the PR branched. The shell-capability
@@ -213,7 +213,7 @@ jobs:
         run: bash scripts/ci/dist_runner_memory.sh prepare
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build ${{ matrix.dockerfile }} (${{ matrix.platform }}) from source
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0

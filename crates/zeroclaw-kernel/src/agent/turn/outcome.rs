@@ -227,6 +227,8 @@ impl SystemPromptFloorExceedsBudget {
 
 #[derive(Debug)]
 pub(crate) struct StreamInterruptedAfterOutput {
+    /// Conservative signal for manual follow-up, never permission to replay.
+    pub(crate) check_tool_effects: bool,
     pub(crate) partial_text: String,
     pub(crate) message: String,
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
@@ -394,6 +396,21 @@ fn reliable_provider_terminal_failure_message_with_renderer(
         ReliableProviderTerminalFailureKind::Timeout => {
             render("cli-agent-error-provider-timeout", &[])
         }
+        ReliableProviderTerminalFailureKind::StreamIdleTimeout => {
+            match failure.stream_idle_timeout_secs() {
+                Some(seconds) => {
+                    let seconds = seconds.to_string();
+                    render(
+                        "cli-agent-error-provider-stream-idle-timeout",
+                        &[("seconds", &seconds)],
+                    )
+                }
+                None => render(
+                    "cli-agent-error-provider-stream-idle-timeout-unspecified",
+                    &[],
+                ),
+            }
+        }
         ReliableProviderTerminalFailureKind::Other => {
             render("cli-agent-error-provider-generic", &[])
         }
@@ -452,6 +469,28 @@ fn terminal_completion_error_message_with_renderer(
     // the final cause and keeps the generic projection below.
     if zeroclaw_providers::model_refusal_from_error(err).is_some() {
         return Some(render("cli-agent-error-provider-refusal", &[]));
+    }
+    // The ordinary server/timeout messages invite a retry. Once output
+    // was delivered, repeating the original request could repeat work.
+    // Prefer explicit follow-up guidance while keeping the typed cause,
+    // usage and committed text unchanged. Never grant replay here.
+    if let Some(interrupted) = err
+        .chain()
+        .find_map(|source| source.downcast_ref::<StreamInterruptedAfterOutput>())
+    {
+        use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
+        if matches!(
+            interrupted.cause.kind(),
+            Kind::Connection | Kind::Timeout | Kind::StreamIdleTimeout | Kind::ProviderServer
+        ) {
+            let key =
+                if interrupted.check_tool_effects || interrupted.partial_text.trim().is_empty() {
+                    "turn-interrupted-verify-work"
+                } else {
+                    "turn-interrupted-continue-text"
+                };
+            return Some(render(key, &[]));
+        }
     }
     if let Some(failure) = err.chain().find_map(|source| {
         source.downcast_ref::<zeroclaw_providers::ReliableProviderTerminalFailure>()
@@ -630,6 +669,71 @@ pub fn is_model_switch_requested(err: &anyhow::Error) -> Option<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_stream_guidance_preserves_typed_causes_and_omits_payloads() {
+        use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
+        for (kind, tools, text, key) in [
+            (
+                Kind::Timeout,
+                false,
+                "private",
+                "turn-interrupted-continue-text",
+            ),
+            (
+                Kind::StreamIdleTimeout,
+                false,
+                "private",
+                "turn-interrupted-continue-text",
+            ),
+            (
+                Kind::Connection,
+                true,
+                "private",
+                "turn-interrupted-verify-work",
+            ),
+            (
+                Kind::ProviderServer,
+                false,
+                "",
+                "turn-interrupted-verify-work",
+            ),
+            (
+                Kind::RateLimited,
+                true,
+                "private",
+                "cli-agent-error-provider-rate-limited",
+            ),
+        ] {
+            let error = anyhow::Error::new(StreamInterruptedAfterOutput {
+                check_tool_effects: tools,
+                partial_text: text.into(),
+                usage: None,
+                message: "private diagnostic".into(),
+                cause: zeroclaw_providers::ReliableProviderTerminalFailure::new(
+                    kind,
+                    None,
+                    "private details".into(),
+                ),
+            })
+            .context("wrapper");
+            let message = terminal_completion_error_message_in_english(&error, None)
+                .expect("interruption should be classified through context");
+            assert_eq!(
+                message,
+                crate::i18n::get_english_cli_string_with_args(key, &[])
+            );
+            assert!(!message.contains("private"));
+            assert_eq!(
+                error
+                    .downcast_ref::<StreamInterruptedAfterOutput>()
+                    .unwrap()
+                    .cause
+                    .kind(),
+                kind
+            );
+        }
+    }
 
     #[test]
     fn context_window_error_preserves_its_typed_cause_and_localized_projection() {
@@ -978,6 +1082,10 @@ mod tests {
                 "cli-agent-error-provider-timeout",
             ),
             (
+                ReliableProviderTerminalFailureKind::StreamIdleTimeout,
+                "cli-agent-error-provider-stream-idle-timeout-unspecified",
+            ),
+            (
                 ReliableProviderTerminalFailureKind::Other,
                 "cli-agent-error-provider-generic",
             ),
@@ -996,6 +1104,55 @@ mod tests {
                 "{kind:?} must use its dedicated Fluent message"
             );
         }
+    }
+
+    #[test]
+    fn stream_idle_timeout_uses_idle_specific_fluent_message() {
+        use zeroclaw_providers::ReliableProviderTerminalFailure;
+
+        let idle = anyhow::Error::new(ReliableProviderTerminalFailure::from_error(
+            &anyhow::Error::msg(
+                "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out",
+            ),
+        ));
+        let idle_message = terminal_completion_error_message_in_english(&idle, None)
+            .expect("stream idle timeout must project a user-facing message");
+        assert_eq!(
+            idle_message,
+            crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-stream-idle-timeout",
+                &[("seconds", "300")],
+            )
+        );
+        assert!(idle_message.contains("no data for 300 s"));
+        assert!(idle_message.contains("stream idle timeout"));
+        assert!(!idle_message.contains("The selected model provider timed out."));
+
+        let request = anyhow::Error::new(ReliableProviderTerminalFailure::from_error(
+            &anyhow::Error::msg("request timed out while waiting for provider"),
+        ));
+        assert_eq!(
+            terminal_completion_error_message_in_english(&request, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-timeout",
+                &[],
+            ))
+        );
+
+        let wrapped = anyhow::Error::new(zeroclaw_api::model_provider::StreamError::Http(
+            "no data from provider for 480s (stream idle timeout; raise timeout_secs above 480s to wait longer): operation timed out"
+                .to_string(),
+        ))
+        .context("model_provider stream error");
+        let wrapped_failure =
+            anyhow::Error::new(ReliableProviderTerminalFailure::from_error(&wrapped));
+        assert_eq!(
+            terminal_completion_error_message_in_english(&wrapped_failure, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-stream-idle-timeout",
+                &[("seconds", "480")],
+            ))
+        );
     }
 
     #[test]
