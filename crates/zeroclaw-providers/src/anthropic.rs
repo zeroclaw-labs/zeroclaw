@@ -10407,7 +10407,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         for (label, rejected) in cases {
             let messages = [ChatMessage::user("prose").with_attachments(vec![
-                crate::test_util::image_attachment(rejected),
+                crate::test_util::image_attachment(rejected.as_str()),
                 crate::test_util::image_attachment(format!(
                     "data:image/png;base64,{CANONICAL_PNG_B64}"
                 )),

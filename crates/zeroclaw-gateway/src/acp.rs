@@ -443,7 +443,7 @@ async fn handle_codex_usage_request(
                     let live_route =
                         crate::codex_usage_route::configured(&live_config, current_alias);
                     current_alias == alias
-                        && live_config.revision() == revision
+                        && Some(live_config.revision()) == revision
                         && current_revision == revision
                         && current_generation == generation
                         && live_route == Some(route.as_str())
