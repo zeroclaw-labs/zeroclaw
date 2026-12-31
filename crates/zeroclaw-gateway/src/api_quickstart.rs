@@ -31,7 +31,10 @@ pub enum ApplyResult {
 
 pub async fn handle_state(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.config.read().clone();
-    let body = zeroclaw_runtime::quickstart::snapshot_state(&cfg);
+    let body = zeroclaw_runtime::quickstart::snapshot_state(
+        &cfg,
+        zeroclaw_channels::listing::is_channel_type_compiled,
+    );
     (StatusCode::OK, Json(body)).into_response()
 }
 
@@ -67,7 +70,12 @@ pub async fn handle_validate(
     Json(submission): Json<BuilderSubmission>,
 ) -> impl IntoResponse {
     let cfg = state.config.read().clone();
-    let body = match validate_only_with_surface(&submission, &cfg, Surface::Web) {
+    let body = match validate_only_with_surface(
+        &submission,
+        &cfg,
+        Surface::Web,
+        zeroclaw_channels::listing::is_channel_type_compiled,
+    ) {
         Ok(()) => ValidateResult::Ok,
         Err(errors) => ValidateResult::Errors { errors },
     };
@@ -174,10 +182,16 @@ async fn apply_reserved(
     let mut working = commit.current_config();
     // Staging writes only temporary personality files. Check the resulting
     // authorization policy before dispatching irreversible persistence.
-    let staged = match stage_apply_checked(submission, &mut working, Surface::Web, &|staged| {
-        zeroclaw_runtime::rpc::auth::validate_accepted_auth_config(staged)
-            .map_err(|error| error.to_string())
-    }) {
+    let staged = match stage_apply_checked(
+        submission,
+        &mut working,
+        Surface::Web,
+        zeroclaw_channels::listing::is_channel_type_compiled,
+        &|staged| {
+            zeroclaw_runtime::rpc::auth::validate_accepted_auth_config(staged)
+                .map_err(|error| error.to_string())
+        },
+    ) {
         Ok(staged) => staged,
         Err(errors) => {
             return (StatusCode::OK, Json(ApplyResult::Errors { errors })).into_response();
@@ -344,9 +358,72 @@ fn signal_daemon_reload(state: &AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
     use zeroclaw_config::presets::{
-        AgentIdentity, MemoryChoice, ModelProviderChoice, SelectorChoice,
+        AgentIdentity, ChannelQuickStart, MemoryChoice, ModelProviderChoice, SelectorChoice,
     };
+    use zeroclaw_config::secrets::SecretStore;
+
+    #[tokio::test]
+    async fn quickstart_http_rejects_unavailable_matrix_before_commit() {
+        if zeroclaw_channels::listing::is_channel_type_compiled("matrix") {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = crate::api::tests::test_state(config);
+        let revision = state.config.revision();
+        let submission = BuilderSubmission {
+            model_provider: SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "anthropic".into(),
+                alias: "anthropic".into(),
+                model: "claude-sonnet-4-5".into(),
+                fields: Default::default(),
+            }),
+            risk_profile: SelectorChoice::Fresh("balanced".into()),
+            runtime_profile: SelectorChoice::Fresh("balanced".into()),
+            memory: SelectorChoice::Fresh(MemoryChoice::Sqlite),
+            channels: vec![SelectorChoice::Fresh(
+                zeroclaw_config::presets::ChannelQuickStart {
+                    channel_type: "matrix".into(),
+                    alias: "room".into(),
+                    fields: Default::default(),
+                },
+            )],
+            peer_groups: vec![],
+            agent: AgentIdentity {
+                name: "bot".into(),
+                system_prompt: "You are helpful.".into(),
+                personality_file: None,
+                personality_files: vec![],
+            },
+        };
+        let validation = handle_validate(State(state.clone()), Json(submission.clone()))
+            .await
+            .into_response();
+        let apply = handle_apply(State(state.clone()), None, Json(submission)).await;
+        for response in [validation, apply] {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result["errors"][0]["field"], "channels[0].channel_type");
+        }
+        assert_eq!(state.config.revision(), revision);
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+    }
 
     #[tokio::test]
     async fn quickstart_creation_waits_for_destructive_cleanup() {
@@ -413,5 +490,130 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["kind"], "applied", "{result}");
         assert!(state.config.read().agents.contains_key("recreated"));
+    }
+
+    /// The HTTP adapter is a first-run surface of its own: a POST to
+    /// `/api/quickstart/apply` must persist the same provider, webhook, and
+    /// agent bindings the shared apply core writes.
+    #[tokio::test]
+    async fn first_run_http_apply_persists_provider_webhook_and_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.gateway.require_pairing = false;
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.save().await.unwrap();
+
+        let state = crate::api::tests::test_state(config.clone());
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &config,
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        let router = crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state);
+
+        let submission = BuilderSubmission {
+            model_provider: SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "anthropic".into(),
+                alias: "anthropic".into(),
+                model: "claude-sonnet-4-5".into(),
+                fields: std::collections::HashMap::from([(
+                    "api_key".into(),
+                    "placeholder-api-key".into(),
+                )]),
+            }),
+            risk_profile: SelectorChoice::Fresh("balanced".into()),
+            runtime_profile: SelectorChoice::Fresh("balanced".into()),
+            memory: SelectorChoice::Fresh(MemoryChoice::Sqlite),
+            channels: vec![SelectorChoice::Fresh(ChannelQuickStart {
+                channel_type: "webhook".into(),
+                alias: "hooks".into(),
+                fields: std::collections::HashMap::from([
+                    ("port".into(), "9137".into()),
+                    ("secret".into(), "placeholder-webhook-secret".into()),
+                ]),
+            })],
+            peer_groups: vec![],
+            agent: AgentIdentity {
+                name: "bot".into(),
+                system_prompt: "You are helpful.".into(),
+                personality_file: None,
+                personality_files: vec![],
+            },
+        };
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/quickstart/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&submission).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["kind"], "applied", "{result}");
+
+        let raw_text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+        let raw: toml::Value = toml::from_str(&raw_text).unwrap();
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&raw_text).unwrap();
+        reloaded
+            .validate()
+            .expect("HTTP first-run config must validate");
+
+        let agent = reloaded.agents.get("bot").expect("agent persisted");
+        assert_eq!(
+            agent
+                .channels
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["webhook.hooks".to_string()],
+        );
+        assert_eq!(agent.model_provider.as_str(), "anthropic.anthropic");
+
+        let webhook = reloaded
+            .channels
+            .webhook
+            .get("hooks")
+            .expect("webhook block persisted");
+        assert_eq!(webhook.port, 9137);
+        assert!(webhook.enabled);
+        let store = SecretStore::new(tmp.path(), true);
+        assert_eq!(
+            store
+                .decrypt(webhook.secret.as_deref().expect("secret persisted"))
+                .unwrap(),
+            "placeholder-webhook-secret"
+        );
+        assert_eq!(
+            raw["providers"]["models"]["anthropic"]["anthropic"]["model"].as_str(),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            store
+                .decrypt(
+                    raw["providers"]["models"]["anthropic"]["anthropic"]["api_key"]
+                        .as_str()
+                        .expect("api_key persisted")
+                )
+                .unwrap(),
+            "placeholder-api-key"
+        );
     }
 }

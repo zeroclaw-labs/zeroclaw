@@ -29,6 +29,7 @@ members = [
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
+  "crates/zeroclaw-skills",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
@@ -102,6 +103,7 @@ zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
 zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
+zeroclaw-skills = { path = "crates/zeroclaw-skills", version = "0.9.1" }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
@@ -607,6 +609,14 @@ ci-all = [
 [profile.dev]
 incremental = true
 opt-level = 0
+
+# Exercise the real password work factors without running the inner loops
+# of the password hash in unoptimized debug code.
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"      # Optimize for size

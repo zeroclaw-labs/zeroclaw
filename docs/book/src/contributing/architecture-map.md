@@ -52,7 +52,7 @@ This page is only a map. The linked files remain the source of truth.
 
 Coding agents should use the same public docs as humans, plus the repository-local agent contracts.
 
-- Follow the repo-root `AGENTS.md`. Inspect `.claude/skills/*/SKILL.md` and use the matching in-repo skill when one applies; the skill file is authoritative.
+- Follow the repo-root `AGENTS.md`. Inspect `.agents/skills/*/SKILL.md` and use the matching in-repo skill when one applies; the skill file is authoritative.
 - Treat foundation documents as decision context. They explain why a review may ask for a split, an RFC, stronger validation, or a different owner.
 - Keep private workflow mechanics out of public PR bodies, issue comments, and reviews. Public text should cite concrete behavior, source paths, commands, validation evidence, linked issues, and user-visible risk.
 - If a generated or skill-authored draft conflicts with source code, current `AGENTS.md`, or a ratified foundation document, stop and reconcile before posting or implementing.

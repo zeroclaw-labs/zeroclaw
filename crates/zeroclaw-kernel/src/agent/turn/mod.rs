@@ -106,18 +106,37 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
-use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_api::ingress::{IngressContext, IngressDecision, Transport};
 use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
+
+/// Position of an engine-injected recalled-memory block within the target
+/// user message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryPlacement {
+    #[default]
+    Prefix,
+    Suffix,
+}
 
 /// The injector's exact raw-history position, carried through prefix trims.
 #[derive(Clone)]
 pub struct MemoryPreamble {
     pub preamble: String,
     pub index: usize,
+    pub placement: MemoryPlacement,
 }
 
-fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
+impl MemoryPreamble {
+    pub fn strip_from<'a>(&self, content: &'a str) -> &'a str {
+        match self.placement {
+            MemoryPlacement::Prefix => content.strip_prefix(&self.preamble).unwrap_or(content),
+            MemoryPlacement::Suffix => content.strip_suffix(&self.preamble).unwrap_or(content),
+        }
+    }
+}
+
+pub(super) fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
     (
         history.len(),
         history
@@ -128,7 +147,7 @@ fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool
     )
 }
 
-fn remap_memory_after_trim(
+pub(super) fn remap_memory_after_trim(
     injected: &mut Option<MemoryPreamble>,
     before: (usize, usize, bool),
     history: &[ChatMessage],
@@ -162,14 +181,14 @@ pub(crate) fn retained_context_snapshot(
         breadcrumb,
         injected
             .as_ref()
-            .map(|target| (target.preamble.as_str(), target.index)),
+            .map(|target| (target.preamble.as_str(), target.index, target.placement)),
     )
 }
 
 pub(crate) fn retained_context_snapshot_with_memory(
     history: &[ChatMessage],
     breadcrumb: bool,
-    injected: Option<(&str, usize)>,
+    injected: Option<(&str, usize, MemoryPlacement)>,
 ) -> zeroclaw_api::agent::RetainedContextSnapshot {
     zeroclaw_api::agent::RetainedContextSnapshot {
         // Reuse the Agent's canonical replay path so native tool calls/results
@@ -178,8 +197,10 @@ pub(crate) fn retained_context_snapshot_with_memory(
         retained_messages: injected
             .map_or_else(
                 || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                |(preamble, index, placement)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(
+                        history, preamble, index, placement,
+                    )
                 },
             )
             .into_iter()
@@ -2148,6 +2169,7 @@ async fn run_tool_call_loop_impl<'a>(
     let store = link_provenance_for_turn(p.exec.config, None);
     #[cfg(feature = "session-messages")]
     let nested_turn = p.ingress.origin == zeroclaw_api::ingress::TurnOrigin::SubTurn;
+    let ingress = p.ingress.clone();
     let turn = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
         store,
         zeroclaw_providers::with_video_read_policy(
@@ -2161,6 +2183,7 @@ async fn run_tool_call_loop_impl<'a>(
             )),
         ),
     );
+    let turn = zeroclaw_api::TOOL_LOOP_INGRESS.scope(Some(ingress), turn);
     #[cfg(feature = "session-messages")]
     if nested_turn {
         use crate::agent::session_mail::SESSION_MAIL;
@@ -2281,6 +2304,10 @@ async fn run_tool_call_loop_scoped<'a>(
 
     turn_state.sync_pending();
 
+    // The single-shot loop mints this id once per invocation, outside
+    // tool rounds and model switches. Never synthesize a chat session.
+    let cron_turn = (ingress.origin == zeroclaw_api::ingress::TurnOrigin::Cron).then_some(turn_id);
+
     let ingress_policy_cfg = IngressPolicy::default();
 
     // Stamp the initiating internal principal into the turn trace, keyed by
@@ -2390,6 +2417,14 @@ async fn run_tool_call_loop_scoped<'a>(
 
     if let Some(turn_memory) = &memory {
         let has_session = turn_memory.sessions.iter().any(Option::is_some);
+        // Channel turns keep stable timestamped user content ahead of volatile
+        // turn-only context so exact-prefix caches match the persisted user
+        // turn on subsequent requests without persisting recalled memory.
+        let placement = if matches!(ingress.origin, zeroclaw_api::ingress::TurnOrigin::Channel) {
+            MemoryPlacement::Suffix
+        } else {
+            MemoryPlacement::Prefix
+        };
         if let crate::agent::memory_inject::InjectPolicy::Inject {
             exclude_conversation,
         } = crate::agent::memory_inject::resolve_inject_policy(
@@ -2398,10 +2433,12 @@ async fn run_tool_call_loop_scoped<'a>(
             turn_memory.suppress,
         ) && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
             // Idempotence: a model-switch retry re-enters the engine with the
-            // same history; the preamble must not stack.
-            && !turn_state.history[last_user_idx]
-                .content
-                .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+            // same history; the memory block must not stack.
+            && injected_memory_preamble.is_none()
+            && (placement == MemoryPlacement::Suffix
+                || !turn_state.history[last_user_idx]
+                    .content
+                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN))
         {
             let scopes: Vec<Option<&str>> =
                 turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
@@ -2422,11 +2459,25 @@ async fn run_tool_call_loop_scoped<'a>(
             .await;
             if !context.is_empty() {
                 let existing = &turn_state.history[last_user_idx].content;
-                turn_state.history[last_user_idx].content = format!("{context}{existing}");
-                *injected_memory_preamble = Some(MemoryPreamble {
-                    preamble: context,
-                    index: last_user_idx,
-                });
+                match placement {
+                    MemoryPlacement::Prefix => {
+                        turn_state.history[last_user_idx].content = format!("{context}{existing}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: context,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                    MemoryPlacement::Suffix => {
+                        let suffix = format!("\n\n{}", context.trim_end());
+                        turn_state.history[last_user_idx].content = format!("{existing}{suffix}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: suffix,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                }
             }
         }
     }
@@ -2453,6 +2504,19 @@ async fn run_tool_call_loop_scoped<'a>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .recovery_call_hash()
         });
+    // A note stays pending until a reply to a request that carried it is
+    // accepted, or the final summary carried it. The guard holds it too, for a
+    // run that ends before that, such as one that yields to steering.
+    let mut loop_note = history_window::join_loop_notes(
+        repetition_guard
+            .filter(|_| pacing.loop_detection_enabled)
+            .and_then(|guard| {
+                guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .undelivered_advice()
+            }),
+    );
     let mut loop_detector = crate::agent::loop_detector::LoopDetector::new(
         crate::agent::loop_detector::LoopDetectorConfig {
             enabled: pacing.loop_detection_enabled && repetition_guard.is_none(),
@@ -2489,6 +2553,10 @@ async fn run_tool_call_loop_scoped<'a>(
         session_prompt_approval_required,
         channel_name,
         channel_reply_target,
+        channel_alias: match &ingress.transport {
+            Transport::Channel { alias, .. } => Some(alias.as_str()),
+            _ => None,
+        },
         channel_thread_ts: ingress.thread_ts.as_deref(),
         cancellation_token: cancellation_token.as_ref(),
         on_delta: on_delta.as_ref(),
@@ -2667,6 +2735,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         turn_id,
                         config.is_none_or(|c| c.channels.session_prompts_enabled),
                     );
+                    let mut note_carried = false;
                     let summary_call = finish_after_max_iterations(
                         injected_memory_preamble,
                         model_provider,
@@ -2708,12 +2777,19 @@ async fn run_tool_call_loop_scoped<'a>(
                             keep_prior_turns: keep_tool_context_turns,
                             known_tools: &known_tool_names,
                         },
+                        loop_note.as_deref().zip(Some(&mut note_carried)),
                     );
                     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
                         bridge_profile_effort,
-                        Box::pin(summary_call),
+                        zeroclaw_providers::dispatch::scope_cron_turn(
+                            cron_turn,
+                            Box::pin(summary_call),
+                        ),
                     )
                     .await;
+                    if summary_result.is_ok() && note_carried {
+                        repetition::mark_advice_delivered(repetition_guard);
+                    }
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
                     return summary_result;
                 }
@@ -2882,6 +2958,14 @@ async fn run_tool_call_loop_scoped<'a>(
                 .iter()
                 .zip(pre_hook_messages.iter())
                 .all(|(a, b)| a.role == b.role && a.content == b.content);
+        // Added after the hook ran, so an edit the hook makes to a message can
+        // neither cut the note off nor look like a structural change, and before
+        // the suffix is taken, so a trim rebuilds the request with the note.
+        let carries_loop_note = history_window::append_loop_note(
+            &mut provider_request_messages,
+            hook_appended_suffix_only.then_some(pre_hook_messages.len()),
+            loop_note.as_deref(),
+        );
         let hook_suffix = if hook_appended_suffix_only {
             provider_request_messages[pre_hook_messages.len()..].to_vec()
         } else {
@@ -3560,7 +3644,7 @@ async fn run_tool_call_loop_scoped<'a>(
             image_recovery_succeeded,
         } = zeroclaw_providers::dispatch::scope_profile_effort(
             bridge_profile_effort,
-            Box::pin(provider_call),
+            zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(provider_call)),
         )
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
@@ -3903,6 +3987,11 @@ async fn run_tool_call_loop_scoped<'a>(
             let msg = ChatMessage::assistant(fallback.to_string());
             turn_state.push_dual(msg);
             return Err(outcome::MalformedToolProtocolExhausted.into());
+        }
+
+        if carries_loop_note {
+            loop_note = None;
+            repetition::mark_advice_delivered(repetition_guard);
         }
 
         // Earlier physical leaves are rejected routing/retry work. The final
@@ -4463,6 +4552,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 pacing.loop_detection_max_repeats,
             );
             warned_call = guard.recovery_call_hash();
+            loop_note = history_window::join_loop_notes(guard.undelivered_advice());
             disposition
         } else {
             repetition::RepetitionDisposition::default()
@@ -4514,7 +4604,6 @@ async fn run_tool_call_loop_scoped<'a>(
         let collected = collect_tool_results(
             &ordered_results,
             &detection_calls,
-            turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
             max_tool_result_chars,
@@ -4544,6 +4633,12 @@ async fn run_tool_call_loop_scoped<'a>(
         });
 
         if let Ok(collected) = &collected {
+            loop_note = history_window::join_loop_notes(
+                loop_note
+                    .take()
+                    .into_iter()
+                    .chain(collected.loop_notes.iter().cloned()),
+            );
             turn_state.append_tool_round(
                 assistant_history_content,
                 &native_tool_calls,
@@ -4633,8 +4728,6 @@ async fn run_tool_call_loop_scoped<'a>(
             accumulated_display_text.push_str(&visible_reason);
             if repetition_disposition.close {
                 closeout_reply = Some(reason);
-            } else {
-                turn_state.push_dual(ChatMessage::system(reason));
             }
         }
 
@@ -4679,6 +4772,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 knobs,
                 channel_name,
                 channel_reply_target,
+                &ingress.transport,
                 cancellation_token.clone(),
                 on_delta.clone(),
                 shared_budget.as_ref().map(ExecutionTreeBudget::child),
@@ -4737,6 +4831,7 @@ async fn run_tool_call_loop_scoped<'a>(
         turn_id,
         config.is_none_or(|c| c.channels.session_prompts_enabled),
     );
+    let mut note_carried = false;
     let summary_call = finish_after_max_iterations(
         injected_memory_preamble,
         model_provider,
@@ -4778,12 +4873,16 @@ async fn run_tool_call_loop_scoped<'a>(
             keep_prior_turns: keep_tool_context_turns,
             known_tools: &known_tool_names,
         },
+        loop_note.as_deref().zip(Some(&mut note_carried)),
     );
     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
         bridge_profile_effort,
-        Box::pin(summary_call),
+        zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(summary_call)),
     )
     .await;
+    if summary_result.is_ok() && note_carried {
+        repetition::mark_advice_delivered(repetition_guard);
+    }
     *history_has_trim_breadcrumb = turn_state.crumb_present;
     summary_result
 }
@@ -5372,6 +5471,9 @@ pub async fn drive_live_sop_actions(
     knobs: &LoopKnobs,
     channel_name: &str,
     channel_reply_target: Option<&str>,
+    // The enclosing turn's transport: a step's cron job announces to the
+    // conversation that started the turn.
+    transport: &Transport,
     cancellation_token: Option<CancellationToken>,
     on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     shared_budget: Option<ExecutionTreeBudget>,
@@ -5901,7 +6003,10 @@ pub async fn drive_live_sop_actions(
                                     },
                                     image_cache: nested_image_state,
                                     memory: None,
-                                    ingress: IngressContext::sub_turn(),
+                                    ingress: IngressContext {
+                                        transport: transport.clone(),
+                                        ..IngressContext::derived_or_sub_turn()
+                                    },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
                                     // observer/receipt/OTel records for the
@@ -8004,6 +8109,7 @@ mod active_route_context_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);
@@ -12027,6 +12133,208 @@ mod tool_lifecycle_abandonment_tests {
                 .iter()
                 .any(|message| message.role == "user" && message.content == user)
         );
+    }
+
+    #[tokio::test]
+    async fn a_loop_note_survives_request_hooks_with_and_without_a_trim() {
+        use crate::hooks::{HookHandler, HookResult, HookRunner};
+
+        struct Recording(ScriptedProvider, Mutex<Vec<Vec<ChatMessage>>>);
+
+        impl zeroclaw_api::attribution::Attributable for Recording {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Attributable::role(&self.0)
+            }
+            fn alias(&self) -> &str {
+                "Recording"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for Recording {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("done".into())
+            }
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                self.1.lock().unwrap().push(request.messages.to_vec());
+                self.0.chat(request, model, temperature).await
+            }
+        }
+
+        const LIMIT: usize = 64;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Hook {
+            CapResults,
+            AddUser,
+            AddSystem,
+            AddAssistant,
+        }
+
+        #[async_trait::async_trait]
+        impl HookHandler for Hook {
+            fn name(&self) -> &str {
+                "request-hook"
+            }
+            async fn before_llm_call(
+                &self,
+                messages: &mut Vec<ChatMessage>,
+                _model: &mut String,
+            ) -> HookResult<()> {
+                match self {
+                    Hook::CapResults => {
+                        // Drop whatever follows the final summary prompt, too.
+                        let end = crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX;
+                        for message in messages.iter_mut().filter(|m| m.role == "user") {
+                            if let Some(at) = message.content.find(end) {
+                                message.content.truncate(at + end.len());
+                            }
+                        }
+                        for message in messages.iter_mut().filter(|m| m.role == "tool") {
+                            let mut result: serde_json::Value =
+                                serde_json::from_str(&message.content).unwrap();
+                            let text = result["content"].as_str().unwrap();
+                            if text.len() > LIMIT {
+                                result["content"] = text[..LIMIT].into();
+                                message.content = result.to_string();
+                            }
+                        }
+                    }
+                    Hook::AddUser => messages.push(ChatMessage::user("hook context")),
+                    Hook::AddSystem => messages.push(ChatMessage::system("hook context")),
+                    Hook::AddAssistant => messages.push(ChatMessage::assistant("hook context")),
+                }
+                HookResult::Continue(())
+            }
+        }
+
+        // Each result is exactly as long as the hook allows. The loop adds the
+        // channel to the arguments the tool echoes.
+        let result =
+            |text: String| serde_json::json!({ "channel": "cli", "text": text }).to_string();
+        let text = "x".repeat(LIMIT - result(String::new()).len());
+        let args = serde_json::json!({ "text": text }).to_string();
+        let registry = registry_with(vec![Box::new(EchoTool {
+            name: "poll".into(),
+        })]);
+        let specs: Vec<_> = registry.iter().map(|tool| tool.spec()).collect();
+        let schema_tokens = crate::agent::history::estimate_tool_schema_tokens(&specs);
+        // Two rounds end in an ordinary request with the note, three in the final
+        // summary, where the summary prompt carries it.
+        for (hook, rounds, carrier) in [
+            (Hook::CapResults, 2, "tool"),
+            (Hook::AddUser, 2, "tool"),
+            (Hook::AddSystem, 2, "tool"),
+            (Hook::AddAssistant, 2, "tool"),
+            (Hook::CapResults, 3, "user"),
+            (Hook::AddUser, 3, "user"),
+            (Hook::AddSystem, 3, "user"),
+            (Hook::AddAssistant, 3, "user"),
+        ] {
+            let pacing = zeroclaw_config::schema::PacingConfig {
+                loop_detection_max_repeats: rounds,
+                ..Default::default()
+            };
+            let mut budget = 0;
+            for trims in [false, true] {
+                let mut runner = HookRunner::new();
+                runner.register(Box::new(hook));
+                let call = |n: usize| ChatResponse {
+                    tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                        id: format!("c{n}"),
+                        name: "poll".into(),
+                        arguments: args.clone(),
+                        extra_content: None,
+                    }],
+                    text: None,
+                    ..text_response()
+                };
+                let provider = Recording(
+                    ScriptedProvider {
+                        responses: Mutex::new((0..rounds).map(call).collect()),
+                        calls: Mutex::new(0),
+                    },
+                    Mutex::default(),
+                );
+                let mut history = vec![
+                    ChatMessage::system("system"),
+                    // What a turn that reached its limit leaves behind. The
+                    // final summary below asks with the same words.
+                    ChatMessage::user(format!(
+                        "{}{}",
+                        max_iter::CompletionLimit::LocalIterations(3).explanation(),
+                        crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
+                    )),
+                    ChatMessage::assistant("old turn ".repeat(40)),
+                    ChatMessage::user("poll it"),
+                ];
+                run_scripted_loop_with_budget(
+                    &provider,
+                    &registry,
+                    &NoopObserver,
+                    Some(&runner),
+                    &pacing,
+                    "turn-hook-loop-note",
+                    false,
+                    None,
+                    &mut history,
+                    budget,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{hook:?}, rounds {rounds}, trims {trims}: {error}")
+                });
+
+                let requests = provider.1.into_inner().unwrap();
+                assert_eq!(requests.len(), rounds + 1);
+                let last = &requests[rounds];
+                let noted: Vec<_> = last
+                    .iter()
+                    .filter(|m| m.content.contains("Loop detection"))
+                    .collect();
+                assert_eq!(
+                    noted.len(),
+                    1,
+                    "{hook:?}, rounds {rounds}, trims {trims}: {last:?}"
+                );
+                assert_eq!(
+                    noted[0].role, carrier,
+                    "{hook:?}, rounds {rounds}, trims {trims}"
+                );
+                let whole = serde_json::json!(result(text.clone())).to_string();
+                let whole = whole.trim_end_matches('"');
+                assert_eq!(
+                    last.iter().filter(|m| m.content.contains(whole)).count(),
+                    rounds,
+                    "{hook:?}: the hook had nothing to cut"
+                );
+                assert_eq!(
+                    last.iter().any(|m| m.content.contains("old turn")),
+                    !trims,
+                    "{hook:?}: only the tight budget drops the older turn"
+                );
+                assert!(!format!("{history:?}").contains("Loop detection"));
+                // One token short of the request that was just sent in full.
+                // The final summary is sent without tools.
+                let schema_tokens = if rounds == 2 { schema_tokens } else { 0 };
+                budget = crate::agent::history::estimate_history_tokens(last) + schema_tokens - 1;
+            }
+        }
     }
 
     #[tokio::test]

@@ -635,6 +635,63 @@ fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
     chunks
 }
 
+/// Room kept free in each chunk of a fenced message for the fence that closes
+/// a code block at the end of one card and the one that reopens it at the
+/// start of the next.
+const LARK_FENCE_RESERVE: usize = 32;
+/// Longest opening fence line (with its language tag) repeated when a code
+/// block is reopened; a longer one is reopened as a bare fence.
+const LARK_MAX_REOPEN_FENCE_BYTES: usize = 24;
+
+/// Split card markdown like [`split_markdown_chunks`], but keep fenced code
+/// blocks intact per card. Every chunk is rendered as its own card, so a code
+/// block cut across chunks is closed at the end of each one and reopened
+/// (with its language tag) at the start of the next.
+fn split_card_markdown(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.len() <= max_bytes || !text.contains("```") || max_bytes <= LARK_FENCE_RESERVE * 2 {
+        return split_markdown_chunks(text, max_bytes)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+
+    let mut chunks = Vec::new();
+    let mut open_fence: Option<String> = None;
+    for piece in split_markdown_chunks(text, max_bytes - LARK_FENCE_RESERVE) {
+        let mut chunk = String::with_capacity(piece.len() + LARK_FENCE_RESERVE);
+        if let Some(fence) = &open_fence {
+            chunk.push_str(fence);
+            chunk.push('\n');
+        }
+        for line in piece.lines() {
+            // A line with an even number of fences (e.g. "```x```") opens and
+            // closes a block on the same line, so it leaves the state as is.
+            if line.matches("```").count() % 2 == 0 {
+                continue;
+            }
+            let trimmed = line.trim();
+            open_fence = match open_fence {
+                Some(_) => None,
+                None if trimmed.starts_with("```")
+                    && trimmed.len() <= LARK_MAX_REOPEN_FENCE_BYTES =>
+                {
+                    Some(trimmed.to_string())
+                }
+                None => Some("```".to_string()),
+            };
+        }
+        chunk.push_str(piece);
+        if open_fence.is_some() {
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
+            chunk.push_str("```");
+        }
+        chunks.push(chunk);
+    }
+    chunks
+}
+
 #[derive(Debug, Clone)]
 struct CachedTenantToken {
     value: String,
@@ -2034,7 +2091,7 @@ impl LarkChannel {
                                     .and_then(|t| t.as_str())
                                     .filter(|s| !s.is_empty())
                                 {
-                                    Some(t) => t.to_string(),
+                                    Some(t) => resolve_lark_mention_placeholders(t, &lark_msg.mentions),
                                     None => {
                                         send_lark_ws_ack(&mut write, &frame).await;
                                         continue;
@@ -3091,7 +3148,9 @@ impl LarkChannel {
                             .filter(|s| !s.is_empty())
                             .map(String::from)
                     })?;
-                PendingInboundPayload::Ready(extracted)
+                PendingInboundPayload::Ready(resolve_lark_mention_placeholders(
+                    &extracted, &mentions,
+                ))
             }
             "post" => {
                 let parsed = self.parse_gated_post_content(content_str, chat_type, &mentions)?;
@@ -3592,7 +3651,7 @@ impl LarkChannel {
                             .map(String::from)
                     });
                 match extracted {
-                    Some(t) => (t, Vec::new()),
+                    Some(t) => (resolve_lark_mention_placeholders(&t, &mentions), Vec::new()),
                     None => return messages,
                 }
             }
@@ -3775,7 +3834,7 @@ impl Channel for LarkChannel {
         }
 
         if !text_content.is_empty() || markers.is_empty() {
-            let chunks = split_markdown_chunks(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
+            let chunks = split_card_markdown(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
             for chunk in &chunks {
                 let body = build_interactive_card_body(&message.recipient, chunk);
                 self.send_json_with_token_refresh(&url, &mut token, &body, "text send")
@@ -4269,8 +4328,8 @@ impl Channel for LarkChannel {
             prepared_media.push(self.prepare_lark_media_marker(&mut token, marker).await?);
         }
 
-        let chunks = split_markdown_chunks(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
-        let first = chunks.first().copied().unwrap_or("");
+        let chunks = split_card_markdown(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
+        let first = chunks.first().map(String::as_str).unwrap_or("");
         self.patch_card_content(message_id, first).await?;
 
         if chunks.len() > 1 {
@@ -5309,6 +5368,56 @@ fn extract_inline_text(el: &serde_json::Value, out: &mut String) {
         }
         _ => {}
     }
+}
+
+/// Feishu/Lark text messages carry `@` mentions as `@_user_N` placeholders,
+/// with the mentioned member's name in `message.mentions[]` under the same
+/// `key`. Swap each placeholder back to `@name` so the agent sees what the
+/// sender typed. Done in one left-to-right pass, longest key first, so
+/// `@_user_1` never eats the prefix of `@_user_10` and a replaced name is not
+/// rewritten again. A key whose name is missing or blank is still matched, but
+/// copied through unchanged.
+fn resolve_lark_mention_placeholders(text: &str, mentions: &[serde_json::Value]) -> String {
+    let mut pairs: Vec<(&str, Option<&str>)> = mentions
+        .iter()
+        .filter_map(|mention| {
+            let key = mention.get("key")?.as_str()?;
+            let name = mention
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            (!key.is_empty()).then_some((key, name))
+        })
+        .collect();
+    if pairs.iter().all(|(_, name)| name.is_none()) {
+        return text.to_string();
+    }
+    pairs.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while !rest.is_empty() {
+        for (key, name) in &pairs {
+            if let Some(after) = rest.strip_prefix(key) {
+                match name {
+                    Some(name) => {
+                        out.push('@');
+                        out.push_str(name);
+                    }
+                    None => out.push_str(key),
+                }
+                rest = after;
+                continue 'scan;
+            }
+        }
+        let mut chars = rest.chars();
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        }
+        rest = chars.as_str();
+    }
+    out
 }
 
 fn mention_matches_bot_open_id(mention: &serde_json::Value, bot_open_id: &str) -> bool {
@@ -6965,6 +7074,73 @@ mod tests {
             }
         });
         assert_eq!(ch.parse_event_payload(&bot_mention_payload).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lark_parse_text_message_resolves_mention_placeholders() {
+        let ch = with_bot_open_id(
+            LarkChannel::new(
+                "cli_app123".into(),
+                "secret".into(),
+                "token".into(),
+                None,
+                "lark_test_alias",
+                resolver_from(vec!["*".into()]),
+                true,
+            ),
+            "ou_bot_123",
+        );
+
+        // Feishu puts `@_user_N` placeholders in text content and the real
+        // names in `message.mentions[].key/name`.
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_user" } },
+                "message": {
+                    "message_type": "text",
+                    "content": "{\"text\":\"@_user_1 ask @_user_10 about @_user_2\"}",
+                    "chat_type": "group",
+                    "chat_id": "oc_chat",
+                    "mentions": [
+                        { "key": "@_user_1", "id": { "open_id": "ou_bot_123" }, "name": "Bot" },
+                        { "key": "@_user_2", "id": { "open_id": "ou_bob" }, "name": "Bob" },
+                        { "key": "@_user_10", "id": { "open_id": "ou_tom" }, "name": "Tom" }
+                    ]
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "@Bot ask @Tom about @Bob");
+    }
+
+    #[test]
+    fn lark_mention_placeholders_are_replaced_in_one_pass() {
+        let mentions = vec![
+            serde_json::json!({ "key": "@_user_1", "name": "@_user_2" }),
+            serde_json::json!({ "key": "@_user_2", "name": "Bob" }),
+            serde_json::json!({ "key": "@_user_3" }),
+        ];
+        assert_eq!(
+            resolve_lark_mention_placeholders("@_user_1 @_user_2 @_user_3 @_all", &mentions),
+            "@@_user_2 @Bob @_user_3 @_all"
+        );
+        assert_eq!(resolve_lark_mention_placeholders("hi 你好", &[]), "hi 你好");
+    }
+
+    #[test]
+    fn lark_nameless_longer_mention_key_is_kept_intact() {
+        let mentions = vec![
+            serde_json::json!({ "key": "@_user_1", "name": "Bot" }),
+            serde_json::json!({ "key": "@_user_10" }),
+            serde_json::json!({ "key": "@_user_11", "name": "  " }),
+        ];
+        assert_eq!(
+            resolve_lark_mention_placeholders("@_user_1 ask @_user_10 and @_user_11", &mentions),
+            "@Bot ask @_user_10 and @_user_11"
+        );
     }
 
     #[tokio::test]
@@ -8843,6 +9019,38 @@ mod tests {
     fn split_markdown_chunks_zero_budget_returns_whole_text() {
         let text = "好好好";
         assert_eq!(split_markdown_chunks(text, 0), vec![text]);
+    }
+
+    #[test]
+    fn split_card_markdown_keeps_code_fence_balanced_per_card() {
+        let code: String = (0..3_000).map(|i| format!("let x{i} = {i};\n")).collect();
+        let text = format!("Here is the file:\n\n```rust\n{code}```\n\nDone.");
+        assert!(text.len() > LARK_CARD_MARKDOWN_MAX_BYTES);
+
+        let chunks = split_card_markdown(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert!(chunks.len() > 1);
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert!(
+                chunk.len() <= LARK_CARD_MARKDOWN_MAX_BYTES,
+                "card {index} exceeded the budget"
+            );
+            assert_eq!(
+                chunk.matches("```").count() % 2,
+                0,
+                "unbalanced fence in card {index}"
+            );
+        }
+        assert!(chunks[1].starts_with("```rust\n"));
+        assert!(chunks.last().unwrap().ends_with("```\n\nDone."));
+    }
+
+    #[test]
+    fn split_card_markdown_leaves_unfenced_text_unchanged() {
+        let text = "abcdefghij\n".repeat(10);
+        assert_eq!(
+            split_card_markdown(&text, 33),
+            split_markdown_chunks(&text, 33)
+        );
     }
 
     #[test]
