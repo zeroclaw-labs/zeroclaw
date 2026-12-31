@@ -1509,6 +1509,33 @@ impl OpenAiCompatibleModelProvider {
             .or_else(|| value.get("reasoning").and_then(serde_json::Value::as_str))
     }
 
+    fn requires_reasoning_content_for_tool_history(&self) -> bool {
+        self.name.eq_ignore_ascii_case("Kimi Code")
+            || matches!(
+                self.alias.as_str(),
+                "kimi-code" | "kimi_coding" | "kimi_for_coding"
+            )
+            || self.base_url.contains("api.kimi.com/coding")
+            || self.base_url.contains("api.kimi.ai/coding")
+    }
+
+    /// Kimi Code rejects assistant tool-call history that omits
+    /// `reasoning_content` while thinking is enabled. Empty streamed
+    /// reasoning still has to travel as `""` on replay.
+    fn tool_history_reasoning_content(&self, replay: &AssistantThinkingReplay) -> Option<String> {
+        if let Some(reasoning) = replay.reasoning_content.clone() {
+            return Some(reasoning);
+        }
+        if self.replay_assistant_reasoning
+            && !self.thinking_passthrough
+            && self.requires_reasoning_content_for_tool_history()
+        {
+            Some(String::new())
+        } else {
+            None
+        }
+    }
+
     /// Replay payload for an outbound assistant history message.
     ///
     /// Flag off: today's behavior — the stored reasoning strings replay
@@ -3066,7 +3093,7 @@ fn decode_sse_line<'a>(
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
-/// body-read timeout errors, including whether `timeout_secs` can raise it.
+/// body-read timeout errors.
 fn sse_bytes_to_chunks(
     response: reqwest::Response,
     count_tokens: bool,
@@ -3142,17 +3169,15 @@ fn sse_bytes_to_chunks(
     .boxed()
 }
 
-/// Convert SSE byte stream to structured streaming events.
+/// Convert SSE byte stream to structured streaming events. `idle_timeout` is
+/// the streaming client's read-idle bound; it names the bound that fired in
+/// body-read timeout errors.
 pub(crate) fn sse_bytes_to_events(
     response: reqwest::Response,
     count_tokens: bool,
+    idle_timeout: super::StreamIdleBound,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-    sse_bytes_to_events_for_contract(
-        response,
-        count_tokens,
-        false,
-        super::StreamIdleBound::Fixed(super::STREAM_IDLE_TIMEOUT),
-    )
+    sse_bytes_to_events_for_contract(response, count_tokens, false, idle_timeout)
 }
 
 fn sse_bytes_to_events_for_contract(
@@ -3972,7 +3997,7 @@ impl OpenAiCompatibleModelProvider {
                         content,
                         tool_call_id: None,
                         tool_calls: Some(tool_calls),
-                        reasoning_content: replay.reasoning_content,
+                        reasoning_content: self.tool_history_reasoning_content(&replay),
                         reasoning: replay.reasoning,
                         thinking_blocks: replay.thinking_blocks,
                         name: None,
@@ -10851,7 +10876,11 @@ mod tests {
     }
 
     async fn collect_stream_events(body: &'static str) -> Vec<StreamResult<StreamEvent>> {
-        let mut stream = sse_bytes_to_events(sse_response(body), false);
+        let mut stream = sse_bytes_to_events(
+            sse_response(body),
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut events = Vec::new();
         while let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
@@ -10904,7 +10933,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
         );
 
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
@@ -10928,7 +10957,11 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
         )
         .await;
-        let mut stream = sse_bytes_to_events(response, false);
+        let mut stream = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut saw_final = false;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -10985,7 +11018,13 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .expect("test response should build"),
         );
-        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        let events: Vec<_> = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        )
+        .collect()
+        .await;
         assert!(
             !events
                 .iter()
@@ -17367,6 +17406,80 @@ mod tests {
     }
 
     #[test]
+    fn convert_messages_for_native_injects_empty_reasoning_for_kimi_code_tool_history() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }]
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].reasoning_content.as_deref(), Some(""));
+        let json = serde_json::to_value(&native[0]).unwrap();
+        assert_eq!(json.get("reasoning_content"), Some(&serde_json::json!("")));
+    }
+
+    #[test]
+    fn convert_messages_for_native_keeps_kimi_code_reasoning_when_present() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }],
+            "reasoning_content": "already-present"
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].reasoning_content.as_deref(),
+            Some("already-present")
+        );
+    }
+
+    #[test]
+    fn convert_messages_for_native_kimi_code_honors_replay_flag_off() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }]
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .without_assistant_reasoning_replay()
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert!(native[0].reasoning_content.is_none());
+    }
+
+    #[test]
     fn convert_messages_for_native_round_trips_reasoning_content_without_tool_calls() {
         let history_json = serde_json::json!({
             "content": "Direct answer.",
@@ -17573,11 +17686,11 @@ mod tests {
     fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
         assert_eq!(
             crate::stream_idle_timeout(120),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
         assert_eq!(
             crate::stream_idle_timeout(300),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
     }
 
@@ -17585,11 +17698,11 @@ mod tests {
     fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
         assert_eq!(
             crate::stream_idle_timeout(301),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(301))
+            crate::StreamIdleBound(std::time::Duration::from_secs(301))
         );
         assert_eq!(
             crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(3600))
+            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 
@@ -17622,7 +17735,7 @@ mod tests {
         assert!(!err.is_connect(), "the connection itself succeeded: {err}");
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert!(
             message.contains("no data from provider for 300s"),
@@ -17655,7 +17768,7 @@ mod tests {
         );
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert_eq!(
             message,
@@ -17703,7 +17816,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
@@ -17730,8 +17843,8 @@ mod tests {
             "idle message must name the idle timeout: {message}"
         );
         assert!(
-            !message.contains("timeout_secs"),
-            "a fixed idle bound has no knob advice: {message}"
+            message.contains("raise timeout_secs above 300s"),
+            "idle message must name the knob that raises the bound: {message}"
         );
     }
 
@@ -19452,7 +19565,7 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+        let bound = crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT);
 
         // 1. Verify sse_bytes_to_chunks
         let resp = client
@@ -19502,7 +19615,7 @@ mod tests {
                 let chunks: Vec<_> = sse_bytes_to_chunks(
                     response(),
                     false,
-                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
                 )
                 .try_collect()
                 .await
@@ -19513,10 +19626,14 @@ mod tests {
                             && tail.delta == "tail" && !tail.is_final && end.is_final),
                     "width {width}: {chunks:?}"
                 );
-                let events: Vec<_> = sse_bytes_to_events(response(), false)
-                    .try_collect()
-                    .await
-                    .unwrap();
+                let events: Vec<_> = sse_bytes_to_events(
+                    response(),
+                    false,
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
                 assert!(
                     matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
                         if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),

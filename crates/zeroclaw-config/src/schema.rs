@@ -1080,7 +1080,7 @@ pub struct ModelProviderConfig {
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f64>,
-    /// HTTP request timeout in seconds. Bump this for slow local model_providers (Ollama on CPU, big local models) or high-latency networks; leave unset otherwise. When set above 300 it also raises the provider's streaming idle bound (default 300 s, the maximum gap between stream reads) on OpenAI-compatible and OpenAI Responses providers.
+    /// HTTP request timeout in seconds. Bump this for slow local model_providers (Ollama on CPU, big local models) or high-latency networks; leave unset otherwise. When set above 300 it also raises the provider's streaming idle bound (default 300 s, the maximum gap between stream reads) on OpenAI-compatible, OpenAI Responses, Codex, and OpenRouter providers.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -3630,6 +3630,42 @@ pub struct GmiCloudModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── AI API (aiapi.network) ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AiapiNetworkEndpoint {
+    #[default]
+    Default,
+}
+
+impl AiapiNetworkEndpoint {
+    /// Canonical AI API (aiapi.network) endpoint. `CompatFamilySpec::DEFAULT_URL`
+    /// for `AiapiNetworkModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.aiapi.network/v1";
+}
+
+impl ModelEndpoint for AiapiNetworkEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aiapi_network"]
+pub struct AiapiNetworkModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4953,6 +4989,7 @@ impl_default_family_endpoint! {
     AnubisRouterModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
+    AiapiNetworkModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -10739,6 +10776,12 @@ pub struct WebFetchConfig {
     /// Request timeout in seconds (default: 30)
     #[serde(default = "default_web_fetch_timeout_secs")]
     pub timeout_secs: u64,
+    /// User-Agent for direct requests and redirects. Defaults to
+    /// `ZeroClaw/0.1 (web_fetch)`. Use 1–512 printable ASCII characters
+    /// without leading or trailing spaces. Every destination can see this
+    /// value. The Firecrawl API uses a separate client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// Firecrawl fallback configuration (`[web_fetch.firecrawl]`)
     #[serde(default)]
     #[nested]
@@ -10761,6 +10804,31 @@ pub struct WebFetchConfig {
     /// proxies, URL shorteners, form and paste services, request catchers).
     #[serde(default)]
     pub known_hosts_file: Option<String>,
+}
+
+impl WebFetchConfig {
+    /// Keep the existing wire identity unless the operator overrides it.
+    pub fn default_user_agent() -> reqwest::header::HeaderValue {
+        reqwest::header::HeaderValue::from_static("ZeroClaw/0.1 (web_fetch)")
+    }
+
+    /// Validate before sending, including for callers that bypass config loading.
+    pub fn user_agent_header(&self) -> Result<reqwest::header::HeaderValue> {
+        let Some(value) = self.user_agent.as_deref() else {
+            return Ok(Self::default_user_agent());
+        };
+        if !(1..=512).contains(&value.len())
+            || value.trim() != value
+            || !value.bytes().all(|b| matches!(b, b' '..=b'~'))
+        {
+            validation_bail!(
+                InvalidFormat,
+                "web_fetch.user_agent",
+                "web_fetch.user_agent must be 1–512 printable ASCII characters with no leading or trailing spaces"
+            );
+        }
+        Ok(reqwest::header::HeaderValue::from_str(value)?)
+    }
 }
 
 /// How `web_fetch` applies the provenance rule (`web_fetch.provenance`).
@@ -10858,6 +10926,7 @@ impl Default for WebFetchConfig {
             allowed_private_hosts: vec![],
             max_response_size: default_web_fetch_max_response_size(),
             timeout_secs: default_web_fetch_timeout_secs(),
+            user_agent: None,
             firecrawl: FirecrawlConfig::default(),
             provenance: WebFetchProvenanceMode::default(),
             known_hosts_file: None,
@@ -20552,6 +20621,12 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub send_transcript: bool,
+    /// When `true` (default), register the bot command menu with Telegram via
+    /// `setMyCommands` at channel startup. Set to `false` to skip registration
+    /// without disabling the channel; any existing menu is left untouched.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub register_commands: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -20659,6 +20734,7 @@ impl Default for TelegramConfig {
             unauthorized_message: None,
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -30159,6 +30235,8 @@ impl Config {
                 }
             }
         }
+
+        self.web_fetch.user_agent_header()?;
 
         // Web search: an unknown provider name used to fall back to DuckDuckGo
         // at search time, so a typo quietly changed which service saw every
@@ -43898,6 +43976,7 @@ auto_save = true
 
                         rich_messages: false,
                         send_transcript: false,
+                        register_commands: true,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -46592,6 +46671,7 @@ default_temperature = 0.7
 
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -46647,6 +46727,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
         assert!(enabled.send_transcript);
+    }
+
+    #[test]
+    async fn telegram_config_register_commands_defaults_true_and_parses_false() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(parsed.register_commands);
+        assert!(TelegramConfig::default().register_commands);
+        let disabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","register_commands":false}"#).unwrap();
+        assert!(!disabled.register_commands);
     }
 
     #[test]
@@ -55500,6 +55590,7 @@ high_entropy_tokens = false
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
 
@@ -69442,6 +69533,54 @@ model_provider = \"ollama.default\"
         let from_empty: WebFetchConfig = toml::from_str("").unwrap();
         let default = WebFetchConfig::default();
         assert_eq!(from_empty.enabled, default.enabled);
+        assert_eq!(from_empty.user_agent, None);
+        assert!(!toml::to_string(&default).unwrap().contains("user_agent"));
+        assert_eq!(
+            from_empty.user_agent_header().unwrap(),
+            "ZeroClaw/0.1 (web_fetch)"
+        );
+    }
+
+    #[test]
+    async fn web_fetch_user_agent_round_trips_and_rejects_invalid_headers() {
+        let mut config = Config::default();
+        let key = "web_fetch.user_agent";
+        let label = "DocsBot/2.0 (public index)";
+        config.set_prop_persistent_validated(key, label).unwrap();
+        let saved = toml::to_string(&config.web_fetch).unwrap();
+        let restored: WebFetchConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.user_agent_header().unwrap(), label);
+        let error = config
+            .set_prop_persistent_validated(key, "invalid\r\nX-Extra: private-value")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(!error.contains("private-value"));
+        assert_eq!(config.web_fetch.user_agent.as_deref(), Some(label));
+
+        config.web_fetch.user_agent = Some("a".repeat(512));
+        config.validate().unwrap();
+        config.web_fetch.enabled = false;
+        assert!(
+            config
+                .set_prop_persistent_validated(key, "bad\nheader")
+                .is_err()
+        );
+        for invalid in [
+            "",
+            "   ",
+            " padded",
+            "padded ",
+            "a\tb",
+            "a\x7f",
+            "a\0b",
+            "café",
+            &"a".repeat(513),
+        ] {
+            config.web_fetch.user_agent = Some(invalid.into());
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[test]

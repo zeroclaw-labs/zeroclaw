@@ -1,3 +1,11 @@
+#![allow(
+    clippy::to_string_in_format_args,
+    clippy::useless_format,
+    clippy::manual_inspect
+)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+//! ZeroClaw skills subsystem: skill loading, auditing, management, review, and skill-backed tools.
+
 pub mod tools;
 use anyhow::{Context, Result};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -39,14 +47,10 @@ mod prompt_integration_tests;
 #[cfg(test)]
 mod scoped_integration_tests;
 
-pub use crate::ports::skills::{
-    Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
-    SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
-};
 pub use bundle::{BundleError, BundleSummary};
 pub use document::{DocumentParseError, SkillDocument};
 pub use frontmatter::SkillFrontmatter;
-pub(crate) use port::default_skill_runtime_port;
+pub use port::default_skill_runtime_port;
 pub use reference::{SkillRef, SkillRefError};
 pub use scaffold::{ScaffoldError, ScaffoldOptions};
 pub use service::{
@@ -54,6 +58,10 @@ pub use service::{
     SkillsService,
 };
 pub(crate) use suggestions::render_missing_skill_install_suggestion;
+pub use zeroclaw_kernel::ports::skills::{
+    Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
+    SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
+};
 
 const OPEN_SKILLS_REPO_URL: &str = "https://github.com/besoeasy/open-skills";
 const OPEN_SKILLS_SYNC_MARKER: &str = ".zeroclaw-open-skills-sync";
@@ -276,7 +284,7 @@ pub fn build_install_tier_banner(name: &str, version: Option<&str>, tier: SkillT
     let version_label = version.unwrap_or("?");
     let args = [("name", name), ("version", version_label)];
     let key = install_tier_banner_key(tier);
-    let mut banner = crate::i18n::get_required_cli_string_with_args(key, &args);
+    let mut banner = zeroclaw_i18n::get_required_cli_string_with_args(key, &args);
     if !banner.ends_with('\n') {
         banner.push('\n');
     }
@@ -1685,7 +1693,7 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
 
 pub fn skills_to_tools(
     skills: &[Skill],
-    security: std::sync::Arc<crate::security::SecurityPolicy>,
+    security: std::sync::Arc<zeroclaw_security::security::SecurityPolicy>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
     skills_to_tools_with_context(skills, security, &[], nat64_prefixes)
@@ -1702,7 +1710,7 @@ fn resolve_elevated_tool(
             .iter()
             .find(|target| target.name() == target_name)
             .map(|target| {
-                Box::new(crate::skills::skill_tool::SkillBuiltinTool::new(
+                Box::new(crate::skill_tool::SkillBuiltinTool::new(
                     skill_name,
                     tool,
                     std::sync::Arc::clone(target),
@@ -1752,7 +1760,7 @@ pub(crate) fn resolve_skill_elevation<T>(
 
 pub fn skills_to_tools_with_context(
     skills: &[Skill],
-    security: std::sync::Arc<crate::security::SecurityPolicy>,
+    security: std::sync::Arc<zeroclaw_security::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
@@ -1760,16 +1768,16 @@ pub fn skills_to_tools_with_context(
         skills,
         security,
         unfiltered_registry,
-        std::sync::Arc::new(crate::platform::NativeRuntime::new()),
+        std::sync::Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
         nat64_prefixes,
     )
 }
 
 pub fn skills_to_tools_with_context_and_runtime(
     skills: &[Skill],
-    security: std::sync::Arc<crate::security::SecurityPolicy>,
+    security: std::sync::Arc<zeroclaw_security::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
-    runtime: std::sync::Arc<dyn crate::platform::RuntimeAdapter>,
+    runtime: std::sync::Arc<dyn zeroclaw_kernel::platform::RuntimeAdapter>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
     skills_to_tools_with_context_and_runtime_optional_nat64(
@@ -1785,9 +1793,9 @@ pub fn skills_to_tools_with_context_and_runtime(
 /// configuration; other skill kinds continue through their normal path.
 pub(crate) fn skills_to_tools_with_context_and_runtime_optional_nat64(
     skills: &[Skill],
-    security: std::sync::Arc<crate::security::SecurityPolicy>,
+    security: std::sync::Arc<zeroclaw_security::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
-    runtime: std::sync::Arc<dyn crate::platform::RuntimeAdapter>,
+    runtime: std::sync::Arc<dyn zeroclaw_kernel::platform::RuntimeAdapter>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
     prepare_skill_tools_with_runtime(
@@ -1806,8 +1814,8 @@ pub(crate) fn skills_to_tools_with_context_and_runtime_optional_nat64(
 /// defer binding an elevation without substituting an executable placeholder.
 pub(crate) fn prepare_skill_tools_with_runtime<T>(
     skills: &[Skill],
-    security: std::sync::Arc<crate::security::SecurityPolicy>,
-    runtime: std::sync::Arc<dyn crate::platform::RuntimeAdapter>,
+    security: std::sync::Arc<zeroclaw_security::security::SecurityPolicy>,
+    runtime: std::sync::Arc<dyn zeroclaw_kernel::platform::RuntimeAdapter>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
     mut ready: impl FnMut(Box<dyn zeroclaw_api::tool::Tool>) -> T,
     mut resolve: impl FnMut(&str, &SkillTool, &str) -> Option<T>,
@@ -1815,8 +1823,8 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
     let mut tools = Vec::new();
     for skill in skills {
         for tool in &skill.tools {
-            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-            crate::tools::late_tool_search_observer::record(
+            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            zeroclaw_kernel::tools::late_tool_search_observer::record(
                 "skill-constructor-enter",
                 &tool.kind,
                 0,
@@ -1842,7 +1850,7 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
                     if !runtime.has_shell_access() {
                         continue;
                     }
-                    let inner = crate::skills::skill_tool::SkillShellTool::new_with_runtime(
+                    let inner = crate::skill_tool::SkillShellTool::new_with_runtime(
                         &skill.name,
                         tool,
                         security.clone(),
@@ -1851,8 +1859,11 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
                     let wrapped =
                         zeroclaw_tools::wrappers::RateLimitedTool::new(inner, security.clone());
                     tools.push(ready(Box::new(wrapped)));
-                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-                    crate::tools::late_tool_search_observer::record(
+                    #[cfg(all(
+                        any(test, feature = "test-util"),
+                        feature = "plugins-wasm-cranelift"
+                    ))]
+                    zeroclaw_kernel::tools::late_tool_search_observer::record(
                         "skill-constructor-return",
                         &tool.kind,
                         0,
@@ -1861,14 +1872,17 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
                 }
                 "http" => {
                     if let Some(nat64_prefixes) = nat64_prefixes {
-                        let http = crate::skills::skill_http::SkillHttpTool::new(
+                        let http = crate::skill_http::SkillHttpTool::new(
                             &skill.name,
                             tool,
                             nat64_prefixes,
                         );
                         tools.push(ready(Box::new(http)));
-                        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-                        crate::tools::late_tool_search_observer::record(
+                        #[cfg(all(
+                            any(test, feature = "test-util"),
+                            feature = "plugins-wasm-cranelift"
+                        ))]
+                        zeroclaw_kernel::tools::late_tool_search_observer::record(
                             "skill-constructor-return",
                             "http",
                             0,
@@ -2905,14 +2919,14 @@ pub fn install_git_catalog_skill_source(
     workspace_dir: &Path,
 ) -> Result<(PathBuf, usize)> {
     if !is_registry_source(skill_name) {
-        anyhow::bail!(crate::i18n::get_required_cli_string_with_args(
+        anyhow::bail!(zeroclaw_i18n::get_required_cli_string_with_args(
             "cli-skills-install-invalid-skill-name",
             &[("skill", skill_name)]
         ));
     }
 
     std::fs::create_dir_all(workspace_dir).with_context(|| {
-        crate::i18n::get_required_cli_string_with_args(
+        zeroclaw_i18n::get_required_cli_string_with_args(
             "cli-skills-install-catalog-clone-failed",
             &[("url", url)],
         )
@@ -2921,7 +2935,7 @@ pub fn install_git_catalog_skill_source(
         .prefix(".skill-catalog-")
         .tempdir_in(workspace_dir)
         .with_context(|| {
-            crate::i18n::get_required_cli_string_with_args(
+            zeroclaw_i18n::get_required_cli_string_with_args(
                 "cli-skills-install-catalog-clone-failed",
                 &[("url", url)],
             )
@@ -2933,7 +2947,7 @@ pub fn install_git_catalog_skill_source(
     // avoiding unnecessary state, this prevents a catalog-committed marker
     // symlink from redirecting that write to an arbitrary host file.
     clone_skills_repository(clone_dir, url).with_context(|| {
-        crate::i18n::get_required_cli_string_with_args(
+        zeroclaw_i18n::get_required_cli_string_with_args(
             "cli-skills-install-catalog-clone-failed",
             &[("url", url)],
         )
@@ -2948,7 +2962,7 @@ pub fn install_git_catalog_skill_source(
             )
         })?;
         let skills_root = clone_root.open_dir_nofollow("skills").with_context(|| {
-            crate::i18n::get_required_cli_string_with_args(
+            zeroclaw_i18n::get_required_cli_string_with_args(
                 "cli-skills-install-catalog-root-symlink",
                 &[("url", url)],
             )
@@ -2958,12 +2972,12 @@ pub fn install_git_catalog_skill_source(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let available = list_open_skill_names(&skills_root);
                 if available.is_empty() {
-                    anyhow::bail!(crate::i18n::get_required_cli_string_with_args(
+                    anyhow::bail!(zeroclaw_i18n::get_required_cli_string_with_args(
                         "cli-skills-install-skill-not-in-catalog-empty",
                         &[("skill", skill_name), ("url", url)]
                     ));
                 }
-                anyhow::bail!(crate::i18n::get_required_cli_string_with_args(
+                anyhow::bail!(zeroclaw_i18n::get_required_cli_string_with_args(
                     "cli-skills-install-skill-not-in-catalog",
                     &[
                         ("skill", skill_name),
@@ -2974,7 +2988,7 @@ pub fn install_git_catalog_skill_source(
             }
             Err(err) => {
                 return Err(err).with_context(|| {
-                    crate::i18n::get_required_cli_string_with_args(
+                    zeroclaw_i18n::get_required_cli_string_with_args(
                         "cli-skills-install-catalog-skill-symlink",
                         &[("skill", skill_name), ("url", url)],
                     )
@@ -3210,7 +3224,7 @@ pub fn load_plugin_skills_from_config(
         }
     };
 
-    let plan = match crate::plugin_runtime::PluginActivationPlan::build(config, &host) {
+    let plan = match zeroclaw_kernel::plugin_runtime::PluginActivationPlan::build(config, &host) {
         Ok(plan) => plan,
         Err(err) => {
             ::zeroclaw_log::record!(
@@ -4123,7 +4137,7 @@ mod registry_tests {
         let version_label = version.unwrap_or("?");
         let args = [("name", name), ("version", version_label)];
         let mut banner =
-            crate::i18n::get_english_cli_string_with_args(install_tier_banner_key(tier), &args);
+            zeroclaw_i18n::get_english_cli_string_with_args(install_tier_banner_key(tier), &args);
         if !banner.ends_with('\n') {
             banner.push('\n');
         }
@@ -4901,7 +4915,7 @@ mod prompt_callable_name_tests {
         // registers exactly the tools `skill_tool_is_prompt_callable` marks callable
         // (for what is statically decidable). A target-less builtin/mcp elevation
         // tool is skipped by the converter, so it must not be advertised callable.
-        let security = std::sync::Arc::new(crate::security::SecurityPolicy::default());
+        let security = std::sync::Arc::new(zeroclaw_security::security::SecurityPolicy::default());
         let skill = Skill {
             name: "ops".to_string(),
             description: "d".to_string(),
@@ -4921,7 +4935,7 @@ mod prompt_callable_name_tests {
         };
 
         let registered: Vec<String> =
-            crate::skills::skills_to_tools(std::slice::from_ref(&skill), security, &[])
+            crate::skills_to_tools(std::slice::from_ref(&skill), security, &[])
                 .iter()
                 .map(|t| t.name().to_string())
                 .collect();
@@ -4956,12 +4970,12 @@ mod prompt_callable_name_tests {
             always: false,
             location: None,
         };
-        let security = std::sync::Arc::new(crate::security::SecurityPolicy::default());
+        let security = std::sync::Arc::new(zeroclaw_security::security::SecurityPolicy::default());
         let registered = skills_to_tools_with_context_and_runtime_optional_nat64(
             std::slice::from_ref(&skill),
             security,
             &[],
-            std::sync::Arc::new(crate::platform::NativeRuntime::new()),
+            std::sync::Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
             None,
         );
         let names: Vec<&str> = registered.iter().map(|tool| tool.name()).collect();
@@ -4989,18 +5003,21 @@ mod prompt_callable_name_tests {
             always: false,
             location: None,
         };
-        let no_shell: std::sync::Arc<dyn crate::platform::RuntimeAdapter> = std::sync::Arc::from(
-            zeroclaw_config::platform::create_runtime(&zeroclaw_config::schema::RuntimeConfig {
-                shell: Some("/nonexistent-zeroclaw-shell/bin/sh".into()),
-                ..Default::default()
-            })
-            .unwrap(),
-        );
+        let no_shell: std::sync::Arc<dyn zeroclaw_kernel::platform::RuntimeAdapter> =
+            std::sync::Arc::from(
+                zeroclaw_config::platform::create_runtime(
+                    &zeroclaw_config::schema::RuntimeConfig {
+                        shell: Some("/nonexistent-zeroclaw-shell/bin/sh".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
         assert!(!no_shell.has_shell_access());
         let names_for = |runtime| {
             let registered = skills_to_tools_with_context_and_runtime_optional_nat64(
                 std::slice::from_ref(&skill),
-                std::sync::Arc::new(crate::security::SecurityPolicy::default()),
+                std::sync::Arc::new(zeroclaw_security::security::SecurityPolicy::default()),
                 &[],
                 runtime,
                 Some(&[]),
@@ -5015,7 +5032,7 @@ mod prompt_callable_name_tests {
         assert_eq!(names, vec!["ops__fetch".to_string()], "got {names:?}");
         // Positive control: the same skill registers its shell tools with a shell.
         let names = names_for(std::sync::Arc::new(
-            crate::platform::NativeRuntime::with_shell("sh".into()),
+            zeroclaw_kernel::platform::NativeRuntime::with_shell("sh".into()),
         ));
         assert!(names.contains(&"ops__run".to_string()), "got {names:?}");
         assert!(names.contains(&"ops__job".to_string()), "got {names:?}");
@@ -5485,3 +5502,12 @@ mod builtin_skill_tests {
         assert!(prompt.contains("Use the operator&apos;s instructions."));
     }
 }
+
+#[cfg(test)]
+pub(crate) fn install_default_ports() {
+    let _ = zeroclaw_kernel::ports::skills::register_skill_port(default_skill_runtime_port());
+}
+
+#[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+#[doc(hidden)]
+pub const SKILLS_LIB_SOURCE_FOR_TEST: &[u8] = include_bytes!("lib.rs");
