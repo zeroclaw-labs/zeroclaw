@@ -2531,6 +2531,68 @@ impl ReliableModelProvider {
         self.eligible_provider_count() > 1 && self.provider_cooldown_active(&entry.cooldown_key)
     }
 
+    /// Remaining active cooldown for a key, pruning expired entries.
+    /// `None` when no cooldown is active.
+    fn provider_cooldown_remaining(&self, cooldown_key: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let mut cooldowns = self
+            .rate_limit_cooldowns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        match cooldowns.get(cooldown_key).copied() {
+            Some(deadline) if now < deadline => Some(deadline - now),
+            Some(_) => {
+                cooldowns.remove(cooldown_key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Upper bound on a cooldown that is waited out instead of skipped:
+    /// a cooldown this call created from a plain 429 is the 10s default or
+    /// a Retry-After (capped at 60s), so waiting stays bounded. Stated
+    /// quota resets (up to six hours) stay skips.
+    const COOLDOWN_WAIT_OUT_MAX: Duration = Duration::from_secs(60);
+
+    /// Snapshot of the keys holding an active cooldown when a chat call
+    /// begins. A key absent from the snapshot but active later in the call
+    /// was created by this call, which is the only kind of cooldown the
+    /// chat loops may wait out.
+    fn active_cooldown_keys(&self) -> HashSet<String> {
+        let now = Instant::now();
+        self.rate_limit_cooldowns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, deadline)| now < **deadline)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Decides how an active cooldown on `entry` is treated by the async
+    /// chat loops: `Some(remaining)` only in the salvage case, where
+    /// waiting out is the only way this call still completes — the cooldown
+    /// was created by this same chat call (an earlier-turn cooldown stays a
+    /// skip, mirroring [`Self::provider_should_skip_for_cooldown`]) and the
+    /// candidate is being revisited in a later model slot (within one slot
+    /// every candidate is visited exactly once, so a this-call cooldown can
+    /// only resurface cross-slot), and the remaining window is short enough
+    /// to wait out. Otherwise `None` and the caller skips the candidate.
+    fn provider_cooldown_wait_out(
+        &self,
+        model_slot: usize,
+        entry: &ReliableModelProviderEntry,
+        cooldowns_at_start: &HashSet<String>,
+    ) -> Option<Duration> {
+        if model_slot == 0 || cooldowns_at_start.contains(&entry.cooldown_key) {
+            return None;
+        }
+        self.provider_cooldown_remaining(&entry.cooldown_key)
+            .filter(|remaining| *remaining <= Self::COOLDOWN_WAIT_OUT_MAX)
+    }
+
     /// Atomically checks whether another distinct provider candidate remains
     /// reachable after cooling down `entry` for `later_model_slot` and
     /// `entry_index`.
@@ -2724,6 +2786,20 @@ impl ReliableModelProvider {
         );
     }
 
+    fn log_cooldown_wait_out(&self, provider_name: &str, model: &str, remaining: Duration) {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "model_provider": provider_name,
+                    "model": model,
+                    "wait_out_ms": remaining.as_millis(),
+                })
+            ),
+            "Waiting out model_provider rate-limit cooldown before attempting"
+        );
+    }
+
     fn rate_limit_cooldown_duration(err: &anyhow::Error) -> Duration {
         // A quota that says when it resets is out until then: re-trying it on
         // every call before that only adds a refused round trip and latency.
@@ -2909,6 +2985,7 @@ impl ReliableModelProvider {
 
         let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
+        let cooldowns_at_start = self.active_cooldown_keys();
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
                 if budget.is_some_and(|budget| budget.remaining() == 0) {
@@ -2979,7 +3056,17 @@ impl ReliableModelProvider {
                 }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
-                if self.provider_should_skip_for_cooldown(entry) {
+                if let Some(remaining) =
+                    self.provider_cooldown_wait_out(model_slot, entry, &cooldowns_at_start)
+                {
+                    // Wait out the remaining cooldown instead of skipping the
+                    // candidate: this same call rate-limited it a moment ago
+                    // (an earlier-turn cooldown stays a skip) and the chain
+                    // has already failed over once, so waiting out the short
+                    // window is the only way this turn still completes.
+                    self.log_cooldown_wait_out(provider_name, served_model, remaining);
+                    tokio::time::sleep(remaining).await;
+                } else if self.provider_should_skip_for_cooldown(entry) {
                     self.log_cooldown_skip(provider_name, served_model);
                     Self::record_cooldown_skip_failure(&mut failures, self.max_retries + 1);
                     continue;
@@ -3537,6 +3624,7 @@ impl ModelProvider for ReliableModelProvider {
         // Each iteration: attempt one (model_provider, model) call. On success, return
         // immediately. On non-retryable error, break to next model_provider. On
         // retryable error, sleep with exponential backoff and retry.
+        let cooldowns_at_start = self.active_cooldown_keys();
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
                 if !Self::provider_allowed_for_turn(entry) {
@@ -3548,7 +3636,17 @@ impl ModelProvider for ReliableModelProvider {
                 }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
-                if self.provider_should_skip_for_cooldown(entry) {
+                if let Some(remaining) =
+                    self.provider_cooldown_wait_out(model_slot, entry, &cooldowns_at_start)
+                {
+                    // Wait out the remaining cooldown instead of skipping the
+                    // candidate: this same call rate-limited it a moment ago
+                    // (an earlier-turn cooldown stays a skip) and the chain
+                    // has already failed over once, so waiting out the short
+                    // window is the only way this turn still completes.
+                    self.log_cooldown_wait_out(provider_name, served_model, remaining);
+                    tokio::time::sleep(remaining).await;
+                } else if self.provider_should_skip_for_cooldown(entry) {
                     self.log_cooldown_skip(provider_name, served_model);
                     Self::record_cooldown_skip_failure(&mut failures, self.max_retries + 1);
                     continue;
@@ -3875,6 +3973,7 @@ impl ModelProvider for ReliableModelProvider {
         let mut effective_messages = messages.to_vec();
         let mut context_truncated = false;
 
+        let cooldowns_at_start = self.active_cooldown_keys();
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
                 if !Self::provider_allowed_for_turn(entry) {
@@ -3886,7 +3985,17 @@ impl ModelProvider for ReliableModelProvider {
                 }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
-                if self.provider_should_skip_for_cooldown(entry) {
+                if let Some(remaining) =
+                    self.provider_cooldown_wait_out(model_slot, entry, &cooldowns_at_start)
+                {
+                    // Wait out the remaining cooldown instead of skipping the
+                    // candidate: this same call rate-limited it a moment ago
+                    // (an earlier-turn cooldown stays a skip) and the chain
+                    // has already failed over once, so waiting out the short
+                    // window is the only way this turn still completes.
+                    self.log_cooldown_wait_out(provider_name, served_model, remaining);
+                    tokio::time::sleep(remaining).await;
+                } else if self.provider_should_skip_for_cooldown(entry) {
                     self.log_cooldown_skip(provider_name, served_model);
                     Self::record_cooldown_skip_failure(&mut failures, self.max_retries + 1);
                     continue;
@@ -4355,6 +4464,7 @@ impl ModelProvider for ReliableModelProvider {
 
         let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
+        let cooldowns_at_start = self.active_cooldown_keys();
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
                 if !Self::provider_allowed_for_turn(entry) {
@@ -4372,7 +4482,17 @@ impl ModelProvider for ReliableModelProvider {
                 }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
-                if self.provider_should_skip_for_cooldown(entry) {
+                if let Some(remaining) =
+                    self.provider_cooldown_wait_out(model_slot, entry, &cooldowns_at_start)
+                {
+                    // Wait out the remaining cooldown instead of skipping the
+                    // candidate: this same call rate-limited it a moment ago
+                    // (an earlier-turn cooldown stays a skip) and the chain
+                    // has already failed over once, so waiting out the short
+                    // window is the only way this turn still completes.
+                    self.log_cooldown_wait_out(provider_name, served_model, remaining);
+                    tokio::time::sleep(remaining).await;
+                } else if self.provider_should_skip_for_cooldown(entry) {
                     self.log_cooldown_skip(provider_name, served_model);
                     Self::record_cooldown_skip_failure(&mut failures, self.max_retries + 1);
                     continue;
@@ -10744,6 +10864,335 @@ mod tests {
         assert_eq!(result, "history fallback");
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A candidate this call rate-limited keeps one more shot when the model
+    /// chain comes back around to it in a later model slot: with a short
+    /// window left, waiting out beats ending the turn. A same-key sibling in
+    /// the same slot is still skipped outright, exactly as
+    /// `retryable_rate_limit_cools_down_shared_provider_identity` asserts.
+    #[tokio::test(start_paused = true)]
+    async fn cross_slot_revisit_waits_out_in_call_cooldown_instead_of_skipping() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let shared_model_fallback_calls = Arc::new(AtomicUsize::new(0));
+        let downstream_calls = Arc::new(AtomicUsize::new(0));
+
+        let model_provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: 1,
+                        response: "waited out and retried",
+                        error: "HTTP 429 Too Many Requests, Retry-After: 30",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&shared_model_fallback_calls),
+                        fail_until_attempt: 0,
+                        response: "should not be reached",
+                        error: "unused",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "downstream",
+                    "downstream.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&downstream_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            1,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "model".to_string(),
+            vec!["fallback-model".to_string()],
+        )]));
+
+        let result = model_provider
+            .simple_chat("hello", "model", Some(0.0))
+            .await
+            .unwrap();
+
+        assert_eq!(result, "waited out and retried");
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            2,
+            "one 429 in slot 0, then the slot-1 revisit waits out the short cooldown and succeeds"
+        );
+        assert_eq!(
+            shared_model_fallback_calls.load(Ordering::SeqCst),
+            0,
+            "the same-key sibling in the same slot stays skipped"
+        );
+        assert_eq!(
+            downstream_calls.load(Ordering::SeqCst),
+            2,
+            "the downstream fallback keeps its own in-turn retry budget in slot 0"
+        );
+    }
+
+    /// The salvage case only covers short windows: a cooldown stating a
+    /// quota reset (capped at six hours) is still skipped on the cross-slot
+    /// revisit, and the remaining candidate carries the turn alone.
+    #[tokio::test(start_paused = true)]
+    async fn cross_slot_revisit_still_skips_long_stated_reset_cooldowns() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let shared_model_fallback_calls = Arc::new(AtomicUsize::new(0));
+        let downstream_calls = Arc::new(AtomicUsize::new(0));
+
+        let model_provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "429 Too Many Requests: {\"resets_in_seconds\":999999}",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&shared_model_fallback_calls),
+                        fail_until_attempt: 0,
+                        response: "should not be reached",
+                        error: "unused",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "downstream",
+                    "downstream.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&downstream_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            1,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "model".to_string(),
+            vec!["fallback-model".to_string()],
+        )]));
+
+        let err = model_provider
+            .simple_chat("hello", "model", Some(0.0))
+            .await
+            .expect_err("a six-hour stated reset is never waited out");
+        assert!(
+            err.to_string()
+                .contains("All model providers/models failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("rate_limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            1,
+            "the primary is never re-attempted once its stated-reset cooldown is set"
+        );
+        assert_eq!(shared_model_fallback_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            downstream_calls.load(Ordering::SeqCst),
+            4,
+            "two slots, each with the full in-turn retry budget"
+        );
+        assert!(model_provider.provider_cooldown_active("primary.work"));
+    }
+
+    /// Only cooldowns this call created may be waited out. A cooldown left
+    /// by an earlier turn stays a skip even when the chain revisits the
+    /// candidate in a later model slot and nothing else is left.
+    #[tokio::test(start_paused = true)]
+    async fn cross_slot_revisit_keeps_earlier_turn_cooldown_skipped() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let shared_model_fallback_calls = Arc::new(AtomicUsize::new(0));
+        let downstream_calls = Arc::new(AtomicUsize::new(0));
+
+        let model_provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: 0,
+                        response: "skipped",
+                        error: "unused",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&shared_model_fallback_calls),
+                        fail_until_attempt: 0,
+                        response: "should not be reached",
+                        error: "unused",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "downstream",
+                    "downstream.work",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&downstream_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            1,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "model".to_string(),
+            vec!["fallback-model".to_string()],
+        )]));
+        model_provider.set_rate_limit_cooldown(
+            "primary.work",
+            &anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30"),
+        );
+
+        let err = model_provider
+            .simple_chat("hello", "model", Some(0.0))
+            .await
+            .expect_err("the earlier-turn cooldown is skipped, not waited out");
+        assert!(
+            err.to_string()
+                .contains("All model providers/models failed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            0,
+            "the earlier-turn cooldown is never waited out, even cross-slot"
+        );
+        assert_eq!(shared_model_fallback_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            downstream_calls.load(Ordering::SeqCst),
+            4,
+            "the cooldown-free candidate retries in every slot"
+        );
+    }
+
+    /// The wait-out path logs with the entry's SERVED model, not the
+    /// requested one: pinned entries must keep their model attribution
+    /// across the cross-slot revisit.
+    #[tokio::test(start_paused = true)]
+    async fn pinned_cross_slot_wait_out_logs_use_each_served_model() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let rate_limited_calls = Arc::new(AtomicUsize::new(0));
+        let skipped_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+
+        let model_provider = ReliableModelProvider::new_with_entries(
+            "mock",
+            vec![
+                ReliableModelProviderEntry::new_pinned(
+                    "gemini",
+                    "gemini.mock",
+                    "mock",
+                    "gemini-3-flash",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&rate_limited_calls),
+                        fail_until_attempt: 1,
+                        response: "waited out and retried",
+                        error: "HTTP 429 Too Many Requests, Retry-After: 30",
+                    }),
+                ),
+                ReliableModelProviderEntry::new_pinned(
+                    "gemini",
+                    "gemini.mock",
+                    "mock",
+                    "gemini-2-flash",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&skipped_calls),
+                        fail_until_attempt: 0,
+                        response: "should not be reached",
+                        error: "unused",
+                    }),
+                ),
+                ReliableModelProviderEntry::new_pinned(
+                    "anthropic",
+                    "anthropic.mock",
+                    "mock",
+                    "claude-fallback",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&fallback_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            1,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "deepseek-v4-flash".to_string(),
+            vec!["fallback-model".to_string()],
+        )]));
+
+        let result = model_provider
+            .simple_chat("hello", "deepseek-v4-flash", Some(0.0))
+            .await
+            .expect("the cooled candidate should be waited out and retried cross-slot");
+        let events = drain_captured_events(&mut rx);
+        zeroclaw_log::clear_broadcast_hook();
+
+        assert_eq!(result, "waited out and retried");
+        assert_captured_model(
+            &events,
+            "ModelProvider rate-limited; trying next provider",
+            "gemini",
+            "gemini-3-flash",
+        );
+        assert_captured_model(
+            &events,
+            "Waiting out model_provider rate-limit cooldown before attempting",
+            "gemini",
+            "gemini-3-flash",
+        );
+        assert_captured_model(
+            &events,
+            "ModelProvider recovered (failover/retry)",
+            "gemini",
+            "gemini-3-flash",
+        );
+        assert_eq!(
+            rate_limited_calls.load(Ordering::SeqCst),
+            2,
+            "one 429 in slot 0, one success in slot 1 after the wait-out"
+        );
+        assert_eq!(skipped_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
     }
 
     struct RateLimitRetryMock {
