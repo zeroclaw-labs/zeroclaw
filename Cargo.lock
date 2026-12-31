@@ -15655,6 +15655,7 @@ dependencies = [
  "cap-std",
  "chrono",
  "directories",
+ "encoding_rs",
  "fantoccini",
  "flate2",
  "fluent",
