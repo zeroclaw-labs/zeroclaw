@@ -3,6 +3,8 @@ pub mod registry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum IntegrationStatus {
+    /// Listed for configuration, but cannot be used in production
+    Unavailable,
     /// Fully implemented and ready to use
     Available,
     /// Configured and active

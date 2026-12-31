@@ -99,7 +99,7 @@ export interface Integration {
   category: string;
   /** Human-readable display label derived by the API from the category enum. */
   category_label: string;
-  status: "Available" | "Active";
+  status: "Available" | "Active" | "Unavailable";
   /** Canonical ChannelsConfig map key (or model-provider family key) for
    *  entries backed by a schema config slot. It can differ from a runtime
    *  channel kind when multiple backends share one config map. Route config

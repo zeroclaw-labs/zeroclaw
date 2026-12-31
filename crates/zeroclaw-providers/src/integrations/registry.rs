@@ -58,7 +58,11 @@ pub fn all_integrations(config: &Config) -> Vec<IntegrationEntry> {
             name: info.name.to_string(),
             description: info.desc.to_string(),
             category: IntegrationCategory::Chat,
-            status: bool_to_status(info.configured),
+            status: if info.is_configuration_only() {
+                IntegrationStatus::Unavailable
+            } else {
+                bool_to_status(info.configured)
+            },
             key: Some(info.config_key.to_string()),
         });
 
@@ -257,6 +261,30 @@ mod tests {
             .find(|e| e.category == IntegrationCategory::AiModel && e.key.as_deref() == Some("zai"))
             .expect("Z.AI registry entry with family key `zai`");
         assert_eq!(zai.name, "Z.AI");
+    }
+
+    #[test]
+    fn voice_call_is_unavailable_even_with_an_enabled_alias() {
+        let mut config = Config::default();
+        let status = |config: &Config| {
+            all_integrations(config)
+                .into_iter()
+                .find(|entry| entry.key.as_deref() == Some("voice_call"))
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(&config), IntegrationStatus::Unavailable);
+        config.channels.voice_call.insert(
+            "desk".into(),
+            zeroclaw_config::scattered_types::VoiceCallConfig {
+                enabled: true,
+                account_id: "account".into(),
+                auth_token: "token".into(),
+                from_number: "+15550100".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(status(&config), IntegrationStatus::Unavailable);
     }
 
     #[test]

@@ -29,6 +29,7 @@ cli-integrations-category-platform = Platforms
 cli-integrations-status-heading = Status
 cli-integrations-status-active = Active
 cli-integrations-status-available = Available
+cli-integrations-status-unavailable = Unavailable
 cli-integrations-setup-heading = Setup
 cli-integrations-setup-macos-heading = Setup (macOS only)
 cli-integrations-builtin-heading = Built-in
