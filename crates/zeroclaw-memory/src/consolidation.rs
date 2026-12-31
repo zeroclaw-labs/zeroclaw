@@ -322,32 +322,6 @@ fn merge_core_update(
     (merged.content, options)
 }
 
-async fn consolidation_candidates(
-    memory: &dyn Memory,
-    text: &str,
-    config: &MemoryConfig,
-) -> anyhow::Result<Vec<MemoryEntry>> {
-    use zeroclaw_api::attribution::{MemoryKind as Backend, Role};
-    use zeroclaw_config::schema::MemoryDedupAction;
-
-    // A merge reuses the survivor's key on the bound writer. Read grants
-    // must not supply that key, even when the local row has unrelated content.
-    let entries = if config.dedup_on_write
-        && matches!(config.dedup_action, MemoryDedupAction::Merge)
-        && memory.principal_scope().is_none()
-        && matches!(
-            memory.role(),
-            Role::Memory(Backend::AgentScoped | Backend::AgentScopedMarkdown)
-        ) {
-        memory
-            .recall_for_agents(&[memory.alias()], text, 10, None, None, None)
-            .await?
-    } else {
-        memory.recall(text, 10, None, None, None).await?
-    };
-    Ok(dedup::core_candidates(entries))
-}
-
 /// Store atomic facts extracted from a turn as individual Core memories,
 /// reusing the same policy/dedup/merge/supersede path as the core update.
 /// Only called when `consolidation_extract_facts` is enabled; kind tagging
