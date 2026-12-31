@@ -153,6 +153,45 @@ pub struct SessionQuery {
     pub limit: Option<usize>,
 }
 
+/// Minimum number of message hits returned by a session search.
+pub const SESSION_SEARCH_MIN_LIMIT: usize = 1;
+/// Default number of message hits returned by a session search.
+pub const SESSION_SEARCH_DEFAULT_LIMIT: usize = 10;
+/// Upper bound on message hits returned by a session search.
+pub const SESSION_SEARCH_MAX_LIMIT: usize = 50;
+
+/// Parameters for [`SessionBackend::search_messages`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionMessageQuery {
+    /// Search terms. Whitespace separates terms, and any term may match.
+    pub query: String,
+    /// Maximum number of hits to return, clamped to
+    /// [`SESSION_SEARCH_MIN_LIMIT`]..=[`SESSION_SEARCH_MAX_LIMIT`].
+    pub limit: usize,
+    /// Restrict hits to one session key.
+    pub session_key: Option<String>,
+    /// Restrict hits to these message roles.
+    pub roles: Vec<String>,
+    /// Restrict hits to sessions owned by this agent alias. `None` leaves the
+    /// search unscoped and is for internal callers only.
+    pub agent_alias: Option<String>,
+}
+
+/// One message-level hit from [`SessionBackend::search_messages`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionMessageHit {
+    /// Session that holds the matching message.
+    pub session_key: String,
+    /// Row id of the matching message in the session transcript.
+    pub message_id: i64,
+    /// Author role stored with the message (`user`, `assistant`, or `tool`).
+    pub role: String,
+    /// Time the message was first persisted.
+    pub created_at: DateTime<Utc>,
+    /// Content around the first match, at most 300 characters.
+    pub snippet: String,
+}
+
 /// One persisted message with the optional `created_at` the backend
 /// stamped on it. JSONL / in-memory backends return `None`; SQLite
 /// returns the row's `created_at` column: the time that row was first
@@ -644,6 +683,22 @@ pub trait SessionBackend: Send + Sync {
     /// Search sessions by keyword. Default returns empty (backends with FTS override).
     fn search(&self, _query: &SessionQuery) -> Vec<SessionMetadata> {
         Vec::new()
+    }
+
+    /// Search message content across sessions, newest first.
+    ///
+    /// Implementations must clamp `limit` to
+    /// [`SESSION_SEARCH_MIN_LIMIT`]..=[`SESSION_SEARCH_MAX_LIMIT`], honour the
+    /// optional session-key and role filters, and return hits only from
+    /// sessions owned by `query.agent_alias` when it is set. The default
+    /// returns no hits for backends without a searchable transcript index.
+    /// Search or storage failures must be returned as an error instead of an
+    /// empty hit list.
+    fn search_messages(
+        &self,
+        _query: &SessionMessageQuery,
+    ) -> std::io::Result<Vec<SessionMessageHit>> {
+        Ok(Vec::new())
     }
 
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {

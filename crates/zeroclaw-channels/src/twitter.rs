@@ -20,6 +20,8 @@ pub struct TwitterChannel {
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Message deduplication set.
     dedup: Arc<RwLock<HashSet<String>>>,
+    /// API base URL; tests point it at a mock server.
+    api_base: String,
 }
 
 /// Deduplication set capacity — evict half of entries when full.
@@ -36,7 +38,14 @@ impl TwitterChannel {
             alias: alias.into(),
             peer_resolver,
             dedup: Arc::new(RwLock::new(HashSet::new())),
+            api_base: TWITTER_API_BASE.to_string(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
     }
 
     /// Return the alias under `[channels.twitter.<alias>]` that this
@@ -96,7 +105,7 @@ impl TwitterChannel {
     async fn get_authenticated_user_id(&self) -> anyhow::Result<String> {
         let resp = self
             .http_client()
-            .get(format!("{TWITTER_API_BASE}/users/me"))
+            .get(format!("{}/users/me", self.api_base))
             .bearer_auth(&self.bearer_token)
             .send()
             .await?;
@@ -136,7 +145,7 @@ impl TwitterChannel {
 
         let resp = self
             .http_client()
-            .post(format!("{TWITTER_API_BASE}/tweets"))
+            .post(format!("{}/tweets", self.api_base))
             .bearer_auth(&self.bearer_token)
             .json(&body)
             .send()
@@ -164,7 +173,8 @@ impl TwitterChannel {
         let resp = self
             .http_client()
             .post(format!(
-                "{TWITTER_API_BASE}/dm_conversations/with/{recipient_id}/messages"
+                "{}/dm_conversations/with/{recipient_id}/messages",
+                self.api_base
             ))
             .bearer_auth(&self.bearer_token)
             .json(&body)
@@ -236,15 +246,27 @@ impl Channel for TwitterChannel {
         // Using mentions timeline polling as a more accessible approach.
         let mut since_id: Option<String> = None;
         let poll_interval = std::time::Duration::from_secs(15);
+        // Until a mention has been seen, the timeline is bounded by the
+        // listener's start, so a restart does not hand the latest mentions,
+        // already answered, to the agent again.
+        let started_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         loop {
             let mut url = format!(
-                "{TWITTER_API_BASE}/users/{bot_user_id}/mentions?tweet.fields=author_id,conversation_id,created_at&expansions=author_id&max_results=20"
+                "{}/users/{bot_user_id}/mentions?tweet.fields=author_id,conversation_id,created_at&expansions=author_id&max_results=20",
+                self.api_base
             );
 
-            if let Some(ref id) = since_id {
+            {
                 use std::fmt::Write;
-                let _ = write!(url, "&since_id={id}");
+                match since_id {
+                    Some(ref id) => {
+                        let _ = write!(url, "&since_id={id}");
+                    }
+                    None => {
+                        let _ = write!(url, "&start_time={started_at}");
+                    }
+                }
             }
 
             match self
@@ -562,6 +584,62 @@ mod tests {
         let ch = TwitterChannel::new("token".into(), "twitter_test_alias", Arc::new(Vec::new));
         assert!(!ch.is_duplicate("").await);
         assert!(!ch.is_duplicate("").await);
+    }
+
+    #[tokio::test]
+    async fn listen_does_not_replay_mentions_from_before_it_started() {
+        use wiremock::matchers::{method, path, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "42"}})))
+            .mount(&server)
+            .await;
+        // Without a lower bound, the mentions timeline returns the latest
+        // mentions, including ones answered before a restart.
+        Mock::given(method("GET"))
+            .and(path("/users/42/mentions"))
+            .and(query_param_is_missing("since_id"))
+            .and(query_param_is_missing("start_time"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "100",
+                    "author_id": "7",
+                    "conversation_id": "100",
+                    "created_at": "2020-01-01T00:00:00.000Z",
+                    "text": "@bot an old question"
+                }],
+                "includes": {"users": [{"id": "7", "username": "alice"}]},
+                "meta": {"newest_id": "100", "oldest_id": "100", "result_count": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/42/mentions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"meta": {"result_count": 0}})),
+            )
+            .mount(&server)
+            .await;
+
+        let ch = TwitterChannel::new(
+            "token".into(),
+            "twitter_test_alias",
+            Arc::new(|| vec!["*".into()]),
+        )
+        .with_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let listener = zeroclaw_spawn::spawn!(async move { ch.listen(tx).await });
+
+        let replayed = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        listener.abort();
+        assert!(
+            replayed.is_err(),
+            "a mention from before the listener started was dispatched: {:?}",
+            replayed.ok().flatten().map(|m| m.content)
+        );
     }
 
     #[test]

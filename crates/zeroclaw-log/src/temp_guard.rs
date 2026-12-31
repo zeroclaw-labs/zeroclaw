@@ -175,12 +175,15 @@ pub(crate) fn ensure_staging_dir(active: &Path) -> Result<PathBuf> {
         ),
         None => {}
     }
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = DirBuilder::new();
     match builder.create(&dir) {
         Ok(()) => Ok(dir),
         // Another process created it first: judge what it left.

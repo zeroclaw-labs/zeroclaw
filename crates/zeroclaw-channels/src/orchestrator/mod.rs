@@ -32457,9 +32457,9 @@ api_key = "anthropic-key"
     }
 
     // BEGIN ISOLATED NATIVE CHANNEL DISPATCH HELPER
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     struct RewriteFixtureMessageId;
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     #[async_trait::async_trait]
     impl zeroclaw_runtime::hooks::HookHandler for RewriteFixtureMessageId {
         fn name(&self) -> &str {
@@ -32473,7 +32473,7 @@ api_key = "anthropic-key"
             zeroclaw_runtime::hooks::HookResult::Continue(msg)
         }
     }
-    #[cfg(feature = "channel-xmpp")]
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
     pub(crate) async fn dispatch_native_channel_fixture(
         channel: Arc<dyn Channel>,
         msg: zeroclaw_api::channel::ChannelMessage,
@@ -34511,10 +34511,7 @@ runtime_profile = "hinted"
         // below the request size forces the pre-dispatch gate to drop it
         // before the (erroring) provider call, giving the resync below
         // something real to detect. The old user message is padded so the
-        // request still exceeds the budget; the budget itself (1_000) stays
-        // above the non-droppable channel system-prompt floor, because the
-        // fail-closed floor gate would otherwise refuse the turn before any
-        // trim and this failed-resync path would never run.
+        // request still exceeds the budget.
         let old_user_turn = ChatMessage::user(format!(
             "pre-existing turn that must survive a failed resync {}",
             "x".repeat(50_000)

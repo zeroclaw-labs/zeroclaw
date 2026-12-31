@@ -132,7 +132,7 @@ pub use zeroclaw_tools::send_via::{
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
     SessionPromptSetTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
-    SessionsListTool, SessionsSendTool,
+    SessionsListTool, SessionsSearchTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -569,8 +569,12 @@ pub const TOOLS_MOD_SOURCE_FOR_TEST: &[u8] = include_bytes!("mod.rs");
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub const SESSION_DATA_TOOL_NAMES: &[&str] =
-    &["sessions_list", "sessions_history", "sessions_send"];
+pub const SESSION_DATA_TOOL_NAMES: &[&str] = &[
+    "sessions_list",
+    "sessions_history",
+    "sessions_search",
+    "sessions_send",
+];
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -998,6 +1002,29 @@ impl Memory for NativeMemoryBinding {
         actual.store(key, content, category, session_id).await
     }
 
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.recall_for_prompt(query, limit, session_id).await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_for_prompt_for_agents(allowed_agent_ids, query, limit, session_id)
+            .await
+    }
+
     async fn recall(
         &self,
         query: &str,
@@ -1064,6 +1091,19 @@ impl Memory for NativeMemoryBinding {
         let actual = self.begin_operation();
         actual
             .store_for_principal(scope, key, content, category, session_id)
+            .await
+    }
+
+    async fn recall_for_prompt_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_for_prompt_for_principal(scope, query, limit, session_id)
             .await
     }
 
@@ -3185,6 +3225,7 @@ fn all_tools_with_runtime_on_thread(
         "sessions_current",
         "sessions_list",
         "sessions_history",
+        "sessions_search",
         "sessions_send",
     ]
     .iter()
@@ -3226,6 +3267,10 @@ fn all_tools_with_runtime_on_thread(
                 ))
             );
             register_tool!(
+                "sessions_search",
+                Arc::new(SessionsSearchTool::new(backend.clone(), agent_alias))
+            );
+            register_tool!(
                 "sessions_send",
                 Arc::new(SessionsSendTool::with_acp_sessions(
                     backend,
@@ -3245,6 +3290,10 @@ fn all_tools_with_runtime_on_thread(
             register_tool!(
                 "sessions_history",
                 Arc::new(SessionsHistoryTool::new(backend.clone(), security.clone(),))
+            );
+            register_tool!(
+                "sessions_search",
+                Arc::new(SessionsSearchTool::new(backend.clone(), agent_alias))
             );
             register_tool!(
                 "sessions_send",

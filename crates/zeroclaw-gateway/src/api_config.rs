@@ -4091,6 +4091,7 @@ pub async fn handle_migrate(
             // dropped request cannot leave a replaced file without its
             // publication.
             let replace_config_path = config_path.clone();
+            #[cfg(unix)]
             let replace_parent = parent.clone();
             let response_backup_path = backup_path.display().to_string();
             let pending_reload = Arc::clone(&state.pending_reload);
@@ -5877,6 +5878,8 @@ mod tests {
         let state = test_state(temp_config(&install));
         let revision_before = state.config.revision();
 
+        // `Config` grows with every provider slot. Boxing the handler future
+        // keeps it off the default test-thread stack in unoptimized builds.
         let (status, body) = response_json(
             Box::pin(handle_migrate(State(state.clone()), None))
                 .await
