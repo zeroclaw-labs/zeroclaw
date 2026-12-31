@@ -9334,55 +9334,6 @@ mod tests {
         assert!(ch.is_user_allowed("anyone"));
     }
 
-    // ── Message ID edge cases ─────────────────────────────────────
-
-    #[test]
-    fn slack_message_id_format_includes_channel_and_ts() {
-        // Verify that message IDs follow the format: slack_{channel_id}_{ts}
-        let ts = "1234567890.123456";
-        let channel_id = "C12345";
-        let expected_id = format!("slack_{channel_id}_{ts}");
-        assert_eq!(expected_id, "slack_C12345_1234567890.123456");
-    }
-
-    #[test]
-    fn slack_message_id_is_deterministic() {
-        // Same channel_id + same ts = same ID (prevents duplicates after restart)
-        let ts = "1234567890.123456";
-        let channel_id = "C12345";
-        let id1 = format!("slack_{channel_id}_{ts}");
-        let id2 = format!("slack_{channel_id}_{ts}");
-        assert_eq!(id1, id2);
-    }
-
-    #[test]
-    fn slack_message_id_different_ts_different_id() {
-        // Different timestamps produce different IDs
-        let channel_id = "C12345";
-        let id1 = format!("slack_{channel_id}_1234567890.123456");
-        let id2 = format!("slack_{channel_id}_1234567890.123457");
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn slack_message_id_different_channel_different_id() {
-        // Different channels produce different IDs even with same ts
-        let ts = "1234567890.123456";
-        let id1 = format!("slack_C12345_{ts}");
-        let id2 = format!("slack_C67890_{ts}");
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn slack_message_id_no_uuid_randomness() {
-        // Verify format doesn't contain random UUID components
-        let ts = "1234567890.123456";
-        let channel_id = "C12345";
-        let id = format!("slack_{channel_id}_{ts}");
-        assert!(!id.contains('-')); // No UUID dashes
-        assert!(id.starts_with("slack_"));
-    }
-
     #[test]
     fn inbound_thread_ts_prefers_explicit_thread_ts() {
         let msg = serde_json::json!({
@@ -9748,64 +9699,6 @@ mod tests {
         let key1 = crate::util::conversation_history_key(&msg1);
         let key2 = crate::util::conversation_history_key(&msg2);
         assert_ne!(key1, key2, "session key should differ per thread");
-    }
-
-    #[test]
-    fn slack_send_uses_markdown_blocks() {
-        let msg = SendMessage::new("**bold** and _italic_", "C123");
-        let ch = SlackChannel::new(
-            unique_test_bot_token(),
-            None,
-            vec![],
-            "slack_test_alias",
-            Arc::new(Vec::new),
-        );
-
-        // Build the same JSON body that send() would construct.
-        let mut body = serde_json::json!({
-            "channel": msg.recipient,
-            "text": msg.content
-        });
-        if msg.content.len() <= SLACK_MARKDOWN_BLOCK_MAX_CHARS {
-            body["blocks"] = serde_json::json!([{
-                "type": "markdown",
-                "text": msg.content
-            }]);
-        }
-
-        // Verify blocks are present with correct structure.
-        let blocks = body["blocks"]
-            .as_array()
-            .expect("blocks should be an array");
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0]["type"], "markdown");
-        assert_eq!(blocks[0]["text"], msg.content);
-        // text field kept as plaintext fallback.
-        assert_eq!(body["text"], msg.content);
-        // Suppress unused variable warning.
-        let _ = ch.name();
-    }
-
-    #[test]
-    fn slack_send_skips_markdown_blocks_for_long_content() {
-        let long_content = "x".repeat(SLACK_MARKDOWN_BLOCK_MAX_CHARS + 1);
-        let msg = SendMessage::new(long_content.clone(), "C123");
-
-        let mut body = serde_json::json!({
-            "channel": msg.recipient,
-            "text": msg.content
-        });
-        if msg.content.len() <= SLACK_MARKDOWN_BLOCK_MAX_CHARS {
-            body["blocks"] = serde_json::json!([{
-                "type": "markdown",
-                "text": msg.content
-            }]);
-        }
-
-        assert!(
-            body.get("blocks").is_none(),
-            "blocks should not be set for oversized content"
-        );
     }
 
     #[tokio::test]

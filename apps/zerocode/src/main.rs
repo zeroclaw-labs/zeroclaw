@@ -2366,7 +2366,13 @@ mod connection_tests {
     fn spawned_daemon_subprocess_helper() {
         match std::env::var("ZEROCODE_SPAWNED_DAEMON_HELPER").as_deref() {
             Ok("sleep") => std::thread::sleep(Duration::from_secs(60)),
-            Ok("sleep-short") => std::thread::sleep(Duration::from_secs(3)),
+            Ok("hold-stderr") => {
+                // Keep the inherited stderr open until the exercise drops
+                // the write end of stdin, including on watchdog termination.
+                std::io::stdin()
+                    .read_line(&mut String::new())
+                    .expect("wait for the exercise to close stdin");
+            }
             Ok("stderr") => {
                 eprint!("{}", "x".repeat(DAEMON_STDERR_LIMIT * 2));
                 eprintln!("spawned-daemon-stderr-tail");
@@ -2385,23 +2391,21 @@ mod connection_tests {
                 std::process::exit(23);
             }
             Ok("stderr-descendant") => {
-                spawned_daemon_helper_command("sleep-short")
+                spawned_daemon_helper_command("hold-stderr")
                     .spawn()
                     .expect("spawn stderr-inheriting descendant");
                 eprintln!("stderr-descendant-parent-exit");
                 std::process::exit(23);
             }
             Ok("exercise-inherited-stderr") => {
+                let mut command = spawned_daemon_helper_command("stderr-descendant");
+                command.stdin(std::process::Stdio::piped());
                 let mut daemon =
-                    SpawnedDaemon::spawn(spawned_daemon_helper_command("stderr-descendant"))
-                        .expect("spawn stderr-descendant helper");
+                    SpawnedDaemon::spawn(command).expect("spawn stderr-descendant helper");
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
                 loop {
-                    if daemon
-                        .poll_exit()
-                        .expect("poll stderr-descendant")
-                        .is_some()
-                    {
+                    if let Some(exit) = daemon.poll_exit().expect("poll stderr-descendant") {
+                        assert_eq!(exit.status.code(), Some(23));
                         break;
                     }
                     assert!(

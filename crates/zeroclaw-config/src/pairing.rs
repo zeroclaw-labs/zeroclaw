@@ -1606,12 +1606,6 @@ mod tests {
     }
 
     #[test]
-    async fn new_guard_no_code_when_pairing_disabled() {
-        let guard = new_guard(false, &[]);
-        assert!(guard.pairing_code().is_none());
-    }
-
-    #[test]
     async fn try_pair_correct_code() {
         let guard = new_guard(true, &[]);
         let code = guard.pairing_code().unwrap().to_string();
@@ -2519,11 +2513,6 @@ mod tests {
         assert!(!guard.is_authenticated("zc_c"));
         assert!(!guard.is_paired());
         assert!(guard.tokens().is_empty());
-    }
-
-    #[test]
-    async fn revoke_all_tokens_on_empty_set_returns_zero() {
-        let guard = new_guard(true, &[]);
         assert_eq!(guard.revoke_all_tokens(), 0);
     }
 

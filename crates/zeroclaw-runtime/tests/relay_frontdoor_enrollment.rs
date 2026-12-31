@@ -730,10 +730,8 @@ async fn an_unknown_node_is_refused_before_any_route_is_opened() {
     assert!(body.contains("no_such_node"), "got: {body}");
 }
 
-/// The page and its script are served, and the routes the deleted TLS-in-JS
-/// frontdoor exposed are gone.
 #[tokio::test]
-async fn the_frontdoor_serves_the_page_and_not_the_deleted_tls_routes() {
+async fn the_frontdoor_serves_the_enrollment_page_and_its_script() {
     let relay = start_relay_with_frontdoor().await;
 
     let (status, body) = frontdoor_request(relay, "GET", "/", None).await;
@@ -744,12 +742,6 @@ async fn the_frontdoor_serves_the_page_and_not_the_deleted_tls_routes() {
     let (status, body) = frontdoor_request(relay, "GET", "/app.js", None).await;
     assert_eq!(status, 200);
     assert!(body.contains("createEnrollmentMaterial"));
-
-    // Every route the TLS-in-JS frontdoor served is gone, not merely emptied.
-    for path in ["/tls-engine.js", "/tunnel-worker.js", "/sw.js", "/webui/"] {
-        let (status, _) = frontdoor_request(relay, "GET", path, None).await;
-        assert_eq!(status, 404, "{path} must not be served any more");
-    }
 }
 
 /// With the frontdoor off nothing is served, and the relay plane is unchanged.

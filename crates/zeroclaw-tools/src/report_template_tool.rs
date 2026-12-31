@@ -121,25 +121,18 @@ impl Tool for ReportTemplateTool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn tool_name_is_report_template() {
-        let tool = ReportTemplateTool::new();
-        assert_eq!(tool.name(), "report_template");
-    }
-
-    #[tokio::test]
-    async fn tool_has_description() {
-        let tool = ReportTemplateTool::new();
-        assert!(!tool.description().is_empty());
-    }
-
-    #[tokio::test]
-    async fn tool_has_parameters_schema() {
-        let tool = ReportTemplateTool::new();
-        let schema = tool.parameters_schema();
-        assert!(schema.is_object());
-        assert!(schema["properties"].is_object());
-        assert!(schema["required"].is_array());
+    #[test]
+    fn report_template_spec_requires_template_and_variables() {
+        let spec = ReportTemplateTool::new().spec();
+        assert_eq!(spec.name, "report_template");
+        assert!(!spec.description.is_empty());
+        let properties = &spec.parameters["properties"];
+        assert_eq!(properties["template"]["type"], "string");
+        assert_eq!(properties["variables"]["type"], "object");
+        let required = spec.parameters["required"].as_array().unwrap();
+        assert_eq!(required.len(), 2);
+        assert!(required.contains(&json!("template")));
+        assert!(required.contains(&json!("variables")));
     }
 
     #[tokio::test]

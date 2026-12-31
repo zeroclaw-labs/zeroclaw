@@ -1360,15 +1360,6 @@ fn walk_and_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_constructor_remains_available() {
-        let _ = BackupTool::new(
-            std::env::temp_dir().join("workspace"),
-            vec!["config".into()],
-            3,
-        );
-    }
     use tempfile::TempDir;
     use zeroclaw_config::autonomy::AutonomyLevel;
 

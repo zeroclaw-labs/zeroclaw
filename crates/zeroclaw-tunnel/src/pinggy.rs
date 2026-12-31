@@ -188,22 +188,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn name_returns_pinggy() {
-        let tunnel = PinggyTunnel::new(None, None);
-        assert_eq!(tunnel.name(), "pinggy");
-    }
-
-    #[test]
     fn constructor_stores_fields() {
         let tunnel = PinggyTunnel::new(Some("test-token".into()), Some("us".into()));
         assert_eq!(tunnel.token.as_deref(), Some("test-token"));
         assert_eq!(tunnel.region.as_deref(), Some("us"));
-    }
-
-    #[test]
-    fn public_url_is_none_before_start() {
-        let tunnel = PinggyTunnel::new(None, None);
-        assert!(tunnel.public_url().is_none());
     }
 
     #[tokio::test]

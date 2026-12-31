@@ -1067,13 +1067,10 @@ mod rag {
 }
 #[cfg(feature = "agent-runtime")]
 mod browse;
-mod config;
 #[cfg(feature = "agent-runtime")]
 mod config_publication;
 #[cfg(feature = "agent-runtime")]
 mod cost;
-#[cfg(feature = "agent-runtime")]
-mod cron;
 #[cfg(feature = "agent-runtime")]
 mod daemon;
 #[cfg(feature = "agent-runtime")]
@@ -1108,7 +1105,6 @@ mod plugin_catalog;
 mod plugin_registry;
 #[cfg(feature = "plugins-wasm")]
 mod plugins;
-mod providers;
 #[cfg(feature = "agent-runtime")]
 mod quickstart_editor;
 #[cfg(all(feature = "agent-runtime", feature = "plugins-wasm"))]
@@ -1128,11 +1124,11 @@ mod sop;
 #[cfg(feature = "agent-runtime")]
 mod tools;
 #[cfg(feature = "agent-runtime")]
-mod tunnel;
-#[cfg(feature = "agent-runtime")]
 mod util;
 
-use config::Config;
+#[cfg(feature = "agent-runtime")]
+use zeroclaw::cron;
+use zeroclaw::{config, config::Config, providers};
 
 // Re-export so binary modules can use crate::<CommandEnum> while keeping a single source of truth.
 pub use zeroclaw::{
@@ -18048,7 +18044,9 @@ async fn run_gateway_if_enabled(
     respawn_if_requested_after_log_drain();
     match result {
         Err(err) if is_addr_in_use_error(&err) => {
-            let restart_port = available_gateway_restart_hint_port(host, port);
+            let restart_port = available_gateway_restart_hint_port(host, port, |addr| {
+                std::net::TcpListener::bind(addr).is_ok()
+            });
             anyhow::bail!(
                 "{}",
                 gateway_addr_in_use_message(host, port, &default_host, default_port, restart_port)
@@ -18174,18 +18172,20 @@ fn gateway_paircode_recovery_command(
 }
 
 #[cfg(any(feature = "gateway", test))]
-fn available_gateway_restart_hint_port(host: &str, port: u16) -> Option<u16> {
+fn available_gateway_restart_hint_port(
+    host: &str,
+    port: u16,
+    mut can_bind: impl FnMut(std::net::SocketAddr) -> bool,
+) -> Option<u16> {
     const SCAN_LIMIT: u16 = 20;
 
     for offset in 1..=SCAN_LIMIT {
         let Some(candidate) = port.checked_add(offset) else {
             break;
         };
-        if std::net::TcpListener::bind(zeroclaw_infra::effective_gateway_bind_socket_addr(
+        if can_bind(zeroclaw_infra::effective_gateway_bind_socket_addr(
             host, candidate,
-        ))
-        .is_ok()
-        {
+        )) {
             return Some(candidate);
         }
     }
@@ -18379,6 +18379,9 @@ async fn dispatch_models_command(model_command: ModelCommands, config: &mut Conf
     }
 }
 
+#[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+mod tool_component_fixture;
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "agent-runtime")]
@@ -18454,7 +18457,6 @@ mod tests {
 
     use super::*;
     use clap::{CommandFactory, Parser};
-    use std::net::TcpListener;
 
     #[cfg(feature = "schema-export")]
     mod config_schema_tests {
@@ -20779,15 +20781,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
-    fn ensure_map_key_ignores_non_map_paths() {
-        use crate::config::schema::Config;
-        let mut config = Config::default();
-        config.ensure_map_key_for_path("gateway.port");
-        config.ensure_map_key_for_path("locale");
-    }
-
-    #[test]
-    #[cfg(feature = "agent-runtime")]
     fn onboard_help_includes_model_flag() {
         let cmd = Cli::command();
         let onboard = cmd
@@ -20929,13 +20922,6 @@ mod tests {
             Commands::Onboard { force, .. } => assert!(force),
             other => panic!("expected onboard command, got {other:?}"),
         }
-    }
-
-    #[test]
-    #[cfg(feature = "agent-runtime")]
-    fn onboard_cli_rejects_removed_interactive_flag() {
-        // --interactive was removed; onboard auto-detects TTY instead.
-        assert!(Cli::try_parse_from(["zeroclaw", "onboard", "--interactive"]).is_err());
     }
 
     #[test]
@@ -21940,11 +21926,10 @@ mod tests {
     #[test]
     fn gateway_addr_in_use_message_skips_occupied_restart_hint_port() {
         let default = config::GatewayConfig::default();
-        let (port, mut listeners) = reserve_consecutive_local_ports(3);
+        let port = 42617;
         let available_port = port + 2;
-        drop(listeners.pop());
-
-        let restart_port = available_gateway_restart_hint_port("127.0.0.1", port);
+        let restart_port =
+            available_gateway_restart_hint_port("127.0.0.1", port, |addr| addr.port() != port + 1);
         let msg = gateway_addr_in_use_message(
             "127.0.0.1",
             port,
@@ -21974,13 +21959,19 @@ mod tests {
 
     #[test]
     fn gateway_restart_hint_uses_gateway_bind_fallback_for_hostnames() {
-        let (port, mut listeners) = reserve_consecutive_local_ports(3);
-        let available_port = port + 2;
-        drop(listeners.pop());
+        let mut probes = Vec::new();
+        let restart_port = available_gateway_restart_hint_port("localhost", 9000, |addr| {
+            probes.push(addr);
+            addr.port() != 9001
+        });
 
+        assert_eq!(restart_port, Some(9002));
         assert_eq!(
-            available_gateway_restart_hint_port("localhost", port),
-            Some(available_port)
+            probes,
+            [
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9001)),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9002)),
+            ]
         );
     }
 
@@ -21998,36 +21989,6 @@ mod tests {
         let err = anyhow::Error::new(err).context("gateway bind failed");
 
         assert!(is_addr_in_use_error(&err));
-    }
-
-    fn reserve_consecutive_local_ports(count: u16) -> (u16, Vec<TcpListener>) {
-        for _ in 0..100 {
-            let Ok(first) = TcpListener::bind(("127.0.0.1", 0)) else {
-                continue;
-            };
-            let port = first.local_addr().expect("listener has local addr").port();
-            if port > u16::MAX - count {
-                continue;
-            }
-
-            let mut listeners = vec![first];
-            let mut reserved_all = true;
-            for offset in 1..count {
-                match TcpListener::bind(("127.0.0.1", port + offset)) {
-                    Ok(listener) => listeners.push(listener),
-                    Err(_) => {
-                        reserved_all = false;
-                        break;
-                    }
-                }
-            }
-
-            if reserved_all {
-                return (port, listeners);
-            }
-        }
-
-        panic!("could not reserve {count} consecutive local ports");
     }
 
     #[test]
@@ -24824,84 +24785,15 @@ mod tests {
         assert_eq!(other.context_window, Some(1_000_000));
     }
 
-    /// The in-tree tool component, for every test in this binary that needs a
-    /// real one: the plugin load-check tests below and the Quickstart plugin
-    /// step's tests. Both run with the Cranelift backend, the one that
-    /// compiles this raw component.
-    #[cfg(feature = "plugins-wasm-cranelift")]
-    pub(crate) mod tool_component_fixture {
-        use std::path::PathBuf;
-        use std::process::Command;
-        use std::sync::OnceLock;
-
-        /// This test binary sits at `<target>/<profile>/deps/<name>`, so its
-        /// own path is what locates the target directory when
-        /// `CARGO_TARGET_DIR` has moved it.
-        fn cargo_target_dir() -> PathBuf {
-            let exe = std::env::current_exe().expect("test binary path");
-            exe.ancestors()
-                .nth(3)
-                .expect("test binary should sit under <target>/<profile>/deps/")
-                .to_path_buf()
-        }
-
-        fn build_wasm(target_name: &str, extra_args: &[&str]) -> PathBuf {
-            let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture");
-            // Its own target directory, so the nested Cargo invocation
-            // cannot contend with this test process's build lock.
-            let target_dir = cargo_target_dir().join(format!("tmp/{target_name}"));
-            let mut command = Command::new(env!("CARGO"));
-            command
-                .current_dir(&fixture_dir)
-                .args([
-                    "build",
-                    "--locked",
-                    "--quiet",
-                    "--package",
-                    "zeroclaw-tool-plugin-fixture",
-                    "--target",
-                    "wasm32-wasip2",
-                    "--target-dir",
-                ])
-                .arg(&target_dir)
-                .args(extra_args);
-            let status = command
-                .status()
-                .expect("run Cargo for the tool component fixture");
-            assert!(
-                status.success(),
-                "tool fixture must build; install the wasm32-wasip2 target"
-            );
-
-            let wasm = target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
-            assert!(wasm.is_file(), "tool fixture WASM was not produced");
-            wasm
-        }
-
-        /// The component, built once per test process. There is no skip path:
-        /// a fixture that cannot be built is a test failure, not a silently
-        /// green run.
-        pub(crate) fn wasm() -> PathBuf {
-            static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
-            FIXTURE
-                .get_or_init(|| build_wasm("plugin-load-check-fixture", &[]))
-                .clone()
-        }
-
-        /// The same component with its guest-declared tool name set to the
-        /// reserved built-in `weather`.
-        pub(crate) fn weather_named_wasm() -> PathBuf {
-            static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
-            FIXTURE
-                .get_or_init(|| {
-                    build_wasm(
-                        "plugin-load-check-fixture-weather",
-                        &["--features", "namespace-weather"],
-                    )
-                })
-                .clone()
-        }
+    #[cfg(all(feature = "plugins-wasm-cranelift", feature = "tools-external"))]
+    fn weather_named_wasm() -> &'static [u8] {
+        static FIXTURE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| {
+            crate::tool_component_fixture::build_wasm(
+                "plugin-load-check-fixture-weather",
+                &["--features", "namespace-weather"],
+            )
+        })
     }
 
     /// Runtime load verification for an *already installed* plugin.
@@ -24954,9 +24846,9 @@ type = "string"
         fn install_fixture(workspace: &Path) -> PluginHost {
             let source = workspace.join("source/tool-fixture");
             std::fs::create_dir_all(&source).unwrap();
-            std::fs::copy(
-                super::tool_component_fixture::wasm(),
+            std::fs::write(
                 source.join("tool-fixture.wasm"),
+                crate::tool_component_fixture::wasm(),
             )
             .unwrap();
             std::fs::write(source.join("manifest.toml"), FIXTURE_MANIFEST).unwrap();
@@ -24972,10 +24864,10 @@ type = "string"
         /// Install the fixture under a caller-chosen package and component,
         /// bypassing the CLI install gate the way a pre-existing installation
         /// or one made with `--no-verify` can.
-        fn install_fixture_as(workspace: &Path, package: &str, wasm: PathBuf) -> PluginHost {
+        fn install_fixture_as(workspace: &Path, package: &str, wasm: &[u8]) -> PluginHost {
             let source = workspace.join(format!("source/{package}"));
             std::fs::create_dir_all(&source).unwrap();
-            std::fs::copy(wasm, source.join("tool-fixture.wasm")).unwrap();
+            std::fs::write(source.join("tool-fixture.wasm"), wasm).unwrap();
             std::fs::write(
                 source.join("manifest.toml"),
                 FIXTURE_MANIFEST
@@ -25057,7 +24949,7 @@ type = "string"
             let host = install_fixture_as(
                 workspace.path(),
                 "weather",
-                super::tool_component_fixture::wasm(),
+                crate::tool_component_fixture::wasm(),
             );
             let info = host.get_plugin("weather").unwrap();
             let config = minimal_tools_config();
@@ -25096,7 +24988,7 @@ type = "string"
             let host = install_fixture_as(
                 workspace.path(),
                 "weather-plugin",
-                super::tool_component_fixture::weather_named_wasm(),
+                super::weather_named_wasm(),
             );
             let info = host.get_plugin("weather-plugin").unwrap();
             let config = minimal_tools_config();
@@ -25122,9 +25014,9 @@ type = "string"
             config.tools.optional.clear();
             let source = workspace.path().join("source/weather");
             std::fs::create_dir_all(&source).unwrap();
-            std::fs::copy(
-                super::tool_component_fixture::wasm(),
+            std::fs::write(
                 source.join("tool-fixture.wasm"),
+                crate::tool_component_fixture::wasm(),
             )
             .unwrap();
             std::fs::write(
@@ -25390,9 +25282,9 @@ permissions = []
             manifest: &str,
         ) {
             std::fs::create_dir_all(source).unwrap();
-            std::fs::copy(
-                super::tool_component_fixture::wasm(),
+            std::fs::write(
                 source.join("tool-fixture.wasm"),
+                crate::tool_component_fixture::wasm(),
             )
             .unwrap();
             std::fs::write(source.join("manifest.toml"), manifest).unwrap();
@@ -30809,11 +30701,8 @@ capabilities = ["tool"]
 "#,
         )
         .expect("write manifest");
-        std::fs::copy(
-            crate::tests::tool_component_fixture::weather_named_wasm(),
-            source.path().join("plugin.wasm"),
-        )
-        .expect("copy weather-named fixture");
+        std::fs::write(source.path().join("plugin.wasm"), weather_named_wasm())
+            .expect("write weather-named fixture");
         let config_dir = tempfile::tempdir().expect("config dir");
         let mut config = config_in_dir(config_dir.path());
         config.tools.optional.clear();

@@ -607,7 +607,9 @@ mod tests {
         // The inherited terminal theme has no canvas to blend with; the chrome
         // must not invent one.
         let _guard = set_active_for_test(fallback_theme());
-        let _ = surface_style();
+        let style = surface_style();
+        assert_eq!(style.fg, Some(active().body));
+        assert_eq!(style.bg, None);
     }
 
     #[test]

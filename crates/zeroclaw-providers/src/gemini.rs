@@ -3708,13 +3708,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn provider_creates_without_key() {
-        let model_provider = GeminiModelProvider::builder("test").build();
-        // May pick up env vars; just verify it doesn't panic
-        let _ = model_provider.auth_source();
-    }
-
-    #[test]
     fn provider_creates_with_key() {
         let model_provider = GeminiModelProvider::builder("test")
             .api_key(Some("test-api-key"))
@@ -4457,11 +4450,6 @@ pub(crate) mod tests {
         let model_provider = test_model_provider(Some(test_oauth_auth("ya29.mock-token")));
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn discover_oauth_cred_paths_does_not_panic() {
-        let _paths = GeminiModelProvider::discover_oauth_cred_paths();
     }
 
     #[tokio::test]

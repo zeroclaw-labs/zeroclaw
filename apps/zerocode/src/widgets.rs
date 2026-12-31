@@ -629,12 +629,8 @@ mod info_bar_tests {
     use super::*;
 
     #[test]
-    fn truncate_shorter_than_width_is_unchanged() {
+    fn truncate_preserves_text_that_fits() {
         assert_eq!(truncate_to_width("model", 10), "model");
-    }
-
-    #[test]
-    fn truncate_exact_width_is_unchanged() {
         assert_eq!(truncate_to_width("model", 5), "model");
     }
 

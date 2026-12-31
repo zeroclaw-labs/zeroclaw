@@ -391,7 +391,8 @@ fn plugin_list_verify_names_the_failure_and_exits_zero_while_plain_list_stays_a_
 #[cfg(feature = "plugins-wasm-cranelift")]
 mod refused_configuration {
     use super::{combined, run_zeroclaw};
-    use std::path::{Path, PathBuf};
+    use crate::component::tool_component_fixture;
+    use std::path::Path;
 
     /// The runtime's reason for refusing values handed to a package without
     /// a `config_schema`. Like a load failure's cause, it is not translated.
@@ -400,40 +401,6 @@ mod refused_configuration {
     const MANIFEST: &str = "name = \"tool-fixture\"\nversion = \"0.0.0\"\n\
                             wasm_path = \"tool-fixture.wasm\"\ncapabilities = [\"tool\"]\n\
                             permissions = []\n";
-
-    /// The in-tree tool component, built once per test process into its own
-    /// target directory, as the binary's own load-check tests build it.
-    fn fixture_wasm() -> PathBuf {
-        static FIXTURE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        FIXTURE
-            .get_or_init(|| {
-                let target_dir = std::env::current_exe()
-                    .expect("test binary path")
-                    .ancestors()
-                    .nth(3)
-                    .expect("test binary should sit under <target>/<profile>/deps/")
-                    .join("tmp/plugin-load-check-fixture");
-                let status = std::process::Command::new(env!("CARGO"))
-                    .current_dir(
-                        Path::new(env!("CARGO_MANIFEST_DIR"))
-                            .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture"),
-                    )
-                    .args(["build", "--locked", "--quiet", "--package"])
-                    .args(["zeroclaw-tool-plugin-fixture", "--target", "wasm32-wasip2"])
-                    .arg("--target-dir")
-                    .arg(&target_dir)
-                    .status()
-                    .expect("run Cargo for the tool component fixture");
-                assert!(
-                    status.success(),
-                    "tool fixture must build; install the wasm32-wasip2 target"
-                );
-                let wasm = target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
-                assert!(wasm.is_file(), "tool fixture WASM was not produced");
-                wasm
-            })
-            .clone()
-    }
 
     /// The key of the package's tool row, derived the way the host derives it.
     fn tool_row_key() -> String {
@@ -478,7 +445,11 @@ mod refused_configuration {
         let package = config_dir.path().join("plugins/tool-fixture");
         std::fs::create_dir_all(&package).expect("create the installed plugin dir");
         std::fs::write(package.join("manifest.toml"), MANIFEST).expect("write manifest");
-        std::fs::copy(fixture_wasm(), package.join("tool-fixture.wasm")).expect("copy component");
+        std::fs::write(
+            package.join("tool-fixture.wasm"),
+            tool_component_fixture::wasm(),
+        )
+        .expect("write component");
         write_config(config_dir.path(), "label = \"masked\"\n");
 
         let info = run_zeroclaw(config_dir.path(), &["plugin", "info", "tool-fixture"]);

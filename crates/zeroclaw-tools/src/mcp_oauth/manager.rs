@@ -2179,17 +2179,17 @@ mod tests {
             if self.fail {
                 bail!("simulated launcher failure");
             }
-            spawn_callback_delivery(url, self.code, Duration::ZERO);
+            spawn_callback_delivery(url, self.code);
             Ok(())
         }
     }
 
     /// Plays the browser half of the flow: parses `state` and
-    /// `redirect_uri` out of the authorization URL and, after `delay`,
+    /// `redirect_uri` out of the authorization URL and
     /// delivers a callback to the real listener over a raw socket from a
     /// helper thread (`launch` must never block the flow, and no blocking
     /// HTTP client is a test dependency here).
-    fn spawn_callback_delivery(url: &Url, code: &str, delay: Duration) {
+    fn spawn_callback_delivery(url: &Url, code: &str) {
         let redirect = url
             .query_pairs()
             .find(|(k, _)| k == "redirect_uri")
@@ -2202,7 +2202,6 @@ mod tests {
             .expect("state present");
         let code = code.to_string();
         std::thread::spawn(move || {
-            std::thread::sleep(delay);
             let Ok(target) = Url::parse(&format!("{redirect}?code={code}&state={state}")) else {
                 return;
             };
@@ -2226,9 +2225,7 @@ mod tests {
         });
     }
 
-    /// A launcher that delivers the callback `delay` after being asked to
-    /// open the browser: simulates a human who takes real wall-clock time
-    /// in front of the consent screen.
+    /// Simulate time spent at the consent screen on the handshake's clock.
     struct SlowHumanLauncher {
         code: &'static str,
         delay: Duration,
@@ -2236,7 +2233,17 @@ mod tests {
 
     impl BrowserLauncher for SlowHumanLauncher {
         fn launch(&self, url: &Url) -> Result<()> {
-            spawn_callback_delivery(url, self.code, self.delay);
+            let url = url.clone();
+            let code = self.code;
+            let delay = self.delay;
+            zeroclaw_spawn::spawn!(async move {
+                // Advance only during consent. Discovery and the loopback
+                // callback use real sockets and need a running clock.
+                tokio::time::pause();
+                tokio::time::advance(delay).await;
+                tokio::time::resume();
+                spawn_callback_delivery(&url, code);
+            });
             Ok(())
         }
     }
@@ -6108,7 +6115,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn slow_first_sign_in_survives_the_initialize_handshake_timeout() {
         // Live incident regression against a real authorization server: the
         // interactive sign-in wait ran inside the `initialize` send and so
@@ -6184,12 +6191,12 @@ mod tests {
         let manager = Arc::new(manager_with(&s, launcher));
         let oauth = TransportOAuth::new(manager, s.store.clone(), true);
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let server = crate::mcp_client::McpServer::connect_with_oauth(s.store.clone(), Some(oauth))
             .await
             .expect("a 35s interactive sign-in must not be canceled by the handshake timeout");
         assert!(
-            started.elapsed() >= Duration::from_secs(33),
+            started.elapsed() >= Duration::from_secs(35),
             "the launcher delay never applied — the test would not exercise the timeout"
         );
         assert_eq!(

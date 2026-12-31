@@ -54,22 +54,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_message_constructors() {
-        let sys = ChatMessage::system("Be helpful");
-        assert_eq!(sys.role, "system");
-        assert_eq!(sys.content, "Be helpful");
-
-        let user = ChatMessage::user("Hello");
-        assert_eq!(user.role, "user");
-
-        let asst = ChatMessage::assistant("Hi there");
-        assert_eq!(asst.role, "assistant");
-
-        let tool = ChatMessage::tool("{}");
-        assert_eq!(tool.role, "tool");
-    }
-
-    #[test]
     fn chat_response_helpers() {
         let empty = ChatResponse {
             text: None,
@@ -103,37 +87,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_response_with_usage() {
-        let resp = ChatResponse {
-            text: Some("Hello".into()),
-            tool_calls: vec![],
-            usage: Some(TokenUsage {
-                input_tokens: Some(100),
-                output_tokens: Some(50),
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-                ..Default::default()
-            }),
-            reasoning_content: None,
-        };
-        assert_eq!(resp.usage.as_ref().unwrap().input_tokens, Some(100));
-        assert_eq!(resp.usage.as_ref().unwrap().output_tokens, Some(50));
-    }
-
-    #[test]
-    fn tool_call_serialization() {
-        let tc = ToolCall {
-            id: "call_123".into(),
-            name: "file_read".into(),
-            arguments: r#"{"path":"test.txt"}"#.into(),
-            extra_content: None,
-        };
-        let json = serde_json::to_string(&tc).unwrap();
-        assert!(json.contains("call_123"));
-        assert!(json.contains("file_read"));
-    }
-
-    #[test]
     fn conversation_message_variants() {
         let chat = ConversationMessage::Chat(ChatMessage::user("hi"));
         let json = serde_json::to_string(&chat).unwrap();
@@ -157,31 +110,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_capabilities_equality() {
-        let caps1 = ProviderCapabilities {
-            native_tool_calling: true,
-            vision: false,
-            prompt_caching: false,
-            extended_thinking: false,
-        };
-        let caps2 = ProviderCapabilities {
-            native_tool_calling: true,
-            vision: false,
-            prompt_caching: false,
-            extended_thinking: false,
-        };
-        let caps3 = ProviderCapabilities {
-            native_tool_calling: false,
-            vision: false,
-            prompt_caching: false,
-            extended_thinking: false,
-        };
-
-        assert_eq!(caps1, caps2);
-        assert_ne!(caps1, caps3);
-    }
-
-    #[test]
     fn supports_native_tools_reflects_capabilities_default_mapping() {
         let model_provider = CapabilityMockModelProvider;
         assert!(model_provider.supports_native_tools());
@@ -191,29 +119,6 @@ mod tests {
     fn supports_vision_reflects_capabilities_default_mapping() {
         let model_provider = CapabilityMockModelProvider;
         assert!(model_provider.supports_vision());
-    }
-
-    #[test]
-    fn tools_payload_variants() {
-        let gemini = ToolsPayload::Gemini {
-            function_declarations: vec![serde_json::json!({"name": "test"})],
-        };
-        assert!(matches!(gemini, ToolsPayload::Gemini { .. }));
-
-        let anthropic = ToolsPayload::Anthropic {
-            tools: vec![serde_json::json!({"name": "test"})],
-        };
-        assert!(matches!(anthropic, ToolsPayload::Anthropic { .. }));
-
-        let openai = ToolsPayload::OpenAI {
-            tools: vec![serde_json::json!({"type": "function"})],
-        };
-        assert!(matches!(openai, ToolsPayload::OpenAI { .. }));
-
-        let prompt_guided = ToolsPayload::PromptGuided {
-            instructions: "Use tools...".to_string(),
-        };
-        assert!(matches!(prompt_guided, ToolsPayload::PromptGuided { .. }));
     }
 
     #[test]

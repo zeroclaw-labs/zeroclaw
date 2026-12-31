@@ -7511,23 +7511,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn allowed_groups_dm_bypasses_filter() {
-        // DMs bypass: the call site gates on `is_group`, so a direct message
-        // is admitted even when a non-empty allowed_groups would not match it.
-        let groups = vec!["123456789012345".to_string()];
-        let is_group = false;
-        let dm_jid = "987654321098765@s.whatsapp.net";
-        let admitted = !is_group
-            || super::is_group_chat_allowed(
-                dm_jid,
-                &groups,
-                &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            );
-        assert!(admitted);
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
     fn passive_group_context_is_default_off_and_group_only() {
         assert!(!WhatsAppWebChannel::should_record_passive_group_context(
             false, true, false
@@ -8943,27 +8926,16 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn compute_retry_delay_doubles_with_cap() {
-        // Uses the production helper that listen() calls for backoff.
-        // attempt 1 → 3s, 2 → 6s, 3 → 12s, … 7 → 192s, 8 → 300s (capped)
-        let expected = [3, 6, 12, 24, 48, 96, 192, 300, 300, 300];
+        // Attempts 0 and 1 both use the base delay, then double up to the cap.
+        let expected = [3, 3, 6, 12, 24, 48, 96, 192, 300, 300, 300];
         for (i, &want) in expected.iter().enumerate() {
-            let attempt = (i + 1) as u32;
+            let attempt = i as u32;
             assert_eq!(
                 WhatsAppWebChannel::compute_retry_delay(attempt),
                 want,
                 "attempt {attempt}"
             );
         }
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn compute_retry_delay_zero_attempt() {
-        // Edge case: attempt 0 should still produce BASE (saturating_sub clamps).
-        assert_eq!(
-            WhatsAppWebChannel::compute_retry_delay(0),
-            WhatsAppWebChannel::BASE_DELAY_SECS
-        );
     }
 
     #[test]
@@ -8987,24 +8959,10 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn reset_retry_clears_counter() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let counter = AtomicU32::new(0);
-
-        // Simulate several reconnect attempts via the production helper.
-        for _ in 0..5 {
-            WhatsAppWebChannel::record_retry(&counter);
-        }
-        assert_eq!(counter.load(Ordering::Relaxed), 5);
-
-        // Event::Connected calls reset_retry — verify it zeroes the counter.
+    fn reconnect_resets_a_partially_used_retry_budget() {
+        let counter = std::sync::atomic::AtomicU32::new(5);
         WhatsAppWebChannel::reset_retry(&counter);
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
-
-        // After reset, record_retry starts from 1 again.
-        let (attempt, exceeded) = WhatsAppWebChannel::record_retry(&counter);
-        assert_eq!(attempt, 1);
-        assert!(!exceeded);
+        assert_eq!(WhatsAppWebChannel::record_retry(&counter), (1, false));
     }
 
     #[test]
@@ -9230,15 +9188,15 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn jid_digits_extracts_phone_from_jid() {
-        assert_eq!(
-            WhatsAppWebChannel::jid_digits("919211916069@s.whatsapp.net"),
-            "919211916069"
-        );
-        assert_eq!(
-            WhatsAppWebChannel::jid_digits("76188559093817@lid"),
-            "76188559093817"
-        );
-        assert_eq!(WhatsAppWebChannel::jid_digits("15551234567"), "15551234567");
+        for (jid, digits) in [
+            ("000000000001@s.whatsapp.net", "000000000001"),
+            ("000000000001:16@s.whatsapp.net", "000000000001"),
+            ("00000000000002@lid", "00000000000002"),
+            ("000000000000003:3@lid", "000000000000003"),
+            ("00000000004", "00000000004"),
+        ] {
+            assert_eq!(WhatsAppWebChannel::jid_digits(jid), digits, "{jid}");
+        }
     }
 
     #[test]
@@ -9329,19 +9287,6 @@ mod tests {
             "919211916069",
             None
         ));
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn jid_digits_strips_device_suffix() {
-        assert_eq!(
-            WhatsAppWebChannel::jid_digits("919211916069:16@s.whatsapp.net"),
-            "919211916069"
-        );
-        assert_eq!(
-            WhatsAppWebChannel::jid_digits("227728477442093:3@lid"),
-            "227728477442093"
-        );
     }
 
     #[test]
@@ -11508,7 +11453,6 @@ mod tests {
     fn push_name_to_apply_sends_only_on_a_real_difference() {
         // Multi-byte throughout, so any byte-slicing of the value shows up here.
         let non_ascii = "סוכן – שירות";
-        assert!(non_ascii.len() > non_ascii.chars().count());
 
         // (configured, name the device announces, name to send)
         let cases: [(Option<&str>, &str, Option<&str>); 11] = [
@@ -13405,21 +13349,6 @@ mod tests {
         assert_eq!(ch.approval_timeout_secs, 45);
     }
 
-    /// A config PARSED from TOML with the key absent gets 300, the documented
-    /// channel default. This is the path every real operator takes.
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn approval_timeout_defaults_to_300_when_parsed() {
-        let cfg: zeroclaw_config::schema::WhatsAppConfig =
-            toml::from_str("enabled = true").expect("minimal whatsapp config parses");
-        assert_eq!(
-            cfg.approval_timeout_secs, 300,
-            "serde default = default_channel_approval_timeout_secs"
-        );
-        let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
-        assert_eq!(ch.approval_timeout_secs, 300);
-    }
-
     // ── Native polls ──
 
     #[cfg(feature = "whatsapp-web")]
@@ -13482,33 +13411,20 @@ mod tests {
         );
     }
 
-    /// ...and a config built in Rust now agrees with one parsed from a file.
-    ///
-    /// This test used to assert the opposite. It pinned `Default::default()` at
-    /// 0 and reasoned that operators were unaffected because their config is
-    /// parsed. That reasoning was wrong: the supported alias-creation surfaces
-    /// build the struct in Rust and persist the result, so the zero reached a
-    /// file and survived reload, and zero is an already-elapsed deadline rather
-    /// than "wait forever". Every approval on such an alias denied at once.
-    ///
-    /// The split is fixed in `zeroclaw-config`, so this asserts the channel end
-    /// of it: whichever way an operator's alias came into being, the channel
-    /// waits the documented timeout. The `zeroclaw-config` side additionally
-    /// pins every field against the serde defaults so a new field cannot
-    /// reintroduce the divergence quietly.
+    /// Alias creation builds the config in Rust, while loading a file uses
+    /// serde. A zero Rust default once denied every approval immediately.
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn a_config_built_in_rust_waits_the_documented_timeout() {
-        let cfg = zeroclaw_config::schema::WhatsAppConfig::default();
-        assert_eq!(
-            cfg.approval_timeout_secs, 300,
-            "the Rust default must match the documented serde default"
-        );
-        let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
-        assert_eq!(
-            ch.approval_timeout_secs, 300,
-            "the channel must inherit that timeout rather than denying at once"
-        );
+    fn approval_timeout_defaults_match_for_rust_and_toml() {
+        let parsed = toml::from_str("enabled = true").expect("minimal WhatsApp config parses");
+        for (source, cfg) in [
+            ("TOML", parsed),
+            ("Rust", zeroclaw_config::schema::WhatsAppConfig::default()),
+        ] {
+            assert_eq!(cfg.approval_timeout_secs, 300, "{source} config");
+            let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
+            assert_eq!(ch.approval_timeout_secs, 300, "{source} channel");
+        }
     }
 
     /// The timeout arm of `request_approval`, driven end to end.

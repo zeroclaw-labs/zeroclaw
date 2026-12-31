@@ -137,12 +137,6 @@ mod tests {
         assert_eq!(tunnel.domain.as_deref(), Some("my.ngrok.app"));
     }
 
-    #[test]
-    fn public_url_is_none_before_start() {
-        let tunnel = NgrokTunnel::new("ngrok-token".into(), None);
-        assert!(tunnel.public_url().is_none());
-    }
-
     #[tokio::test]
     async fn stop_without_started_process_is_ok() {
         let tunnel = NgrokTunnel::new("ngrok-token".into(), None);

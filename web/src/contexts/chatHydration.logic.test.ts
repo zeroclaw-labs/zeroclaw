@@ -38,12 +38,16 @@ test('only the last prompt and its trailing bubbles are returned', () => {
 });
 
 test('a repeated prompt is not mistaken for the committed one', () => {
-  const local = [user('continue', true), agent('r1'), user('continue', true)];
-  assert.deepEqual(uncommittedLocalTail([stamp('continue')], local), [user('continue', true)]);
-  assert.deepEqual(
-    uncommittedLocalTail([stamp('continue'), stamp('continue')], local),
-    [],
-  );
+  const prompt = user('continue', true);
+  const local = [prompt];
+  for (const count of [1, 2, 3, 4]) {
+    const committed = Array<string>(count).fill(stamp('continue'));
+    // Equal counts can also mean a second client sent the same prompt or
+    // local history was truncated. Only server turn IDs can disambiguate.
+    assert.deepEqual(uncommittedLocalTail(committed, local), [], `committed: ${count}`);
+    local.push(agent(`r${count}`), prompt);
+    assert.deepEqual(uncommittedLocalTail(committed, local), [prompt], `in flight: ${count}`);
+  }
 });
 
 test('server-rebuilt bubbles from an earlier reload count toward the local occurrences', () => {
@@ -56,38 +60,6 @@ test('server-rebuilt bubbles from an earlier reload count toward the local occur
 test('no locally-composed prompt means nothing to keep', () => {
   assert.deepEqual(uncommittedLocalTail([], [user(stamp('old')), agent('x')]), []);
   assert.deepEqual(uncommittedLocalTail([], []), []);
-});
-
-test('known limit: a prompt another client already committed hides the same prompt in flight here', () => {
-  // Another browser, device or API caller committed "continue" to this
-  // conversation; this browser then sent its own "continue" and reloaded while
-  // that turn is still running. The snapshot holds one occurrence and so does
-  // the local copy, so the counting rule sees nothing uncommitted and the
-  // in-flight prompt is dropped. The client cannot tell who committed a row;
-  // only a turn id from the server can. Pinned so it is not changed by accident.
-  const local = [user('continue', true)];
-  assert.deepEqual(uncommittedLocalTail([stamp('continue')], local), []);
-});
-
-test('known limit: a repeated prompt is lost when the local copy was truncated below the server count', () => {
-  // The server holds 4 committed "continue" rows, but localStorage keeps only
-  // the newest 100 bubbles, so the browser holds 3 committed ones plus the
-  // in-flight one (4 occurrences, as many as the snapshot). Without a turn id or a reliable created_at the client
-  // cannot tell "repeated and committed" from "repeated and in flight", so the
-  // tail is empty and the prompt is dropped. This pins the limit so it is not
-  // changed by accident; only a server-side commit of the prompt on accept
-  // removes it.
-  const committed = [stamp('continue'), stamp('continue'), stamp('continue'), stamp('continue')];
-  const local = [
-    user('continue', true),
-    agent('r1'),
-    user('continue', true),
-    agent('r2'),
-    user('continue', true),
-    agent('r3'),
-    user('continue', true),
-  ];
-  assert.deepEqual(uncommittedLocalTail(committed, local), []);
 });
 
 const tool = (content: string): HydrationBubble => ({

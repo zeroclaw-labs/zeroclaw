@@ -489,11 +489,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn speech_to_speech_channel_kind_as_wire() {
-        assert_eq!(ChannelKind::SpeechToSpeech.as_wire(), "speech_to_speech");
-    }
-
-    #[test]
     fn channel_kind_snake_case() {
         assert_eq!(<&'static str>::from(ChannelKind::Telegram), "telegram");
         assert_eq!(
@@ -501,6 +496,7 @@ mod tests {
             "whatsapp_business"
         );
         assert_eq!(ChannelKind::Xmpp.as_wire(), "xmpp");
+        assert_eq!(ChannelKind::SpeechToSpeech.as_wire(), "speech_to_speech");
     }
 
     #[test]

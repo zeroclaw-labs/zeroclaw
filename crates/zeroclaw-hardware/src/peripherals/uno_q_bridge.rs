@@ -210,40 +210,14 @@ mod tests {
     // ── UnoQGpioReadTool ────────────────────────────────────────────────
 
     #[test]
-    fn gpio_read_tool_name() {
-        let tool = UnoQGpioReadTool;
-        assert_eq!(tool.name(), "gpio_read");
-    }
-
-    #[test]
-    fn gpio_read_tool_description_mentions_uno_q() {
-        let tool = UnoQGpioReadTool;
-        assert!(
-            tool.description().contains("Uno Q"),
-            "description should mention Uno Q"
-        );
-    }
-
-    #[test]
-    fn gpio_read_tool_schema_requires_pin() {
-        let tool = UnoQGpioReadTool;
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"]["pin"].is_object());
-        let required = schema["required"].as_array().expect("required array");
-        assert!(
-            required.iter().any(|v| v.as_str() == Some("pin")),
-            "pin should be required"
-        );
-    }
-
-    #[test]
-    fn gpio_read_tool_spec_valid() {
-        let tool = UnoQGpioReadTool;
-        let spec = tool.spec();
+    fn gpio_read_spec_requires_pin() {
+        let spec = UnoQGpioReadTool.spec();
         assert_eq!(spec.name, "gpio_read");
-        assert!(!spec.description.is_empty());
-        assert_eq!(spec.parameters["type"], "object");
+        assert!(spec.description.contains("Uno Q"));
+        let schema = spec.parameters;
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["pin"]["type"], "integer");
+        assert_eq!(schema["required"], json!(["pin"]));
     }
 
     #[tokio::test]
@@ -269,45 +243,18 @@ mod tests {
     // ── UnoQGpioWriteTool ───────────────────────────────────────────────
 
     #[test]
-    fn gpio_write_tool_name() {
-        let tool = UnoQGpioWriteTool;
-        assert_eq!(tool.name(), "gpio_write");
-    }
-
-    #[test]
-    fn gpio_write_tool_description_mentions_uno_q() {
-        let tool = UnoQGpioWriteTool;
-        assert!(
-            tool.description().contains("Uno Q"),
-            "description should mention Uno Q"
-        );
-    }
-
-    #[test]
-    fn gpio_write_tool_schema_requires_pin_and_value() {
-        let tool = UnoQGpioWriteTool;
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"]["pin"].is_object());
-        assert!(schema["properties"]["value"].is_object());
-        let required = schema["required"].as_array().expect("required array");
-        assert!(
-            required.iter().any(|v| v.as_str() == Some("pin")),
-            "pin should be required"
-        );
-        assert!(
-            required.iter().any(|v| v.as_str() == Some("value")),
-            "value should be required"
-        );
-    }
-
-    #[test]
-    fn gpio_write_tool_spec_valid() {
-        let tool = UnoQGpioWriteTool;
-        let spec = tool.spec();
+    fn gpio_write_spec_requires_pin_and_value() {
+        let spec = UnoQGpioWriteTool.spec();
         assert_eq!(spec.name, "gpio_write");
-        assert!(!spec.description.is_empty());
-        assert_eq!(spec.parameters["type"], "object");
+        assert!(spec.description.contains("Uno Q"));
+        let schema = spec.parameters;
+        assert_eq!(schema["type"], "object");
+        let required = schema["required"].as_array().expect("required array");
+        assert_eq!(required.len(), 2);
+        for field in ["pin", "value"] {
+            assert_eq!(schema["properties"][field]["type"], "integer");
+            assert!(required.iter().any(|v| v == field), "missing {field}");
+        }
     }
 
     #[tokio::test]

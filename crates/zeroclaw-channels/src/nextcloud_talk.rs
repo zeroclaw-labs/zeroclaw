@@ -1079,7 +1079,12 @@ mod tests {
 
         let body: serde_json::Value =
             serde_json::from_slice(&req.body).expect("request body is JSON");
-        assert_eq!(body.get("message").and_then(|m| m.as_str()), Some("hello"));
+        assert_eq!(body, serde_json::json!({ "message": "hello" }));
+        assert!(
+            req.url
+                .query_pairs()
+                .any(|(k, v)| k == "format" && v == "json")
+        );
 
         let random = req
             .headers
@@ -1559,103 +1564,6 @@ mod tests {
         assert_eq!(
             url,
             "https://cloud.example.com/ocs/v2.php/apps/spreed/api/v1/bot/room-123/message?format=json"
-        );
-    }
-
-    #[tokio::test]
-    async fn nextcloud_talk_signed_request_generation() {
-        // Test that the signed request is properly generated
-        let channel = NextcloudTalkChannel::new(
-            "https://cloud.example.com".into(),
-            Some("test_bot_secret".into()),
-            "zeroclaw".into(),
-            "test_alias",
-            Arc::new(|| vec!["user_a".into()]),
-        );
-
-        // Verify the bot token is available
-        assert!(channel.bot_token.is_some());
-
-        // Verify the URL construction
-        let url = channel.bot_api_url("test-room");
-        assert!(url.contains("/ocs/v2.php/apps/spreed/api/v1/bot/test-room/message"));
-        assert!(url.contains("format=json"));
-    }
-
-    /// Captures the real outgoing request and pins the exact OCS bot path,
-    /// the `X-Nextcloud-Talk-Bot-*` and `OCS-APIRequest` headers, the
-    /// `{"message": ...}` body shape, and a signature recomputed from the
-    /// captured random and message, so a regression in any of those fields
-    /// fails this test instead of silently shipping. Replaces an earlier
-    /// version that only asserted `result.is_ok() || result.is_err()`, which
-    /// is true of any call and never exercises the wire format.
-    #[tokio::test]
-    async fn nextcloud_talk_send_uses_signed_bot_api_with_correct_wire_shape() {
-        use zeroclaw_api::channel::SendMessage;
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/ocs/v2.php/apps/spreed/api/v1/bot/test-room/message"))
-            .and(query_param("format", "json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let secret = "test_bot_secret";
-        let channel = NextcloudTalkChannel::new(
-            server.uri(),
-            Some(secret.into()),
-            "zeroclaw".into(),
-            "test_alias",
-            Arc::new(|| vec!["user_a".into()]),
-        );
-
-        let result = channel
-            .send(&SendMessage::new(
-                "Hello from ZeroClaw!".to_string(),
-                "test-room".to_string(),
-            ))
-            .await;
-        assert!(result.is_ok());
-
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(reqs.len(), 1);
-        let req = &reqs[0];
-
-        assert_eq!(req.headers.get("ocs-apirequest").unwrap(), "true");
-        let random = req
-            .headers
-            .get("x-nextcloud-talk-bot-random")
-            .expect("bot random header present")
-            .to_str()
-            .unwrap()
-            .to_string();
-        let signature = req
-            .headers
-            .get("x-nextcloud-talk-bot-signature")
-            .expect("bot signature header present")
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            !signature.starts_with("sha256="),
-            "bot API signature must be a bare hex digest, not sha256=-prefixed: {signature}"
-        );
-
-        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({ "message": "Hello from ZeroClaw!" })
-        );
-
-        let expected_payload = format!("{random}Hello from ZeroClaw!");
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(expected_payload.as_bytes());
-        let expected_signature = hex::encode(mac.finalize().into_bytes());
-        assert_eq!(
-            signature, expected_signature,
-            "signature must be HMAC-SHA256(secret, random + message)"
         );
     }
 }

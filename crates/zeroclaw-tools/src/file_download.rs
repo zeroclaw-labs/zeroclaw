@@ -838,24 +838,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_and_description() {
-        let tmp = TempDir::new().unwrap();
-        let tool = FileDownloadTool::new(
-            test_security(tmp.path().to_path_buf(), AutonomyLevel::Full),
-            cfg(Some("https://example.com/download".into())),
-        );
-        assert_eq!(tool.name(), "file_download");
-        assert!(!tool.description().is_empty());
-    }
-
-    #[test]
     fn schema_requires_document_id_and_dest_path() {
         let tmp = TempDir::new().unwrap();
         let tool = FileDownloadTool::new(
             test_security(tmp.path().to_path_buf(), AutonomyLevel::Full),
             cfg(Some("https://example.com/download".into())),
         );
-        let schema = tool.parameters_schema();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "file_download");
+        assert!(!spec.description.is_empty());
+        let schema = spec.parameters;
         assert_eq!(schema["type"], "object");
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&serde_json::Value::String("document_id".into())));

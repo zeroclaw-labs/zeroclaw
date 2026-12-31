@@ -904,14 +904,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
-    #[test]
-    fn landlock_sandbox_name() {
-        if let Ok(sandbox) = LandlockSandbox::new() {
-            assert_eq!(sandbox.name(), "landlock");
-        }
-    }
-
     #[cfg(not(all(feature = "sandbox-landlock", target_os = "linux")))]
     #[test]
     fn landlock_not_available_on_non_linux() {
@@ -932,6 +924,7 @@ mod tests {
         let sandbox = LandlockSandbox::with_workspace(None)
             .expect("landlock should succeed on linux with feature enabled");
         assert!(sandbox.is_available());
+        assert_eq!(sandbox.name(), "landlock");
     }
 
     // ── Parent-process protection ──
@@ -1020,19 +1013,6 @@ mod tests {
             std::fs::read_to_string(sentinel).is_ok(),
             "build_ruleset must not restrict the parent process"
         );
-    }
-
-    /// `wrap_command` must return `Ok(())` on a valid command.
-    #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
-    #[test]
-    fn wrap_command_returns_ok() {
-        let sandbox = match LandlockSandbox::new() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-
-        let mut cmd = std::process::Command::new("true");
-        assert!(sandbox.wrap_command(&mut cmd).is_ok());
     }
 
     /// `wrap_command` must NOT replace the program binary (unlike

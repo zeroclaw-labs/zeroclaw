@@ -448,15 +448,6 @@ mod tests {
         assert_eq!(runtime.memory_budget(), 0);
     }
 
-    #[test]
-    fn dummy_runtime_shell_dialect_matches_compilation_platform() {
-        let runtime = DummyRuntime;
-        #[cfg(windows)]
-        assert_eq!(runtime.shell_dialect(), ShellDialect::WindowsCmd);
-        #[cfg(not(windows))]
-        assert_eq!(runtime.shell_dialect(), ShellDialect::Posix);
-    }
-
     #[cfg(unix)]
     #[test]
     fn effective_path_rejects_default_adapter_bare_launcher() {

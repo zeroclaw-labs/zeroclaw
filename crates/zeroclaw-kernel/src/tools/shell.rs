@@ -1617,11 +1617,6 @@ mod tests {
             "/system/bin:/system/xbin"
         );
     }
-
-    #[test]
-    fn is_android_returns_bool_without_panicking() {
-        let _ = zeroclaw_api::platform::is_android();
-    }
     use super::*;
     use crate::platform::{DockerRuntime, NativeRuntime, RuntimeAdapter};
     use crate::security::{AutonomyLevel, SecurityPolicy};
@@ -1852,20 +1847,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_tool_name() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
-        assert_eq!(tool.name(), "shell");
-    }
-
-    #[test]
-    fn shell_tool_description() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
-        assert!(!tool.description().is_empty());
-    }
-
-    #[test]
     fn shell_tool_schema_has_command() {
         let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+        assert_eq!(tool.name(), "shell");
+        assert!(!tool.description().is_empty());
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["command"].is_object());
         assert!(
@@ -3309,14 +3294,6 @@ mod tests {
         assert_eq!(tool.timeout_secs, 120);
     }
 
-    #[test]
-    fn shell_output_limit_is_1mb() {
-        assert_eq!(
-            MAX_OUTPUT_BYTES, 1_048_576,
-            "max output must be 1 MB to prevent OOM"
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_reaps_descendants_after_timeout_or_cancellation() {
@@ -3448,10 +3425,11 @@ mod tests {
             "large stdout command should complete: {:?}",
             result.error
         );
-        assert!(
-            result.output.ends_with("\n... [output truncated at 1MB]"),
-            "stdout should retain the truncation marker after the drain cap"
-        );
+        let captured = result
+            .output
+            .strip_suffix("\n... [output truncated at 1MB]")
+            .expect("stdout should retain the truncation marker after the drain cap");
+        assert_eq!(captured.len(), 1_048_576);
     }
 
     #[cfg(unix)]
@@ -3708,19 +3686,6 @@ mod tests {
     }
 
     // ── Sandbox integration tests ────────────────────────
-
-    #[test]
-    fn shell_tool_can_be_constructed_with_sandbox() {
-        use crate::security::NoopSandbox;
-
-        let sandbox: Arc<dyn Sandbox> = Arc::new(NoopSandbox);
-        let tool = ShellTool::new_with_sandbox(
-            test_security(AutonomyLevel::Supervised),
-            test_runtime(),
-            sandbox,
-        );
-        assert_eq!(tool.name(), "shell");
-    }
 
     #[test]
     fn noop_sandbox_does_not_modify_command() {

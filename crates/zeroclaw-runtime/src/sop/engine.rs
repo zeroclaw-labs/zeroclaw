@@ -13148,37 +13148,6 @@ mod tests {
         assert_eq!(run.status, SopRunStatus::PausedCheckpoint);
     }
 
-    #[test]
-    fn advance_step_still_works_for_running_run() {
-        // Control case: a non-paused run must still be drivable through
-        // sop_advance. Without this case, the new guard could be hiding
-        // a regression on the happy path.
-        let mut engine = engine_with_sops(vec![test_sop(
-            "s1",
-            SopExecutionMode::Auto,
-            SopPriority::Normal,
-        )]);
-        let action = engine.start_run("s1", manual_event()).unwrap();
-        let run_id = extract_run_id(&action).to_string();
-
-        let action = engine
-            .advance_step(
-                &run_id,
-                SopStepResult {
-                    step_number: 1,
-                    status: SopStepStatus::Completed,
-                    output: "done".into(),
-                    started_at: now_iso8601(),
-                    completed_at: Some(now_iso8601()),
-                    effective_agent: None,
-                    tool_calls: Vec::new(),
-                },
-            )
-            .unwrap();
-
-        assert!(matches!(action, SopRunAction::ExecuteStep { .. }));
-    }
-
     // ── Context formatting ──────────────────────────────
 
     #[test]

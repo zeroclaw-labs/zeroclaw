@@ -234,20 +234,4 @@ mod tests {
         assert_eq!(tool.role(), Role::Tool(ToolKind::Plugin));
         assert_eq!(tool.tool_provenance(), ToolProvenance::Extension);
     }
-
-    #[test]
-    fn tool_name_has_no_dot_separator() {
-        let tool = CalculatorTool;
-        assert!(
-            !tool.alias().contains('.'),
-            "alias `{}` must not contain `.` — would break `<kind>.<alias>` composite parsing",
-            tool.alias()
-        );
-    }
-
-    #[test]
-    fn tool_name_is_nonempty() {
-        let tool = CalculatorTool;
-        assert!(!tool.alias().is_empty());
-    }
 }

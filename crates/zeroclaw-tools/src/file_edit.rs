@@ -465,12 +465,6 @@ mod tests {
         FileEditTool::new_with_persistence(security, false)
     }
 
-    #[test]
-    fn file_edit_name() {
-        let tool = test_tool(std::env::temp_dir());
-        assert_eq!(tool.name(), "file_edit");
-    }
-
     #[tokio::test]
     async fn file_edit_matches_unicode_exactly_and_preserves_surrounding_bytes() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -616,7 +610,9 @@ mod tests {
     #[test]
     fn file_edit_schema_has_required_params() {
         let tool = test_tool(std::env::temp_dir());
-        let schema = tool.parameters_schema();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "file_edit");
+        let schema = spec.parameters;
         assert!(schema["properties"]["path"].is_object());
         assert!(schema["properties"]["old_string"].is_object());
         assert!(schema["properties"]["new_string"].is_object());

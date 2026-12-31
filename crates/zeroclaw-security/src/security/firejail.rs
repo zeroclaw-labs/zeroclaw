@@ -382,32 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn firejail_new_fails_if_not_installed() {
-        // This will fail unless firejail is actually installed
-        let result = FirejailSandbox::new();
-        match result {
-            Ok(_) => println!("Firejail is installed"),
-            Err(e) => assert!(
-                e.kind() == std::io::ErrorKind::NotFound
-                    || e.kind() == std::io::ErrorKind::Unsupported
+    fn firejail_probe_reports_unavailable_or_wraps_with_resolved_launcher() {
+        match FirejailSandbox::new() {
+            Ok(sandbox) => {
+                let mut cmd = Command::new("echo");
+                cmd.arg("test");
+                sandbox.wrap_command(&mut cmd).unwrap();
+                let launcher = FirejailSandbox::resolve_launcher().unwrap();
+                assert_eq!(cmd.get_program(), launcher.as_os_str());
+            }
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected Firejail probe error: {error}"
             ),
-        }
-    }
-
-    #[test]
-    fn firejail_wrap_command_prepends_firejail() {
-        let sandbox = FirejailSandbox::for_test();
-        let mut cmd = Command::new("echo");
-        cmd.arg("test");
-
-        // Note: wrap_command will fail if firejail isn't installed,
-        // but we can still test the logic structure
-        let _ = sandbox.wrap_command(&mut cmd);
-
-        // After wrapping, the program should be firejail
-        if sandbox.is_available() {
-            let expected_launcher = FirejailSandbox::resolve_launcher().unwrap();
-            assert_eq!(cmd.get_program(), expected_launcher.as_os_str());
         }
     }
 

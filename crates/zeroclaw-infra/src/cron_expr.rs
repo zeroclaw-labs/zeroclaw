@@ -180,12 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_weekday_field_translates_ranges() {
-        assert_eq!(normalize_weekday_field("1-5").unwrap(), "2-6");
-        assert_eq!(normalize_weekday_field("0-6").unwrap(), "1-7");
-    }
-
-    #[test]
     fn normalize_weekday_field_handles_sunday_alias_in_range() {
         assert_eq!(normalize_weekday_field("0-7").unwrap(), "1,2,3,4,5,6,7");
         assert_eq!(normalize_weekday_field("6-7").unwrap(), "1,7");

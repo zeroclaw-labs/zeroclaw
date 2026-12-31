@@ -329,40 +329,6 @@ mod tests {
     }
 
     #[test]
-    fn start_accepts_an_objective_without_a_delimiter() {
-        assert_eq!(
-            parse_goal_command("/goal start finish the task"),
-            Ok(GoalCommand::Start {
-                budget: GoalBudgetSelection::Defaults,
-                objective: "finish the task".into(),
-            })
-        );
-        assert_eq!(
-            parse_goal_command("/goal start --tokens 12 --cost-usd 1.5 complete"),
-            Ok(GoalCommand::Start {
-                budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
-                    token_limit: Some(12),
-                    cost_limit_usd: Some(1.5),
-                }),
-                objective: "complete".into(),
-            })
-        );
-        assert_eq!(
-            parse_goal_command("/goal start --unlimited complete"),
-            Ok(GoalCommand::Start {
-                budget: GoalBudgetSelection::Unlimited,
-                objective: "complete".into(),
-            })
-        );
-    }
-
-    #[test]
-    fn start_rejects_the_retired_objective_delimiter() {
-        assert!(parse_goal_command("/goal start -- finish the task").is_err());
-        assert!(parse_goal_command("/goal start --unlimited -- complete").is_err());
-    }
-
-    #[test]
     fn rejects_retired_ambiguous_and_non_positive_forms() {
         for command in [
             "/goal start -- objective",

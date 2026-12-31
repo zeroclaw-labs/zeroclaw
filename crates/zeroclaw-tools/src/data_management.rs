@@ -420,11 +420,6 @@ fn count_dir_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_constructor_remains_available() {
-        let _ = DataManagementTool::new(std::env::temp_dir().join("workspace"), 30);
-    }
     use tempfile::TempDir;
 
     fn make_tool(tmp: &TempDir) -> DataManagementTool {

@@ -139,18 +139,6 @@ impl Tunnel for CloudflareTunnel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn constructor_stores_token() {
-        let tunnel = CloudflareTunnel::new("cf-token".into());
-        assert_eq!(tunnel.token, "cf-token");
-    }
-
-    #[test]
-    fn public_url_is_none_before_start() {
-        let tunnel = CloudflareTunnel::new("cf-token".into());
-        assert!(tunnel.public_url().is_none());
-    }
-
     #[tokio::test]
     async fn stop_without_started_process_is_ok() {
         let tunnel = CloudflareTunnel::new("cf-token".into());
@@ -161,6 +149,7 @@ mod tests {
     #[tokio::test]
     async fn health_check_is_false_before_start() {
         let tunnel = CloudflareTunnel::new("cf-token".into());
+        assert_eq!(tunnel.token, "cf-token");
         assert!(!tunnel.health_check().await);
     }
 

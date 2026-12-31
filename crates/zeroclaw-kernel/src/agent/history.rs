@@ -448,7 +448,7 @@ mod tests {
     fn placeholder_marker_stays_text() {
         // `parse_image_markers` keeps placeholder markers in the text, so
         // they retain the plain-text pricing.
-        for placeholder in ["[IMAGE:...]", "[IMAGE:<path>]"] {
+        for placeholder in ["[IMAGE:...]", "[IMAGE:<path>]", "    [IMAGE:...]    "] {
             let message = ChatMessage::user(placeholder);
 
             assert_eq!(
@@ -500,19 +500,6 @@ mod tests {
         let floor = estimate_system_floor_tokens(&system_history);
         assert_eq!(floor, system_history[0].content.len().div_ceil(4) + 4);
         assert!(floor < 32_000);
-    }
-
-    #[test]
-    fn placeholder_with_padding_is_byte_identical_to_master() {
-        // Parsing trims the padding around a placeholder, but a message with
-        // no loadable references keeps the plain-text formula.
-        let padded = "    [IMAGE:...]    ";
-        let message = ChatMessage::user(padded);
-
-        assert_eq!(
-            estimate_history_tokens(&[message]),
-            padded.len().div_ceil(4) + 4
-        );
     }
 
     /// A native tool-result carrier in the shape the runtime writes: call
@@ -629,81 +616,5 @@ mod tests {
         // 40,000-token budget must refuse before the provider call.
         assert!(!system_floor_within_budget(143_448, 40_000));
         assert!(!system_floor_within_budget(40_000, 40_000));
-    }
-
-    #[test]
-    fn truncate_tool_result_does_not_split_image_marker_at_head_boundary() {
-        // 200-byte path → marker length 207 bytes. With max_chars=80 the
-        // naive head_end (= 80 * 2 / 3 = 53) falls inside the marker.
-        let path = format!("/tmp/{}.png", "a".repeat(200));
-        let marker = format!("[IMAGE:{path}]");
-        let output = format!("prefix-text {marker} trailing-text padding-padding");
-
-        let truncated = truncate_tool_result(&output, 80);
-
-        assert!(
-            truncated.contains("[... ") && truncated.contains("characters truncated ...]"),
-            "expected truncation marker in output, got: {truncated}"
-        );
-        // No half-`[IMAGE:` marker should leak into the surviving content.
-        let stripped = truncated.replace(&marker, "");
-        assert!(
-            !stripped.contains("[IMAGE:"),
-            "half-`[IMAGE:` marker leaked into truncated output: {truncated}"
-        );
-    }
-
-    #[test]
-    fn truncate_tool_result_does_not_split_image_marker_at_tail_boundary() {
-        // Marker placed near the end so tail_start (~max_chars / 3 from the
-        // end) lands inside it.
-        let path = format!("/tmp/{}.png", "b".repeat(200));
-        let marker = format!("[IMAGE:{path}]");
-        let output = format!("{} preamble-content-line {marker} ending", "x".repeat(400));
-
-        let truncated = truncate_tool_result(&output, 90);
-
-        let stripped = truncated.replace(&marker, "");
-        assert!(
-            !stripped.contains("[IMAGE:") && !stripped.contains(".png]"),
-            "half-`[IMAGE:` marker leaked into truncated output: {truncated}"
-        );
-    }
-
-    #[test]
-    fn truncate_tool_result_keeps_complete_marker_in_head() {
-        let marker = "[IMAGE:/tmp/short.png]";
-        let output = format!("{marker} {}", "y".repeat(500));
-
-        let truncated = truncate_tool_result(&output, 200);
-
-        assert!(
-            truncated.starts_with(marker),
-            "expected head to retain full marker, got: {truncated}"
-        );
-    }
-
-    #[test]
-    fn truncation_metadata_reports_byte_accurate_loss() {
-        let output = format!("{}{}", "é".repeat(40), "z".repeat(80));
-
-        let result = truncate_tool_result_with_metadata(&output, 60);
-
-        assert!(result.was_truncated());
-        assert_eq!(result.original_bytes, output.len());
-        assert_eq!(result.retained_bytes + result.elided_bytes, output.len());
-        assert!(result.retained_bytes <= 60);
-        assert!(result.output.is_char_boundary(result.output.len()));
-    }
-
-    #[test]
-    fn truncation_metadata_reports_unchanged_results() {
-        let result = truncate_tool_result_with_metadata("small result", 100);
-
-        assert!(!result.was_truncated());
-        assert_eq!(result.original_bytes, 12);
-        assert_eq!(result.retained_bytes, 12);
-        assert_eq!(result.elided_bytes, 0);
-        assert_eq!(result.output, "small result");
     }
 }

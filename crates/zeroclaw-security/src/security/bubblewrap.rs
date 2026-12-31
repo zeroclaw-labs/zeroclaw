@@ -265,16 +265,6 @@ mod tests {
         assert_eq!(sandbox.name(), "bubblewrap");
     }
 
-    #[test]
-    fn bubblewrap_is_available_only_if_installed() {
-        // Result depends on whether bwrap is installed
-        let sandbox = BubblewrapSandbox::for_test();
-        let _available = sandbox.is_available();
-
-        // Either way, the name should still work
-        assert_eq!(sandbox.name(), "bubblewrap");
-    }
-
     #[cfg(unix)]
     #[test]
     fn bubblewrap_wrap_uses_the_resolved_launcher_identity() {

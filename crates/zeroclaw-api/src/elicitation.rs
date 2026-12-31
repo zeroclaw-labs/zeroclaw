@@ -246,61 +246,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn missing_key_is_no_support() {
-        let caps = ElicitationCapabilities::from_value(None);
-        assert!(!caps.form);
-        assert!(!caps.url);
-    }
-
-    #[test]
-    fn empty_object_is_form_only_per_rfd_compat() {
-        let v = json!({});
-        let caps = ElicitationCapabilities::from_value(Some(&v));
-        assert!(caps.form);
-        assert!(!caps.url);
-    }
-
-    #[test]
-    fn form_only() {
-        let v = json!({ "form": {} });
-        let caps = ElicitationCapabilities::from_value(Some(&v));
-        assert!(caps.form);
-        assert!(!caps.url);
-    }
-
-    #[test]
-    fn url_only() {
-        let v = json!({ "url": {} });
-        let caps = ElicitationCapabilities::from_value(Some(&v));
-        assert!(!caps.form);
-        assert!(caps.url);
-    }
-
-    #[test]
-    fn both() {
-        let v = json!({ "form": {}, "url": {} });
-        let caps = ElicitationCapabilities::from_value(Some(&v));
-        assert!(caps.form);
-        assert!(caps.url);
-    }
-
-    #[test]
-    fn non_object_is_no_support() {
-        let v = json!("nonsense");
-        let caps = ElicitationCapabilities::from_value(Some(&v));
-        assert!(!caps.form);
-        assert!(!caps.url);
-    }
-
-    #[test]
-    fn form_with_null_value_is_still_support() {
-        // Pin the structural-presence interpretation: ACP encodes
-        // sub-capabilities as objects, but a forgiving parser should
-        // accept `null` too rather than silently dropping support.
-        let v = json!({ "form": null });
-        let caps = ElicitationCapabilities::from_value(Some(&v));
-        assert!(caps.form);
-        assert!(!caps.url);
+    fn elicitation_support_follows_advertised_keys() {
+        for (input, form, url) in [
+            (None, false, false),
+            (Some(json!("nonsense")), false, false),
+            // Legacy clients advertised an empty object for form support.
+            (Some(json!({})), true, false),
+            (Some(json!({ "form": {} })), true, false),
+            // Presence alone advertises a capability, even with a null value.
+            (Some(json!({ "form": null })), true, false),
+            (Some(json!({ "url": {} })), false, true),
+            (Some(json!({ "form": {}, "url": {} })), true, true),
+        ] {
+            let caps = ElicitationCapabilities::from_value(input.as_ref());
+            assert_eq!((caps.form, caps.url), (form, url), "input: {input:?}");
+        }
     }
 
     #[test]

@@ -2266,57 +2266,11 @@ allowed_users = ["user1"]
         );
     }
 
-    // --- Upload/send body construction tests ---
-
     #[test]
-    fn test_upload_body_url() {
-        let body = json!({
-            "file_type": QQMediaFileType::Image as u8,
-            "srv_send_msg": false,
-            "url": "https://example.com/a.jpg",
-        });
-        assert_eq!(body["file_type"], 1);
-        assert_eq!(body["srv_send_msg"], false);
-        assert_eq!(body["url"], "https://example.com/a.jpg");
-        assert!(body.get("file_data").is_none());
+    fn upload_file_types_match_qq_wire_codes() {
+        assert_eq!(QQMediaFileType::Image as u8, 1);
+        assert_eq!(QQMediaFileType::File as u8, 4);
     }
-
-    #[test]
-    fn test_upload_body_base64() {
-        let body = json!({
-            "file_type": QQMediaFileType::File as u8,
-            "srv_send_msg": false,
-            "file_data": "dGVzdA==",
-        });
-        assert_eq!(body["file_type"], 4);
-        assert_eq!(body["file_data"], "dGVzdA==");
-        assert!(body.get("url").is_none());
-    }
-
-    #[test]
-    fn test_send_media_body_msg_type_7() {
-        let file_info = "some_file_info_string";
-        let body = json!({
-            "msg_type": 7,
-            "media": {
-                "file_info": file_info,
-            },
-            "msg_seq": 1,
-        });
-        assert_eq!(body["msg_type"], 7);
-        assert_eq!(body["media"]["file_info"], file_info);
-    }
-
-    // --- Regression coverage: triggering msg_id propagation ---
-    //
-    // The tests above (`test_send_media_body_msg_type_7`,
-    // `test_send_body_uses_markdown_msg_type`) construct lookalike JSON
-    // bodies inline and would still pass if `build_media_message_body`
-    // or `build_text_markdown_body` dropped or corrupted the `msg_id`
-    // field. The tests below exercise the actual helpers that
-    // `send_media_message` and `send_text_markdown` use to build the
-    // outgoing request body, so removing the msg_id propagation would
-    // break them.
 
     #[test]
     fn regression_text_markdown_body_includes_msg_id_for_reply() {
@@ -2701,23 +2655,6 @@ allowed_users = ["user1"]
         assert_eq!(composed_content(&ch, &payload).await, None);
     }
 
-    // --- Markdown send body test ---
-
-    #[test]
-    fn test_send_body_uses_markdown_msg_type() {
-        let content = "**bold** and `code`";
-        let body = json!({
-            "markdown": { "content": content },
-            "msg_type": 2,
-        });
-        assert_eq!(body["msg_type"], 2);
-        assert_eq!(body["markdown"]["content"], content);
-        assert!(
-            body.get("content").is_none(),
-            "top-level 'content' must not be present"
-        );
-    }
-
     // --- Helper function tests ---
 
     #[test]
@@ -2837,19 +2774,6 @@ allowed_users = ["user1"]
         }
     }
 
-    #[test]
-    fn test_auth_retry_backoff_stays_within_bounds() {
-        // Simulate the backoff progression and verify it caps at max
-        let mut backoff = AUTH_RETRY_INITIAL_BACKOFF_MS;
-        for _ in 1..AUTH_RETRY_MAX_ATTEMPTS {
-            backoff = (backoff * 2).min(AUTH_RETRY_MAX_BACKOFF_MS);
-        }
-        assert!(
-            backoff <= AUTH_RETRY_MAX_BACKOFF_MS,
-            "backoff must never exceed the configured maximum"
-        );
-    }
-
     #[tokio::test]
     async fn test_get_token_returns_cached_token_without_fetch() {
         let ch = QQChannel::new(
@@ -2958,83 +2882,5 @@ allowed_users = ["user1"]
             !ch.health_check_at(&mock_server.uri()).await,
             "a rejected token must report the channel unhealthy"
         );
-    }
-
-    // --- Heartbeat stability tests ---
-
-    #[test]
-    fn test_heartbeat_grace_period_calculation() {
-        // The grace period is 10% of the server interval, capped at 5000ms.
-        let cases: Vec<(u64, u64)> = vec![
-            (41_250, 4_125),  // default QQ interval
-            (30_000, 3_000),  // smaller interval
-            (60_000, 5_000),  // larger interval, capped at 5s
-            (100_000, 5_000), // very large, still capped
-            (5_000, 500),     // small interval
-            (0, 0),           // degenerate zero
-        ];
-        for (interval, expected_grace) in cases {
-            let grace: u64 = (interval / 10).min(5_000);
-            assert_eq!(
-                grace, expected_grace,
-                "grace for interval {interval} should be {expected_grace}"
-            );
-            let effective = interval.saturating_add(grace);
-            assert!(effective >= interval);
-        }
-    }
-
-    #[test]
-    fn test_missed_ack_counter_logic() {
-        let max_missed: u32 = 3;
-        let mut missed: u32 = 0;
-
-        // First tick: counter is 0, send heartbeat
-        assert!(missed < max_missed);
-        missed += 1;
-        assert_eq!(missed, 1, "counter should be 1 after first heartbeat");
-
-        // ACK received: reset
-        missed = 0;
-        assert_eq!(missed, 0, "counter should reset on ACK");
-
-        // 3 consecutive misses without ACK
-        for _ in 0..max_missed {
-            assert!(
-                missed < max_missed,
-                "should not reach zombie state before {max_missed} misses"
-            );
-            missed += 1;
-        }
-        assert!(
-            missed >= max_missed,
-            "should declare zombie after {max_missed} missed ACKs"
-        );
-    }
-
-    #[test]
-    fn test_missed_ack_counter_reset_on_ack() {
-        let max_missed: u32 = 3;
-        let mut missed: u32 = 0;
-
-        missed += 1;
-        missed += 1;
-        assert_eq!(missed, 2);
-
-        // ACK arrives: reset
-        missed = 0;
-        assert_eq!(missed, 0);
-
-        // One more miss, still under threshold
-        missed += 1;
-        assert!(missed < max_missed);
-    }
-
-    #[test]
-    fn test_effective_interval_never_overflows() {
-        let interval = u64::MAX;
-        let grace: u64 = (interval / 10).min(5_000);
-        let effective = interval.saturating_add(grace);
-        assert_eq!(effective, u64::MAX);
     }
 }

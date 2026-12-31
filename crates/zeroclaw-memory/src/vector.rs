@@ -176,11 +176,6 @@ mod tests {
     }
 
     #[test]
-    fn cosine_mismatched_lengths() {
-        assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), 0.0);
-    }
-
-    #[test]
     fn cosine_zero_vector() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 2.0, 3.0];

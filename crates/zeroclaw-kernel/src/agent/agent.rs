@@ -21669,7 +21669,7 @@ mod tests {
         assert_eq!(req_model, resp_model, "model should match");
     }
 
-    // ── Skill tool registration & excluded_tools filtering ──────────
+    // ── Skill tool registration ───────────────────────────────────
 
     /// A mock tool whose name is configurable (unlike `MockTool` which is
     /// always "echo").
@@ -21734,52 +21734,6 @@ mod tests {
             always: false,
             location: None,
         }
-    }
-
-    #[test]
-    fn excluded_tools_filters_matching_tools() {
-        let mut tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(NamedMockTool::new("shell")),
-            Box::new(NamedMockTool::new("file_write")),
-            Box::new(NamedMockTool::new("web_search")),
-        ];
-
-        let excluded = ["shell".to_string(), "file_write".to_string()];
-        tools.retain(|t| !excluded.iter().any(|ex| ex == t.name()));
-
-        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(names, &["web_search"]);
-    }
-
-    #[test]
-    fn excluded_tools_preserves_non_excluded() {
-        let mut tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(NamedMockTool::new("shell")),
-            Box::new(NamedMockTool::new("file_read")),
-            Box::new(NamedMockTool::new("web_fetch")),
-        ];
-
-        // Exclude only "shell" — the other two should survive.
-        let excluded = ["shell".to_string()];
-        tools.retain(|t| !excluded.iter().any(|ex| ex == t.name()));
-
-        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(names, &["file_read", "web_fetch"]);
-    }
-
-    #[test]
-    fn empty_excluded_tools_preserves_all() {
-        let mut tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(NamedMockTool::new("shell")),
-            Box::new(NamedMockTool::new("file_read")),
-        ];
-
-        let excluded: Vec<String> = vec![];
-        if !excluded.is_empty() {
-            tools.retain(|t| !excluded.iter().any(|ex| ex == t.name()));
-        }
-
-        assert_eq!(tools.len(), 2);
     }
 
     #[tokio::test]

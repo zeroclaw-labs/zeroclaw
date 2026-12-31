@@ -740,17 +740,6 @@ mod tests {
         assert!(result.output.is_empty());
     }
 
-    #[tokio::test]
-    async fn execute_success_sets_success_true_and_output() {
-        // Verify the ToolResult success-branch struct shape compiles correctly.
-        // A real happy-path requires a live MCP server; that is covered by E2E tests.
-        let _: ToolResult = ToolResult {
-            success: true,
-            output: "hello".to_string().into(),
-            error: None,
-        };
-    }
-
     // ── approved-field stripping ───────────────────────────────────────────
     // ZeroClaw's security model injects `approved: bool` into built-in tool args.
     // MCP servers are unaware of this field and reject calls that include it.

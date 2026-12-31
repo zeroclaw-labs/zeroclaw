@@ -170,16 +170,14 @@ test('memory backend label treats every inert selector as inherited', () => {
   }
 });
 
-test('memory backend label treats unset and sqlite selectors as inherited', () => {
-  for (const selector of ['', 'sqlite']) {
-    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
-      state: 'inherit',
-      selector: selector || null,
-      owns: false,
-      effective: 'postgres',
-      label: 'postgres (inherited)',
-    });
-  }
+test('an unset memory selector is inherited with a null selector', () => {
+  assert.deepEqual(memoryBackendDisplay('', 'postgres.default', 'inherited'), {
+    state: 'inherit',
+    selector: null,
+    owns: false,
+    effective: 'postgres',
+    label: 'postgres (inherited)',
+  });
 });
 
 test('memory backend label prefers unknown over an inert selector', () => {

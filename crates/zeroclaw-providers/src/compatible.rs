@@ -12140,16 +12140,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chat_completions_url_base_with_v1() {
-        // ModelProvider configured with /v1 in base URL
-        let p = make_model_provider("test", "https://api.example.com/v1", None);
-        assert_eq!(
-            p.chat_completions_url(),
-            "https://api.example.com/v1/chat/completions"
-        );
-    }
-
     // ----------------------------------------------------------
     // ModelProvider-specific endpoint tests
     // ----------------------------------------------------------
@@ -17786,29 +17776,6 @@ mod tests {
             p.extra_headers.get("HTTP-Referer").unwrap(),
             "https://example.com"
         );
-    }
-
-    #[test]
-    fn http_client_with_extra_headers_builds_successfully() {
-        let mut headers = std::collections::HashMap::new();
-        headers.insert("X-Title".to_string(), "zeroclaw".to_string());
-        headers.insert("User-Agent".to_string(), "TestAgent/1.0".to_string());
-        let p = OpenAiCompatibleModelProvider::builder("test")
-            .display_name("test")
-            .base_url("https://example.com")
-            .credential(None)
-            .auth_style(AuthStyle::Bearer)
-            .extra_headers(headers)
-            .build();
-        // Should not panic
-        let _client = p.http_client();
-    }
-
-    #[test]
-    fn http_client_without_extra_headers_or_user_agent() {
-        let p = make_model_provider("test", "https://example.com", None);
-        // Should use the cached proxy client path
-        let _client = p.http_client();
     }
 
     #[test]

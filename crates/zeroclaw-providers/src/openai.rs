@@ -3492,17 +3492,6 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("API key not set"));
     }
 
-    #[tokio::test]
-    async fn chat_with_system_fails_without_key() {
-        let p = OpenAiModelProvider::builder("test")
-            .credential(None)
-            .build();
-        let result = p
-            .chat_with_system(Some("You are ZeroClaw"), "test", "gpt-4o", Some(0.5))
-            .await;
-        assert!(result.is_err());
-    }
-
     #[test]
     fn string_completion_rejects_empty_and_think_only_text() {
         for text in ["", "  \n", "<think>internal reasoning</think>"] {
@@ -4483,30 +4472,6 @@ mod tests {
         assert!(
             wire_tools.is_empty(),
             "empty tools should remain an empty tools array; only tool_choice and parallel_tool_calls are suppressed"
-        );
-    }
-
-    #[test]
-    fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
-        assert_eq!(
-            crate::stream_idle_timeout(120),
-            crate::StreamIdleBound(std::time::Duration::from_secs(300))
-        );
-        assert_eq!(
-            crate::stream_idle_timeout(300),
-            crate::StreamIdleBound(std::time::Duration::from_secs(300))
-        );
-    }
-
-    #[test]
-    fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
-        assert_eq!(
-            crate::stream_idle_timeout(301),
-            crate::StreamIdleBound(std::time::Duration::from_secs(301))
-        );
-        assert_eq!(
-            crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 

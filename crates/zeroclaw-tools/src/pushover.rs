@@ -274,43 +274,17 @@ mod tests {
     }
 
     #[test]
-    fn pushover_tool_name() {
+    fn pushover_spec_requires_a_message() {
         let tool = PushoverTool::new(
             test_security(AutonomyLevel::Full, 100),
             PathBuf::from("/tmp"),
         );
-        assert_eq!(tool.name(), "pushover");
-    }
-
-    #[test]
-    fn pushover_tool_description() {
-        let tool = PushoverTool::new(
-            test_security(AutonomyLevel::Full, 100),
-            PathBuf::from("/tmp"),
-        );
-        assert!(!tool.description().is_empty());
-    }
-
-    #[test]
-    fn pushover_tool_has_parameters_schema() {
-        let tool = PushoverTool::new(
-            test_security(AutonomyLevel::Full, 100),
-            PathBuf::from("/tmp"),
-        );
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"].get("message").is_some());
-    }
-
-    #[test]
-    fn pushover_tool_requires_message() {
-        let tool = PushoverTool::new(
-            test_security(AutonomyLevel::Full, 100),
-            PathBuf::from("/tmp"),
-        );
-        let schema = tool.parameters_schema();
-        let required = schema["required"].as_array().unwrap();
-        assert!(required.contains(&serde_json::Value::String("message".to_string())));
+        let spec = tool.spec();
+        assert_eq!(spec.name, "pushover");
+        assert!(!spec.description.is_empty());
+        assert_eq!(spec.parameters["type"], "object");
+        assert_eq!(spec.parameters["properties"]["message"]["type"], "string");
+        assert_eq!(spec.parameters["required"], json!(["message"]));
     }
 
     #[test]

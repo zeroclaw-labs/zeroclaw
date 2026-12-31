@@ -68,15 +68,8 @@ macro_rules! scope {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Action, Event, EventOutcome};
+    use crate::{Action, Event};
     use serde_json::json;
-
-    // `record!` reaches the global subscriber, and once any test in this crate
-    // installs the capture subscriber that path runs `writer::record_event`.
-    // Without the writer lock these events land in whatever tempdir a
-    // concurrent `writer::tests` case has installed, and that test then counts
-    // a line it never wrote.
-    use crate::writer::WRITER_TEST_LOCK;
 
     #[test]
     fn filtered_debug_does_not_prepare_tool_payload() {
@@ -105,35 +98,5 @@ mod tests {
             );
             assert_eq!(calls.get(), 1);
         });
-    }
-
-    #[test]
-    fn record_compiles_minimal() {
-        let _writer_guard = WRITER_TEST_LOCK.lock();
-        record!(INFO, Event::new(module_path!(), Action::Note), "hello");
-    }
-
-    #[test]
-    fn record_compiles_with_attrs_and_outcome() {
-        let _writer_guard = WRITER_TEST_LOCK.lock();
-        record!(
-            WARN,
-            Event::new(module_path!(), Action::Fail)
-                .with_outcome(EventOutcome::Failure)
-                .with_attrs(json!({"code": 42})),
-            "failed"
-        );
-    }
-
-    #[test]
-    fn record_compiles_with_duration() {
-        let _writer_guard = WRITER_TEST_LOCK.lock();
-        record!(
-            INFO,
-            Event::new(module_path!(), Action::Complete)
-                .with_outcome(EventOutcome::Success)
-                .with_duration(123),
-            "done"
-        );
     }
 }

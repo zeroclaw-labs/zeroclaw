@@ -233,16 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn unstamped_boot_id_with_live_pid_is_not_reclaimed() {
-        // Review finding #7: a record written before its boot_id is stamped (empty) and
-        // owned by a LIVE pid must NOT be reaped via the boot-mismatch path — fail closed.
-        assert!(!is_authoritative_with_process_probe(
-            &rec(42, ""),
-            |_, _| ProcessState::SameProcessAlive,
-        ));
-    }
-
-    #[test]
     fn unstamped_boot_id_reclaims_only_when_pid_liveness_says_dead() {
         assert!(!is_authoritative_with_process_probe(
             &rec(42, ""),

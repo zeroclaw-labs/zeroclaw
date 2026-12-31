@@ -2133,21 +2133,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    fn default_imap_port() -> u16 {
-        993
-    }
-    fn default_smtp_port() -> u16 {
-        465
-    }
-    fn default_imap_folder() -> String {
-        "INBOX".into()
-    }
-    fn default_idle_timeout() -> u64 {
-        1740
-    }
-    fn default_true() -> bool {
-        true
-    }
     fn default_max_attachment_bytes() -> usize {
         25 * 1024 * 1024
     }
@@ -2222,11 +2207,6 @@ mod tests {
 
         let result = rendered_attachment(outbound_attachment(link.display().to_string(), vec![]));
         assert!(result.is_empty());
-    }
-
-    #[test]
-    fn default_smtp_port_uses_tls_port() {
-        assert_eq!(default_smtp_port(), 465);
     }
 
     #[test]
@@ -2488,11 +2468,6 @@ mod tests {
     }
 
     #[test]
-    fn default_idle_timeout_is_29_minutes() {
-        assert_eq!(default_idle_timeout(), 1740);
-    }
-
-    #[test]
     fn max_fetch_batch_bounds_chunk_size() {
         let cap = EmailChannel::MAX_FETCH_BATCH;
         assert_eq!(cap, 10);
@@ -2515,26 +2490,6 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 10);
         assert_eq!(chunks[1].len(), 5);
-    }
-
-    #[tokio::test]
-    async fn seen_messages_starts_empty() {
-        let channel =
-            EmailChannel::new(EmailConfig::default(), "email_test_alias", empty_resolver());
-        let seen = channel.seen_messages.lock().await;
-        assert!(seen.is_empty());
-    }
-
-    #[tokio::test]
-    async fn seen_messages_tracks_unique_ids() {
-        let channel =
-            EmailChannel::new(EmailConfig::default(), "email_test_alias", empty_resolver());
-        let mut seen = channel.seen_messages.lock().await;
-
-        assert!(seen.insert("first-id".to_string()));
-        assert!(!seen.insert("first-id".to_string()));
-        assert!(seen.insert("second-id".to_string()));
-        assert_eq!(seen.len(), 2);
     }
 
     // EmailConfig tests
@@ -3801,23 +3756,6 @@ mod tests {
         );
     }
 
-    // Default function tests
-
-    #[test]
-    fn default_imap_port_returns_993() {
-        assert_eq!(default_imap_port(), 993);
-    }
-
-    #[test]
-    fn default_imap_folder_returns_inbox() {
-        assert_eq!(default_imap_folder(), "INBOX");
-    }
-
-    #[test]
-    fn default_true_returns_true() {
-        assert!(default_true());
-    }
-
     // EmailConfig serialization tests
 
     #[test]
@@ -3931,17 +3869,6 @@ mod tests {
         };
         let channel = EmailChannel::new(config, "email_test_alias", empty_resolver());
         assert_eq!(channel.config.idle_timeout_secs, 600);
-    }
-
-    #[test]
-    fn email_config_debug_output() {
-        let config = EmailConfig {
-            enabled: true,
-            imap_host: "imap.debug.com".to_string(),
-            ..Default::default()
-        };
-        let debug_str = format!("{:?}", config);
-        assert!(debug_str.contains("imap.debug.com"));
     }
 
     #[test]

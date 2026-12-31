@@ -119,13 +119,6 @@ mod tests {
         assert!(SAFE_SHELL_ENV_VARS.contains(&"PSModuleAnalysisCachePath"));
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn safe_shell_env_vars_forward_windows_profile_roots() {
-        assert!(SAFE_SHELL_ENV_VARS.contains(&"APPDATA"));
-        assert!(SAFE_SHELL_ENV_VARS.contains(&"LOCALAPPDATA"));
-    }
-
     #[test]
     fn windows_profile_roots_stay_in_the_windows_allowlist() {
         // Cross-platform: assert the Windows allowlist declaration directly so

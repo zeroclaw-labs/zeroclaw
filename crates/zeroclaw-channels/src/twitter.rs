@@ -609,13 +609,4 @@ bearer_token = "AAAA"
         let config: zeroclaw_config::schema::TwitterConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.bearer_token, "AAAA");
     }
-
-    #[test]
-    fn test_config_serde_defaults() {
-        let toml_str = r#"
-bearer_token = "tok"
-"#;
-        let config: zeroclaw_config::schema::TwitterConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.bearer_token, "tok");
-    }
 }

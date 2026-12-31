@@ -576,12 +576,6 @@ mod tests {
     }
 
     #[test]
-    fn read_image_tool_name() {
-        let tool = ReadImageTool::new(test_security());
-        assert_eq!(tool.name(), "read_image");
-    }
-
-    #[test]
     fn read_image_tool_description_names_the_context_contract() {
         let tool = ReadImageTool::new(test_security());
         assert!(tool.description().contains("visual context"));
@@ -595,11 +589,11 @@ mod tests {
     #[test]
     fn read_image_tool_schema_is_path_only() {
         let tool = ReadImageTool::new(test_security());
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"]["path"].is_object());
-        assert!(schema["properties"]["include_base64"].is_null());
-        let required = schema["required"].as_array().unwrap();
-        assert!(required.contains(&json!("path")));
+        let spec = tool.spec();
+        assert_eq!(spec.name, "read_image");
+        let schema = spec.parameters;
+        assert_eq!(schema["properties"]["path"]["type"], "string");
+        assert_eq!(schema["required"], json!(["path"]));
     }
 
     #[test]
@@ -628,8 +622,9 @@ mod tests {
     #[tokio::test]
     async fn execute_nonexistent_file() {
         let tool = ReadImageTool::new(test_security());
+        let dir = TempDir::new().unwrap();
         let result = tool
-            .execute(json!({"path": "/tmp/nonexistent_read_image_xyz.png"}))
+            .execute(json!({"path": dir.path().join("missing.png")}))
             .await
             .unwrap();
         assert!(!result.success);

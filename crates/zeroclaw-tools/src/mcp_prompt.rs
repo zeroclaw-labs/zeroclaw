@@ -52,28 +52,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_def_deserializes_with_arguments() {
-        let json = r#"{"name":"summarize","description":"Summarize text","arguments":[{"name":"text","required":true}]}"#;
-        let def: McpPromptDef = serde_json::from_str(json).unwrap();
+    fn prompts_list_result_carries_next_cursor() {
+        let res: McpPromptsListResult = serde_json::from_value(serde_json::json!({
+            "prompts": [
+                {"name": "noargs"},
+                {"name": "summarize", "description": "Summarize text",
+                 "arguments": [{"name": "text", "required": true}]}
+            ],
+            "nextCursor": "c2"
+        }))
+        .unwrap();
+        assert_eq!(res.next_cursor.as_deref(), Some("c2"));
+        assert_eq!(res.prompts.len(), 2);
+        assert!(res.prompts[0].arguments.is_empty());
+        let def = &res.prompts[1];
         assert_eq!(def.name, "summarize");
         assert_eq!(def.arguments.len(), 1);
         assert_eq!(def.arguments[0].name, "text");
         assert_eq!(def.arguments[0].required, Some(true));
-    }
-
-    #[test]
-    fn prompt_def_defaults_empty_arguments() {
-        let json = r#"{"name":"noargs"}"#;
-        let def: McpPromptDef = serde_json::from_str(json).unwrap();
-        assert!(def.arguments.is_empty());
-    }
-
-    #[test]
-    fn prompts_list_result_carries_next_cursor() {
-        let json = r#"{"prompts":[{"name":"p"}],"nextCursor":"c2"}"#;
-        let res: McpPromptsListResult = serde_json::from_str(json).unwrap();
-        assert_eq!(res.prompts.len(), 1);
-        assert_eq!(res.next_cursor.as_deref(), Some("c2"));
     }
 
     #[test]
@@ -82,5 +78,6 @@ mod tests {
         let res: McpGetPromptResult = serde_json::from_str(json).unwrap();
         assert_eq!(res.messages.len(), 1);
         assert_eq!(res.messages[0].role, "user");
+        assert_eq!(res.messages[0].content["text"], "hi");
     }
 }

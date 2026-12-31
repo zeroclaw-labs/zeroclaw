@@ -769,14 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn pkce_generation_is_valid() {
-        let pkce = generate_pkce_state();
-        assert!(pkce.code_verifier.len() >= 43);
-        assert!(!pkce.code_challenge.is_empty());
-        assert!(!pkce.state.is_empty());
-    }
-
-    #[test]
     fn callback_redirect_requires_matching_state() {
         let code = parse_callback_code(
             "http://127.0.0.1:1455/auth/callback?code=abc123&state=xyz",

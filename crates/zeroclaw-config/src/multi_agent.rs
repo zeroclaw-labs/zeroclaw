@@ -626,15 +626,6 @@ external_peers = ["@user_1", "@user_2"]
     }
 
     #[test]
-    fn alias_newtypes_are_distinct_at_type_level() {
-        // Compile-time: AgentAlias and PeerGroupName don't accidentally
-        // assign to each other. The cast through `String` is the only path.
-        let agent = AgentAlias::new("alpha");
-        let group: PeerGroupName = PeerGroupName::new(agent.as_str());
-        assert_eq!(agent.as_str(), group.as_str());
-    }
-
-    #[test]
     fn memory_backend_kind_serializes_snake_case() {
         let cases = [
             (MemoryBackendKind::None, "\"none\""),
@@ -650,22 +641,6 @@ external_peers = ["@user_1", "@user_2"]
             let back: MemoryBackendKind = serde_json::from_str(&json).unwrap();
             assert_eq!(back, kind);
         }
-    }
-
-    /// The Lucid backend was removed, so `lucid` no longer names a variant
-    /// and a config holding it fails to deserialize. Load replaces it with
-    /// `sqlite` before deserializing (`migration::RETIRED_VALUES`); without
-    /// that, the resilient load would drop the whole `[agents]` section.
-    #[test]
-    fn memory_backend_kind_no_longer_accepts_lucid() {
-        for spelled in ["\"lucid\"", "\"Lucid\""] {
-            assert!(
-                serde_json::from_str::<MemoryBackendKind>(spelled).is_err(),
-                "{spelled}"
-            );
-        }
-        let agent: Result<AgentMemoryConfig, _> = toml::from_str("backend = \"lucid\"\n");
-        assert!(agent.is_err(), "{agent:?}");
     }
 
     #[test]

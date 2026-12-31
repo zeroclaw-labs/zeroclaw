@@ -440,12 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn creates_provider_without_key() {
-        let _provider = TelnyxModelProvider::builder("test").api_key(None).build();
-        // Will be None if env vars not set
-    }
-
-    #[test]
     fn builder_accepts_positive_timeouts_and_ignores_zero() {
         let builder = || TelnyxModelProvider::builder("test");
         assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);

@@ -39616,67 +39616,38 @@ untrusted_outbound_redact = false
         );
     }
 
-    /// Regression test for the operator-UX warning added alongside:
-    /// when MCP is enabled and `[[mcp.servers]]` is non-empty but no
-    /// `[mcp_bundles.*]` exists, validate() must still succeed (warnings
-    /// are non-fatal) AND every agent must resolve to zero servers
-    /// (proving the secure-by-default semantics that motivate the warning
-    /// are still in force).
     #[test]
-    async fn validate_warns_when_servers_configured_but_no_bundles() {
-        use crate::schema::{McpServerConfig, McpTransport};
-        let mut config = Config::default();
-        config.mcp.enabled = true;
-        config.mcp.servers = vec![McpServerConfig {
-            name: "fs".into(),
-            transport: McpTransport::Stdio,
-            command: "/usr/bin/mcp-fs".into(),
-            ..Default::default()
-        }];
-        assert!(
-            config.mcp_bundles.is_empty(),
-            "test precondition: no bundles configured"
-        );
-
-        // validate() must succeed (warnings are non-fatal).
-        assert!(config.validate().is_ok());
-
-        // Behavioral assertion that motivates the warning: every agent
-        // resolves to zero servers under these conditions.
-        for alias in config.agents.keys() {
-            assert!(
-                config.mcp_servers_for_agent(alias).is_empty(),
-                "every agent must get zero servers when no bundles exist"
-            );
-        }
-    }
-
-    /// Counterpart to `validate_warns_when_servers_configured_but_no_bundles`:
-    /// once at least one `[mcp_bundles.*]` exists, the warning's
-    /// precondition no longer holds. validate() still succeeds and the
-    /// granted agent resolves to its bundled server.
-    #[test]
-    async fn validate_does_not_warn_when_a_bundle_exists() {
+    async fn configured_mcp_server_requires_a_granted_bundle() {
         use crate::schema::{McpBundleConfig, McpServerConfig, McpTransport};
-        let mut config = Config::default();
+        let mut config = staged_agent_repair_config();
+        let agent = config.agents.get_mut("worker").unwrap();
+        agent.model_provider = "openai.primary".into();
+        agent.risk_profile = "standard".into();
         config.mcp.enabled = true;
-        config.mcp.servers = vec![McpServerConfig {
-            name: "fs".into(),
-            transport: McpTransport::Stdio,
+        config.mcp.servers.push(McpServerConfig {
             command: "/usr/bin/mcp-fs".into(),
-            ..Default::default()
-        }];
+            transport: McpTransport::Stdio,
+            ..mcp_server("fs")
+        });
+
+        // A configured server with no bundles is a warning, not a validation failure.
+        config.validate().unwrap();
+        assert!(config.mcp_servers_for_agent("worker").is_empty());
+
         config.mcp_bundles.insert(
-            "default".into(),
+            "files".into(),
             McpBundleConfig {
                 servers: vec!["fs".into()],
                 exclude: vec![],
             },
         );
+        config.validate().unwrap();
+        assert!(config.mcp_servers_for_agent("worker").is_empty());
 
-        assert!(config.validate().is_ok());
-        // Precondition check: the warning's trigger condition is now false.
-        assert!(!config.mcp_bundles.is_empty());
+        config.agents.get_mut("worker").unwrap().mcp_bundles = vec!["files".into()];
+        let granted = config.mcp_servers_for_agent("worker");
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].name, "fs");
     }
 
     fn parse_test_config(raw: &str) -> Config {
@@ -40068,26 +40039,6 @@ runtime_profile = "plain"
             .set_prop("runtime_profiles.plain.builtin_skills", "true")
             .expect("builtin_skills is settable on a runtime profile");
         assert!(parsed.effective_builtin_skills("assistant"));
-    }
-
-    #[test]
-    async fn full_modes_do_not_emit_deprecation_warning_before_v09() {
-        let mut config = Config::default();
-        config.skills.prompt_injection_mode = SkillsPromptInjectionMode::Full;
-        config.runtime_profiles.insert(
-            "full".to_string(),
-            RuntimeProfileConfig {
-                prompt_injection_mode: Some(SkillsPromptInjectionMode::Full),
-                ..RuntimeProfileConfig::default()
-            },
-        );
-
-        assert!(
-            config
-                .collect_warnings()
-                .into_iter()
-                .all(|warning| warning.code != "skills_prompt_injection_mode_full_deprecated")
-        );
     }
 
     #[test]

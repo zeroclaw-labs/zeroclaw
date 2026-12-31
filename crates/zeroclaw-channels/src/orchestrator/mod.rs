@@ -43782,6 +43782,19 @@ api_key = "other-key"
             CancellationToken::new(),
         )
         .await;
+
+        assert_eq!(
+            startup_model_provider_impl
+                .call_count
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            reloaded_model_provider_impl
+                .call_count
+                .load(Ordering::SeqCst),
+            1
+        );
     }
 
     #[tokio::test]
@@ -67101,63 +67114,36 @@ This is an example JSON object for profile settings."#;
     }
 
     #[test]
-    fn interrupt_on_new_message_enabled_for_mattermost_when_true() {
-        let cfg = InterruptOnNewMessageConfig {
-            sendblue: false,
-            telegram: false,
-            slack: false,
-            discord: false,
-            mattermost: true,
-            msteams: false,
-            matrix: false,
-            whatsapp: false,
-        };
-        assert!(cfg.enabled_for_channel("mattermost"));
-    }
-
-    #[test]
-    fn interrupt_on_new_message_disabled_for_mattermost_by_default() {
-        let cfg = InterruptOnNewMessageConfig {
-            sendblue: false,
-            telegram: false,
-            slack: false,
-            discord: false,
-            mattermost: false,
-            msteams: false,
-            matrix: false,
-            whatsapp: false,
-        };
-        assert!(!cfg.enabled_for_channel("mattermost"));
-    }
-
-    #[test]
-    fn interrupt_on_new_message_enabled_for_discord() {
-        let cfg = InterruptOnNewMessageConfig {
-            sendblue: false,
-            telegram: false,
-            slack: false,
-            discord: true,
-            mattermost: false,
-            msteams: false,
-            matrix: false,
-            whatsapp: false,
-        };
-        assert!(cfg.enabled_for_channel("discord"));
-    }
-
-    #[test]
-    fn interrupt_on_new_message_enabled_for_whatsapp() {
-        let cfg = InterruptOnNewMessageConfig {
-            sendblue: false,
-            telegram: false,
-            slack: false,
-            discord: false,
-            mattermost: false,
-            msteams: false,
-            matrix: false,
-            whatsapp: true,
-        };
-        assert!(cfg.enabled_for_channel("whatsapp"));
+    fn interrupt_on_new_message_uses_each_channels_own_flag() {
+        let channels = [
+            "telegram",
+            "sendblue",
+            "slack",
+            "discord",
+            "mattermost",
+            "msteams",
+            "matrix",
+            "whatsapp",
+        ];
+        for selected in channels {
+            let cfg = InterruptOnNewMessageConfig {
+                telegram: selected == "telegram",
+                sendblue: selected == "sendblue",
+                slack: selected == "slack",
+                discord: selected == "discord",
+                mattermost: selected == "mattermost",
+                msteams: selected == "msteams",
+                matrix: selected == "matrix",
+                whatsapp: selected == "whatsapp",
+            };
+            for channel in channels.into_iter().chain(["unknown"]) {
+                assert_eq!(
+                    cfg.enabled_for_channel(channel),
+                    channel == selected,
+                    "enabled {selected}, queried {channel}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -67342,21 +67328,6 @@ This is an example JSON object for profile settings."#;
             runtime_interruption_scope_key(&ctx, &thread_stop),
             runtime_interruption_scope_key(&ctx, &other_root),
         );
-    }
-
-    #[test]
-    fn interrupt_on_new_message_disabled_for_discord_by_default() {
-        let cfg = InterruptOnNewMessageConfig {
-            sendblue: false,
-            telegram: false,
-            slack: false,
-            discord: false,
-            mattermost: false,
-            msteams: false,
-            matrix: false,
-            whatsapp: false,
-        };
-        assert!(!cfg.enabled_for_channel("discord"));
     }
 
     // ── interruption_scope_key tests ──────────────────────────────────────

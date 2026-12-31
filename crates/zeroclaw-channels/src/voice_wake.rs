@@ -583,12 +583,6 @@ mod tests {
         assert_eq!(WakeState::Processing.to_string(), "Processing");
     }
 
-    #[test]
-    fn wake_state_equality() {
-        assert_eq!(WakeState::Listening, WakeState::Listening);
-        assert_ne!(WakeState::Listening, WakeState::Triggered);
-    }
-
     // ── Energy computation tests ───────────────────────────
 
     #[test]
@@ -791,33 +785,6 @@ mod tests {
 
         assert!(quiet_energy < threshold, "Quiet should not trigger");
         assert!(loud_energy >= threshold, "Loud should trigger");
-    }
-
-    #[test]
-    fn state_transitions_are_deterministic() {
-        // Verify that the state enum values are distinct and copyable
-        let states = [
-            WakeState::Listening,
-            WakeState::Triggered,
-            WakeState::Capturing,
-            WakeState::Processing,
-        ];
-        for (i, a) in states.iter().enumerate() {
-            for (j, b) in states.iter().enumerate() {
-                if i == j {
-                    assert_eq!(a, b);
-                } else {
-                    assert_ne!(a, b);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn channel_config_impl() {
-        // VoiceWakeConfig implements ChannelConfig
-        assert_eq!(VoiceWakeConfig::name(), "VoiceWake");
-        assert!(!VoiceWakeConfig::desc().is_empty());
     }
 
     #[test]

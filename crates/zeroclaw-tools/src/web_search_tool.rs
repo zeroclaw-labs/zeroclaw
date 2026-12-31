@@ -4100,23 +4100,14 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_name() {
+    fn web_search_spec_requires_a_query() {
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
-        assert_eq!(tool.name(), "web_search_tool");
-    }
-
-    #[test]
-    fn test_tool_description() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
-        assert!(tool.description().contains("Search the web"));
-    }
-
-    #[test]
-    fn test_parameters_schema() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"]["query"].is_object());
+        let spec = tool.spec();
+        assert_eq!(spec.name, "web_search_tool");
+        assert!(spec.description.contains("Search the web"));
+        assert_eq!(spec.parameters["type"], "object");
+        assert_eq!(spec.parameters["required"], json!(["query"]));
+        assert_eq!(spec.parameters["properties"]["query"]["type"], "string");
     }
 
     #[test]
@@ -4494,12 +4485,8 @@ mod tests {
     #[test]
     fn test_constructor_clamps_web_search_limits() {
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 0, 0);
-        let html = r#"
-            <a class="result__a" href="https://example.com">Example Title</a>
-            <a class="result__snippet">This is a description</a>
-        "#;
-        let result = tool.parse_duckduckgo_results(html, "test").unwrap();
-        assert!(result.contains("Example Title"));
+        assert_eq!(tool.max_results, 1);
+        assert_eq!(tool.timeout_secs, 1);
     }
 
     #[tokio::test]

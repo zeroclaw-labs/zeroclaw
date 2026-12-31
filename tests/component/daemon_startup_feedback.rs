@@ -309,16 +309,6 @@ fn captured_daemon_stderr_names_where_log_events_are_recorded() {
 }
 
 #[test]
-fn daemon_guidance_does_not_advertise_unhandled_sigusr1() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let main_source = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
-    assert!(
-        !main_source.contains("SIGUSR1"),
-        "daemon guidance must not advertise the unsupported SIGUSR1 reload path"
-    );
-}
-
-#[test]
 fn daemon_feedback_follows_foreground_job_control_transitions() {
     let (_foreground_config, foreground_obstruction, foreground_port, foreground_command) =
         daemon_fixture();
@@ -329,15 +319,27 @@ fn daemon_feedback_follows_foreground_job_control_transitions() {
         r#"
 set timeout 15
 log_user 1
+set env(LC_ALL) C
 
-spawn -noecho /bin/sh -i
-expect -re {{[$#] $}}
-send -- "stty -echo\r"
-expect -re {{[$#] $}}
-send -- {{trap 'for pid in $(jobs -p); do kill -TERM "$pid"; done; wait' EXIT\r}}
-expect -re {{[$#] $}}
-send -- "set -m\r"
-expect -re {{[$#] $}}
+proc start_shell {{}} {{
+    global spawn_id
+    spawn -noecho /bin/sh -i
+    # Expect otherwise treats unmatched timeouts and EOF as success.
+    expect_after {{
+        timeout {{ puts stderr "timed out waiting for job control or daemon output"; exit 21 }}
+        eof {{ puts stderr "interactive shell closed unexpectedly"; exit 22 }}
+    }}
+    expect -re {{[$#] $}}
+    send -- "stty -echo\r"
+    expect -re {{[$#] $}}
+    # A braced Tcl word preserves backslashes. Send Enter separately.
+    send -- {{trap 'for pid in $(jobs -p); do kill -TERM "$pid"; done; wait' EXIT && set -m && echo JOB_CONTROL_READY}}
+    send -- "\r"
+    expect "JOB_CONTROL_READY"
+    expect -re {{[$#] $}}
+}}
+
+start_shell
 send -- "{foreground_command}\r"
 expect "daemon starting"
 send -- "\032"
@@ -369,15 +371,7 @@ expect -re {{[$#] $}}
 send -- "exit\r"
 expect eof
 
-set timeout 15
-spawn -noecho /bin/sh -i
-expect -re {{[$#] $}}
-send -- "stty -echo\r"
-expect -re {{[$#] $}}
-send -- {{trap 'for pid in $(jobs -p); do kill -TERM "$pid"; done; wait' EXIT\r}}
-expect -re {{[$#] $}}
-send -- "set -m\r"
-expect -re {{[$#] $}}
+start_shell
 send -- "{background_command} &\r"
 expect -re {{\[[0-9]+\] [0-9]+}}
 send -- "fg\r"

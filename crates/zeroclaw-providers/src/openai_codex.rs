@@ -2956,12 +2956,6 @@ mod tests {
     }
 
     #[test]
-    fn default_state_dir_is_non_empty() {
-        let path = default_zeroclaw_dir();
-        assert!(!path.as_os_str().is_empty());
-    }
-
-    #[test]
     fn build_responses_url_appends_suffix_for_base_url() {
         assert_eq!(
             build_responses_url("https://api.tonsof.blue/v1").unwrap(),

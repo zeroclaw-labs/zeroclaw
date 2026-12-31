@@ -24395,111 +24395,48 @@ mod tests {
         assert_eq!(reply.thread_ts, None);
     }
 
-    // ── File sending API URL tests ──────────────────────────────────
-
-    #[test]
-    fn telegram_api_url_send_document() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "123:ABC".into(),
-            "telegram_test_alias",
-            Arc::new(Vec::new),
-            mention_only,
-        );
-        assert_eq!(
-            ch.api_url("sendDocument"),
-            "https://api.telegram.org/bot123:ABC/sendDocument"
-        );
-    }
-
-    #[test]
-    fn telegram_api_url_send_photo() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "123:ABC".into(),
-            "telegram_test_alias",
-            Arc::new(Vec::new),
-            mention_only,
-        );
-        assert_eq!(
-            ch.api_url("sendPhoto"),
-            "https://api.telegram.org/bot123:ABC/sendPhoto"
-        );
-    }
-
-    #[test]
-    fn telegram_api_url_send_video() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "123:ABC".into(),
-            "telegram_test_alias",
-            Arc::new(Vec::new),
-            mention_only,
-        );
-        assert_eq!(
-            ch.api_url("sendVideo"),
-            "https://api.telegram.org/bot123:ABC/sendVideo"
-        );
-    }
-
-    #[test]
-    fn telegram_api_url_send_audio() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "123:ABC".into(),
-            "telegram_test_alias",
-            Arc::new(Vec::new),
-            mention_only,
-        );
-        assert_eq!(
-            ch.api_url("sendAudio"),
-            "https://api.telegram.org/bot123:ABC/sendAudio"
-        );
-    }
-
-    #[test]
-    fn telegram_api_url_send_voice() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "123:ABC".into(),
-            "telegram_test_alias",
-            Arc::new(Vec::new),
-            mention_only,
-        );
-        assert_eq!(
-            ch.api_url("sendVoice"),
-            "https://api.telegram.org/bot123:ABC/sendVoice"
-        );
-    }
-
     // ── File sending integration tests (with mock server) ──────────
 
     #[tokio::test]
     async fn telegram_send_document_bytes_builds_correct_form() {
-        // This test verifies the method doesn't panic and handles bytes correctly
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let file_bytes = b"Hello, this is a test file content".to_vec();
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let (ch, server) = await_telegram_mock(
+            deadline,
+            "document mock setup",
+            telegram_send_test_channel(),
+        )
+        .await;
+        for caption in [Some("Test caption"), None] {
+            await_telegram_mock(
+                deadline,
+                "sendDocument upload",
+                ch.send_document_bytes(
+                    "123456",
+                    None,
+                    b"test content".to_vec(),
+                    "test.txt",
+                    caption,
+                ),
+            )
+            .await
+            .unwrap();
+        }
 
-        // The actual API call will fail (no real server), but we verify the method exists
-        // and handles the input correctly up to the network call
-        let result = ch
-            .send_document_bytes("123456", None, file_bytes, "test.txt", Some("Test caption"))
-            .await;
-
-        // Should fail with network error, not a panic or type error
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        // Error should be network-related, not a code bug
-        assert!(
-            err.contains("error") || err.contains("failed") || err.contains("connect"),
-            "Expected network error, got: {err}"
-        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, captioned) in requests.iter().zip([true, false]) {
+            assert_eq!(request.url.path(), "/botfake-token/sendDocument");
+            let form = std::str::from_utf8(&request.body).unwrap();
+            assert!(form.contains("name=\"chat_id\"\r\n\r\n123456\r\n"));
+            assert!(form.contains("name=\"document\"; filename=\"test.txt\""));
+            assert!(form.contains("\r\n\r\ntest content\r\n"));
+            assert_eq!(form.contains("name=\"caption\""), captioned);
+            assert_eq!(form.contains("name=\"parse_mode\""), captioned);
+            if captioned {
+                assert!(form.contains("\r\n\r\nTest caption\r\n"));
+                assert!(form.contains("\r\n\r\nHTML\r\n"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -24549,129 +24486,90 @@ mod tests {
 
     #[tokio::test]
     async fn telegram_send_document_by_url_builds_correct_json() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
+        let (ch, server) = telegram_send_test_channel().await;
+        ch.send_document_by_url(
+            "123456",
+            None,
+            "https://example.com/file.pdf",
+            Some("PDF doc"),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/botfake-token/sendDocument");
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({
+                "chat_id": "123456",
+                "document": "https://example.com/file.pdf",
+                "caption": "PDF doc",
+                "parse_mode": "HTML"
+            })
         );
-
-        let result = ch
-            .send_document_by_url(
-                "123456",
-                None,
-                "https://example.com/file.pdf",
-                Some("PDF doc"),
-            )
-            .await;
-
-        assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn telegram_send_photo_by_url_builds_correct_json() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
+        let (ch, server) = telegram_send_test_channel().await;
+        ch.send_photo_by_url("123456", None, "https://example.com/image.jpg", None)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/botfake-token/sendPhoto");
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({"chat_id": "123456", "photo": "https://example.com/image.jpg"})
         );
-
-        let result = ch
-            .send_photo_by_url("123456", None, "https://example.com/image.jpg", None)
-            .await;
-
-        assert!(result.is_err());
     }
 
     // ── File path handling tests ────────────────────────────────────
 
     #[tokio::test]
-    async fn telegram_send_document_nonexistent_file() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let path = Path::new("/nonexistent/path/to/file.txt");
-
-        let result = ch.send_document("123456", None, path, None).await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        // Should fail with file not found error
-        assert!(
-            err.contains("No such file") || err.contains("not found") || err.contains("os error"),
-            "Expected file not found error, got: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn telegram_send_photo_nonexistent_file() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let path = Path::new("/nonexistent/path/to/photo.jpg");
-
-        let result = ch.send_photo("123456", None, path, None).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn telegram_send_video_nonexistent_file() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let path = Path::new("/nonexistent/path/to/video.mp4");
-
-        let result = ch.send_video("123456", None, path, None).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn telegram_send_audio_nonexistent_file() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let path = Path::new("/nonexistent/path/to/audio.mp3");
-
-        let result = ch.send_audio("123456", None, path, None).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn telegram_send_voice_nonexistent_file() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let path = Path::new("/nonexistent/path/to/voice.ogg");
-
-        let result = ch.send_voice("123456", None, path, None).await;
-
-        assert!(result.is_err());
+    async fn telegram_media_senders_report_missing_files_before_upload() {
+        let (ch, server) = telegram_send_test_channel().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for (kind, result) in [
+            (
+                "document",
+                ch.send_document("123456", None, &path("file.txt"), None)
+                    .await,
+            ),
+            (
+                "photo",
+                ch.send_photo("123456", None, &path("photo.jpg"), None)
+                    .await,
+            ),
+            (
+                "video",
+                ch.send_video("123456", None, &path("video.mp4"), None)
+                    .await,
+            ),
+            (
+                "audio",
+                ch.send_audio("123456", None, &path("audio.mp3"), None)
+                    .await,
+            ),
+            (
+                "voice",
+                ch.send_voice("123456", None, &path("voice.ogg"), None)
+                    .await,
+            ),
+        ] {
+            let error = result.expect_err(kind);
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::NotFound),
+                "{kind}: {error}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── Message splitting tests ─────────────────────────────────────
@@ -25373,36 +25271,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_send_document_bytes_with_caption() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let file_bytes = b"test content".to_vec();
-
-        // With caption
-        let result = ch
-            .send_document_bytes(
-                "123456",
-                None,
-                file_bytes.clone(),
-                "test.txt",
-                Some("My caption"),
-            )
-            .await;
-        assert!(result.is_err()); // Network error expected
-
-        // Without caption
-        let result = ch
-            .send_document_bytes("123456", None, file_bytes, "test.txt", None)
-            .await;
-        assert!(result.is_err()); // Network error expected
-    }
-
-    #[tokio::test]
     async fn telegram_send_photo_bytes_with_caption() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -25627,102 +25495,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn telegram_send_document_bytes_empty_filename() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let file_bytes = b"content".to_vec();
-
-        let result = ch
-            .send_document_bytes("123456", None, file_bytes, "", None)
-            .await;
-
-        // Should not panic
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn telegram_send_document_bytes_empty_chat_id() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let file_bytes = b"content".to_vec();
-
-        let result = ch
-            .send_document_bytes("", None, file_bytes, "test.txt", None)
-            .await;
-
-        // Should not panic
-        assert!(result.is_err());
-    }
-
-    // ── Message ID edge cases ─────────────────────────────────────
-
-    #[test]
-    fn telegram_message_id_format_includes_chat_and_message_id() {
-        // Verify that message IDs follow the format: telegram_{chat_id}_{message_id}
-        let chat_id = "123456";
-        let message_id = 789;
-        let expected_id = format!("telegram_{chat_id}_{message_id}");
-        assert_eq!(expected_id, "telegram_123456_789");
-    }
-
-    #[test]
-    fn telegram_message_id_is_deterministic() {
-        // Same chat_id + same message_id = same ID (prevents duplicates after restart)
-        let chat_id = "123456";
-        let message_id = 789;
-        let id1 = format!("telegram_{chat_id}_{message_id}");
-        let id2 = format!("telegram_{chat_id}_{message_id}");
-        assert_eq!(id1, id2);
-    }
-
-    #[test]
-    fn telegram_message_id_different_message_different_id() {
-        // Different message IDs produce different IDs
-        let chat_id = "123456";
-        let id1 = format!("telegram_{chat_id}_789");
-        let id2 = format!("telegram_{chat_id}_790");
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn telegram_message_id_different_chat_different_id() {
-        // Different chats produce different IDs even with same message_id
-        let message_id = 789;
-        let id1 = format!("telegram_123456_{message_id}");
-        let id2 = format!("telegram_789012_{message_id}");
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn telegram_message_id_no_uuid_randomness() {
-        // Verify format doesn't contain random UUID components
-        let chat_id = "123456";
-        let message_id = 789;
-        let id = format!("telegram_{chat_id}_{message_id}");
-        assert!(!id.contains('-')); // No UUID dashes
-        assert!(id.starts_with("telegram_"));
-    }
-
-    #[test]
-    fn telegram_message_id_handles_zero_message_id() {
-        // Edge case: message_id can be 0 (fallback/missing case)
-        let chat_id = "123456";
-        let message_id = 0;
-        let id = format!("telegram_{chat_id}_{message_id}");
-        assert_eq!(id, "telegram_123456_0");
-    }
-
     // ── Tool call tag stripping tests ───────────────────────────────────
 
     #[test]
@@ -25777,9 +25549,9 @@ mod tests {
 
     #[test]
     fn strip_tool_call_tags_preserves_normal_text() {
-        let input = "Hello world! This is a test.";
-        let result = strip_tool_call_tags(input);
-        assert_eq!(result, "Hello world! This is a test.");
+        for input in ["", "Hello world! This is a test."] {
+            assert_eq!(strip_tool_call_tags(input), input);
+        }
     }
 
     #[test]
@@ -25810,13 +25582,6 @@ mod tests {
         let input = "Hello\n\n<tool>\ntest\n</tool>\n\n\nworld";
         let result = strip_tool_call_tags(input);
         assert_eq!(result, "Hello\n\nworld");
-    }
-
-    #[test]
-    fn strip_tool_call_tags_handles_empty_input() {
-        let input = "";
-        let result = strip_tool_call_tags(input);
-        assert_eq!(result, "");
     }
 
     #[test]
@@ -31311,7 +31076,7 @@ mod tests {
     /// update carries no top-level `text`, only a `document` payload.
     #[tokio::test]
     async fn listen_notifies_unauthorized_document_update_without_download() {
-        let document_update = telegram_document_update(
+        let mut document_update = telegram_document_update(
             6_000,
             40,
             1_010,
@@ -31319,6 +31084,7 @@ mod tests {
             "file999",
             "report.pdf",
         );
+        document_update["message"]["document"]["file_size"] = serde_json::json!(20 * 1024 * 1024);
         let workspace = tempfile::tempdir().unwrap();
         let workspace_path = workspace.path().to_path_buf();
         assert_listen_skips_unauthorized_update(
@@ -31369,7 +31135,7 @@ mod tests {
             "huge.pdf",
         );
         document_update["message"]["document"]["file_size"] =
-            serde_json::json!(TELEGRAM_MAX_FILE_DOWNLOAD_BYTES + 1);
+            serde_json::json!(20 * 1024 * 1024 + 1);
         let workspace = tempfile::tempdir().unwrap();
         let workspace_path = workspace.path().to_path_buf();
         assert_listen_skips_unauthorized_update(
@@ -31935,27 +31701,6 @@ mod tests {
             "photo": []
         });
         assert!(TelegramChannel::parse_attachment_metadata(&message).is_none());
-    }
-
-    #[test]
-    fn with_workspace_dir_sets_field() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        )
-        .with_workspace_dir(std::path::PathBuf::from("/tmp/test_workspace"));
-        assert_eq!(
-            ch.workspace_dir.as_deref(),
-            Some(std::path::Path::new("/tmp/test_workspace"))
-        );
-    }
-
-    #[test]
-    fn telegram_max_file_download_bytes_is_20mb() {
-        assert_eq!(TELEGRAM_MAX_FILE_DOWNLOAD_BYTES, 20 * 1024 * 1024);
     }
 
     #[tokio::test]
@@ -34396,14 +34141,6 @@ mod tests {
         assert_eq!(sanitize_telegram_command_name("---"), "");
     }
 
-    #[test]
-    fn truncate_telegram_command_description_short() {
-        assert_eq!(
-            truncate_telegram_command_description("Short desc"),
-            "Short desc"
-        );
-    }
-
     /// Build `n` commands whose descriptions sit at the per-command cap. This is the
     /// shape a real install reaches once enough tools and skills expose commands.
     fn telegram_commands_fixture(n: usize, description_len: usize) -> Vec<serde_json::Value> {
@@ -34474,7 +34211,11 @@ mod tests {
     }
 
     #[test]
-    fn truncate_telegram_command_description_at_limit() {
+    fn truncate_telegram_command_description_within_limit() {
+        assert_eq!(
+            truncate_telegram_command_description("Short desc"),
+            "Short desc"
+        );
         let exact = "a".repeat(TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN);
         assert_eq!(truncate_telegram_command_description(&exact), exact);
     }
@@ -35071,25 +34812,6 @@ mod tests {
     // ── Approval inline keyboard tests ────────────────────────
 
     #[test]
-    fn pending_approvals_map_is_initially_empty() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let map = ch.pending_approvals.lock().await;
-            assert!(map.is_empty());
-        });
-    }
-
-    #[test]
     fn approval_timeout_defaults_to_120_and_is_overridable() {
         let mention_only = false;
         let ch = TelegramChannel::new(
@@ -35114,6 +34836,7 @@ mod tests {
             Arc::new(|| vec!["operator".into(), "1001".into()]),
             mention_only,
         );
+        assert!(ch.pending_approvals.lock().await.is_empty());
         let approval_id = "test-approval-123".to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -36465,44 +36188,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn callback_data_format_parses_correctly() {
-        // Verify the callback_data format used by request_approval
-        let cb_data = "approval:abc-123:approve";
-        let rest = cb_data.strip_prefix("approval:").unwrap();
-        let (id, action) = rest.rsplit_once(':').unwrap();
-        assert_eq!(id, "abc-123");
-        assert_eq!(action, "approve");
-
-        let cb_data = "approval:abc-123:deny";
-        let rest = cb_data.strip_prefix("approval:").unwrap();
-        let (id, action) = rest.rsplit_once(':').unwrap();
-        assert_eq!(id, "abc-123");
-        assert_eq!(action, "deny");
-
-        let cb_data = "approval:abc-123:always";
-        let rest = cb_data.strip_prefix("approval:").unwrap();
-        let (id, action) = rest.rsplit_once(':').unwrap();
-        assert_eq!(id, "abc-123");
-        assert_eq!(action, "always");
-    }
-
-    #[test]
-    fn callback_data_with_uuid_parses_correctly() {
-        // UUIDs contain hyphens — rsplit_once(':') must split at the LAST colon
-        let uuid = "550e8400-e29b-41d4-a716-446655440000";
-        let cb_data = format!("approval:{uuid}:approve");
-        let rest = cb_data.strip_prefix("approval:").unwrap();
-        let (id, action) = rest.rsplit_once(':').unwrap();
-        assert_eq!(id, uuid);
-        assert_eq!(action, "approve");
-    }
-
-    #[test]
-    fn non_approval_callback_data_is_ignored() {
-        let cb_data = "some_other_action:data";
-        assert!(cb_data.strip_prefix("approval:").is_none());
-    }
     fn rate_limit_test_channel(api_base: String) -> TelegramChannel {
         TelegramChannel::new(
             "fake-token".into(),

@@ -227,21 +227,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn screenshot_tool_name() {
-        let tool = ScreenshotTool::new(test_security());
-        assert_eq!(tool.name(), "screenshot");
-    }
-
-    #[test]
-    fn screenshot_tool_description() {
-        let tool = ScreenshotTool::new(test_security());
-        let description = tool.description();
-        assert!(description.contains("screenshot"));
-        assert!(description.contains("Returns the saved file path"));
-        assert!(!description.contains("base64"));
-    }
-
     #[tokio::test]
     async fn screenshot_describe_saved_file_reports_path_and_size_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -259,19 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_tool_schema() {
-        let tool = ScreenshotTool::new(test_security());
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"]["filename"].is_object());
-        assert!(schema["properties"]["region"].is_object());
-    }
-
-    #[test]
     fn screenshot_tool_spec() {
-        let tool = ScreenshotTool::new(test_security());
-        let spec = tool.spec();
+        let spec = ScreenshotTool::new(test_security()).spec();
         assert_eq!(spec.name, "screenshot");
-        assert!(spec.parameters.is_object());
+        assert!(spec.description.contains("screenshot"));
+        assert!(spec.description.contains("Returns the saved file path"));
+        assert!(!spec.description.contains("base64"));
+        assert!(spec.parameters["properties"]["filename"].is_object());
+        assert!(spec.parameters["properties"]["region"].is_object());
     }
 
     #[test]

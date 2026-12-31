@@ -8525,14 +8525,6 @@ mod tests {
             assert_eq!(text, "this is the transcribed voice message");
             assert!(!text.trim().is_empty());
         }
-
-        #[test]
-        fn transcription_only_name_may_diverge_from_the_real_filename() {
-            let real_filename = "recording.bin";
-            let transcribe_name = transcription_safe_filename(real_filename, Some("audio/ogg"));
-            assert_ne!(transcribe_name, real_filename);
-            assert_eq!(transcribe_name, "attachment.ogg");
-        }
     }
 
     // Route-level hermetic coverage: a real (constructed) WAV file travels

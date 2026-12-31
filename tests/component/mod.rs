@@ -59,7 +59,6 @@ mod provider_schema;
 mod quickstart_editor_cli;
 #[cfg(feature = "agent-runtime")]
 mod relay_claim_cli;
-mod reply_target_field_regression;
 mod schema_export_feature_graph;
 mod security;
 #[cfg(unix)]
@@ -78,6 +77,9 @@ mod whatsapp_webhook_security;
 mod plugin_info_cli;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_update_cli;
+#[cfg(feature = "plugins-wasm")]
+#[path = "../../src/tool_component_fixture.rs"]
+mod tool_component_fixture;
 
 #[cfg(all(windows, feature = "plugins-wasm"))]
 mod plugin_registry_windows_cli;

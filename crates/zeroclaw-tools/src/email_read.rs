@@ -185,15 +185,15 @@ fn strip_html(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn uid_rejects_value_above_u32_max() {
-        // 4294967297 = u32::MAX + 2; must not silently wrap to a different UID.
-        let args = serde_json::json!({"uid": 4294967297u64});
-        let raw = args.get("uid").and_then(|v| v.as_u64()).unwrap();
-        let result: Result<u32, _> = raw.try_into();
-        assert!(
-            result.is_err(),
-            "oversized UID must fail checked conversion"
-        );
+    #[tokio::test]
+    async fn uid_rejects_value_above_u32_max() {
+        use super::*;
+
+        let tool = EmailReadTool::new(Arc::new(HashMap::new()), None);
+        let err = tool
+            .execute(serde_json::json!({"uid": 4294967297u64}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("uid exceeds maximum IMAP UID"));
     }
 }

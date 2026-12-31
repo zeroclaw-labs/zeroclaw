@@ -5611,14 +5611,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn chrome_process_summary_shows_cpu_loading_without_health() {
-        let cpu = crate::i18n::t("zc-chrome-summary-cpu");
-        let loading = crate::i18n::t("zc-chrome-summary-loading");
-
-        assert_eq!(process_stats_summary(None), format!(" {cpu}:{loading}"));
-    }
-
-    #[test]
     fn chrome_process_summary_shows_ram_and_cpu_values() {
         let ram = crate::i18n::t("zc-chrome-summary-ram");
         let cpu = crate::i18n::t("zc-chrome-summary-cpu");
@@ -5648,6 +5640,7 @@ pub(crate) mod tests {
             }
         });
 
+        assert_eq!(process_stats_summary(None), format!(" {cpu}:{loading}"));
         assert_eq!(
             process_stats_summary(Some(&health)),
             format!(" {ram}:1.0M(25%) {cpu}:{loading}")

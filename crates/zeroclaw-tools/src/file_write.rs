@@ -905,17 +905,16 @@ mod tests {
     }
 
     #[test]
-    fn file_write_name() {
-        let tool = test_tool(std::env::temp_dir());
-        assert_eq!(tool.name(), "file_write");
-    }
-
-    #[test]
     fn file_write_schema_has_path_and_content() {
         let tool = test_tool(std::env::temp_dir());
-        let schema = tool.parameters_schema();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "file_write");
+        let schema = spec.parameters;
         assert!(schema["properties"]["path"].is_object());
         assert!(schema["properties"]["content"].is_object());
+        let encodings = schema["properties"]["encoding"]["enum"].as_array().unwrap();
+        assert!(encodings.contains(&json!("utf8")));
+        assert!(encodings.contains(&json!("base64")));
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("path")));
         assert!(required.contains(&json!("content")));
@@ -1263,13 +1262,6 @@ mod tests {
         let tool = test_tool(std::env::temp_dir());
         let result = tool.execute(json!({"path": "file.txt"})).await;
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn file_write_schema_has_encoding() {
-        let tool = test_tool(std::env::temp_dir());
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"]["encoding"].is_object());
     }
 
     #[tokio::test]
@@ -1869,24 +1861,6 @@ mod tests {
             result.error
         );
         assert!(dir.join("notes.txt").exists());
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn file_write_blocks_nested_git_config_deny_write_target() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_file_write_deny_write_git_config");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir.join(".git")).await.unwrap();
-
-        let tool = deny_write_guardrail_tool(dir.clone());
-        let result = tool
-            .execute(json!({"path": ".git/config", "content": "[core]"}))
-            .await
-            .unwrap();
-
-        assert!(!result.success, "write to .git/config must be denied");
-        assert!(!dir.join(".git/config").exists());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

@@ -2410,18 +2410,15 @@ jobs:
       - name: Run dashboard logic tests
         working-directory: web
         run: npm run test:logic
-      - name: Run permission and catalog regressions
+      # test:logic also runs the permission logic and Canvas document tests.
+      - name: Run permission and catalog UI regressions
         working-directory: web
-        run: npm run test:permissions
-      - name: Run config draft Save all regression
+        run: npm run test:permission-ui
+      # test:logic covers the config draft, context and run logic tests.
+      # test:auth also exercises sessionLifecycle, including the socket state.
+      - name: Run chat state and context meter tests
         working-directory: web
-        run: npm run test:config-draft-save-all
-      - name: Run turn-stream regressions
-        working-directory: web
-        run: npm run test:contexts
-      - name: Run run-surface regressions
-        working-directory: web
-        run: npm run test:sops
+        run: npm run test:chat-state
       - name: Run SOP editor regressions
         working-directory: web
         run: npm run test:sop-editor
@@ -2437,9 +2434,11 @@ jobs:
           REQUIRE_CHROMIUM: '1'
         run: |
           if ! command -v chromium >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
+            if ! sudo apt-get update -qq || ! sudo apt-get install -y -qq chromium-browser; then
+              sudo apt-get install -y -qq chromium
+            fi
           fi
-          npm run test:canvas
+          npm run test:canvas-browser
 
   # ── Required gate ─────────────────────────────────────────────────────────
   # Branch protection requires only this single job — internal structure

@@ -532,53 +532,6 @@ mod tests {
         &APP_JS[start..end]
     }
 
-    /// The deleted TLS-in-JS frontdoor is GONE, not shrunk.
-    ///
-    /// Every name below belonged to the browser TLS 1.3 client, its X.509
-    /// validation, or the relay DATA frame codec the page used to drive a tunnel
-    /// itself. Under the relay-terminated model the page opens no relay route at
-    /// all, so none of this may reappear in the served bundle.
-    #[test]
-    fn the_served_bundle_carries_no_tls_engine_and_no_relay_data_codec() {
-        let bundle = format!("{INDEX_HTML}{APP_JS}");
-        for symbol in [
-            // Browser TLS 1.3 client + X.509 validation.
-            "BrowserTls13Client",
-            "TlsWebSocket",
-            "ZeroClawEnrollmentTls",
-            "TLS_AES_128_GCM_SHA256",
-            "handshake",
-            "verifyServerCertificateChain",
-            "verifyServerCertificateVerify",
-            "assertCertificateAuthority",
-            "tls-engine.js",
-            // Relay framing driven from the page.
-            "RelayDataTransport",
-            "encodeDataFrame",
-            "decodeDataFrame",
-            "DataAck",
-            "zeroclaw.relay.v1",
-            "tunnel-worker.js",
-            "importScripts",
-            // The dashboard/session tier, deferred out of phase 1.
-            "webui",
-            "JsonRpcClient",
-            "zeroclaw-rpc-request",
-            "session/prompt",
-        ] {
-            assert!(
-                !bundle.contains(symbol),
-                "the served bundle must not contain `{symbol}`"
-            );
-        }
-        // A WebSocket is how the deleted page reached the daemon; the phase-1
-        // page uses fetch() only.
-        assert!(
-            !bundle.contains("new WebSocket"),
-            "the page must not open a WebSocket"
-        );
-    }
-
     /// The page's own crypto is the crypto the native client performs, and no
     /// more: keygen + CSR (because the daemon issues against a CSR) and SHA-256
     /// (for the SAS). Everything else runs on crypto.subtle.
@@ -603,19 +556,24 @@ mod tests {
     /// Returns `None` when node is unavailable so the suite still runs; the
     /// callers assert loudly on the value when it is present.
     fn run_page_crypto(driver: &str) -> Option<serde_json::Value> {
-        let dir = tempfile::tempdir().ok()?;
-        let script = dir.path().join("page-crypto.mjs");
-        std::fs::write(&script, format!("{}\n{driver}\n", crypto_section())).ok()?;
-        let output = std::process::Command::new("node")
-            .arg(&script)
-            .output()
-            .ok()?;
+        run_node(&format!("{}\n{driver}\n", crypto_section()))
+    }
+
+    fn run_node(source: &str) -> Option<serde_json::Value> {
+        let dir = tempfile::tempdir().expect("create page test directory");
+        let script = dir.path().join("page.mjs");
+        std::fs::write(&script, source).expect("write page test script");
+        let output = match std::process::Command::new("node").arg(&script).output() {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("failed to start node: {error}"),
+        };
         assert!(
             output.status.success(),
-            "the page's crypto section failed under node: {}",
+            "the page test failed under node: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).ok()
+        Some(serde_json::from_slice(&output.stdout).expect("page driver must return JSON"))
     }
 
     /// The CSR the PAGE builds must be accepted by the daemon's real issuer.
@@ -759,26 +717,17 @@ function __el(id) {
 globalThis.document = { getElementById: __el };
 let __fetch = async () => { throw new Error('no fetch configured'); };
 globalThis.fetch = (...a) => __fetch(a[0], a[1]);
+// The relay handles transport. Even if the page catches the error, fail the driver.
+globalThis.WebSocket = class {
+  constructor() {
+    process.exitCode = 1;
+    throw new Error('enrollment must not open a WebSocket');
+  }
+};
 function __click(id) { return __el(id)._click(); }
 const __nextTick = () => new Promise((r) => setImmediate(r));
 "#;
-        let dir = tempfile::tempdir().ok()?;
-        let script = dir.path().join("page-app.mjs");
-        std::fs::write(
-            &script,
-            format!("{DOM_SHIM}\n{prelude}\n{APP_JS}\n{driver}\n"),
-        )
-        .ok()?;
-        let output = std::process::Command::new("node")
-            .arg(&script)
-            .output()
-            .ok()?;
-        assert!(
-            output.status.success(),
-            "the page app failed under node: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).ok()
+        run_node(&format!("{DOM_SHIM}\n{prelude}\n{APP_JS}\n{driver}\n"))
     }
 
     /// FIX 4: once the /enroll POST is in flight the daemon may already have

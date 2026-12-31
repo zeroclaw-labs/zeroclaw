@@ -408,24 +408,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_and_description() {
-        let tmp = TempDir::new().unwrap();
-        let tool = FileUploadTool::new(
-            test_security(tmp.path().to_path_buf(), AutonomyLevel::Full),
-            cfg(Some("https://example.com/upload".into())),
-        );
-        assert_eq!(tool.name(), "file_upload");
-        assert!(!tool.description().is_empty());
-    }
-
-    #[test]
     fn schema_requires_file_path() {
         let tmp = TempDir::new().unwrap();
         let tool = FileUploadTool::new(
             test_security(tmp.path().to_path_buf(), AutonomyLevel::Full),
             cfg(Some("https://example.com/upload".into())),
         );
-        let schema = tool.parameters_schema();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "file_upload");
+        assert!(!spec.description.is_empty());
+        let schema = spec.parameters;
         assert_eq!(schema["type"], "object");
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&serde_json::Value::String("file_path".into())));
