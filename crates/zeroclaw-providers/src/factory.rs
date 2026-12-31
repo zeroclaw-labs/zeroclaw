@@ -167,6 +167,16 @@ pub(crate) trait CompatFamilySpec {
     /// change the request body.
     const OMITS_REASONING_EFFORT: bool = false;
 
+    /// HTTP timeout default used when `timeout_secs` is unset in config.
+    /// `None` keeps the shared 120 s default.
+    const DEFAULT_TIMEOUT_SECS: Option<u64> = None;
+
+    /// Timeout configured on the typed family entry. Used when the caller's
+    /// runtime options carry no timeout.
+    fn configured_timeout_secs(&self) -> Option<u64> {
+        None
+    }
+
     /// Build the base compat provider with both catalog consts applied. Use
     /// this from inside `build_compat` overrides so the catalog hooks ride
     /// along with any family-specific modifiers.
@@ -192,6 +202,9 @@ pub(crate) trait CompatFamilySpec {
         }
         if Self::PUBLIC_MODEL_LISTING {
             b = b.public_model_listing();
+        }
+        if let Some(timeout_secs) = Self::DEFAULT_TIMEOUT_SECS {
+            b = b.timeout_secs(timeout_secs);
         }
         b
     }
@@ -235,6 +248,22 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
+        let with_timeout;
+        let opts = match self.configured_timeout_secs() {
+            Some(timeout_secs)
+                if timeout_secs > 0
+                    && opts
+                        .provider_timeout_secs
+                        .is_none_or(|configured| configured == 0) =>
+            {
+                with_timeout = ModelProviderRuntimeOptions {
+                    provider_timeout_secs: Some(timeout_secs),
+                    ..opts.clone()
+                };
+                &with_timeout
+            }
+            _ => opts,
+        };
         let stripped;
         let opts = if T::OMITS_REASONING_EFFORT {
             stripped = ModelProviderRuntimeOptions {
@@ -603,39 +632,40 @@ pub(crate) fn fallback_auth_ready_for_alias(
 
 use zeroclaw_config::schema::{
     Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
-    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig,
-    ArceeModelProviderConfig, AstraiModelProviderConfig, AtlasCloudModelProviderConfig,
-    AtmorouterModelProviderConfig, AtomicChatModelProviderConfig, AuthMode,
-    AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+    AimlapiModelProviderConfig, AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
+    AnyscaleModelProviderConfig, ArceeModelProviderConfig, AstraiModelProviderConfig,
+    AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig, AtomicChatModelProviderConfig,
+    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
     BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
     CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CommentLlmModelProviderConfig,
     CopilotModelProviderConfig, CrusoeModelProviderConfig, CustomModelProviderConfig,
     DeepinfraModelProviderConfig, DeepmystModelProviderConfig, DeepseekModelProviderConfig,
-    DoubaoModelProviderConfig, FeatherlessModelProviderConfig, FireworksModelProviderConfig,
-    FriendliModelProviderConfig, GeminiCliModelProviderConfig, GeminiModelProviderConfig,
-    GithubModelsModelProviderConfig, GlmModelProviderConfig, GmiCloudModelProviderConfig,
-    GrokCliModelProviderConfig, GroqModelProviderConfig, HAILO_OLLAMA_DEFAULT_URI,
-    HailoOllamaEndpoint, HailoOllamaModelProviderConfig, HopscotchModelProviderConfig,
-    HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
-    InceptionModelProviderConfig, InferenceNetModelProviderConfig, KiloCliModelProviderConfig,
-    KiloModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
-    LitellmModelProviderConfig, LlamacppModelProviderConfig, LlmtrModelProviderConfig,
-    LmstudioModelProviderConfig, LowRefusalModelProviderConfig, ManifestModelProviderConfig,
-    MartllmModelProviderConfig, MinimaxModelProviderConfig, MistralModelProviderConfig,
-    MoonshotEndpoint, MoonshotModelProviderConfig, MorphModelProviderConfig,
-    NearaiModelProviderConfig, NebiusModelProviderConfig, NovitaModelProviderConfig,
-    NscaleModelProviderConfig, NvidiaModelProviderConfig, ObscurifyModelProviderConfig,
-    OllamaModelProviderConfig, OpenAIModelProviderConfig, OpenRouterModelProviderConfig,
-    OpencodeModelProviderConfig, OpperModelProviderConfig, OsaurusModelProviderConfig,
-    OvhModelProviderConfig, PerplexityModelProviderConfig, QianfanModelProviderConfig,
-    QwenModelProviderConfig, RekaModelProviderConfig, SambanovaModelProviderConfig,
-    SglangModelProviderConfig, SidehopModelProviderConfig, SiliconflowModelProviderConfig,
-    StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
-    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
-    TrustedRouterModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    DoubaoModelProviderConfig, DropRouterModelProviderConfig, FeatherlessModelProviderConfig,
+    FireworksModelProviderConfig, FriendliModelProviderConfig, GeminiCliModelProviderConfig,
+    GeminiModelProviderConfig, GithubModelsModelProviderConfig, GlmModelProviderConfig,
+    GmiCloudModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
+    HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
+    HopscotchModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
+    HyperbolicModelProviderConfig, InceptionModelProviderConfig, InferenceNetModelProviderConfig,
+    KiloCliModelProviderConfig, KiloModelProviderConfig, LambdaAiModelProviderConfig,
+    LeptonModelProviderConfig, LitellmModelProviderConfig, LlamacppModelProviderConfig,
+    LlmtrModelProviderConfig, LmstudioModelProviderConfig, LowRefusalModelProviderConfig,
+    ManifestModelProviderConfig, MartllmModelProviderConfig, MinimaxModelProviderConfig,
+    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
+    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
+    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
+    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
+    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OpperModelProviderConfig,
+    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
+    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
+    SambanovaModelProviderConfig, SglangModelProviderConfig, SidehopModelProviderConfig,
+    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
+    Synap402ModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
+    TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -803,6 +833,13 @@ impl CompatFamilySpec for CommentLlmModelProviderConfig {
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
 }
+impl CompatFamilySpec for DropRouterModelProviderConfig {
+    const DISPLAY: &'static str = "DropRouter";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::DropRouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for Synap402ModelProviderConfig {
     const DISPLAY: &'static str = "Synap";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI;
@@ -814,6 +851,23 @@ impl CompatFamilySpec for GmiCloudModelProviderConfig {
     const DISPLAY: &'static str = "GMI Cloud";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::GmiCloudEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for AimlapiModelProviderConfig {
+    const DISPLAY: &'static str = "AI/ML API";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AimlapiEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+
+    // `/v1/models` also lists image, audio and embedding models; a configured
+    // alias must offer chat-completions models only.
+    fn build_compat(
+        &self,
+        alias: &str,
+        key: Option<&str>,
+        api_url: Option<&str>,
+    ) -> crate::compatible::OpenAiCompatibleBuilder {
+        self.build_compat_base(alias, key, api_url)
+            .model_type_filter(crate::catalog::AIMLAPI_CHAT_MODEL_TYPE)
+    }
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -916,6 +970,11 @@ impl CompatFamilySpec for SglangModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
     const PUBLIC_MODEL_LISTING: bool = true;
+    const DEFAULT_TIMEOUT_SECS: Option<u64> = Some(crate::LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT);
+
+    fn configured_timeout_secs(&self) -> Option<u64> {
+        self.base.timeout_secs
+    }
 }
 impl CompatFamilySpec for VllmModelProviderConfig {
     const DISPLAY: &'static str = "vLLM";
@@ -923,6 +982,11 @@ impl CompatFamilySpec for VllmModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
     const PUBLIC_MODEL_LISTING: bool = true;
+    const DEFAULT_TIMEOUT_SECS: Option<u64> = Some(crate::LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT);
+
+    fn configured_timeout_secs(&self) -> Option<u64> {
+        self.base.timeout_secs
+    }
 }
 impl CompatFamilySpec for AstraiModelProviderConfig {
     const DISPLAY: &'static str = "Astrai";
@@ -2130,6 +2194,36 @@ impl CompatFamilySpec for KiloModelProviderConfig {
     const PUBLIC_MODEL_LISTING: bool = true;
 }
 
+/// Resolve the HTTP timeout for a local provider family: an explicit runtime
+/// option wins, then the typed entry's `timeout_secs`, then the local default.
+/// Zero is treated as unset, matching the other provider factories.
+fn local_provider_timeout_secs(opts: &ModelProviderRuntimeOptions, configured: Option<u64>) -> u64 {
+    opts.provider_timeout_secs
+        .filter(|secs| *secs > 0)
+        .or_else(|| configured.filter(|secs| *secs > 0))
+        .unwrap_or(crate::LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT)
+}
+
+fn build_lmstudio_compat_provider(
+    alias: &str,
+    key: Option<&str>,
+    api_url: Option<&str>,
+    opts: &ModelProviderRuntimeOptions,
+    configured_timeout_secs: Option<u64>,
+) -> crate::compatible::OpenAiCompatibleBuilder {
+    let lm_studio_key = key
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("lm-studio");
+    OpenAiCompatibleModelProvider::builder(alias)
+        .display_name("LM Studio")
+        .base_url(api_url.unwrap_or(fixed_family_endpoint::<LmstudioModelProviderConfig>()))
+        .canonical_base_url(fixed_family_endpoint::<LmstudioModelProviderConfig>())
+        .credential(Some(lm_studio_key))
+        .auth_style(AuthStyle::Bearer)
+        .timeout_secs(local_provider_timeout_secs(opts, configured_timeout_secs))
+}
+
 impl FamilyProviderFactory for LmstudioModelProviderConfig {
     const ENDPOINT: ProviderEndpoint = ProviderEndpoint::Fixed(LMSTUDIO_DEFAULT_URL);
 
@@ -2140,22 +2234,40 @@ impl FamilyProviderFactory for LmstudioModelProviderConfig {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        let lm_studio_key = key
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("lm-studio");
-        let b = OpenAiCompatibleModelProvider::builder(alias)
-            .display_name("LM Studio")
-            .base_url(api_url.unwrap_or(fixed_family_endpoint::<Self>()))
-            .canonical_base_url(fixed_family_endpoint::<Self>())
-            .credential(Some(lm_studio_key))
-            .auth_style(AuthStyle::Bearer);
+        let b = build_lmstudio_compat_provider(alias, key, api_url, opts, self.base.timeout_secs);
         Ok(apply_compat_options(b, opts))
     }
 
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
         true
     }
+}
+
+fn build_llamacpp_compat_provider(
+    alias: &str,
+    key: Option<&str>,
+    api_url: Option<&str>,
+    opts: &ModelProviderRuntimeOptions,
+    configured_timeout_secs: Option<u64>,
+) -> crate::compatible::OpenAiCompatibleBuilder {
+    let base_url = api_url.unwrap_or(fixed_family_endpoint::<LlamacppModelProviderConfig>());
+    let llama_cpp_key = key
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("llama.cpp");
+    let mut b = OpenAiCompatibleModelProvider::builder(alias)
+        .display_name("llama.cpp")
+        .base_url(base_url)
+        .canonical_base_url(fixed_family_endpoint::<LlamacppModelProviderConfig>())
+        .credential(Some(llama_cpp_key))
+        .auth_style(AuthStyle::Bearer)
+        .vision(true)
+        .local_model_tool_sanitize()
+        .timeout_secs(local_provider_timeout_secs(opts, configured_timeout_secs));
+    if opts.merge_system_into_user {
+        b = b.merge_system_into_user_preserving_native();
+    }
+    b
 }
 
 impl FamilyProviderFactory for LlamacppModelProviderConfig {
@@ -2173,6 +2285,26 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("llama.cpp");
+        // Resolve the local timeout before branching on the wire API: the
+        // Responses builder only reads `opts.provider_timeout_secs`, so
+        // passing the caller's options unchanged would leave it on the 120 s
+        // cloud default when `timeout_secs` is unset.
+        let with_timeout;
+        let opts = if opts
+            .provider_timeout_secs
+            .is_none_or(|configured| configured == 0)
+        {
+            with_timeout = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(local_provider_timeout_secs(
+                    opts,
+                    self.base.timeout_secs,
+                )),
+                ..opts.clone()
+            };
+            &with_timeout
+        } else {
+            opts
+        };
         if let Some(p) = build_responses_provider_if_requested(
             self.base.wire_api,
             alias,
@@ -2184,23 +2316,33 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
         ) {
             return Ok(p);
         }
-        let mut b = OpenAiCompatibleModelProvider::builder(alias)
-            .display_name("llama.cpp")
-            .base_url(base_url)
-            .canonical_base_url(fixed_family_endpoint::<Self>())
-            .credential(Some(llama_cpp_key))
-            .auth_style(AuthStyle::Bearer)
-            .vision(true)
-            .local_model_tool_sanitize();
-        if opts.merge_system_into_user {
-            b = b.merge_system_into_user_preserving_native();
-        }
+        let b = build_llamacpp_compat_provider(alias, key, api_url, opts, self.base.timeout_secs);
         Ok(apply_compat_options(b, opts))
     }
 
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
         true
     }
+}
+
+fn build_osaurus_compat_provider(
+    alias: &str,
+    key: Option<&str>,
+    api_url: Option<&str>,
+    opts: &ModelProviderRuntimeOptions,
+    configured_timeout_secs: Option<u64>,
+) -> crate::compatible::OpenAiCompatibleBuilder {
+    let osaurus_key = key
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("osaurus");
+    OpenAiCompatibleModelProvider::builder(alias)
+        .display_name("Osaurus")
+        .base_url(api_url.unwrap_or(fixed_family_endpoint::<OsaurusModelProviderConfig>()))
+        .canonical_base_url(fixed_family_endpoint::<OsaurusModelProviderConfig>())
+        .credential(Some(osaurus_key))
+        .auth_style(AuthStyle::Bearer)
+        .timeout_secs(local_provider_timeout_secs(opts, configured_timeout_secs))
 }
 
 impl FamilyProviderFactory for OsaurusModelProviderConfig {
@@ -2213,16 +2355,7 @@ impl FamilyProviderFactory for OsaurusModelProviderConfig {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        let osaurus_key = key
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("osaurus");
-        let b = OpenAiCompatibleModelProvider::builder(alias)
-            .display_name("Osaurus")
-            .base_url(api_url.unwrap_or(fixed_family_endpoint::<Self>()))
-            .canonical_base_url(fixed_family_endpoint::<Self>())
-            .credential(Some(osaurus_key))
-            .auth_style(AuthStyle::Bearer);
+        let b = build_osaurus_compat_provider(alias, key, api_url, opts, self.base.timeout_secs);
         Ok(apply_compat_options(b, opts))
     }
 
@@ -2881,15 +3014,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn kilocli_factory_forwards_timeout_secs() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
         let temp = tempfile::tempdir().expect("temporary directory");
         let script = temp.path().join("kilo");
-        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
-            .expect("write fake kilo");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake kilo executable");
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/kilo-slow.sh"),
+            &script,
+        )
+        .expect("symlink fake kilo");
 
         let config = KiloCliModelProviderConfig {
             base: ModelProviderConfig {
@@ -3098,6 +3231,20 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn aimlapi_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AimlapiEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AimlapiModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AimlapiEndpoint::default().uri(),
+            "schema AimlapiEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AimlapiEndpoint::default().uri(),
+            "https://api.aimlapi.com/v1"
         );
     }
 
@@ -3339,6 +3486,20 @@ mod tests {
         assert_eq!(
             CommentLlmEndpoint::default().uri(),
             "https://api.commentllm.com/v1"
+        );
+    }
+
+    #[test]
+    fn droprouter_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{DropRouterEndpoint, ModelEndpoint};
+        assert_eq!(
+            <DropRouterModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            DropRouterEndpoint::default().uri(),
+            "schema DropRouterEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            DropRouterEndpoint::default().uri(),
+            "https://droprouter.com/v1"
         );
     }
 
@@ -5745,6 +5906,168 @@ mod tests {
             ),
             "groq's create_provider authenticates with Bearer; discovery must say the same"
         );
+    }
+
+    #[test]
+    fn local_provider_families_use_the_local_default_timeout() {
+        use zeroclaw_config::schema::{SglangModelProviderConfig, VllmModelProviderConfig};
+
+        let opts = ModelProviderRuntimeOptions::default();
+        let local_default = crate::LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT;
+        assert_eq!(local_default, 600);
+
+        let vllm = VllmModelProviderConfig::default()
+            .build_compat_base("vllm", None, None)
+            .build();
+        assert_eq!(vllm.timeout_secs, local_default);
+
+        let sglang = SglangModelProviderConfig::default()
+            .build_compat_base("sglang", None, None)
+            .build();
+        assert_eq!(sglang.timeout_secs, local_default);
+
+        let lmstudio = build_lmstudio_compat_provider("lmstudio", None, None, &opts, None).build();
+        assert_eq!(lmstudio.timeout_secs, local_default);
+
+        let llamacpp = build_llamacpp_compat_provider("llamacpp", None, None, &opts, None).build();
+        assert_eq!(llamacpp.timeout_secs, local_default);
+
+        let osaurus = build_osaurus_compat_provider("osaurus", None, None, &opts, None).build();
+        assert_eq!(osaurus.timeout_secs, local_default);
+    }
+
+    #[test]
+    fn local_provider_timeout_prefers_runtime_then_typed_config_then_default() {
+        let runtime = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(30),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_llamacpp_compat_provider("llamacpp", None, None, &runtime, Some(200))
+                .build()
+                .timeout_secs,
+            30
+        );
+        assert_eq!(
+            build_llamacpp_compat_provider(
+                "llamacpp",
+                None,
+                None,
+                &ModelProviderRuntimeOptions::default(),
+                Some(200),
+            )
+            .build()
+            .timeout_secs,
+            200
+        );
+        let zero = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_lmstudio_compat_provider("lmstudio", None, None, &zero, None)
+                .build()
+                .timeout_secs,
+            crate::LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT
+        );
+    }
+
+    #[tokio::test]
+    async fn local_family_factories_honor_typed_config_timeout() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{
+            LlamacppModelProviderConfig, VllmModelProviderConfig, WireApi,
+        };
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "id": "resp_slow",
+                        "object": "response",
+                        "output": [{
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }],
+                    }))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1", server.uri());
+        let llamacpp = LlamacppModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+        };
+        let vllm = VllmModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+        };
+        let llamacpp_responses = LlamacppModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                wire_api: Some(WireApi::Responses),
+                ..Default::default()
+            },
+        };
+
+        let providers = [
+            llamacpp
+                .create_provider(
+                    "llamacpp",
+                    None,
+                    Some(&base_url),
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("llamacpp provider should build"),
+            vllm.create_provider(
+                "vllm",
+                None,
+                Some(&base_url),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("vllm provider should build"),
+            llamacpp_responses
+                .create_provider(
+                    "llamacpp",
+                    None,
+                    Some(&base_url),
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("llamacpp responses provider should build"),
+        ];
+        for provider in providers {
+            let error = provider
+                .chat_with_system(None, "hello", "test-model", None)
+                .await
+                .expect_err("configured 1s timeout should reject the slow response");
+            assert!(
+                error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout),
+                "expected an HTTP timeout, got {error:#}"
+            );
+        }
     }
 
     /// Every compat family that opted in probes with its own

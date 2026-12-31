@@ -21,6 +21,7 @@
 //! Exactly one `MemoryRecall` observer event is emitted per render,
 //! covering all recalls.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -331,6 +332,243 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
+/// Maximum characters of the normalized user message kept as the automatic
+/// memory recall query. A giant attachment preview must never become the raw
+/// FTS5 retrieval query; the memory crate also caps/dedupes terms defensively.
+const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 512;
+
+/// Inline attachment markers stripped before a message becomes an automatic
+/// memory recall query.
+///
+/// Mirrors `zeroclaw-channels::util::ATTACHMENT_KINDS` (not importable from
+/// `zeroclaw-kernel` per microkernel dependency direction), plus `ATTACHMENT`
+/// for Lark/Slack fallback markers.
+static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION|ATTACHMENT)\s*:[^\]]*\]",
+    )
+    .expect("attachment marker regex must compile")
+});
+
+/// `[Document: name]` marker header; paired with `strip_document_markers` to
+/// also remove an immediately following saved path (including filenames with
+/// spaces) without stripping same-line user prose.
+static DOCUMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\[\s*DOCUMENT\s*:([^\]]*)\]")
+        .expect("document marker regex must compile")
+});
+
+static DOCUMENT_PATH_PREFIX_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:/|~/|\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)")
+            .expect("document path prefix regex must compile")
+    });
+
+/// Build the automatic memory recall query from a raw turn message: drop
+/// inline attachment markers and file preview blocks, collapse whitespace, and
+/// cap the normalized output at `MAX_MEMORY_RECALL_QUERY_CHARS`.
+fn memory_recall_query(raw: &str) -> String {
+    let without_preview = strip_file_previews(raw);
+    let without_documents = strip_document_markers(&without_preview);
+    let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_documents, " ");
+    let mut query = String::with_capacity(MAX_MEMORY_RECALL_QUERY_CHARS);
+    let mut chars = 0usize;
+    for token in without_markers.split_whitespace() {
+        if !query.is_empty() {
+            if chars + 1 >= MAX_MEMORY_RECALL_QUERY_CHARS {
+                break;
+            }
+            query.push(' ');
+            chars += 1;
+        } else if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+            break;
+        }
+        for ch in token.chars() {
+            if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+                break;
+            }
+            query.push(ch);
+            chars += 1;
+        }
+    }
+    query
+}
+
+/// Strip `[Document: name]` markers and any immediately following saved path on
+/// the same line (including paths whose filename contains spaces), while
+/// preserving trailing user prose.
+fn strip_document_markers(raw: &str) -> Cow<'_, str> {
+    let Some(first) = DOCUMENT_MARKER_RE.captures(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0usize;
+    let mut next_caps = Some(first);
+    while let Some(caps) = next_caps {
+        let Some(whole) = caps.get(0) else {
+            break;
+        };
+        out.push_str(raw.get(cursor..whole.start()).unwrap_or_default());
+        out.push(' ');
+        let name = caps.get(1).map_or("", |m| m.as_str()).trim();
+        let after_marker = whole.end();
+        cursor = after_marker
+            + document_path_tail_len(raw.get(after_marker..).unwrap_or_default(), name);
+        next_caps = DOCUMENT_MARKER_RE.captures_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Maximum bytes scanned past a `[Document: name]` marker when looking for a
+/// same-line saved path (including filenames with spaces). Keeps per-marker
+/// work strictly O(1) on long single-line inputs.
+const MAX_DOCUMENT_PATH_SCAN_BYTES: usize = 1024;
+
+/// Return the byte length of an optional same-line saved path immediately
+/// following a `[Document: name]` marker (including leading horizontal spaces).
+fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
+    let ws_len = rest
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return 0;
+    }
+    let after_ws = rest.get(ws_len..).unwrap_or_default();
+    let mut scan_limit = after_ws.len().min(MAX_DOCUMENT_PATH_SCAN_BYTES);
+    while scan_limit > 0 && !after_ws.is_char_boundary(scan_limit) {
+        scan_limit -= 1;
+    }
+    let window = after_ws.get(..scan_limit).unwrap_or_default();
+    if !DOCUMENT_PATH_PREFIX_RE.is_match(window) {
+        return 0;
+    }
+    let line_len = window.find('\n').unwrap_or(window.len());
+    let line = window
+        .get(..line_len)
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+
+    // Prefer matching up to the declared filename so paths containing spaces
+    // (e.g. `/tmp/telegram_files/annual report.pdf`) are stripped completely
+    // without eating a trailing same-line user question.
+    if !doc_name.is_empty() {
+        let mut search_from = 0usize;
+        while let Some(rel) = line.get(search_from..).and_then(|s| s.find(doc_name)) {
+            let start = search_from + rel;
+            let end = start + doc_name.len();
+            let prefix = line.get(..start).unwrap_or_default();
+            let valid_before = prefix
+                .bytes()
+                .last()
+                .is_some_and(|b| matches!(b, b'/' | b'\\' | b'_' | b'-'));
+            let valid_after = line
+                .get(end..)
+                .and_then(|s| s.bytes().next())
+                .is_none_or(|b| b.is_ascii_whitespace());
+            if valid_before && valid_after && !prefix.contains(" /") && !prefix.contains(" \\") {
+                return ws_len + end;
+            }
+            search_from = start + 1;
+            while search_from < line.len() && !line.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+
+    // Fallback for content-addressed or renamed paths (e.g. sha256 hashes):
+    // strip the single whitespace-delimited path token (advancing the outer
+    // cursor past the entire token keeps total work linear).
+    let token_len = after_ws
+        .bytes()
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    ws_len + token_len
+}
+
+/// Remove each `[FILE:...]` fenced preview block while preserving text outside
+/// the preview (for example a debounced follow-up question and its code block).
+fn strip_file_previews(raw: &str) -> Cow<'_, str> {
+    static FILE_PREVIEW_HEADER_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n")
+                .expect("file preview header regex must compile")
+        });
+
+    let Some(first_header) = FILE_PREVIEW_HEADER_RE.find(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0;
+    let mut next_header = Some(first_header);
+    while let Some(header) = next_header {
+        // Offsets come from regex matches plus ASCII newline/fence scans, so
+        // every range is a UTF-8 char boundary.
+        out.push_str(raw.get(cursor..header.start()).unwrap_or_default());
+        let body_start = header.end();
+        let Some(body_end) = find_file_preview_body_end(raw, body_start) else {
+            // A malformed preview has no unambiguous end. Drop the remaining
+            // suffix so preview bytes never become recall text and no later
+            // header rescans it.
+            out.push(' ');
+            return Cow::Owned(out);
+        };
+        out.push(' ');
+        cursor = body_end;
+        next_header = FILE_PREVIEW_HEADER_RE.find_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Return the byte offset of the newline terminating a preview's closing fence
+/// line (or `raw.len()`), or `None` if the header has no closing fence. Embedded
+/// Markdown fences (backtick or tilde, tracking their opening run length) are
+/// paired before treating a column-0 bare three-backtick line as the preview
+/// close.
+fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
+    let mut offset = body_start;
+    let mut embedded_fence: Option<(u8, usize)> = None;
+    while offset < raw.len() {
+        let rest = raw.get(offset..)?;
+        let line_end = rest.find('\n').map_or(raw.len(), |index| offset + index);
+        let line = raw.get(offset..line_end)?;
+        let line = line.trim_end_matches('\r');
+        let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+        // CommonMark fenced code blocks allow at most 3 leading spaces; outer
+        // preview closing fences are emitted at column 0.
+        if leading_spaces <= 3 {
+            let trimmed = line.get(leading_spaces..).unwrap_or_default();
+            let fence_char = trimmed.bytes().next().filter(|b| *b == b'`' || *b == b'~');
+            if let Some(ch) = fence_char {
+                let fence_len = trimmed.bytes().take_while(|b| *b == ch).count();
+                if fence_len >= 3 {
+                    let info = trimmed.get(fence_len..).unwrap_or_default().trim();
+                    if let Some((open_ch, open_len)) = embedded_fence {
+                        if ch == open_ch && fence_len >= open_len && info.is_empty() {
+                            embedded_fence = None;
+                        }
+                    } else if leading_spaces == 0 && ch == b'`' && fence_len == 3 && info.is_empty()
+                    {
+                        return Some(line_end);
+                    } else if ch == b'~' || !info.contains('`') {
+                        // CommonMark forbids backticks in a backtick fence info
+                        // string, so inline code spans like ```code``` are not
+                        // fence openers.
+                        embedded_fence = Some((ch, fence_len));
+                    }
+                }
+            }
+        }
+        if line_end == raw.len() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    None
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -341,10 +579,9 @@ pub async fn render_memory_context(
     turn: TurnMeta<'_>,
 ) -> String {
     let backend = mem.name().to_string();
-    let query_summary = make_query_summary(user_msg);
 
     // Over-fetch a larger candidate pool only when reranking is enabled;
-    // otherwise recall exactly `limit` so the default path is unchanged.
+    // otherwise recall exactly `limit` prompt candidates, not archive rows.
     let recall_limit = if cfg.rerank_enabled {
         let requested_pool = cfg
             .limit
@@ -356,17 +593,25 @@ pub async fn render_memory_context(
         cfg.limit
     };
 
+    let recall_query = if backend == "none" || recall_limit == 0 {
+        String::new()
+    } else {
+        memory_recall_query(user_msg)
+    };
+    let skip_recall = recall_query.is_empty();
+    let query_summary = make_query_summary(&recall_query);
+
     let start = Instant::now();
     let mut entries: Vec<MemoryEntry> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut any_ok = false;
+    let mut any_ok = skip_recall;
     // A turn with no session scopes still recalls once, unscoped.
     let scopes: &[Option<&str>] = if sessions.is_empty() {
         &[None]
     } else {
         sessions
     };
-    for session_id in scopes {
+    for session_id in scopes.iter().filter(|_| !skip_recall) {
         // Without reranking, recall asks for exactly `recall_limit` rows. Rows
         // the renderer drops (the turn's own autosaved input, assistant
         // autosaves, history blobs) would then take slots that a stored
@@ -381,7 +626,10 @@ pub async fn render_memory_context(
         let mut want = recall_limit;
         let mut page = None;
         for round in 0..=MAX_REFILL_ROUNDS {
-            match mem.recall(user_msg, want, *session_id, None, None).await {
+            match mem
+                .recall_for_prompt(&recall_query, want, *session_id)
+                .await
+            {
                 Ok(recalled) => {
                     any_ok = true;
                     let dropped = recalled
@@ -451,7 +699,10 @@ pub async fn render_memory_context(
         ));
     }
 
-    if cfg.rerank_enabled {
+    if skip_recall {
+        // Attachment-only / empty normalized query: keep the observer and
+        // injection-record contracts without calling the recent-entries path.
+    } else if cfg.rerank_enabled {
         // Relevance plane: blend (retrieval + importance + recency), collapse
         // near-duplicates, optionally diversify via MMR, apply the floor, and
         // trim back to the recall limit. The blend's recency factor subsumes
@@ -463,7 +714,13 @@ pub async fn render_memory_context(
         entries = match (&cfg.external_rerank, cfg.rerank.strategy) {
             (Some(external), rerank::RerankStrategy::External) => record.external_rerank(
                 external
-                    .rerank_pool(entries, &cfg.rerank, is_eligible, user_msg, turn.turn_id)
+                    .rerank_pool(
+                        entries,
+                        &cfg.rerank,
+                        is_eligible,
+                        &recall_query,
+                        turn.turn_id,
+                    )
                     .await,
             ),
             _ => rerank::run(entries, &cfg.rerank, is_eligible),
@@ -555,6 +812,16 @@ pub(crate) fn strip_memory_context_preamble<'a>(
         .unwrap_or(content)
 }
 
+/// Strip a trailing `render_memory_context` suffix off the end of `content`.
+/// Mirrors [`strip_memory_context_preamble`] for channel turns that place
+/// volatile recalled memory after the stable user message so exact-prefix
+/// caches match the persisted user turn before diverging.
+pub(crate) fn strip_memory_context_suffix<'a>(content: &'a str, suffix: Option<&str>) -> &'a str {
+    suffix
+        .and_then(|s| content.strip_suffix(s))
+        .unwrap_or(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +869,7 @@ mod tests {
         honor_limit: bool,
         recalls: std::sync::atomic::AtomicUsize,
         recorded_limits: Mutex<Vec<usize>>,
+        recorded_queries: Mutex<Vec<String>>,
     }
 
     impl FixtureMemory {
@@ -627,6 +895,7 @@ mod tests {
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
+                recorded_queries: Mutex::new(Vec::new()),
             }
         }
 
@@ -638,6 +907,7 @@ mod tests {
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
+                recorded_queries: Mutex::new(Vec::new()),
             }
         }
     }
@@ -656,7 +926,7 @@ mod tests {
 
         async fn recall(
             &self,
-            _query: &str,
+            query: &str,
             limit: usize,
             session_id: Option<&str>,
             _since: Option<&str>,
@@ -666,6 +936,7 @@ mod tests {
                 .recalls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.recorded_limits.lock().push(limit);
+            self.recorded_queries.lock().push(query.to_string());
             if self.fail || call >= self.fail_from_call {
                 anyhow::bail!("backend down");
             }
@@ -1055,6 +1326,210 @@ mod tests {
 
         assert!(context.is_empty());
         assert_eq!(observer.recalls.lock().as_slice(), &[(0, true)]);
+    }
+
+    #[tokio::test]
+    async fn render_memory_context_cleans_and_bounds_attachment_preview_query() {
+        let preview = "attachment preview repeated token ".repeat(1_500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{preview}\n```"
+        );
+        let mem = FixtureMemory::with(vec![]);
+        let observer = RecordingObserver::default();
+
+        let context = render_memory_context(
+            &mem,
+            &observer,
+            &raw,
+            &[],
+            &MemoryInjectConfig::default(),
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+
+        assert!(context.is_empty());
+        let queries = mem.recorded_queries.lock();
+        assert_eq!(queries.as_slice(), &["summarize this file".to_string()]);
+        assert!(queries[0].chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+    }
+
+    #[tokio::test]
+    async fn attachment_only_message_skips_backend_recall_and_emits_event() {
+        let mem = FixtureMemory::with(vec![entry(
+            "old_fact",
+            "unrelated recent memory",
+            MemoryCategory::Core,
+            Some(0.9),
+        )]);
+        let observer = RecordingObserver::default();
+
+        let context = render_memory_context(
+            &mem,
+            &observer,
+            "[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\nhello\n```",
+            &[],
+            &MemoryInjectConfig::default(),
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+
+        assert!(
+            context.is_empty(),
+            "attachment-only turn must not inject unrelated memories: {context}"
+        );
+        assert_eq!(
+            mem.recalls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "backend recall/recent-entry path must be skipped"
+        );
+        assert_eq!(observer.recalls.lock().as_slice(), &[(0, true)]);
+    }
+
+    #[test]
+    fn memory_recall_query_strips_giant_attachment_preview() {
+        let repeated = "attachment preview repeated token ".repeat(1_500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{repeated}\n```"
+        );
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "summarize this file");
+        assert!(!query.contains("/tmp/lark_files/notes.txt"));
+        assert!(!query.contains("attachment preview repeated token"));
+    }
+
+    #[test]
+    fn memory_recall_query_strips_embedded_fences_in_markdown_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret trailing attachment text\n```";
+        let query = memory_recall_query(raw);
+        assert_eq!(query, "summarize this");
+        assert!(!query.contains("secret trailing attachment text"));
+    }
+
+    #[test]
+    fn memory_recall_query_handles_long_and_tilde_embedded_fences() {
+        let long_fence = "summarize\n[FILE:doc.md]\n```md\n````md\n```rust\nlet x = 1;\n```\n````\n```\nfollow up";
+        assert_eq!(memory_recall_query(long_fence), "summarize follow up");
+        let tilde_fence =
+            "summarize\n[FILE:doc.md]\n```md\n~~~rust\nlet x = 1;\n~~~\n```\nfollow up";
+        assert_eq!(memory_recall_query(tilde_fence), "summarize follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_follow_up_question_after_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret preview body\n```\nwhat does the snippet mean?\n```sql\nSELECT 1;\n```";
+        let query = memory_recall_query(raw);
+        assert!(query.contains("what does the snippet mean?"));
+        assert!(query.contains("SELECT 1;"));
+        assert!(!query.contains("secret preview body"));
+    }
+
+    #[test]
+    fn memory_recall_query_caps_plain_oversized_message() {
+        let raw = "word ".repeat(10_000);
+        let query = memory_recall_query(&raw);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+        assert!(query.split_whitespace().count() > 0);
+    }
+
+    #[test]
+    fn memory_recall_query_drops_malformed_preview_tail() {
+        // Each header opens a fence with no bare closing fence. Dropping the
+        // malformed tail stops on the first unmatched header so preview bytes
+        // never leak and later headers are not rescanned.
+        let raw = format!("prefix text\n{}", "[FILE:x]\n```txt\n".repeat(20_000));
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "prefix text");
+        assert!(memory_recall_query(&"[FILE:x]\n```txt\n".repeat(20_000)).is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_skips_attachment_only_markers() {
+        assert!(memory_recall_query("[IMAGE:data:image/png;base64,AAAA]").is_empty());
+        assert!(memory_recall_query("[Document: report.pdf] /tmp/files/report.pdf").is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_same_line_question_after_document_marker() {
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/media/report.pdf summarize this"),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query("[DOCUMENT:https://example.com/report.pdf] Ecco il file."),
+            "Ecco il file."
+        );
+        assert_eq!(
+            memory_recall_query("Before [DOCUMENT:/doc.pdf] middle [PHOTO:/p.jpg] after"),
+            "Before middle after"
+        );
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/uploads/sha256_abc.pdf my report.pdf"),
+            "my report.pdf"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_strips_document_path_with_spaces_in_filename() {
+        assert!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf summarize this"
+            ),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/12345_annual report.pdf what changed?"
+            ),
+            "what changed?"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_bounds_repeated_single_line_document_markers() {
+        let prose_repeated = "[Document:x] prose ".repeat(20_000);
+        let query = memory_recall_query(&prose_repeated);
+        assert!(query.starts_with("prose prose"));
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+
+        let path_repeated = "[Document:x] /tmp/other ".repeat(20_000);
+        assert!(memory_recall_query(&path_repeated).is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_ignores_indented_fences_and_inline_backtick_spans_in_preview() {
+        let indented = "ask\n[FILE:doc.md]\n```md\n    ```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(indented), "ask follow up");
+
+        let inline_span =
+            "ask\n[FILE:doc.md]\n```md\n```inline_code```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(inline_span), "ask follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_has_no_trailing_space_at_char_cap() {
+        let prefix = "a".repeat(MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        let raw = format!("{prefix} next");
+        let query = memory_recall_query(&raw);
+        assert_eq!(query.chars().count(), MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        assert!(!query.ends_with(' '));
     }
 
     #[tokio::test]
@@ -1582,6 +2057,306 @@ mod tests {
             &[(1, true), (1, true)],
             "both renders emit a MemoryRecall event"
         );
+    }
+
+    /// Real SQLite, its production decorators, and the default rerank-off
+    /// renderer: generic recall remains archival; prompt slots belong to facts.
+    #[tokio::test]
+    async fn sqlite_autosaves_do_not_crowd_out_prompt_facts() {
+        use std::sync::Arc;
+        use zeroclaw_memory::{
+            AgentScopedMemory, AuditedMemory, RetrievalConfig, RetrievalPipeline, ScannedMemory,
+            SqliteMemory,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sqlite = SqliteMemory::new("prompt-regression", tmp.path()).unwrap();
+        let own = sqlite.ensure_agent_uuid("own").await.unwrap();
+        let other = sqlite.ensure_agent_uuid("other").await.unwrap();
+        let scanned = ScannedMemory::new(
+            sqlite,
+            &zeroclaw_config::schema::MemoryPolicyConfig::default(),
+        );
+        let audited = AuditedMemory::new(scanned, tmp.path()).unwrap();
+        let storage: Arc<dyn Memory> = Arc::new(audited);
+        let scoped: Arc<dyn Memory> = Arc::new(AgentScopedMemory::new(
+            storage.clone(),
+            own,
+            Vec::<String>::new(),
+        ));
+        let memory = RetrievalPipeline::new(
+            scoped,
+            RetrievalConfig {
+                cache_enabled: true,
+                ..RetrievalConfig::default()
+            },
+        );
+        let cfg = MemoryInjectConfig::from_memory_config(
+            &zeroclaw_config::schema::MemoryConfig::default(),
+            5,
+            &[],
+        );
+        assert_eq!(cfg.min_relevance_score, 0.4);
+        assert!(!cfg.rerank_enabled);
+        assert_eq!(cfg.limit, 5);
+        let session = Some("prompt-session");
+        let fact = "orchid prefers shade";
+        memory
+            .store("plant_fact", fact, MemoryCategory::Core, session)
+            .await
+            .unwrap();
+        let mut keys = Vec::new();
+        // Exceed scanner refill (5 * 4) and SQLite FTS overfetch (20 * 2).
+        for _ in 0..48 {
+            let key = format!("user_msg_{}", uuid::Uuid::new_v4());
+            memory
+                .store(
+                    &key,
+                    "orchid orchid orchid",
+                    MemoryCategory::Conversation,
+                    session,
+                )
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        memory
+            .store(
+                "other_session_fact",
+                "orchid secret session",
+                MemoryCategory::Core,
+                Some("other-session"),
+            )
+            .await
+            .unwrap();
+        storage
+            .store_with_agent(
+                "other_agent_fact",
+                "orchid secret agent",
+                MemoryCategory::Core,
+                session,
+                None,
+                None,
+                Some(&other),
+            )
+            .await
+            .unwrap();
+
+        // Prime the generic cache with genuinely crowded results. This is not
+        // a fixture that assumes insertion order is the backend's ranking.
+        let crowded = Memory::recall(&memory, "orchid", cfg.limit, session, None, None)
+            .await
+            .unwrap();
+        assert_eq!(crowded.len(), cfg.limit);
+        assert!(
+            crowded
+                .iter()
+                .all(|e| zeroclaw_memory::is_user_autosave_key(&e.key))
+        );
+        let pool = Memory::recall(&memory, "orchid", 40, session, None, None)
+            .await
+            .unwrap();
+        assert_eq!(pool.len(), 40);
+        assert!(
+            pool.iter()
+                .all(|e| zeroclaw_memory::is_user_autosave_key(&e.key))
+        );
+        let all = Memory::recall(&memory, "orchid", 64, session, None, None)
+            .await
+            .unwrap();
+        let fact_score = all
+            .iter()
+            .find(|e| e.key == "plant_fact")
+            .unwrap()
+            .score
+            .unwrap();
+        assert!(
+            fact_score >= cfg.min_relevance_score,
+            "fact must pass production floor: {fact_score}"
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|e| zeroclaw_memory::is_user_autosave_key(&e.key)
+                    && e.score.unwrap() > fact_score)
+                .count(),
+            48
+        );
+
+        assert!(
+            memory
+                .recall_for_prompt_for_agents(&[&other], "orchid", cfg.limit, session)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let recent = memory
+            .recall_for_prompt("*", cfg.limit, session)
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].key, "plant_fact");
+        let observer = RecordingObserver::default();
+        for _ in 0..2 {
+            let context = render_memory_context(
+                &memory,
+                &observer,
+                "orchid",
+                &[session],
+                &cfg,
+                false,
+                TurnMeta {
+                    parent_agent_alias: None,
+                    agent_alias: Some("own"),
+                    turn_id: "prompt-test",
+                    channel_name: "test",
+                },
+            )
+            .await;
+            assert!(
+                context.contains("plant_fact: orchid prefers shade"),
+                "{context}"
+            );
+            assert!(!context.contains("user_msg"));
+            assert!(!context.contains("orchid orchid orchid"));
+            assert!(!context.contains("other_session_fact"));
+            assert!(!context.contains("other_agent_fact"));
+        }
+        assert_eq!(
+            Memory::recall(&memory, "orchid", cfg.limit, session, None, None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| &e.key)
+                .collect::<Vec<_>>(),
+            crowded.iter().map(|e| &e.key).collect::<Vec<_>>()
+        );
+        for key in keys {
+            let saved = memory.get(&key).await.unwrap().unwrap();
+            assert_eq!(saved.content, "orchid orchid orchid");
+            assert_eq!(saved.session_id.as_deref(), session);
+        }
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("private-owner-é")
+            .with_agent(Some("own".into()))
+            .with_namespace(Some("notes".into()))
+            .with_tenant(Some("tenant".into()));
+        let private = zeroclaw_memory::PrincipalPlaneMemory::new(storage.clone(), scope.clone());
+        private
+            .store(
+                "private_fact",
+                "orchid prefers shade privately",
+                MemoryCategory::Core,
+                session,
+            )
+            .await
+            .unwrap();
+        // Ensure private recent-order candidates strictly postdate the fact.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let mut private_keys = Vec::new();
+        for _ in 0..48 {
+            let key = format!("user_msg_{}", uuid::Uuid::new_v4());
+            private
+                .store(
+                    &key,
+                    "orchid private raw message",
+                    MemoryCategory::Conversation,
+                    session,
+                )
+                .await
+                .unwrap();
+            private_keys.push(key);
+        }
+        private
+            .store(
+                "other_private_session",
+                "orchid other session",
+                MemoryCategory::Core,
+                Some("other-session"),
+            )
+            .await
+            .unwrap();
+        let foreign = zeroclaw_memory::PrincipalPlaneMemory::new(
+            storage.clone(),
+            zeroclaw_api::memory_traits::PrincipalScope::new("foreign-owner"),
+        );
+        foreign
+            .store(
+                "foreign_private_fact",
+                "orchid other owner",
+                MemoryCategory::Core,
+                session,
+            )
+            .await
+            .unwrap();
+        let crowded = private
+            .recall("orchid", 40, session, None, None)
+            .await
+            .unwrap();
+        assert_eq!(crowded.len(), 40);
+        assert!(
+            crowded
+                .iter()
+                .all(|e| zeroclaw_memory::is_user_autosave_key(&e.key))
+        );
+        let private_pipeline = RetrievalPipeline::new(
+            Arc::new(private),
+            RetrievalConfig {
+                cache_enabled: true,
+                ..RetrievalConfig::default()
+            },
+        );
+        let context = render_memory_context(
+            &private_pipeline,
+            &observer,
+            "orchid",
+            &[session],
+            &cfg,
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: Some("own"),
+                turn_id: "private-test",
+                channel_name: "test",
+            },
+        )
+        .await;
+        assert!(
+            context.contains("private_fact: orchid prefers shade privately"),
+            "{context}"
+        );
+        assert!(!context.contains("user_msg"));
+        assert!(!context.contains("private raw message"));
+        assert!(!context.contains("other_private_session"));
+        assert!(!context.contains("foreign_private_fact"));
+        assert!(!context.contains("plant_fact"));
+        for key in private_keys {
+            let saved = private_pipeline.get(&key).await.unwrap().unwrap();
+            assert_eq!(saved.content, "orchid private raw message");
+            assert_eq!(saved.principal_id.as_deref(), Some("private-owner-é"));
+            assert_eq!(saved.session_id.as_deref(), session);
+        }
+        let still_crowded = Memory::recall(&private_pipeline, "orchid", 5, session, None, None)
+            .await
+            .unwrap();
+        assert_eq!(still_crowded.len(), 5);
+        assert!(
+            still_crowded
+                .iter()
+                .all(|e| zeroclaw_memory::is_user_autosave_key(&e.key))
+        );
+        for wrong_scope in [
+            scope.clone().with_agent(Some("other".into())),
+            scope.clone().with_namespace(Some("other".into())),
+            scope.clone().with_tenant(Some("other".into())),
+        ] {
+            let wrong = zeroclaw_memory::PrincipalPlaneMemory::new(storage.clone(), wrong_scope);
+            assert!(
+                wrong
+                    .recall_for_prompt("orchid", 5, session)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     // -- rerank stage + injection goldens --------------------------------
@@ -2316,6 +3091,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn strip_memory_context_suffix_recovers_the_original_user_content() {
+        let existing = "[2026-12-26 14:00:00 UTC] what's the weather like?\n\n[turn-context] x";
+        let suffix =
+            format!("\n\n{MEMORY_CONTEXT_OPEN}\n- k: some recalled fact\n{MEMORY_CONTEXT_CLOSE}");
+        let with_suffix = format!("{existing}{suffix}");
+        assert_eq!(
+            strip_memory_context_suffix(&with_suffix, Some(&suffix)),
+            existing,
+            "must recover exactly the pre-injection user content"
+        );
+        assert_eq!(strip_memory_context_suffix(&with_suffix, None), with_suffix);
+        assert_eq!(
+            strip_memory_context_suffix("short reply", Some(&suffix)),
+            "short reply"
+        );
+    }
+
     /// Regression: a high-scoring but render-ineligible entry must not consume
     /// a final-selection slot. With a five-entry budget and five eligible facts
     /// plus one ineligible top-scored row, the pre-trim eligibility filter lets
@@ -2602,7 +3395,7 @@ mod tests {
                 external_rerank: endpoint.map(|endpoint| zeroclaw_memory::ExternalRerankSettings {
                     endpoint,
                     model: String::new(),
-                    timeout: std::time::Duration::from_millis(300),
+                    timeout: std::time::Duration::from_secs(5),
                     max_candidates: 16,
                     allow_private_endpoint: true,
                     nat64_prefixes: Ok(Vec::new()),
@@ -2765,8 +3558,12 @@ mod tests {
             ];
             for (name, template) in failures {
                 let server = server_answering(template).await;
-                let context =
-                    render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+                let mut config = cfg(rerank::RerankStrategy::External, Some(server.uri()));
+                if name == "timeout" {
+                    config.external_rerank.as_mut().unwrap().timeout =
+                        std::time::Duration::from_millis(100);
+                }
+                let context = render(&config).await;
                 assert_eq!(context, local, "{name}");
             }
 

@@ -998,6 +998,29 @@ impl Memory for NativeMemoryBinding {
         actual.store(key, content, category, session_id).await
     }
 
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.recall_for_prompt(query, limit, session_id).await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_for_prompt_for_agents(allowed_agent_ids, query, limit, session_id)
+            .await
+    }
+
     async fn recall(
         &self,
         query: &str,
@@ -1064,6 +1087,19 @@ impl Memory for NativeMemoryBinding {
         let actual = self.begin_operation();
         actual
             .store_for_principal(scope, key, content, category, session_id)
+            .await
+    }
+
+    async fn recall_for_prompt_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_for_prompt_for_principal(scope, query, limit, session_id)
             .await
     }
 
@@ -2790,7 +2826,9 @@ fn all_tools_with_runtime_on_thread(
             web_fetch_config.firecrawl.clone(),
             web_fetch_config.allowed_private_hosts.clone(),
             root_config.security.nat64_prefixes.clone(),
-        ) {
+        )
+        .and_then(|tool| tool.with_user_agent_config(web_fetch_config, live_config.clone()))
+        {
             Ok(tool) => {
                 let tool = tool.with_provenance(
                     web_fetch_config.provenance,
@@ -4302,8 +4340,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn registry_rejects_docker_git_writes_before_hook_execution() {
-        use std::os::unix::fs::PermissionsExt;
-
         const KEY: &str = "tool-git-operations-error-docker-runtime-write-unsupported";
 
         let tmp = TempDir::new().unwrap();
@@ -4334,21 +4370,39 @@ mod tests {
             "core.hooksPath",
             hook.parent().unwrap().to_str().unwrap(),
         ]);
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&hook, permissions).unwrap();
+        std::fs::write(
+            hook.parent().unwrap().join("post-checkout.marker"),
+            marker.to_str().unwrap(),
+        )
+        .unwrap();
+        // Git metadata authorization rejects hook symlinks, so install a
+        // regular executable copied from the checked-in fixture. Copy from a
+        // child process so this test process never holds the write descriptor.
+        let hook_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/git-hook-touch-marker.sh");
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2""#, "sh"])
+            .arg(&hook_fixture)
+            .arg(&hook)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy git hook fixture");
 
         let filter_marker = tmp.path().join("host-filter-ran");
         let filter = tmp.path().join("clean-filter");
         std::fs::write(
-            &filter,
-            format!("#!/bin/sh\ntouch {}\ncat\n", filter_marker.display()),
+            tmp.path().join("clean-filter.marker"),
+            filter_marker.to_str().unwrap(),
         )
         .unwrap();
-        let mut filter_permissions = std::fs::metadata(&filter).unwrap().permissions();
-        filter_permissions.set_mode(0o755);
-        std::fs::set_permissions(&filter, filter_permissions).unwrap();
+        // The clean filter lives outside Git metadata, so a symlink is enough
+        // to keep this process from writing a fresh executable.
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/git-clean-filter-touch-marker.sh"),
+            &filter,
+        )
+        .unwrap();
         run_git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
         std::fs::write(
             repository.join(".gitattributes"),
@@ -4760,12 +4814,11 @@ mod tests {
     #[test]
     fn all_tools_runtime_uses_canonical_configured_shell_from_tui_path() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
         let shell = tmp.path().join("all-tools-configured-shell");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
 
         let mut root_config = Config::default();
         root_config.runtime.shell = Some("all-tools-configured-shell".to_string());
@@ -7771,6 +7824,93 @@ permissions = ["http_client"]
              openai.codex (requires_openai_auth=true), producing an \
              openai-codex credential error; got: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_user_agent_reaches_every_hop_and_follows_live_updates() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        use zeroclaw_config::live::LiveConfig;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.web_fetch = toml::from_str(
+            r#"allowed_private_hosts = ["127.0.0.1"]
+               user_agent = "DocsBot/2.0 (public index)""#,
+        )
+        .unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        for use_live in [false, true] {
+            let live = use_live.then(|| LiveConfig::new(config.clone()));
+            let update = live.clone();
+            let server = MockServer::start().await;
+            Mock::given(path("/start"))
+                .respond_with(move |_: &wiremock::Request| {
+                    // Clearing the override between hops takes effect on the next fetch.
+                    if let Some(live) = &update {
+                        let mut updated = live.snapshot();
+                        updated.web_fetch.user_agent = None;
+                        live.publish(live.next_revision().unwrap(), updated)
+                            .unwrap();
+                    }
+                    ResponseTemplate::new(302).insert_header("location", "/page")
+                })
+                .mount(&server)
+                .await;
+            Mock::given(path("/page"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+                .mount(&server)
+                .await;
+            let tools = all_tools_with_runtime(
+                Arc::new(config.clone()),
+                &security,
+                &Default::default(),
+                "test-agent",
+                Arc::new(NativeRuntime::new()),
+                Arc::new(zeroclaw_memory::NoneMemory::new("test-agent")),
+                None,
+                None,
+                &config.browser,
+                &config.http_request,
+                &config.web_fetch,
+                tmp.path(),
+                &config.agents,
+                None,
+                &config,
+                None,
+                false,
+                None,
+                None,
+                None,
+                live.as_ref().map(LiveConfig::handle),
+            )
+            .unwrap()
+            .tools;
+            let fetch = tools
+                .iter()
+                .find(|tool| tool.name() == "web_fetch")
+                .unwrap();
+            let args = serde_json::json!({
+                "url": format!("{}/start", server.uri()),
+                "user_agent": "IgnoredPerCall/1.0"
+            });
+            let first = fetch.execute(args.clone()).await.unwrap();
+            assert!(first.success, "{:?}", first.error);
+            let mut expected = vec!["DocsBot/2.0 (public index)"; 2];
+            if use_live {
+                let next = fetch.execute(args).await.unwrap();
+                assert!(next.success, "{:?}", next.error);
+                expected.extend(["ZeroClaw/0.1 (web_fetch)"; 2]);
+            }
+            let requests = server.received_requests().await.unwrap();
+            let actual: Vec<_> = requests
+                .iter()
+                .map(|r| r.headers["user-agent"].to_str().unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[tokio::test]

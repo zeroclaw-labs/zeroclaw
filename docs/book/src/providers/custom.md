@@ -114,6 +114,37 @@ export ZEROCLAW_providers__models__custom__tsubasa_pro__api_key="$TSUBASA_API_KE
 `GET /v1/models` may be unavailable on some Tsubasa deployments; pin `model`
 explicitly as above rather than relying on catalog discovery.
 
+#### Model-specific output budgets
+
+Two models on the same endpoint can share a combined context window while
+publishing different maximum output limits. Do not reuse the larger model's
+`max_tokens` for both aliases. Give each model its own
+`[providers.models.custom.<alias>]` entry with the same `uri` and credentials,
+and keep that alias's `max_tokens` at or below the model's published output
+ceiling.
+
+ZeroClaw checks the input estimate against `context_window` and sends
+`max_tokens` as the requested output cap. Plan them as one combined request
+budget: reserve the output allowance first, then leave headroom in
+`context_window` for system instructions, tool definitions, and token-counting
+differences between your endpoint and ZeroClaw.
+
+For example, GreenPT's EU endpoint offers two models with a combined
+1,000,000-token context window and different output ceilings; see
+[GreenPT's model cards](https://docs.greenpt.ai/model-cards) for the current
+limits. A safe starting point is one alias per model with `max_tokens` at that
+model's ceiling and the remaining window as a conservative input budget:
+
+| Model ID | Published max output | Remaining input budget |
+| --- | ---: | ---: |
+| `deepseek-v4.1-flash-1214` | 262,144 | 737,856 |
+| `glm-5.4` | 128,000 | 872,000 |
+
+Use separate aliases when those ceilings differ. If you prefer one shared
+alias, or if the endpoint's limits change, use the smaller output ceiling and
+leave additional headroom. Re-check the provider's current model cards before
+changing a model or budget, since published limits can change.
+
 ## First-class local-inference servers
 
 ZeroClaw ships canonical slots for popular local-inference stacks. They're all OpenAI-compatible under the hood but with default `uri` values pre-applied so you can usually omit `uri` entirely.

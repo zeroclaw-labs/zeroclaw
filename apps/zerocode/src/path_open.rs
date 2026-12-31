@@ -442,7 +442,7 @@ impl ExistsProbe {
 
 /// Block until background existence checks settle, so tests can render twice
 /// and see real files linked.
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub(crate) fn wait_for_path_checks() {
     EXISTS_PROBE.wait_idle();
 }
@@ -862,10 +862,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let bin = dir.path().join("tool");
-            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", &bin).unwrap();
             assert!(may_launch(&bin));
         }
 
