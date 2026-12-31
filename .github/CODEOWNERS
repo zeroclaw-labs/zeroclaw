@@ -68,7 +68,6 @@
 /crates/zeroclaw-service/** @tidux @Audacity88
 /src/sop/**               @tidux @Audacity88
 /src/trust/**             @tidux @Audacity88
-/src/tunnel/**            @tidux @Audacity88
 /crates/zeroclaw-tunnel/** @tidux @Audacity88
 /src/config/**            @Audacity88 @tidux
 /src/cost/**              @Audacity88

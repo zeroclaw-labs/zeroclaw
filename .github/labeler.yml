@@ -585,7 +585,6 @@
 "tunnel":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tunnel/**"
           - "crates/zeroclaw-tunnel/**"
 
 "observability":
