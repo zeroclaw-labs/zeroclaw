@@ -12524,7 +12524,8 @@ impl RpcDispatcher {
             .await
             .map_err(config_commit_admission_error)?;
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
-        let old_config = self.ctx.config.read().clone();
+        // Box both snapshots so the future does not carry a full Config across awaits.
+        let old_config = Box::new(self.ctx.config.read().clone());
         if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
             let target = req.value.as_str().ok_or_else(|| {
                 rpc_err(
@@ -12559,10 +12560,7 @@ impl RpcDispatcher {
         // alias-creation ownership inside `zeroclaw-config` and commit
         // orchestration inside the runtime, rather than mirroring config
         // transaction semantics through a tracked tuple.
-        // `Config` is a large aggregate; box the working clone so it lives on
-        // the heap rather than inflating this async fn's stack frame across the
-        // awaits below.
-        let mut config = Box::new(old_config.clone());
+        let mut config = old_config.clone();
         let validation_warning =
             Self::stage_config_set_validated(&mut config, &req.prop, &req.value, true)?;
         if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
@@ -12571,8 +12569,7 @@ impl RpcDispatcher {
         let effects = RpcConfigCommitEffects {
             config_reservations: _agent_config_reservation.into_iter().collect(),
             memory_provider_refs: refresh_model_provider_ref.into_iter().collect(),
-            channel_handle_refresh: refresh_channel_agent
-                .map(|alias| (Box::new(old_config), vec![alias])),
+            channel_handle_refresh: refresh_channel_agent.map(|alias| (old_config, vec![alias])),
             channel_generation: channel_generation_revocation,
             comments: req
                 .comment
