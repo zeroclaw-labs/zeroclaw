@@ -169,7 +169,7 @@ struct TuiIdentity {
 /// leaves the place taken while the creation is still under way. A creation
 /// the chat stopped waiting for lets go of the session's place but keeps the
 /// account's share until the core's answer settles it.
-type Place = Arc<PlaceGuard>;
+pub(crate) type Place = Arc<PlaceGuard>;
 
 struct PlaceGuard {
     binding: Arc<CoreBinding>,
@@ -461,6 +461,18 @@ impl CoreBinding {
     pub(crate) fn places_taken(&self) -> usize {
         self.held.lock().taken
     }
+}
+
+/// Reserve one scoped conversation slot for an ACP connection. The ACP
+/// adapter uses the same account and per-sign-in limits as dashboard chat;
+/// ownership remains in this core boundary rather than in the protocol layer.
+pub(crate) fn take_conversation_place(
+    core: &CoreRpc,
+    binding: &Arc<CoreBinding>,
+    principal: &str,
+) -> Result<Place, CoreFailure> {
+    let account = core.accounts.take(principal)?;
+    binding.take_place(account)
 }
 
 /// What a chat presents to the core: the token the session signed in with,
