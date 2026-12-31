@@ -72,6 +72,11 @@ the proactive target alone cannot make it fit. This capacity check also applies
 when proactive trimming is disabled (`max_context_tokens = 0`) and to the final
 summary request after the tool iteration limit is reached.
 
+When the system prompt and tool definitions alone reach the budget, no trim can
+meet it. The request is still sent if it fits the model context window, but only
+the newest turn goes with it, and a warning in the runtime trace names both
+numbers. Raise `max_context_tokens` or enable fewer tools to keep older turns.
+
 Capacity and budget are resolved together for the active provider/model route.
 Classifier hints and explicit session switches use the same route selection as
 provider dispatch, so the next model call, proactive trim, overflow diagnostic,
