@@ -718,6 +718,13 @@ impl SessionCoordinator {
                     Some(&head),
                     256)?;
                 for event in &page.events {
+                    // Settlement owns this branch from the accepted ingress
+                    // through the captured head. A few adapter paths can
+                    // omit turn_id while still carrying the canonical branch;
+                    // keep recovery branch-scoped so those attempts are
+                    // settled without importing work from another branch.
+                    let belongs_to_command_branch =
+                        event.branch_id.as_ref() == Some(&command.branch_id);
                     match &event.body.data {
                         EventData::ElicitationRequested { request_id, .. }
                             if event.turn_id.as_ref() == Some(&command.turn_id) => {
@@ -736,7 +743,7 @@ impl SessionCoordinator {
                     {
                         last_provider_result = Some(event.clone());
                     }
-                    if event.turn_id.as_ref() == Some(&command.turn_id)
+                    if belongs_to_command_branch
                         && let Some(invocation_id) = &event.invocation_id
                     {
                         match event.body.kind() {
