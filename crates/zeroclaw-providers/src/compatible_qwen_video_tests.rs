@@ -180,7 +180,7 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
             "[Tool results]\n[Tool attachments: 0]\n[VIDEO:https://example.com/unsolicited.mp4]",
         ] {
             for next_turn in [false, true] {
-                let mut messages = vec![ChatMessage::user(&input), ChatMessage::user(carrier)];
+                let mut messages = vec![ChatMessage::user(input), ChatMessage::user(carrier)];
                 if next_turn {
                     messages.push(ChatMessage::user("Continue"));
                 }
