@@ -300,7 +300,7 @@ impl NativeResponseMessage {
     fn into_response(self) -> ProviderChatResponse {
         let text = self.content.clone().filter(|text| !text.is_empty());
         let mut output_blocks = self.output_blocks;
-        let tool_calls = self
+        let tool_calls: Vec<ProviderToolCall> = self
             .tool_calls
             .unwrap_or_default()
             .into_iter()
