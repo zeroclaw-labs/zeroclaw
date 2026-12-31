@@ -337,13 +337,20 @@ impl Clone for PerSenderTracker {
     }
 }
 
+/// Equal when they count into the same buckets.
+impl PartialEq for PerSenderTracker {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.buckets, &other.buckets)
+    }
+}
+
 impl Default for PerSenderTracker {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SecurityPolicy {
     pub autonomy: AutonomyLevel,
     /// Name of the risk profile this policy was built from. Used to gate
@@ -8493,6 +8500,16 @@ impl SecurityPolicy {
         }
 
         policy
+    }
+
+    /// The shell timeout in force under `config`: this policy's own, or the
+    /// `[shell_tool]` one when it is zero.
+    pub fn effective_shell_timeout_secs(&self, config: &crate::schema::Config) -> u64 {
+        if self.shell_timeout_secs > 0 {
+            self.shell_timeout_secs
+        } else {
+            config.shell_tool.timeout_secs
+        }
     }
 
     pub fn prompt_summary(&self) -> String {
