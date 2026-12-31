@@ -174,7 +174,6 @@ async fn handle_socket(
             let pairing = Arc::clone(&state.pairing);
             let operator_check = operator_check.clone();
             let pairing_subject = pairing_subject.clone();
-            let dashboard_operator = dashboard_operator;
             Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
                 crate::api_codex_usage::operator(
                     &pairing,
