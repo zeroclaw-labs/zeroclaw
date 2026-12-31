@@ -73,6 +73,7 @@ cli-service-logs-about = Tail daemon service logs
 cli-channel-list-about = List all configured channels
 cli-channel-start-about = Start all configured channels
 cli-channel-doctor-about = Run health checks for configured channels
+channel-doctor-wecom-configuration-only = healthy = configuration check only (the webhook API has no message-free probe); delivery is validated on real sends
 cli-channel-add-about = Add a new channel configuration
 cli-channel-remove-about = Remove a channel configuration
 cli-channel-send-about = Send a one-off message to a configured channel
@@ -903,6 +904,7 @@ cli-quickstart-error-no-profile = no `{$alias}` profile configured
 cli-quickstart-error-unknown-risk-preset = unknown risk preset `{$preset}`
 cli-quickstart-error-unknown-runtime-preset = unknown runtime preset `{$preset}`
 cli-quickstart-error-channel-bound = channel `{$reference}` is already bound to agent `{$owner}`
+cli-quickstart-error-channel-not-compiled = channel type `{$kind}` is not compiled into this binary
 cli-quickstart-error-channel-required = channel type and alias are required
 cli-quickstart-error-channel-field-not-advertised = channel field `{$field}` is not available in Quickstart
 cli-quickstart-error-channel-token-required = Telegram bot token is required
@@ -1066,6 +1068,7 @@ cli-security-status-autonomy = Autonomy:   {$v}
 cli-security-status-approvals = Approvals:  medium-risk approval required: {$medium}, high-risk commands blocked: {$high}
 cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$active} ({$description})
 cli-security-status-sandbox-description-docker-runtime = Docker runtime container isolation (runtime.kind = "docker"; no additional sandbox wrapper)
+cli-security-status-filesystem = Filesystem: application-layer enforcement active for {$covered}; backend consumes canonical policy: {$backend}; guardrails: {$guardrails} ({$exceptions} exception(s))
 cli-security-status-sandbox-description-firejail-args-rejected = Firejail selected, but firejail_args were rejected; commands are blocked ({$reason})
 cli-security-firejail-args-error-empty = firejail_args rejected: an entry is empty
 cli-security-firejail-args-error-whitespace = firejail_args rejected: {$arg} has leading or trailing whitespace
@@ -1081,6 +1084,7 @@ cli-security-status-warning-agent-disabled = agent is disabled
 cli-security-status-warning-sandbox-disabled = sandboxing is disabled for this agent risk profile
 cli-security-status-warning-optional-sandbox-disabled-docker-runtime = additional OS sandboxing is disabled; Docker runtime containment remains active
 cli-security-status-warning-sandbox-none = active sandbox is application-layer only
+cli-security-status-warning-filesystem-app-layer-only = filesystem policy is enforced at the application layer for the covered file/repository tools only; arbitrary shell or child-process I/O is not confined, and no OS sandbox backend consumes sandbox_policy yet (RFC 6996 Phase 2)
 cli-security-status-warning-sandbox-fallback = requested sandbox backend `{$requested}` fell back to `{$active}`
 cli-security-status-warning-workspace-not-restricted = workspace-only filesystem policy is disabled
 cli-security-status-warning-shell-env-passthrough = {$count} shell environment variable(s) are passed through
@@ -1350,6 +1354,7 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-pre-existing-validation-warning = warning: config still has a pre-existing validation error: {$error}
 cli-config-auth-applied = Authorization change applied to the running daemon.
 cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
 cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
@@ -1844,6 +1849,11 @@ cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
 cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
 cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
 
+# ── gateway port change in a running daemon ──
+# Returned over RPC and HTTP when a config edit asks the gateway to move to a
+# port it cannot take. The daemon log has the cause, in English.
+gateway-port-unavailable = The gateway could not move to port {$port}, so nothing was saved. The daemon log has the cause.
+
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.
 cli-relay-claim-ok = Daemon claimed as node-id {$node_id} on relay {$relay}. Wrote [relay] to your config; start (or restart) the daemon to register against the relay.
@@ -1901,6 +1911,8 @@ cli-agent-error-provider-connection-local = The local model server at {$endpoint
 cli-agent-error-provider-connection-remote = Cannot reach the model provider at {$endpoint}. Check network access or choose another provider.
 cli-agent-error-provider-connection = Cannot reach the selected model provider. Check network access or choose another provider.
 cli-agent-error-provider-timeout = The selected model provider timed out. Try again or choose another provider.
+cli-agent-error-provider-stream-idle-timeout = The selected model provider sent no data for {$seconds} s (stream idle timeout). Raise timeout_secs above {$seconds} to wait longer, try again, or choose another provider.
+cli-agent-error-provider-stream-idle-timeout-unspecified = The selected model provider sent no data before the stream idle timeout. Try again or choose another provider.
 cli-agent-error-provider-generic = The selected model provider failed. Review provider configuration or choose another provider.
 cli-agent-error-provider-refusal = The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.
 cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.

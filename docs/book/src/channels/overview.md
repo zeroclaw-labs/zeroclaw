@@ -42,6 +42,7 @@ Real-time messaging where the agent can hold a conversation, get notified of new
 | WhatsApp Cloud API | `channel-whatsapp-cloud` | [WhatsApp](./whatsapp.md) |
 | WhatsApp Web | `whatsapp-web` | [WhatsApp](./whatsapp.md) |
 | WeCom (Bot Webhook / AI Bot WS) | `channel-wecom`, `channel-wecom-ws` | [Other chat platforms](./chat-others.md) |
+| Sendblue (iMessage/SMS) | `channel-sendblue` | [Other chat platforms](./chat-others.md#sendblue-imessagesms-any-os) |
 | iMessage, WeChat personal iLink Bot, DingTalk, Lark, QQ, Mochat, Notion | per channel | [Other chat platforms](./chat-others.md) |
 
 ### Social & broadcast
@@ -176,9 +177,9 @@ Inbound senders are gated through [peer groups](./peer-groups.md). Some channels
 |---|---|
 | `thinking` (default) | Liveness-only `🤔 Thinking...` / `🤔 Thinking (round N)...` line |
 | `detailed` | Legacy tool-call summary with the tool-call count and elapsed seconds |
-| `off` | No tool-round status line |
+| `off` | No tool-round status line or per-tool start/completion progress lines |
 
-`off` suppresses only this tool-round status line; tool start/completion progress, other draft updates, and the final reply are unchanged. Channel draft policies still apply: Telegram drops raw progress status text and renders typed lifecycle/reasoning progress according to its own settings, so `detailed` does not expose the tool-call count there; Slack normalizes legacy status lines to its lifecycle labels, so `detailed` appears as its standard planning status rather than the tool-call count; Lark, Matrix, and ordinary draft surfaces render the emitted status text subject to their own scrubbing and limits. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
+`off` suppresses the tool-round status line and the per-tool `⏳ <tool>` / `✅ <tool> (Xs)` draft progress lines; other draft updates and the final reply are unchanged. Channel draft policies still apply: Telegram drops raw progress status text and renders typed lifecycle/reasoning progress according to its own settings, so `detailed` does not expose the tool-call count there; Slack normalizes legacy status lines to its lifecycle labels, so `detailed` appears as its standard planning status rather than the tool-call count; Lark, Matrix, and ordinary draft surfaces render the emitted status text subject to their own scrubbing and limits. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
 
 ### Model fallback notices
 

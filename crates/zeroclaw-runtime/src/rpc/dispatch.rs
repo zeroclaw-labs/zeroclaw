@@ -987,6 +987,9 @@ async fn save_and_publish_config_detached(
             crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
         ));
     }
+    let port = commit
+        .prepare_gateway_port(&snapshot)
+        .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
     let fence = auth.prepare_device_refresh_fence(&snapshot).map_err(|error| {
         rpc_err(
             INVALID_PARAMS,
@@ -1013,7 +1016,7 @@ async fn save_and_publish_config_detached(
         ));
     }
     commit
-        .publish(revision, snapshot)
+        .publish_with_gateway_port(revision, snapshot, port)
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config publication failed: {e}")))?;
     Ok(fence)
 }
@@ -4164,9 +4167,15 @@ impl RpcDispatcher {
 
             // Config
             Method::ConfigGet => self.handle_config_get(params),
+            // Heap-pinned like `SessionNew` below: this handler's future is
+            // one of the largest in this match (see the stack-regression
+            // test in `tests`), and an exhaustive `match` sizes its state
+            // machine to the largest inline branch regardless of which arm
+            // actually runs. Boxing keeps that branch off this function's
+            // own stack frame.
             Method::ConfigSet => Box::pin(self.handle_config_set(params)).await,
             Method::ConfigSetMany => Box::pin(self.handle_config_set_many(params)).await,
-            Method::ConfigValidate => self.handle_config_validate(),
+            Method::ConfigValidate => self.handle_config_validate(params),
             Method::ConfigReload => self.handle_config_reload(),
             Method::ConfigList => self.handle_config_list(params),
             Method::ConfigDelete => Box::pin(self.handle_config_delete(params)).await,
@@ -12643,7 +12652,8 @@ impl RpcDispatcher {
         // the heap rather than inflating this async fn's stack frame across the
         // awaits below.
         let mut config = Box::new(old_config.clone());
-        Self::stage_config_set(&mut config, &req.prop, &req.value)?;
+        let validation_warning =
+            Self::stage_config_set_validated(&mut config, &req.prop, &req.value, true)?;
         if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
             Self::validate_agent_provider(&config, alias)?;
         }
@@ -12677,10 +12687,13 @@ impl RpcDispatcher {
             self.save_and_publish_config(config_commit, *config, effects)
                 .await?
         };
-        to_result(ConfigSetResult {
-            prop: req.prop,
-            set: true,
-            revision: Some(revision.into()),
+        to_result(ConfigSetAdapterResult {
+            result: ConfigSetResult {
+                prop: req.prop,
+                set: true,
+                revision: Some(revision.into()),
+            },
+            pre_existing_validation_error: validation_warning,
         })
     }
 
@@ -12798,19 +12811,20 @@ impl RpcDispatcher {
         )?;
         let mut config = old_config.clone();
         for (index, entry) in req.sets.iter().enumerate() {
-            Self::stage_config_set(&mut config, &entry.prop, &entry.value).map_err(|e| {
-                rpc_err(
-                    e.code,
-                    crate::i18n::get_required_cli_string_with_args(
-                        "rpc-config-set-many-entry-rejected",
-                        &[
-                            ("index", &index.to_string()),
-                            ("prop", &entry.prop),
-                            ("reason", &e.message),
-                        ],
-                    ),
-                )
-            })?;
+            Self::stage_config_set_validated(&mut config, &entry.prop, &entry.value, false)
+                .map_err(|e| {
+                    rpc_err(
+                        e.code,
+                        crate::i18n::get_required_cli_string_with_args(
+                            "rpc-config-set-many-entry-rejected",
+                            &[
+                                ("index", &index.to_string()),
+                                ("prop", &entry.prop),
+                                ("reason", &e.message),
+                            ],
+                        ),
+                    )
+                })?;
         }
         // The request paths describe the affected live views; the candidate
         // config remains their canonical source. Prepare all affected sessions
@@ -12854,11 +12868,12 @@ impl RpcDispatcher {
     /// coerce the polymorphic value, refuse a masked or empty secret, and
     /// apply the persistent write. Never touches the live config or disk;
     /// the caller commits the working copy, or drops it on error.
-    fn stage_config_set(
+    fn stage_config_set_validated(
         config: &mut Config,
         prop: &str,
         value: &Value,
-    ) -> Result<(), JsonRpcError> {
+        validate: bool,
+    ) -> Result<Option<String>, JsonRpcError> {
         if config.ensure_map_key_for_path(prop) {
             // Refused to vivify the reserved `default` agent: return a
             // reserved error rather than a downstream "Unknown property".
@@ -12884,9 +12899,37 @@ impl RpcDispatcher {
         if let Some(refusal) = secret_write_refusal(info.as_ref(), prop, &value_str) {
             return Err(rpc_err(INVALID_PARAMS, refusal));
         }
-        config
-            .set_prop_persistent(prop, &value_str)
-            .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+        if validate {
+            config
+                .set_prop_persistent_validated(prop, &value_str)
+                .map_err(|e| {
+                    use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+
+                    // The single-write validator may reject a candidate before
+                    // save_and_publish_config reaches its INVALID_PARAMS check.
+                    // Preserve that contract for typed validation rejections;
+                    // unclassified setter and internal failures stay internal.
+                    let code = match e.downcast_ref::<ConfigApiError>().map(|err| err.code) {
+                        Some(
+                            ConfigApiCode::ValidationFailed
+                            | ConfigApiCode::ValueTypeMismatch
+                            | ConfigApiCode::RequiredFieldEmpty
+                            | ConfigApiCode::InvalidNumericRange
+                            | ConfigApiCode::InvalidFormat
+                            | ConfigApiCode::InvalidEnumVariant
+                            | ConfigApiCode::DanglingReference,
+                        ) => INVALID_PARAMS,
+                        _ => INTERNAL_ERROR,
+                    };
+                    rpc_err(code, format!("Config set failed: {e}"))
+                })
+                .map(|warning| warning.map(|w| format!("{w}")))
+        } else {
+            config
+                .set_prop_persistent(prop, &value_str)
+                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+                .map(|()| None)
+        }
     }
 
     /// Reject a dangling default even when the agent has no live, inheriting
@@ -13330,9 +13373,14 @@ impl RpcDispatcher {
         Ok(())
     }
 
-    fn handle_config_validate(&self) -> RpcResult {
+    fn handle_config_validate(&self, params: &Value) -> RpcResult {
         let config = self.ctx.config.read().clone();
-        match config.validate() {
+        let validation = match params.get("agent") {
+            None | Some(Value::Null) => config.validate(),
+            Some(Value::String(alias)) => config.validate_agent(alias),
+            Some(_) => return Err(rpc_err(INVALID_PARAMS, "agent must be a string")),
+        };
+        match validation {
             Ok(()) => to_result(ConfigValidateResult {
                 valid: true,
                 error: None,
@@ -15365,7 +15413,10 @@ impl RpcDispatcher {
 
     fn handle_quickstart_state(&self) -> RpcResult {
         let cfg = self.ctx.config.read().clone();
-        to_result(crate::quickstart::snapshot_state(&cfg))
+        to_result(crate::quickstart::snapshot_state(
+            &cfg,
+            self.ctx.channel_available,
+        ))
     }
 
     fn handle_quickstart_fields(&self, params: &Value) -> RpcResult {
@@ -15383,6 +15434,7 @@ impl RpcDispatcher {
             &req.submission,
             &cfg,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
         ) {
             Ok(()) => QuickstartValidateResult::Ok,
             Err(errors) => QuickstartValidateResult::Errors { errors },
@@ -16248,6 +16300,7 @@ impl RpcDispatcher {
             req.submission,
             &mut working,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
             &|staged| {
                 self.ctx
                     .auth
@@ -35220,6 +35273,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickstart_rpc_rejects_unavailable_matrix_without_publishing_or_reloading() {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(false);
+        let mut ctx =
+            RpcContext::minimal_with_reload_controls(config, sessions, None, Some(reload_tx));
+        Arc::get_mut(&mut ctx).unwrap().channel_available = |kind| kind == "telegram";
+        let revision = ctx.config.revision();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher =
+            RpcDispatcher::new(ctx, tx, "test-peer-quickstart-availability:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+        let state = dispatcher.handle_quickstart_state().unwrap();
+        assert_eq!(state["channel_types"].as_array().unwrap().len(), 1);
+        assert_eq!(state["channel_types"][0]["kind"], "telegram");
+        let mut submission = quickstart_apply_test_submission();
+        submission
+            .channels
+            .push(zeroclaw_config::presets::SelectorChoice::Fresh(
+                zeroclaw_config::presets::ChannelQuickStart {
+                    channel_type: "matrix".into(),
+                    alias: "room".into(),
+                    fields: Default::default(),
+                },
+            ));
+        let params = json!({ "submission": submission });
+        let validated = dispatcher.handle_quickstart_validate(&params).unwrap();
+        let applied = dispatcher.handle_quickstart_apply(&params).await.unwrap();
+        assert_eq!(validated["errors"][0]["field"], "channels[0].channel_type");
+        assert_eq!(validated["errors"], applied["errors"]);
+        assert_eq!(dispatcher.ctx.config.revision(), revision);
+        assert_eq!(
+            std::fs::read(&dispatcher.ctx.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(!*reload_rx.borrow());
+    }
+
+    #[tokio::test]
     async fn quickstart_apply_shuts_down_gateway_before_daemon_reload() {
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -47408,6 +47510,7 @@ mod tests {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: Some(control),
+            channel_available: |_| false,
             config_commit_pause: None,
             sessions,
             session_backend: None,
@@ -47451,6 +47554,35 @@ mod tests {
     // isolation of its own, and a successful `config/set` persists through the
     // retained commit's `save_dirty()`. Always hand it a TempDir-rooted config
     // (`make_secret_test_config`), never a bare `Config::default()`.
+
+    #[test]
+    fn config_validate_scopes_to_requested_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("risk_profiles", "standard").unwrap();
+        config.agents.insert(
+            "alpha".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        config.agents.insert(
+            "worker".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.default".into(),
+                risk_profile: "standard".into(),
+                ..Default::default()
+            },
+        );
+        let dispatcher = make_config_set_test_dispatcher(config);
+
+        let scoped = dispatcher
+            .handle_config_validate(&json!({ "agent": "worker" }))
+            .unwrap();
+        assert_eq!(scoped["valid"], true);
+
+        let whole = dispatcher.handle_config_validate(&json!({})).unwrap();
+        assert_eq!(whole["valid"], false);
+        assert!(whole["error"].as_str().unwrap().contains("agents.alpha"));
+    }
 
     #[tokio::test]
     async fn config_delete_refuses_agent_alias_under_destructive_lease_without_live_or_disk_mutation()
@@ -47818,11 +47950,17 @@ mod tests {
     async fn agent_routing_config_edits_retire_the_old_channel_generation() {
         for (prop, value) in [
             ("agents.route_owner.enabled", json!(false)),
-            ("agents.route_owner.channels", json!(["cli"])),
+            (
+                "agents.route_owner.channels",
+                json!(["telegram.route_test"]),
+            ),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut config = make_secret_test_config(&tmp);
             config.create_map_key("agents", "route_owner").unwrap();
+            config
+                .create_map_key("channels.telegram", "route_test")
+                .unwrap();
             config.save().await.unwrap();
             let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
 
@@ -47837,6 +47975,36 @@ mod tests {
                 "{prop} must retire the fixed inbound AgentRouter generation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_routing_edit_does_not_retire_the_channel_generation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("agents", "route_owner").unwrap();
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let before = std::fs::read(&config_path).unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+        let err = dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.route_owner.channels",
+                "value": ["cli"],
+            }))
+            .await
+            .expect_err("a bare CLI flag is not a configured channel alias");
+
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(err.message.contains("[invalid_format]"));
+        assert!(err.message.contains("agents.route_owner.channels[0]"));
+        assert!(
+            dispatcher.ctx.config.read().agents["route_owner"]
+                .channels
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -48305,6 +48473,53 @@ mod tests {
                 .agents
                 .contains_key("referenced")
         );
+    }
+
+    #[tokio::test]
+    async fn config_set_allows_staged_agent_completion() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let mut cfg = make_secret_test_config(&tmp);
+        cfg.create_map_key("providers.models.openai", "primary")
+            .expect("create openai.primary");
+        cfg.create_map_key("risk_profiles", "standard")
+            .expect("create standard risk profile");
+        cfg.save().await.expect("seed config");
+        let dispatcher = make_config_set_test_dispatcher(cfg);
+
+        dispatcher
+            .handle_config_map_key_create(&json!({
+                "path": "agents",
+                "key": "worker"
+            }))
+            .await
+            .unwrap();
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.model_provider",
+                "value": "openai.primary"
+            }))
+            .await
+            .unwrap();
+
+        let staged = dispatcher.ctx.config.read().clone();
+        assert_eq!(staged.agents["worker"].model_provider, "openai.primary");
+        assert!(staged.validate().is_err());
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.risk_profile",
+                "value": "standard"
+            }))
+            .await
+            .unwrap();
+        dispatcher.ctx.config.read().validate().unwrap();
+
+        let disk = std::fs::read_to_string(config_path).unwrap();
+        let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
+        assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
+        assert_eq!(reloaded.agents["worker"].risk_profile, "standard");
     }
 
     #[tokio::test]
@@ -53838,6 +54053,11 @@ mod tests {
             ),
         ] {
             let response = rpc_roundtrip(&mut dispatcher, &mut rx, "config/set", entry).await;
+            assert_eq!(
+                response["error"]["code"],
+                json!(INVALID_PARAMS),
+                "{response}"
+            );
             let message = response["error"]["message"]
                 .as_str()
                 .unwrap_or_else(|| panic!("a lone write must be refused: {response}"));
@@ -54895,6 +55115,7 @@ mod tests {
             config_authority: test_authority.clone(),
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions: Arc::clone(&sessions),
             session_backend: None,
             gateway_sessions: None,
@@ -54951,6 +55172,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            channel_available: |_| false,
             session_backend: None,
             gateway_sessions: None,
             memory: None,
@@ -55142,6 +55364,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            channel_available: |_| false,
             session_backend: None,
             gateway_sessions: None,
             memory: None,
@@ -55593,6 +55816,11 @@ mod tests {
         assert!(
             response.get("error").is_some(),
             "config/set must fail on the blocked path"
+        );
+        assert_eq!(
+            response["error"]["code"],
+            json!(INTERNAL_ERROR),
+            "{response}"
         );
         assert!(
             response["error"]["message"]

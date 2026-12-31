@@ -23,16 +23,18 @@ pub enum WebSearchProvider {
     Autom,
     Sofya,
     SearchApi,
+    TinyFish,
     Perplexity,
     DeepSeek,
     ContextDev,
     Codex,
     Exa,
+    AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -48,11 +50,13 @@ impl WebSearchProvider {
         Self::Autom,
         Self::Sofya,
         Self::SearchApi,
+        Self::TinyFish,
         Self::Perplexity,
         Self::DeepSeek,
         Self::ContextDev,
         Self::Codex,
         Self::Exa,
+        Self::AimlApi,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -76,11 +80,13 @@ impl WebSearchProvider {
             Self::Autom => "autom",
             Self::Sofya => "sofya",
             Self::SearchApi => "searchapi",
+            Self::TinyFish => "tinyfish",
             Self::Perplexity => "perplexity",
             Self::DeepSeek => "deepseek",
             Self::ContextDev => "contextdev",
             Self::Codex => "codex",
             Self::Exa => "exa",
+            Self::AimlApi => "aimlapi",
         }
     }
 
@@ -111,11 +117,13 @@ impl WebSearchProvider {
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
+            "tinyfish" | "tinyfish-search" | "tinyfish_search" => Self::TinyFish,
             "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             "deepseek" => Self::DeepSeek,
             "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
             "codex" => Self::Codex,
             "exa" | "exa-search" | "exa_search" => Self::Exa,
+            "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };
         Some(provider)

@@ -2,6 +2,7 @@
 members = [
   ".",
   "crates/zeroclaw-api",
+  "crates/zeroclaw-gemini-live",
   "crates/zeroclaw-buildinfo",
   "crates/zeroclaw-desktop-proto",
   "crates/zeroclaw-rpc-proto",
@@ -28,6 +29,7 @@ members = [
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
+  "crates/zeroclaw-skills",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
@@ -69,6 +71,13 @@ rust-version = "1.96.0"
 
 [workspace.dependencies]
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# A vendored client for someone else's API, published under the ZeroClaw name
+# because the plain `gemini-live` name on crates.io belongs to an unrelated
+# implementation. The version requirement is what keeps `zeroclaw-channels`
+# packageable — cargo refuses a path-only dependency when publishing, optional
+# or not — and the workspace version is what puts the client in the
+# coordinated release ahead of the channel that uses it.
+zeroclaw-gemini-live = { path = "crates/zeroclaw-gemini-live", version = "0.9.1" }
 zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.1" }
 zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.1" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.1" }
@@ -94,6 +103,7 @@ zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
 zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
+zeroclaw-skills = { path = "crates/zeroclaw-skills", version = "0.9.1" }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
@@ -410,9 +420,9 @@ channels-full = [
     "channel-mattermost", "channel-msteams", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
-    "channel-linq", "channel-nextcloud",
+    "channel-linq", "channel-sendblue", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
-    "channel-whatsapp-cloud", "channel-voice-call",
+    "channel-whatsapp-cloud", "channel-voice-call", "channel-speech-to-speech",
 ]
 
 # Native adapters are opt-in for Cargo-default source builds. Standard
@@ -491,6 +501,7 @@ channel-mqtt = ["zeroclaw-channels/channel-mqtt"]
 channel-filesystem = ["zeroclaw-channels/channel-filesystem"]
 channel-amqp = ["zeroclaw-channels/channel-amqp"]
 channel-linq = ["zeroclaw-channels/channel-linq", "zeroclaw-gateway?/channel-linq"]
+channel-sendblue = ["zeroclaw-channels/channel-sendblue", "zeroclaw-gateway?/channel-sendblue"]
 channel-nextcloud = ["zeroclaw-channels/channel-nextcloud", "zeroclaw-gateway?/channel-nextcloud"]
 channel-mochat = ["zeroclaw-channels/channel-mochat"]
 channel-wechat = ["zeroclaw-channels/channel-wechat", "zeroclaw-gateway?/channel-wechat"]
@@ -501,6 +512,7 @@ channel-webhook = ["zeroclaw-channels/channel-webhook"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server", "zeroclaw-gateway?/channel-acp-server"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud", "zeroclaw-gateway?/channel-whatsapp-cloud"]
 channel-voice-call = ["zeroclaw-channels/channel-voice-call"]
+channel-speech-to-speech = ["zeroclaw-channels/channel-speech-to-speech"]
 channel-line = ["zeroclaw-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.
@@ -595,6 +607,14 @@ ci-all = [
 [profile.dev]
 incremental = true
 opt-level = 0
+
+# Exercise the real password work factors without running the inner loops
+# of the password hash in unoptimized debug code.
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"      # Optimize for size

@@ -100,6 +100,7 @@ pub mod method {
     pub const AUTH_SIGN_OUT: &str = "auth/sign_out";
     pub const CONFIG_LIST: &str = "config/list";
     pub const CONFIG_SET: &str = "config/set";
+    pub const CONFIG_VALIDATE: &str = "config/validate";
     pub const CONFIG_STATUS: &str = "config/status";
     pub const CONFIG_DELETE: &str = "config/delete";
     pub const CONFIG_RELOAD: &str = "config/reload";
@@ -843,6 +844,9 @@ pub(crate) struct InitializeResponse {
     tui_id: Option<String>,
     tui_sig: Option<String>,
     pub(crate) commands: Vec<crate::wire::CommandDescriptor>,
+    /// RPC method names advertised by the daemon in `initialize.capabilities`.
+    /// Empty when the field is absent, matching the daemon's skip-empty encoding.
+    pub(crate) capabilities: Vec<String>,
 }
 
 /// One-release fallback for daemons from the pre-catalogue 0.8.x line, which
@@ -879,6 +883,14 @@ fn parse_initialize_commands(resp: &Value) -> Result<Vec<crate::wire::CommandDes
     }
 }
 
+fn parse_initialize_capabilities(resp: &Value) -> Result<Vec<String>> {
+    match resp.get("capabilities") {
+        Some(capabilities) => serde_json::from_value(capabilities.clone())
+            .context("invalid capabilities in initialize response"),
+        None => Ok(Vec::new()),
+    }
+}
+
 pub(crate) fn parse_initialize_response(resp: &Value) -> Result<InitializeResponse> {
     let server_version = resp
         .get("server_version")
@@ -901,6 +913,7 @@ pub(crate) fn parse_initialize_response(resp: &Value) -> Result<InitializeRespon
             .and_then(Value::as_str)
             .map(String::from),
         commands: parse_initialize_commands(resp)?,
+        capabilities: parse_initialize_capabilities(resp)?,
     })
 }
 
@@ -1505,6 +1518,10 @@ pub struct RpcClient {
     /// Shared TUI command metadata received from the daemon's canonical
     /// command catalogue during initialization.
     commands: Vec<crate::wire::CommandDescriptor>,
+    /// RPC method names advertised by this connection's initialize handshake.
+    /// The daemon's `Method` registry remains the source of truth; this is the
+    /// wire copy ZeroCode uses to gate optional surfaces.
+    capabilities: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -2505,6 +2522,7 @@ impl RpcClient {
             tui_sig: Arc::new(Mutex::new(init.tui_sig)),
             transport: Transport::Local,
             commands: init.commands,
+            capabilities: init.capabilities,
         })
     }
 
@@ -2948,6 +2966,7 @@ impl RpcClient {
             tui_sig,
             transport: Transport::Wss,
             commands: init.commands,
+            capabilities: init.capabilities,
         })
     }
 
@@ -3245,18 +3264,25 @@ impl RpcClient {
         Ok(result.entries)
     }
 
-    pub async fn config_set(
-        &self,
-        prop: &str,
-        value: Value,
-    ) -> Result<Option<crate::wire::PublishedConfigRevision>> {
+    pub async fn config_set(&self, prop: &str, value: Value) -> Result<ConfigSetOutcome> {
         let result: ConfigSetResult = self
             .call(
                 method::CONFIG_SET,
                 serde_json::json!({ "prop": prop, "value": value }),
             )
             .await?;
-        Ok(result.revision)
+        Ok(ConfigSetOutcome {
+            revision: result.revision,
+            pre_existing_validation_error: result.pre_existing_validation_error,
+        })
+    }
+
+    pub async fn config_validate(&self, agent: Option<&str>) -> Result<ConfigValidateResult> {
+        self.call(
+            method::CONFIG_VALIDATE,
+            serde_json::json!({ "agent": agent }),
+        )
+        .await
     }
 
     pub async fn config_delete(&self, prop: &str) -> Result<ConfigDeleteResult> {
@@ -4057,6 +4083,13 @@ impl RpcClient {
         &self.commands
     }
 
+    /// Whether the connected daemon advertised `method` in initialize.
+    pub fn has_capability(&self, method: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|advertised| advertised == method)
+    }
+
     /// List all connected TUI sessions from the daemon registry.
     pub async fn tui_list(&self) -> Result<TuiListResult> {
         self.call(method::TUI_LIST, serde_json::json!({})).await
@@ -4135,6 +4168,7 @@ impl RpcClient {
             tui_sig: Arc::new(Mutex::new(None)),
             transport,
             commands: Vec::new(),
+            capabilities: Vec::new(),
         }
     }
 
@@ -4223,6 +4257,20 @@ pub struct ConfigListResult {
 pub struct ConfigSetResult {
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+    /// A pre-existing validation error on an unrelated section that did not
+    /// block this write; absent when the whole config validates after the
+    /// write.
+    #[serde(default)]
+    pub pre_existing_validation_error: Option<String>,
+}
+
+/// Outcome of one `config/set` write: the committed publication revision
+/// (when the daemon reports one) plus any pre-existing validation error on an
+/// unrelated section that did not block the write.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigSetOutcome {
+    pub revision: Option<crate::wire::PublishedConfigRevision>,
+    pub pre_existing_validation_error: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4253,6 +4301,46 @@ mod initialize_version_tests {
         assert_eq!(parsed.tui_id.as_deref(), Some("tui_1"));
         assert_eq!(parsed.tui_sig.as_deref(), Some("sig_1"));
         assert_eq!(parsed.commands, legacy_tui_command_descriptors());
+        assert!(parsed.capabilities.is_empty());
+    }
+
+    #[test]
+    fn initialize_response_parses_capabilities() {
+        let parsed = parse_initialize_response(&json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": ["sops/list", "session/prompt"]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            parsed.capabilities,
+            vec!["sops/list".to_string(), "session/prompt".to_string()]
+        );
+    }
+
+    #[test]
+    fn initialize_response_preserves_present_empty_capabilities() {
+        let parsed = parse_initialize_response(&json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": []
+        }))
+        .unwrap();
+
+        assert!(parsed.capabilities.is_empty());
+    }
+
+    #[test]
+    fn initialize_response_rejects_invalid_capabilities() {
+        let err = parse_initialize_response(&json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": "sops/list"
+        }))
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("invalid capabilities in initialize response")
+        );
     }
 
     #[test]
@@ -4326,6 +4414,35 @@ mod initialize_version_tests {
 }
 
 #[cfg(test)]
+mod config_set_result_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_pre_existing_validation_error_alongside_revision() {
+        let parsed: ConfigSetResult = serde_json::from_value(json!({
+            "revision": {"epoch": "e", "sequence": 1},
+            "pre_existing_validation_error": "agents.other.model_provider: dangling reference"
+        }))
+        .unwrap();
+        assert!(parsed.revision.is_some());
+        assert_eq!(
+            parsed.pre_existing_validation_error.as_deref(),
+            Some("agents.other.model_provider: dangling reference")
+        );
+    }
+
+    #[test]
+    fn missing_pre_existing_validation_error_defaults_to_none() {
+        let parsed: ConfigSetResult = serde_json::from_value(json!({
+            "revision": {"epoch": "e", "sequence": 1}
+        }))
+        .unwrap();
+        assert!(parsed.pre_existing_validation_error.is_none());
+    }
+}
+
+#[cfg(test)]
 mod initialize_timeout_tests {
     use super::*;
 
@@ -4387,6 +4504,13 @@ pub struct ConfigDeletePlan {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConfigReloadResult {}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConfigValidateResult {
+    pub valid: bool,
+    pub error: Option<String>,
+}
 
 /// One selectable locale (`locales/list`).
 #[derive(Debug, Clone, serde::Deserialize)]

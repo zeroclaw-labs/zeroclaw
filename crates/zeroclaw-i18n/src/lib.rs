@@ -2415,6 +2415,30 @@ mod tests {
         }
     }
 
+    /// Every client shows this refusal, so no locale may drop the port or fall
+    /// back to English.
+    #[test]
+    fn gateway_port_refusal_is_translated_in_every_locale() {
+        let key = "gateway-port-unavailable";
+        let args = [("port", "42618")];
+        let english = get_english_cli_string_with_args(key, &args);
+        assert_eq!(
+            english,
+            "The gateway could not move to port 42618, so nothing was saved. The daemon log has the cause."
+        );
+        for locale in available_locales() {
+            if locale.code == "en" {
+                continue;
+            }
+            let source = builtin_cli_ftl_source(&locale.code)
+                .unwrap_or_else(|| panic!("missing built-in CLI catalogue for {}", locale.code));
+            let refusal = format_ftl_message(source, &locale.code, key, &args)
+                .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+            assert!(refusal.contains("42618"), "{}: {refusal}", locale.code);
+            assert_ne!(refusal, english, "{}", locale.code);
+        }
+    }
+
     #[test]
     fn plugin_config_entry_key_formats_in_every_builtin_locale() {
         let args = [("capability", "Tool"), ("key", "zpi1_fixture")];

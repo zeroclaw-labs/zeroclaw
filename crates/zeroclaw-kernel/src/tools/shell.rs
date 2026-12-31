@@ -1931,11 +1931,13 @@ mod tests {
         let powershell_dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let powershell = powershell_dir.path().join("pwsh");
-            std::fs::write(&powershell, "#!/bin/sh\nexit 99\n").unwrap();
-            std::fs::set_permissions(&powershell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Keep the failing shim bytes outside this process's writes so a
+            // concurrent fork cannot make a later exec fail with ETXTBSY.
+            let fixture =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exit-99.sh");
+            std::os::unix::fs::symlink(&fixture, &powershell)
+                .expect("symlink PowerShell stand-in fixture");
             config.runtime.shell = Some(powershell.to_string_lossy().into_owned());
         }
         #[cfg(target_os = "windows")]
@@ -3767,7 +3769,7 @@ mod tests {
         use crate::security::docker::DockerSandbox;
         use crate::security::{AutonomyLevel, NoopSandbox, SecurityPolicy};
         use std::collections::HashMap;
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         use std::path::PathBuf;
         use std::sync::Arc;
         use zeroclaw_api::tool::Tool;
@@ -3776,8 +3778,10 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let host_shell = root.join("host-only-shell");
         let docker = root.join("docker-recorder");
-        std::fs::write(&host_shell, "#!/bin/sh\nexit 99\n").unwrap();
-        std::fs::set_permissions(&host_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Decoy host shell and recorder both point at checked-in executables so
+        // this test never writes a fresh executable inode.
+        let decoy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exit-99.sh");
+        symlink(&decoy, &host_shell).unwrap();
         // Only the recorder is executed; keep its bytes outside runtime writes.
         let recorder =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docker-recorder.sh");
@@ -3802,7 +3806,10 @@ mod tests {
             NoopSandbox
                 .wrap_shell_command(host_command.as_std_mut(), runtime.shell_program())
                 .unwrap();
-            assert_eq!(host_command.as_std().get_program(), host_shell.as_os_str());
+            assert_eq!(
+                std::fs::canonicalize(host_command.as_std().get_program()).unwrap(),
+                host_shell.canonicalize().unwrap()
+            );
 
             let sandbox =
                 DockerSandbox::with_launcher_for_test(docker.clone(), "alpine:latest".into(), None);
