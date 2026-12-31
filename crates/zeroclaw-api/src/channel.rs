@@ -939,10 +939,12 @@ impl ChannelMessage {
 /// Whether a successful channel send produced equivalent user-visible output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendDelivery {
-    /// The body reached the destination as text, voice, or another equivalent form.
-    Delivered,
-    /// The adapter accepted the call but did not deliver the body.
-    NotDelivered,
+    /// The adapter confirmed a text message.
+    Text,
+    /// The adapter confirmed a voice note.
+    Voice,
+    /// The adapter has no evidence that the body reached its destination.
+    Unconfirmed,
 }
 
 impl SendMessage {
@@ -1186,10 +1188,16 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// `Ok(())` from [`Self::send`] is not always proof of delivery: some
     /// adapters return success after dropping or skipping the body. Callers
     /// that treat a send as a completed delivery, such as the same-turn
-    /// `send_via` duplicate guard, must use this method. The default maps a
-    /// successful [`Self::send`] to [`SendDelivery::Delivered`].
+    /// `send_via` duplicate guard, must use this method. Only adapters that
+    /// can verify the result should opt in to reporting a confirmed modality.
     async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
-        self.send(message).await.map(|()| SendDelivery::Delivered)
+        self.send(message).await.map(|()| SendDelivery::Unconfirmed)
+    }
+
+    /// Would this receipt cover all output of the ordinary reply? Channels
+    /// with destination-specific voice policy must consult it here too.
+    fn matches_final_delivery(&self, delivery: SendDelivery, message: &SendMessage) -> bool {
+        delivery == SendDelivery::Text && !message.force_voice
     }
 
     /// Send the completed assistant response for a turn.

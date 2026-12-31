@@ -9,7 +9,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendDelivery, SendMessage};
 use zeroclaw_config::schema::ProxiedWsStream;
 
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
@@ -592,6 +592,10 @@ impl Channel for DingTalkChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.send_with_delivery(message).await.map(|_| ())
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
         let result = async {
             let webhooks = self.session_webhooks.read().await;
             let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
@@ -640,10 +644,12 @@ impl Channel for DingTalkChannel {
             // success is {"errcode":0,"errmsg":"ok"}. A body that cannot be
             // read means the reply's outcome is unknown, so it is a failed
             // send; a readable body that is not JSON or has no `errcode` is
-            // still taken as delivered.
+            // still accepted by ordinary sends, but cannot confirm delivery.
             let text = resp.text().await.map_err(reqwest::Error::without_url)?;
             let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-            let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(errcode) = result.get("errcode").and_then(|v| v.as_i64()) else {
+                return Ok(SendDelivery::Unconfirmed);
+            };
             if errcode != 0 {
                 let errmsg = result
                     .get("errmsg")
@@ -652,7 +658,7 @@ impl Channel for DingTalkChannel {
                 anyhow::bail!("DingTalk webhook reply error (errcode={errcode}): {errmsg}");
             }
 
-            Ok(())
+            Ok(SendDelivery::Text)
         }
         .await;
         if message.error_notice {
@@ -1359,7 +1365,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let ch = DingTalkChannel::new(
@@ -1373,7 +1379,12 @@ mod tests {
             format!("{}/robot/sendBySession?session=s", server.uri()),
         );
 
-        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Unconfirmed
+        );
     }
 
     #[tokio::test]
@@ -1384,7 +1395,7 @@ mod tests {
                 "errcode": 0,
                 "errmsg": "ok",
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let ch = DingTalkChannel::new(
@@ -1398,7 +1409,12 @@ mod tests {
             format!("{}/robot/sendBySession?session=s", server.uri()),
         );
 
-        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Text
+        );
     }
 
     #[test]

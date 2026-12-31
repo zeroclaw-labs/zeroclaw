@@ -239,6 +239,20 @@ fn classify_telegram_media_error(error: anyhow::Error, captioned: bool) -> anyho
     error
 }
 
+/// A successful HTTP status alone could be a proxy page or a Bot API
+/// rejection. Never include the response body or request URL in this error.
+async fn ensure_telegram_message(response: reqwest::Response, token: &str) -> anyhow::Result<()> {
+    let body = response.json_without_token(token).await.unwrap_or_default();
+    anyhow::ensure!(
+        body["ok"] == true
+            && body["result"]["message_id"]
+                .as_i64()
+                .is_some_and(|id| id > 0),
+        "Telegram did not confirm message delivery"
+    );
+    Ok(())
+}
+
 /// Result of one logical `sendMessage` call after rate-limit handling.
 enum SendMessageAttempt {
     Sent,
@@ -4594,6 +4608,11 @@ impl TelegramChannel {
         (self.voice_peer_resolver)().iter().any(|p| p == recipient)
     }
 
+    fn voice_only(&self, message: &SendMessage) -> bool {
+        !message.suppress_voice
+            && (message.force_voice || self.destination_is_voice_peer(&message.recipient))
+    }
+
     /// Set a per-channel proxy URL that overrides the global proxy config.
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
@@ -6367,6 +6386,7 @@ impl TelegramChannel {
             let body = resp.text_without_token(bot_token).await.unwrap_or_default();
             anyhow::bail!("{method} failed: status={status}, body={body}");
         }
+        ensure_telegram_message(resp, bot_token).await?;
         Ok(audio_len)
     }
 
@@ -7968,7 +7988,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 if let Some(tid) = thread_id {
                     body["message_thread_id"] = serde_json::Value::String(tid.to_string());
                 }
-                match self.send_message_honoring_rate_limit(&body).await? {
+                match self.send_message_honoring_rate_limit(&body, false).await? {
                     SendMessageAttempt::Sent => {}
                     SendMessageAttempt::RateLimited { status, .. }
                     | SendMessageAttempt::Failed { status, .. } => {
@@ -8808,6 +8828,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         chat_id: &str,
         thread_id: Option<&str>,
         skip_chunks: usize,
+        confirm: bool,
     ) -> Result<usize, SendChunksError> {
         let chunks = split_message_for_telegram_keeping_tables(message);
 
@@ -8835,9 +8856,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             }
 
             let (markdown_status, markdown_err) = match self
-                .send_message_honoring_rate_limit(&markdown_body)
+                .send_message_honoring_rate_limit(&markdown_body, confirm)
                 .await
-                .map_err(|e| SendChunksError::at(index, false, e.into()))?
+                .map_err(|e| SendChunksError::at(index, false, e))?
             {
                 SendMessageAttempt::Sent => {
                     if index < chunks.len() - 1 {
@@ -8874,9 +8895,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 plain_body["message_thread_id"] = serde_json::Value::String(tid.to_string());
             }
             match self
-                .send_message_honoring_rate_limit(&plain_body)
+                .send_message_honoring_rate_limit(&plain_body, confirm)
                 .await
-                .map_err(|e| SendChunksError::at(index, false, e.into()))?
+                .map_err(|e| SendChunksError::at(index, false, e))?
             {
                 SendMessageAttempt::Sent => {}
                 SendMessageAttempt::RateLimited {
@@ -8930,10 +8951,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     ) -> Result<usize, SendChunksError> {
         if rich {
             return self
-                .send_rich_text_chunks(message, chat_id, thread_id, skip_chunks, html_fallback_skip)
+                .send_rich_text_chunks(
+                    message,
+                    chat_id,
+                    thread_id,
+                    skip_chunks,
+                    html_fallback_skip,
+                    false,
+                )
                 .await;
         }
-        self.send_html_text_chunks(message, chat_id, thread_id, skip_chunks)
+        self.send_html_text_chunks(message, chat_id, thread_id, skip_chunks, false)
             .await
     }
 
@@ -8944,6 +8972,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         thread_id: Option<&str>,
         skip_chunks: usize,
         html_fallback_skip: usize,
+        confirm: bool,
     ) -> Result<usize, SendChunksError> {
         let chunks = delivery_chunks(message, true);
         for (index, chunk) in chunks.iter().enumerate() {
@@ -8959,9 +8988,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             let resume_html = index == skip_chunks && html_fallback_skip > 0;
             if !resume_html {
                 match self
-                    .send_rich_message_honoring_rate_limit(chat_id, thread_id, &text)
+                    .send_rich_message_honoring_rate_limit(chat_id, thread_id, &text, confirm)
                     .await
-                    .map_err(|error| SendChunksError::at(index, false, error.into()))?
+                    .map_err(|error| SendChunksError::at(index, false, error))?
                 {
                     SendMessageAttempt::Sent => {
                         if index + 1 < chunks.len() {
@@ -8998,6 +9027,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     chat_id,
                     thread_id,
                     if resume_html { html_fallback_skip } else { 0 },
+                    confirm,
                 )
                 .await
             {
@@ -9020,7 +9050,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         chat_id: &str,
         thread_id: Option<&str>,
         markdown: &str,
-    ) -> Result<SendMessageAttempt, reqwest::Error> {
+        confirm: bool,
+    ) -> anyhow::Result<SendMessageAttempt> {
         let mut body = serde_json::json!({
             "chat_id": chat_id,
             "rich_message": { "markdown": markdown },
@@ -9028,7 +9059,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         if let Some(tid) = thread_id {
             body["message_thread_id"] = serde_json::Value::String(tid.to_string());
         }
-        self.post_bot_method_honoring_rate_limit("sendRichMessage", &body)
+        self.post_bot_method_honoring_rate_limit("sendRichMessage", &body, confirm)
             .await
     }
 
@@ -9039,8 +9070,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     async fn send_message_honoring_rate_limit(
         &self,
         body: &serde_json::Value,
-    ) -> Result<SendMessageAttempt, reqwest::Error> {
-        self.post_bot_method_honoring_rate_limit("sendMessage", body)
+        confirm: bool,
+    ) -> anyhow::Result<SendMessageAttempt> {
+        self.post_bot_method_honoring_rate_limit("sendMessage", body, confirm)
             .await
     }
 
@@ -9048,7 +9080,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         &self,
         method: &str,
         body: &serde_json::Value,
-    ) -> Result<SendMessageAttempt, reqwest::Error> {
+        confirm: bool,
+    ) -> anyhow::Result<SendMessageAttempt> {
         let mut retries = 0;
         loop {
             let resp = self
@@ -9059,6 +9092,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .await?;
             let status = resp.status();
             if status.is_success() {
+                if confirm {
+                    // A missing receipt is ambiguous. Do not retry with a
+                    // different format or count the request as delivered.
+                    ensure_telegram_message(resp, &self.bot_token).await?;
+                }
                 return Ok(SendMessageAttempt::Sent);
             }
             let text = resp
@@ -11788,9 +11826,7 @@ impl Channel for TelegramChannel {
         // already streamed earlier this turn is delivered as separate, permanent
         // messages that cannot be retracted; a per-turn voice route governs the
         // final answer only and does not convert or delete that narration.
-        if !message.suppress_voice
-            && (self.destination_is_voice_peer(&message.recipient) || message.force_voice)
-        {
+        if self.voice_only(message) {
             return Ok(());
         }
 
@@ -11848,12 +11884,10 @@ impl Channel for TelegramChannel {
 
     async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
         let content = strip_tool_call_tags(&message.content);
-        let voice_only = !message.suppress_voice
-            && (self.destination_is_voice_peer(&message.recipient) || message.force_voice);
-        if voice_only {
+        if self.voice_only(message) {
             if !self.voice_reply_would_queue(&message.recipient, &content, message.force_voice) {
                 self.send(message).await?;
-                return Ok(SendDelivery::NotDelivered);
+                return Ok(SendDelivery::Unconfirmed);
             }
             // Voice-only `send` returns after queueing TTS. Confirmed delivery
             // waits until Telegram accepts the note, so a later synthesis or
@@ -11862,12 +11896,39 @@ impl Channel for TelegramChannel {
                 .deliver_voice_reply_now(&message.recipient, &content, message.force_voice)
                 .await
             {
-                Ok(()) => Ok(SendDelivery::Delivered),
-                Err(_) => Ok(SendDelivery::NotDelivered),
+                Ok(()) => Ok(SendDelivery::Voice),
+                Err(_) => Ok(SendDelivery::Unconfirmed),
             };
         }
-        self.send(message).await?;
-        Ok(SendDelivery::Delivered)
+        // Body-mode send_via disables inline media. Leave other payloads on
+        // their original path without claiming a receipt for an upload.
+        if message.inline_attachments || content.trim().is_empty() {
+            self.send(message).await?;
+            return Ok(SendDelivery::Unconfirmed);
+        }
+        if !message.suppress_voice {
+            self.try_queue_voice_reply(&message.recipient, &content, None, message.force_voice);
+        }
+        let (chat, thread) = Self::parse_reply_target(&message.recipient);
+        let sent = if self.rich_messages_enabled() {
+            self.send_rich_text_chunks(&content, &chat, thread.as_deref(), 0, 0, true)
+                .await
+        } else {
+            self.send_html_text_chunks(&content, &chat, thread.as_deref(), 0, true)
+                .await
+        };
+        sent.map(|_| SendDelivery::Text).map_err(|e| e.source)
+    }
+
+    fn matches_final_delivery(&self, delivery: SendDelivery, message: &SendMessage) -> bool {
+        if self.voice_only(message) {
+            return delivery == SendDelivery::Voice;
+        }
+        // A voice chat can receive both text and speech. A confirmed text
+        // alone does not cover the additional, asynchronously queued note.
+        delivery == SendDelivery::Text
+            && (message.suppress_voice
+                || !self.voice_reply_would_queue(&message.recipient, &message.content, false))
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
@@ -17592,7 +17653,7 @@ mod tests {
     }
 
     /// Confirmed voice delivery must wait for TTS. A synthesis failure is
-    /// `NotDelivered`, so a later ordinary text reply is not suppressed.
+    /// `Unconfirmed`, so a later ordinary text reply is not suppressed.
     #[tokio::test]
     async fn send_with_delivery_reports_not_delivered_when_forced_voice_tts_fails() {
         use wiremock::matchers::{method, path_regex};
@@ -17652,7 +17713,7 @@ mod tests {
             .expect("send_with_delivery");
         assert_eq!(
             delivery,
-            SendDelivery::NotDelivered,
+            SendDelivery::Unconfirmed,
             "a failed voice note must not count as confirmed delivery"
         );
 

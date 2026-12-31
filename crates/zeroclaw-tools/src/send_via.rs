@@ -144,6 +144,8 @@ impl TurnRoutingEntry {
 /// message, so the ordinary reply is suppressed.
 #[derive(Debug, Clone)]
 pub struct ImmediateSendRecord {
+    /// What the adapter confirmed, independent of the requested modality.
+    pub delivery: SendDelivery,
     /// Resolved channel key the message was sent through (e.g. `"telegram.default"`).
     pub channel_key: String,
     /// Concrete recipient the message was addressed to.
@@ -918,46 +920,30 @@ impl Tool for SendViaTool {
                 .with_inline_attachments(false);
 
             return match channel.send_with_delivery(&message).await {
-                Ok(SendDelivery::Delivered) => {
-                    // Record only a confirmed delivery. `Ok` from `send` is
-                    // not proof the body reached the destination.
-                    let _ = TURN_ROUTING.try_with(|handle| {
-                        if let Some(handle) = handle {
-                            handle
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .immediate_sends
-                                .push(ImmediateSendRecord {
-                                    channel_key: channel_key.clone(),
-                                    recipient: recipient.address.clone(),
-                                    body: body.clone(),
-                                    thread_ts: message.thread_ts.clone(),
-                                    in_reply_to: message.in_reply_to.clone(),
-                                    subject: message.subject.clone(),
-                                    references: message.references.clone(),
-                                    inline_attachments: message.inline_attachments,
-                                });
-                        }
-                    });
-                    let mut output = json!({
-                        "target": channel_key,
-                        "mode": "immediate",
-                        "resolved_modality": modality_str(modality),
-                        "status": "ok"
-                    });
-                    if !attachment_names.is_empty() {
-                        output["attachments"] = json!(attachment_names);
+                Ok(delivery) => {
+                    if delivery != SendDelivery::Unconfirmed {
+                        // Record only a confirmed delivery. `Ok` from `send` is
+                        // not proof the body reached the destination.
+                        let _ = TURN_ROUTING.try_with(|handle| {
+                            if let Some(handle) = handle {
+                                handle
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .immediate_sends
+                                    .push(ImmediateSendRecord {
+                                        delivery,
+                                        channel_key: channel_key.clone(),
+                                        recipient: recipient.address.clone(),
+                                        body: body.clone(),
+                                        thread_ts: message.thread_ts.clone(),
+                                        in_reply_to: message.in_reply_to.clone(),
+                                        subject: message.subject.clone(),
+                                        references: message.references.clone(),
+                                        inline_attachments: message.inline_attachments,
+                                    });
+                            }
+                        });
                     }
-                    if recipient.peer_route.is_some() {
-                        output["destination"] = json!(recipient.address);
-                    }
-                    Ok(ToolResult {
-                        success: true,
-                        output: ToolOutput::json(output),
-                        error: None,
-                    })
-                }
-                Ok(SendDelivery::NotDelivered) => {
                     let mut output = json!({
                         "target": channel_key,
                         "mode": "immediate",
@@ -1204,6 +1190,10 @@ mod tests {
     impl Channel for StubChannel {
         fn name(&self) -> &str {
             &self.name
+        }
+        async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
+            self.send(message).await?;
+            Ok(SendDelivery::Text)
         }
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.sent.write().push(message.clone());
@@ -1671,7 +1661,7 @@ mod tests {
             Ok(())
         }
         async fn send_with_delivery(&self, _message: &SendMessage) -> anyhow::Result<SendDelivery> {
-            Ok(SendDelivery::NotDelivered)
+            Ok(SendDelivery::Unconfirmed)
         }
         async fn listen(
             &self,

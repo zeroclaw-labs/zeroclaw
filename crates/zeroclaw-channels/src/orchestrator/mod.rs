@@ -13263,29 +13263,28 @@ async fn process_channel_message_body(
                 // turn's reply identity, while the ordinary reply preserves
                 // `msg.thread_ts` / `in_reply_to`. A threaded turn must still
                 // receive its in-thread reply.
-                let reply_thread_ts = msg.thread_ts.clone();
-                let reply_in_reply_to = if is_redirect {
-                    None
+                let mut final_message = if is_redirect {
+                    SendMessage::new(&delivered_response, &delivery_recipient)
+                        .in_thread(msg.thread_ts.clone())
+                        .with_routed_peer(turn_route.as_ref().and_then(|route| route.routed_peer()))
                 } else {
-                    Some(msg.id.clone())
+                    SendMessage::reply_to(&msg, &delivered_response)
+                        .with_cancellation(cancellation_token.clone())
                 };
-                // Email subject and References are part of equivalence: an
-                // immediate send that omitted them is not the same message as
-                // the ordinary `reply_to` email, even when the body matches.
-                let (reply_subject, reply_references) = if is_redirect {
-                    (None, Vec::new())
-                } else {
-                    let reply = SendMessage::reply_to(&msg, &delivered_response);
-                    (reply.subject, reply.references)
-                };
+                if suppress_voice_override.unwrap_or(false) {
+                    final_message = final_message.suppress_voice();
+                } else if force_voice_override {
+                    final_message = final_message.force_voice();
+                }
                 let duplicate_of_immediate_send = immediate_sends.iter().any(|s| {
                     Some(s.channel_key.as_str()) == delivery_channel_key.as_deref()
                         && s.recipient == delivery_recipient
                         && s.body == delivered_response.trim()
-                        && s.thread_ts == reply_thread_ts
-                        && s.in_reply_to == reply_in_reply_to
-                        && s.subject == reply_subject
-                        && s.references == reply_references
+                        && s.thread_ts == final_message.thread_ts
+                        && s.in_reply_to == final_message.in_reply_to
+                        && s.subject == final_message.subject
+                        && s.references == final_message.references
+                        && channel.matches_final_delivery(s.delivery, &final_message)
                         && immediate_send_matches_ordinary_inline_payload(s, &delivered_response)
                 });
                 // Preserve the transport result until delivery logging and hooks
@@ -13315,13 +13314,7 @@ async fn process_channel_message_body(
                     // acknowledgement only from `send_final` still need that
                     // completion. Skipping it would leave the inbound message
                     // in the in-progress state.
-                    let completion = if is_redirect {
-                        SendMessage::new(&delivered_response, &delivery_recipient)
-                            .in_thread(msg.thread_ts.clone())
-                    } else {
-                        SendMessage::reply_to(&msg, &delivered_response)
-                    };
-                    if let Err(e) = channel.complete_final_reply(&completion).await {
+                    if let Err(e) = channel.complete_final_reply(&final_message).await {
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(
@@ -13342,21 +13335,8 @@ async fn process_channel_message_body(
                     {
                         let _ = orig_ch.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    let suppress = suppress_voice_override.unwrap_or(false);
-                    // A reply redirected to an external peer's route is posted
-                    // for that peer; the channel renders the mention.
-                    let mut send_msg = SendMessage::new(&delivered_response, &delivery_recipient)
-                        .in_thread(msg.thread_ts.clone())
-                        .with_routed_peer(
-                            turn_route.as_ref().and_then(|route| route.routed_peer()),
-                        );
-                    if suppress {
-                        send_msg = send_msg.suppress_voice();
-                    } else if force_voice_override {
-                        send_msg = send_msg.force_voice();
-                    }
                     channel
-                        .send_final(&send_msg)
+                        .send_final(&final_message)
                         .await
                         .map(|()| ReplyDelivery::Complete)
                 } else if let Some(ref draft_id) = draft_message_id {
@@ -13477,16 +13457,7 @@ async fn process_channel_message_body(
                         }
                     }
                 } else {
-                    // No draft — plain send.
-                    let suppress = suppress_voice_override.unwrap_or(false);
-                    let mut send_msg = SendMessage::reply_to(&msg, &delivered_response)
-                        .with_cancellation(cancellation_token.clone());
-                    if suppress {
-                        send_msg = send_msg.suppress_voice();
-                    } else if force_voice_override {
-                        send_msg = send_msg.force_voice();
-                    }
-                    match channel.send_final(&send_msg).await {
+                    match channel.send_final(&final_message).await {
                         Ok(()) => Ok(ReplyDelivery::Complete),
                         Err(e) => {
                             ::zeroclaw_log::record!(
@@ -31419,6 +31390,14 @@ api_key = "anthropic-key"
             self.channel_name
         }
 
+        async fn send_with_delivery(
+            &self,
+            message: &SendMessage,
+        ) -> anyhow::Result<::zeroclaw_api::channel::SendDelivery> {
+            self.send(message).await?;
+            Ok(::zeroclaw_api::channel::SendDelivery::Text)
+        }
+
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.sent_messages.lock().await.push(message.clone());
             Ok(())
@@ -32370,6 +32349,14 @@ api_key = "anthropic-key"
     impl Channel for RecordingChannel {
         fn name(&self) -> &str {
             "test-channel"
+        }
+
+        async fn send_with_delivery(
+            &self,
+            message: &SendMessage,
+        ) -> anyhow::Result<::zeroclaw_api::channel::SendDelivery> {
+            self.send(message).await?;
+            Ok(::zeroclaw_api::channel::SendDelivery::Text)
         }
 
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
@@ -34463,12 +34450,23 @@ runtime_profile = "hinted"
     /// `"test-channel"` key the orchestrator's registry uses, in a peer group
     /// whose external peer matches the test message's reply target.
     fn send_via_tool_for(channel: Arc<dyn Channel>) -> Box<dyn Tool> {
+        send_via_tool_for_modality(
+            channel,
+            zeroclaw_config::multi_agent::OutputModality::Mirror,
+        )
+    }
+
+    fn send_via_tool_for_modality(
+        channel: Arc<dyn Channel>,
+        output_modality: zeroclaw_config::multi_agent::OutputModality,
+    ) -> Box<dyn Tool> {
         let map: tools::PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         map.write().insert("test-channel".to_string(), channel);
         let mut groups = HashMap::new();
         groups.insert(
             "test-group".to_string(),
             zeroclaw_config::multi_agent::PeerGroupConfig {
+                output_modality,
                 channel: "test-channel".into(),
                 external_peers: vec![zeroclaw_config::multi_agent::PeerUsername::new("chat-42")],
                 ..zeroclaw_config::multi_agent::PeerGroupConfig::default()
@@ -34479,6 +34477,136 @@ runtime_profile = "hinted"
             map,
             Arc::new(move || groups.clone()),
         ))
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_send_via_requires_confirmed_matching_modality() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::OutputModality::{Text, Voice};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        const BODY: &str = "This is a substantive reply long enough to produce a voice note.";
+        // (immediate modality, voice peer, first receipt accepted, text sends, voice sends)
+        for (modality, voice_peer, accepted, texts, voices) in [
+            (Text, true, true, 1, 1),
+            (Voice, false, true, 1, 1),
+            (Text, false, true, 1, 0),
+            (Voice, true, true, 0, 1),
+            (Text, false, false, 2, 0),
+            (Voice, true, false, 0, 2),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/speech"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"mock opus".to_vec()))
+                .mount(&server)
+                .await;
+            let mut guards = Vec::new();
+            for (endpoint, count) in [("sendMessage", texts), ("sendVoice", voices)] {
+                let route = format!("/botfake-token/{endpoint}");
+                if !accepted && count == 2 {
+                    Mock::given(method("POST"))
+                        .and(path(route.clone()))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"ok": false, "description": "rejected"}),
+                        ))
+                        .up_to_n_times(1)
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                }
+                let expected = if !accepted && count == 2 { 1 } else { count };
+                guards.push(
+                    Mock::given(method("POST"))
+                        .and(path(route))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"ok": true, "result": {"message_id": 42}}),
+                        ))
+                        .expect(expected)
+                        .mount_as_scoped(&server)
+                        .await,
+                );
+            }
+
+            let mut config = Config::default();
+            config.tts.enabled = true;
+            config.agents.insert(
+                "test-agent".into(),
+                AliasedAgentConfig {
+                    tts_provider: "openai.default".into(),
+                    channels: vec!["telegram.test".into()],
+                    ..Default::default()
+                },
+            );
+            config.providers.tts.openai.insert(
+                "default".into(),
+                OpenAITtsProviderConfig {
+                    base: TtsProviderConfig {
+                        api_key: Some("test".into()),
+                        model: Some("tts-1".into()),
+                        uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                        voice: Some("alloy".into()),
+                        ..Default::default()
+                    },
+                },
+            );
+            let channel: Arc<dyn Channel> = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "fake-token".into(),
+                    "test",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_voice_peer_resolver(Arc::new(move || {
+                    if voice_peer {
+                        vec!["chat-42".into()]
+                    } else {
+                        vec![]
+                    }
+                }))
+                .with_tts(&config),
+            );
+            let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                channel.clone(),
+                Arc::new(SendViaBodyModelProvider {
+                    body: BODY,
+                    final_text: BODY,
+                }),
+                Config::default(),
+                AliasedAgentConfig::default(),
+                "test-provider",
+                None,
+                Arc::new(NoopObserver),
+                vec![send_via_tool_for_modality(channel.clone(), modality)],
+            );
+            // Use the same key as the tool and turn fixture. Only actual
+            // delivery requests should contribute to the counts above.
+            let runtime = Arc::get_mut(&mut ctx).unwrap();
+            runtime.channels_by_name = Arc::new(HashMap::from([("test-channel".into(), channel)]));
+            runtime.show_tool_calls = false;
+            runtime.ack_reactions = false;
+            process_channel_message(
+                ctx,
+                message_sent_hook_test_message(),
+                CancellationToken::new(),
+            )
+            .await;
+            // Ordinary voice sends queue their upload in a background task.
+            // Zero-count expectations are verified when the guards drop.
+            for (guard, count) in guards.iter().zip([texts, voices]) {
+                if count == 0 {
+                    continue;
+                }
+                tokio::time::timeout(Duration::from_secs(5), guard.wait_until_satisfied())
+                    .await
+                    .unwrap_or_else(|_| panic!("missing send for {modality:?} voice_peer={voice_peer} accepted={accepted}"));
+            }
+        }
     }
 
     /// Regression for the same-turn duplicate-delivery guard: a model that
@@ -34741,13 +34869,6 @@ runtime_profile = "hinted"
             }
             async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
                 self.inner.send(message).await
-            }
-            async fn send_with_delivery(
-                &self,
-                message: &SendMessage,
-            ) -> anyhow::Result<::zeroclaw_api::channel::SendDelivery> {
-                self.inner.send(message).await?;
-                Ok(::zeroclaw_api::channel::SendDelivery::NotDelivered)
             }
             async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
                 self.inner.send_final(message).await
