@@ -6495,6 +6495,25 @@ impl TelegramChannel {
 
     fn contains_bot_mention(text: &str, bot_username: &str) -> bool {
         !Self::find_bot_mention_spans(text, bot_username).is_empty()
+            || Self::is_command_for_bot(text, bot_username)
+    }
+
+    /// Whether `text` starts with a bot command addressed to this bot, such as
+    /// `/new@mybot`. Telegram clients append the bot's username when a command
+    /// is picked from the menu in a group, and the `@` there follows a
+    /// username character, so `find_bot_mention_spans` does not see it.
+    fn is_command_for_bot(text: &str, bot_username: &str) -> bool {
+        let bot_username = bot_username.trim_start_matches('@');
+        if bot_username.is_empty() {
+            return false;
+        }
+        text.split_whitespace()
+            .next()
+            .and_then(|token| token.strip_prefix('/'))
+            .and_then(|command| command.split_once('@'))
+            .is_some_and(|(command, target)| {
+                !command.is_empty() && target.eq_ignore_ascii_case(bot_username)
+            })
     }
 
     fn normalize_incoming_content(text: &str, _bot_username: &str) -> Option<String> {
@@ -25850,6 +25869,47 @@ mod tests {
             "mybot"
         ));
         assert!(!TelegramChannel::contains_bot_mention("", "mybot"));
+    }
+
+    #[test]
+    fn parse_update_message_mention_only_group_accepts_command_addressed_to_bot() {
+        let mention_only = true;
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            mention_only,
+        );
+        *ch.bot_username.lock() = Some("mybot".to_string());
+
+        let update = |text: &str| {
+            serde_json::json!({
+                "update_id": 12,
+                "message": {
+                    "message_id": 46,
+                    "text": text,
+                    "from": { "id": 555, "username": "alice" },
+                    "chat": { "id": -100_200_300, "type": "supergroup" }
+                }
+            })
+        };
+
+        let parsed = ch
+            .parse_update_message(&update("/new@MyBot"))
+            .expect("command addressed to the bot should parse");
+        assert_eq!(parsed.content, "/new@MyBot");
+        assert!(
+            ch.parse_update_message(&update("/models@mybot list"))
+                .is_some()
+        );
+
+        assert!(ch.parse_update_message(&update("/new@otherbot")).is_none());
+        assert!(ch.parse_update_message(&update("/new@mybot2")).is_none());
+        assert!(ch.parse_update_message(&update("/new")).is_none());
+        assert!(
+            ch.parse_update_message(&update("mail me at x@mybot"))
+                .is_none()
+        );
     }
 
     #[test]
