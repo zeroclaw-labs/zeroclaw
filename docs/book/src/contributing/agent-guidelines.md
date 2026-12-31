@@ -49,7 +49,7 @@ Do not maintain another crate or repository inventory here. Use [Crates](../arch
 
 ## Stability And Risk
 
-[Stability tiers](../maintainers/stability-tiers.md) records the current tier of each component, what each tier promises and how a tier changes. It is the canonical source for current assignments; do not copy them into another hand-maintained list. The versioning policy lives in [FND-001](../foundations/fnd-001-intentional-architecture.md#what-breaking-means-for-the-product-version). Component-local `AGENTS.md` files and plugin registry manifests are the target ownership model.
+[Stability tiers](../maintainers/stability-tiers.md) explains what each tier promises and how a tier changes. The page renders the current assignments from `docs/book/stability-tiers.toml`. Do not copy them into another hand-maintained list. Edit that registry and run `cargo generate stability-tiers` when recording a team decision. The versioning policy lives in [FND-001](../foundations/fnd-001-intentional-architecture.md#what-breaking-means-for-the-product-version). Component-local `AGENTS.md` files and plugin registry manifests are the target ownership model.
 
 ### Current Stability Assignments
 

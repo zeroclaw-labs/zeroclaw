@@ -48,6 +48,8 @@ case "$*" in
   'update --workspace --offline') exit "${BUMP_TEST_OFFLINE:-0}" ;;
   'update --workspace') exit "${BUMP_TEST_ONLINE:-0}" ;;
   'generate installers') exit "${BUMP_TEST_INSTALLERS:-0}" ;;
+  'generate stability-tiers') exit "${BUMP_TEST_TIERS:-0}" ;;
+  'generate stability-tiers --report') exit "${BUMP_TEST_REPORT:-0}" ;;
   *) exit 90 ;;
 esac
 """)
@@ -89,7 +91,10 @@ exec /bin/bash "$@"
     def test_release_success_runs_all_generators_from_repo(self):
         result = self.run_bump("--release", "0.8.6")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.calls.read_text().splitlines(), ["update --workspace --offline", "nix", "generate installers"])
+        self.assertEqual(self.calls.read_text().splitlines(), [
+            "update --workspace --offline", "nix", "generate installers",
+            "generate stability-tiers", "generate stability-tiers --report",
+        ])
         self.assertIn('version = "0.8.6"', (self.root / "Cargo.toml").read_text())
         self.assertIn("version-v0.8.6-blue", (self.root / "README.md").read_text())
 
@@ -152,6 +157,8 @@ esac
             ({"BUMP_TEST_OFFLINE": "1", "BUMP_TEST_ONLINE": "1"}, "cargo update --workspace failed"),
             ({"BUMP_TEST_NIX": "1"}, "refresh-nix-hashes.sh failed"),
             ({"BUMP_TEST_INSTALLERS": "1"}, "cargo generate installers failed"),
+            ({"BUMP_TEST_TIERS": "1"}, "cargo generate stability-tiers failed"),
+            ({"BUMP_TEST_REPORT": "1"}, "stability review report failed"),
         )
         for failure_env, message in failures:
             with self.subTest(message=message):
@@ -190,6 +197,11 @@ esac
     def test_installer_failure_is_not_success(self):
         result = self.run_bump("--release", "0.8.6", BUMP_TEST_INSTALLERS="1")
         self.assert_incomplete(result, "cargo generate installers failed")
+
+    def test_nonrelease_bump_does_not_touch_the_stability_page(self):
+        result = self.run_bump("0.8.6")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("stability-tiers", self.calls.read_text())
 
     def test_regular_local_mode_remains_best_effort(self):
         result = self.run_bump("0.8.6", BUMP_TEST_INSTALLERS="1")

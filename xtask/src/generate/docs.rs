@@ -208,16 +208,25 @@ const WINDOWS_PREBUILT_ZONE: &str = "windows-prebuilt-powershell";
 const UNIX_FAST_COMMAND_ZONE: &str = "unix-fast-command";
 const README_UNIX_FAST_ZONE: &str = "readme-unix-fast";
 
-fn markdown_begin(zone: &str) -> String {
-    format!("<!-- >>> generated:{zone} by `cargo generate installers` - do not edit <<< -->")
+pub(super) fn markdown_begin(zone: &str, command: &str) -> String {
+    format!("<!-- >>> generated:{zone} by `cargo generate {command}` - do not edit <<< -->")
 }
 
-fn markdown_end(zone: &str) -> String {
+pub(super) fn markdown_end(zone: &str) -> String {
     format!("<!-- >>> end generated:{zone} <<< -->")
 }
 
 fn splice_markdown(current: &str, zone: &str, body: &str) -> anyhow::Result<String> {
-    let begin = markdown_begin(zone);
+    splice_generated(current, "installers", zone, body)
+}
+
+pub(super) fn splice_generated(
+    current: &str,
+    command: &str,
+    zone: &str,
+    body: &str,
+) -> anyhow::Result<String> {
+    let begin = markdown_begin(zone, command);
     let end = markdown_end(zone);
     let begin_count = current.match_indices(&begin).count();
     let end_count = current.match_indices(&end).count();
@@ -569,7 +578,7 @@ mod tests {
         let guide = std::fs::read_to_string(root().join("docs/book/src/setup/windows.md")).unwrap();
         let duplicate = format!(
             "{guide}\n{}\n{}",
-            markdown_begin(WINDOWS_PREBUILT_ZONE),
+            markdown_begin(WINDOWS_PREBUILT_ZONE, "installers"),
             markdown_end(WINDOWS_PREBUILT_ZONE)
         );
         assert!(render_windows_guide(&root(), &duplicate).is_err());
