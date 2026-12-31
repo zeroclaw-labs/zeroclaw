@@ -170,6 +170,92 @@ struct NativeToolFunctionSpec {
     parameters: Arc<serde_json::Value>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct NativeToolCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    function: NativeFunctionCall,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NativeFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeChatResponse {
+    choices: Vec<NativeChoice>,
+    #[serde(default)]
+    usage: Option<UsageInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageInfo {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    /// Per-category prompt-token breakdown. Only present when the upstream
+    /// provider returns cached-token accounting. Absent for providers that
+    /// do not support prompt caching.
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    /// Tokens written into the upstream prompt cache on this request.
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+impl UsageInfo {
+    fn into_token_usage(self) -> TokenUsage {
+        let (cached_input_tokens, cache_creation_input_tokens) = self
+            .prompt_tokens_details
+            .map_or((None, None), |d| (d.cached_tokens, d.cache_write_tokens));
+        TokenUsage {
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            cached_input_tokens,
+            cache_creation_input_tokens,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeChoice {
+    message: NativeResponseMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeResponseMessage {
+    #[serde(default)]
+    content: Option<String>,
+    /// Reasoning/thinking models may return output in `reasoning_content`.
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<NativeToolCall>>,
+}
+
 /// Typed builder for [`OpenRouterModelProvider`].
 ///
 /// Only `alias` is required. `credential` treats whitespace-only inputs
@@ -770,6 +856,99 @@ impl OpenRouterModelProvider {
     }
 }
 
+impl OpenRouterModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "openrouter: API key not configured"
+            );
+            anyhow::Error::msg(
+                "OpenRouter API key not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
+            )
+        })?;
+
+        let tools = Self::convert_tools(request.tools);
+        let native_request = NativeChatRequest {
+            model: model.to_string(),
+            messages: Self::convert_messages_with_policy(
+                request.messages,
+                self.tool_result_image_policy,
+            ),
+            temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            tools,
+            max_tokens: self.max_tokens,
+            stream: None,
+        };
+
+        let body = self.merge_extra_body(&native_request)?;
+        let client = match budget {
+            Some(_) => {
+                crate::bounded::timeout_client("model_provider.openrouter", self.timeout_secs)?
+            }
+            None => self.http_client(),
+        };
+        let request = client
+            .post(self.chat_completions_url())
+            .header("Authorization", format!("Bearer {credential}"))
+            .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
+            .header("X-Title", "ZeroClaw")
+            .header("X-OpenRouter-Categories", "personal-agent,cli-agent")
+            .json(&body);
+        let response = crate::bounded::send(request, budget, None).await?;
+
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenRouter", response).await);
+        }
+
+        let resp_body = Self::read_response_body("OpenRouter", response).await?;
+        let native_response = Self::parse_response_body::<NativeChatResponse>(
+            "OpenRouter",
+            &resp_body,
+            "native chat",
+        )?;
+        // OpenRouter reports cache reads/writes under
+        // `usage.prompt_tokens_details` and reasoning tokens under
+        // `usage.completion_tokens_details`; absent fields map to `None`.
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "openrouter: empty choices in response"
+                );
+                anyhow::Error::msg("No response from OpenRouter")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl ModelProvider for OpenRouterModelProvider {
     // ── ModelProvider-family defaults ──
@@ -1251,7 +1430,28 @@ impl ModelProvider for OpenRouterModelProvider {
             &resp_body,
             "native chat",
         )?;
-        native_response.into_response("OpenRouter")
+
+        // OpenRouter reports cache reads/writes under
+        // `usage.prompt_tokens_details` and reasoning tokens under
+        // `usage.completion_tokens_details`; absent fields map to `None`.
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "openrouter: empty choices in response"
+                );
+                anyhow::Error::msg("No response from OpenRouter")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
     }
 }
 
@@ -2459,6 +2659,7 @@ data: [DONE]
             .into_response("OpenRouter")
             .expect("response")
             .usage
+            .map(UsageInfo::into_token_usage)
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
@@ -2476,11 +2677,73 @@ data: [DONE]
             .into_response("OpenRouter")
             .expect("response")
             .usage
+            .map(UsageInfo::into_token_usage)
             .expect("usage should be Some");
         assert!(
             usage.cached_input_tokens.is_none(),
             "absent details should map to None (providers without caching are unaffected)"
         );
+    }
+
+    #[tokio::test]
+    async fn native_chat_keeps_cache_write_and_reasoning_tokens_from_usage() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 300,
+                        "total_tokens": 1500,
+                        "prompt_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 256},
+                        "completion_tokens_details": {"reasoning_tokens": 120}
+                    }
+                }))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let provider = OpenRouterModelProvider::builder("test")
+            .test_base_url(&base)
+            .credential(Some("test-key"))
+            .build();
+        let messages = [ChatMessage::user("hi")];
+
+        let native = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "test/model",
+                Some(0.0),
+            )
+            .await?;
+        let tools = [
+            json!({"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}}),
+        ];
+        let with_tools = provider
+            .chat_with_tools(&messages, &tools, "test/model", Some(0.0))
+            .await?;
+        server.abort();
+
+        for usage in [native.usage, with_tools.usage] {
+            let usage = usage.expect("usage should be reported");
+            assert_eq!(usage.input_tokens, Some(1200));
+            assert_eq!(usage.output_tokens, Some(300));
+            assert_eq!(usage.cached_input_tokens, Some(800));
+            assert_eq!(usage.cache_creation_input_tokens, Some(256));
+            assert_eq!(usage.reasoning_tokens, Some(120));
+        }
+        Ok(())
     }
 
     // ═══════════════════════════════════════════════════════════════════════

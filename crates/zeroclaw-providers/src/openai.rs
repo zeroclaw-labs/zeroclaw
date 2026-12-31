@@ -57,6 +57,8 @@ struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
 }
 
@@ -120,6 +122,8 @@ struct NativeChatRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
 }
@@ -497,6 +501,18 @@ impl OpenAiModelProvider {
         .resolve_level(level, None, None)
     }
 
+    /// Output cap as `(max_tokens, max_completion_tokens)`. OpenAI's own Chat
+    /// Completions API deprecated `max_tokens` and rejects it on reasoning
+    /// models (o-series, gpt-5), while `max_completion_tokens` works on every
+    /// model. Other endpoints served through this provider keep `max_tokens`.
+    fn output_token_limits(&self) -> (Option<u32>, Option<u32>) {
+        if self.base_url == BASE_URL {
+            (None, self.max_tokens)
+        } else {
+            (self.max_tokens, None)
+        }
+    }
+
     /// Entry point. Only `alias` is required; every other field is set
     /// via a labelled chain method on the returned [`OpenAiBuilder`].
     pub fn builder(alias: &str) -> OpenAiBuilder {
@@ -681,6 +697,114 @@ impl OpenAiModelProvider {
     }
 }
 
+impl OpenAiModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "openai: API key not configured"
+            );
+            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+        })?;
+
+        let tools = Self::convert_tools(request.tools);
+        let tools_count = tools.as_ref().map_or(0, Vec::len);
+        let effort = self.profile_effort(
+            model,
+            request.thinking_level,
+            tools_count > 0,
+            ReasoningCall::Turn,
+        );
+        let adjusted_temperature = profile_temperature(
+            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
+            effort,
+        );
+        let (max_tokens, max_completion_tokens) = self.output_token_limits();
+        let native_request = NativeChatRequest {
+            model: model.to_string(),
+            messages: Self::convert_messages(request.messages),
+            temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            parallel_tool_calls: (tools_count > 0
+                && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+                && self.supports_single_tool_rounds(model))
+            .then_some(false),
+            tools,
+            max_tokens,
+            max_completion_tokens,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
+        };
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                    .with_attrs(::serde_json::json!({
+                        "provider": "openai",
+                        "alias": &self.alias,
+                        "request_api": "chat_completions",
+                        "model": model,
+                        "stream": false,
+                        "tools_count": tools_count,
+                        "tool_choice": native_request.tool_choice.as_deref(),
+                    })),
+                "openai provider request prepared"
+            );
+        }
+
+        let client = match budget {
+            Some(_) => crate::bounded::timeout_client("model_provider.openai", self.timeout_secs)?,
+            None => self.http_client(),
+        };
+        let request = client
+            .post(format!("{}/chat/completions", self.base_url))
+            .header("Authorization", format!("Bearer {credential}"))
+            .json(&native_request);
+        let response = crate::bounded::send(request, budget, None).await?;
+
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenAI", response).await);
+        }
+
+        let native_response: NativeChatResponse = response.json().await?;
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "openai: empty choices in response"
+                );
+                anyhow::Error::msg("No response from OpenAI")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl ModelProvider for OpenAiModelProvider {
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
@@ -735,6 +859,7 @@ impl ModelProvider for OpenAiModelProvider {
             content: message.to_string(),
         });
 
+        let (max_tokens, max_completion_tokens) = self.output_token_limits();
         let request = ChatRequest {
             model: model.to_string(),
             messages,
@@ -742,7 +867,8 @@ impl ModelProvider for OpenAiModelProvider {
             top_p: self.top_p,
             top_k: self.top_k,
             min_p: self.min_p,
-            max_tokens: self.max_tokens,
+            max_tokens,
+            max_completion_tokens,
             reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
 
@@ -927,6 +1053,7 @@ impl ModelProvider for OpenAiModelProvider {
             )
         };
 
+        let (max_tokens, max_completion_tokens) = self.output_token_limits();
         let native_request = NativeChatRequest {
             model: model.to_string(),
             messages: Self::convert_messages(messages),
@@ -940,7 +1067,8 @@ impl ModelProvider for OpenAiModelProvider {
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
             parallel_tool_calls: None,
-            max_tokens: self.max_tokens,
+            max_tokens,
+            max_completion_tokens,
             reasoning_effort: None,
         };
 
@@ -3717,6 +3845,7 @@ mod tests {
             top_k: None,
             min_p: None,
             max_tokens: None,
+            max_completion_tokens: None,
             reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -3738,6 +3867,7 @@ mod tests {
             top_k: None,
             min_p: None,
             max_tokens: None,
+            max_completion_tokens: None,
             reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -4847,5 +4977,180 @@ mod tests {
             }),
             "Responses payload must include an input_image part: {responses_content:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_provider_reuses_pooled_keepalive_connections() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OpenAiResponsesModelProvider::builder("openai.responses.pool")
+            .credential(Some("sk-test"))
+            .api_url(&format!("http://{addr}/responses"))
+            .build();
+        let url = format!("http://{addr}/responses");
+
+        // Retry across a few short trials so parallel `#[tokio::test]` runtimes
+        // evicting the process-global cache entry cannot cause flakiness under
+        // plain `cargo test`; a per-call client can never complete 3 requests
+        // on <= 1 accepted TCP connection.
+        let mut streaming_reused = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                streaming_reused = true;
+                break;
+            }
+        }
+        assert!(
+            streaming_reused,
+            "consecutive streaming_client() calls must reuse a pooled TCP connection"
+        );
+
+        let mut http_reused = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                http_reused = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            http_reused,
+            "consecutive http_client() calls must reuse a pooled TCP connection"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    async fn chat_completions_body(
+        provider: &OpenAiModelProvider,
+        server: &fixture::Server,
+    ) -> serde_json::Value {
+        let messages = [ChatMessage::user("fixture")];
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+        provider
+            .chat_with_attempt_budget(
+                request,
+                "gpt-5",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                &budget,
+            )
+            .await
+            .unwrap();
+        server.requests.lock()[0].1.clone()
+    }
+
+    #[tokio::test]
+    async fn chat_completions_sends_max_completion_tokens_to_openai() {
+        let server = fixture::server(vec![fixture::Reply::json(200, fixture::CHAT_OK)]).await;
+        let provider = OpenAiModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .max_tokens(Some(512))
+            .build();
+        let body =
+            fixture::at_endpoint(&server.url, chat_completions_body(&provider, &server)).await;
+        assert_eq!(body["max_completion_tokens"], 512, "{body}");
+        assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_keeps_max_tokens_for_custom_endpoints() {
+        let server = fixture::server(vec![fixture::Reply::json(200, fixture::CHAT_OK)]).await;
+        let provider = OpenAiModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .base_url(&server.url)
+            .max_tokens(Some(512))
+            .build();
+        let body = chat_completions_body(&provider, &server).await;
+        assert_eq!(body["max_tokens"], 512, "{body}");
+        assert!(body.get("max_completion_tokens").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenAiModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn responses_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+        ])
+        .await;
+        let provider = OpenAiResponsesModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }

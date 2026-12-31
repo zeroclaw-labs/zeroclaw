@@ -848,6 +848,11 @@ pub struct ModelProviderRuntimeOptions {
     pub tool_result_image_policy: zeroclaw_config::schema::ToolResultImagePolicy,
 }
 
+/// Default HTTP timeout for provider families that usually point at a local
+/// inference server. Local inference is CPU/GPU-bound, so it gets more
+/// headroom than the 120 s default used for hosted APIs.
+pub(crate) const LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT: u64 = 600;
+
 fn is_ollama_provider_family(family: &str, options: &ModelProviderRuntimeOptions) -> bool {
     family == "ollama"
         || options
