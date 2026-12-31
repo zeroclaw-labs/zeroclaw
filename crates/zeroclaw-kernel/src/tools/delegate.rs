@@ -9,7 +9,7 @@ use crate::agent::loop_::{
     TOOL_LOOP_SESSION_KEY, TOOL_LOOP_THREAD_ID, ToolLoop, apply_text_tool_prompt_policy,
     run_tool_call_loop,
 };
-use crate::agent::prompt::{PromptContext, SystemPromptBuilder};
+use crate::agent::prompt::{PromptContext, SystemPromptBuilder, goal_channel_excludes};
 use crate::approval::{ApprovalManager, ApprovalRequirement};
 use crate::live_config_authority::{AgentExecutionAdmission, AgentExecutionCapability};
 use crate::observability::traits::{Observer, ObserverEvent, ObserverMetric};
@@ -3043,6 +3043,34 @@ impl DelegateTool {
 
 #[async_trait]
 impl Tool for DelegateTool {
+    fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+        !matches!(
+            args.get("action")
+                .and_then(serde_json::Value::as_str)
+                .and_then(DelegateAction::parse),
+            Some(
+                DelegateAction::CheckResult
+                    | DelegateAction::ListResults
+                    | DelegateAction::CancelTask
+                    | DelegateAction::AwaitSessions
+            )
+        )
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: serde_json::Value,
+        context: &zeroclaw_api::tool::ToolExecutionContext,
+    ) -> anyhow::Result<ToolResult> {
+        if self.may_invoke_agent_child(&args)
+            && (context.is_goal_foreground()
+                || crate::goal_accounting::GoalForegroundContext::is_participating())
+        {
+            context.scope_only(self.execute(args)).await
+        } else {
+            context.run(self.execute(args)).await
+        }
+    }
     fn requires_unrestricted_principal(&self) -> bool {
         true
     }
@@ -3236,6 +3264,60 @@ impl Tool for DelegateTool {
             DelegateAction::Delegate => {}
         }
 
+        let goal_context = crate::goal_accounting::GoalForegroundContext::current_for_child()
+            .map_err(|error| error.context(zeroclaw_api::tool::GoalChildOperationError))?;
+        if let Some(context) = goal_context.as_ref() {
+            let refusal = if context.depth() >= 1 {
+                Some("goal-mode-child-recursion-disallowed")
+            } else if args
+                .get("parallel")
+                .is_some_and(serde_json::Value::is_array)
+                || args.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+                || args.get("detached").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                Some("goal-mode-child-foreground-only")
+            } else {
+                None
+            };
+            if let Some(key) = refusal {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(crate::i18n::get_required_cli_string(key)),
+                });
+            }
+            if context.token().is_cancelled()
+                || context
+                    .deadline()
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            {
+                return Err(
+                    anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled)
+                        .context(zeroclaw_api::tool::GoalChildOperationError),
+                );
+            }
+        }
+
+        // Spawned tasks do not inherit the Goal's task-local accounting scope.
+        // Restore only if Goal policy permits them and each child is admitted
+        // and settled exactly once against the parent Goal.
+        let spawned = args
+            .get("parallel")
+            .is_some_and(serde_json::Value::is_array)
+            || args.get("background").and_then(serde_json::Value::as_bool) == Some(true);
+        if spawned
+            && (zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "delegate-goal-spawn-unavailable",
+                )),
+            });
+        }
+
         // --- Parallel mode ---
         if let Some(parallel_agents) = args.get("parallel").and_then(|v| v.as_array()) {
             return self.execute_parallel(parallel_agents, &args).await;
@@ -3300,6 +3382,13 @@ impl Tool for DelegateTool {
         }
 
         // --- Synchronous delegation (original path) ---
+        if let Some(context) = goal_context {
+            return context
+                .child()
+                .scope(self.execute_sync(agent_name, prompt, &args))
+                .await
+                .map_err(|error| error.context(zeroclaw_api::tool::GoalChildOperationError));
+        }
         self.execute_sync(agent_name, prompt, &args).await
     }
 }
@@ -3565,22 +3654,21 @@ impl DelegateTool {
         // agentic delegate test aborted with SIGABRT in CI), so it lives on
         // the heap, as the background and parallel spawn sites already do
         // for the same reason.
-        run_delegate_with_cost_scope(
-            cost_ctx,
-            Box::pin(self.execute_sync_dispatched(
-                agent_name,
-                agent_config,
-                authoritative_config,
-                prompt,
-                context,
-                &legacy_provider_type,
-                credential.as_deref(),
-                temperature,
-                agentic,
-                admission,
-            )),
-        )
-        .await
+        let dispatched: std::pin::Pin<
+            Box<dyn Future<Output = anyhow::Result<ToolResult>> + Send + '_>,
+        > = Box::pin(self.execute_sync_dispatched(
+            agent_name,
+            agent_config,
+            authoritative_config,
+            prompt,
+            context,
+            &legacy_provider_type,
+            credential.as_deref(),
+            temperature,
+            agentic,
+            admission,
+        ));
+        run_delegate_with_cost_scope(cost_ctx, dispatched).await
     }
 
     /// Provider resolution plus the agentic/non-agentic dispatch for a sync
@@ -3601,6 +3689,21 @@ impl DelegateTool {
         agentic: bool,
         admission: DelegateAdmission,
     ) -> anyhow::Result<ToolResult> {
+        // Only the serialized foreground child owns a path that settles the
+        // single call against the Goal. A bare usage fence isn't that owner.
+        if !agentic
+            && crate::goal_accounting::GoalForegroundContext::current().is_none()
+            && (zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "delegate-goal-usage-unavailable",
+                )),
+            });
+        }
         // Create model_provider for this agent
         let (model_provider, provider_type, model) = match self.build_target_provider_from_config(
             agent_name,
@@ -3611,6 +3714,9 @@ impl DelegateTool {
         ) {
             Ok(provider) => provider,
             Err(e) => {
+                if crate::goal_accounting::GoalForegroundContext::current().is_some() {
+                    return Err(e);
+                }
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
@@ -3709,8 +3815,155 @@ impl DelegateTool {
                 })
             });
         let dispatcher = ProviderDispatch::from_ref(&*model_provider);
-        // A single-call background delegate has no tool loop to observe, so
-        // its one model request and the reply are recorded here.
+        if let Some(context) = crate::goal_accounting::GoalForegroundContext::current() {
+            crate::agent::turn::provider_call::enforce_tool_loop_budget().map_err(|error| {
+                if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                    // This non-agentic child has executed no local tool phase.
+                    zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, true).into()
+                } else {
+                    error
+                }
+            })?;
+            if context.token().is_cancelled()
+                || context
+                    .deadline()
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            {
+                return Err(zeroclaw_api::tool::ToolExecutionCancelled.into());
+            }
+            let _goal_admission = crate::agent::cost::admit_goal_operation_if_scoped(
+                &agent_config.model_provider,
+                &model,
+            )
+            .await?;
+            let local_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+            let deadline = context
+                .deadline()
+                .map_or(local_deadline, |parent| parent.min(local_deadline));
+            let cancelled = || anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled);
+            let timed_out = || {
+                context.token().cancel();
+                cancelled().context(zeroclaw_api::turn_stop::TurnStop::recoverable(
+                    zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout,
+                    format!("Agent '{agent_name}' timed out after {timeout_secs}s"),
+                ))
+            };
+            let interruption = || {
+                if context.token().is_cancelled() {
+                    Some(cancelled())
+                } else if tokio::time::Instant::now() >= deadline {
+                    Some(timed_out())
+                } else {
+                    None
+                }
+            };
+            let release = |error| async {
+                match crate::agent::cost::release_unstarted_goal_operation_if_scoped().await {
+                    Ok(()) => error,
+                    Err(secondary) => crate::agent::cost::with_settlement_failure(error, secondary),
+                }
+            };
+            if let Some(error) = interruption() {
+                return Err(release(error).await);
+            }
+            let start = match crate::agent::cost::begin_goal_dispatch_if_scoped().await {
+                Ok(start) => start,
+                Err(error) => return Err(release(error).await),
+            };
+            if let Some(error) = interruption() {
+                drop(start);
+                return Err(release(error).await);
+            }
+            let accounting = crate::agent::cost::new_provider_attempt_scope();
+            let mut dispatch_polled = false;
+            let outcome = {
+                let call = crate::agent::cost::release_after_first_poll(start, async {
+                    dispatch_polled = true;
+                    // A refused Goal operation must not announce a model request.
+                    if let Some(sink) = self.progress.as_deref() {
+                        sink.set_timeout_budget(timeout_secs);
+                        sink.note_model_request();
+                    }
+                    accounting
+                        .scope(zeroclaw_providers::dispatch::with_exact_dispatch_route(
+                            agent_config.model_provider.to_string(),
+                            model.clone(),
+                            dispatcher.chat_with_system(
+                                system_prompt_ref,
+                                &full_prompt,
+                                &model,
+                                temperature,
+                            ),
+                        ))
+                        .await
+                });
+                tokio::select! {
+                    biased;
+                    () = context.token().cancelled() => Err(cancelled()),
+                    () = tokio::time::sleep_until(deadline) => Err(timed_out()),
+                    result = call => Ok(result),
+                }
+            };
+            if dispatch_polled && let Some(sink) = self.progress.as_deref() {
+                sink.note_activity();
+            }
+            let result = match outcome {
+                Ok(result) => result,
+                Err(error) if !dispatch_polled => return Err(release(error).await),
+                Err(error) => {
+                    // The call has been dropped, so any physical attempt is
+                    // now visible in the report before the ledger settles.
+                    let report = accounting.take();
+                    return Err(
+                        match crate::agent::cost::settle_interrupted_provider_attempts(
+                            report.attempts(),
+                        )
+                        .await
+                        {
+                            Ok(()) => error,
+                            Err(secondary) => {
+                                crate::agent::cost::with_settlement_failure(error, secondary)
+                            }
+                        },
+                    );
+                }
+            };
+            let result = result.and_then(|response| {
+                if zeroclaw_api::model_provider::strip_think_tags(&response).is_empty() {
+                    Err(anyhow::Error::new(
+                        zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
+                    ))
+                } else {
+                    Ok(response)
+                }
+            });
+            if result.is_ok() {
+                accounting.mark_logical_success();
+            }
+            let report = accounting.take();
+            let attempts = report.attempts();
+            crate::agent::cost::register_goal_returned_attempts(attempts);
+            let accepted = result.is_ok().then_some(attempts.len().saturating_sub(1));
+            let settlement = crate::agent::cost::settle_provider_attempts(attempts, accepted).await;
+            let response = match (result, settlement) {
+                (Ok(response), Ok(())) => response,
+                (Ok(_), Err(error)) => return Err(error),
+                (Err(error), Ok(())) => return Err(error),
+                (Err(error), Err(secondary)) => {
+                    return Err(crate::agent::cost::with_settlement_failure(
+                        error, secondary,
+                    ));
+                }
+            };
+            return Ok(Self::render_non_agentic_result(
+                agent_name,
+                &provider_type,
+                &model,
+                Ok(response),
+            ));
+        }
+        // A single-call ordinary delegate has no tool loop to observe, so
+        // its one model request and the reply are recorded here as before.
         if let Some(sink) = self.progress.as_deref() {
             sink.set_timeout_budget(timeout_secs);
             sink.note_model_request();
@@ -5507,7 +5760,8 @@ impl DelegateTool {
                 let files = crate::agent::personality::personality_files_without_memory();
                 crate::agent::personality::load_personality_files(&target_workspace, &files)
             };
-            enriched.push_str(&profile.render());
+            let file_read_excluded = goal_channel_excludes("file_read");
+            enriched.push_str(&profile.render_with_file_read_excluded(file_read_excluded));
         }
 
         let trimmed = enriched.trim().to_string();
@@ -5543,7 +5797,10 @@ impl DelegateTool {
         .await
     }
 
-    async fn execute_agentic_with_admission(
+    /// Builds the child turn's future directly in its heap pin. Unoptimized
+    /// builds reserve frame space for by-value futures, and this step stays
+    /// live beneath each nested delegate turn. Construction runs no child work.
+    fn execute_agentic_with_admission(
         &self,
         agent_name: &str,
         agent_config: &AliasedAgentConfig,
@@ -5554,8 +5811,8 @@ impl DelegateTool {
         temperature: Option<f64>,
         admission: DelegateAdmission,
         target_config: Option<&Config>,
-    ) -> anyhow::Result<ToolResult> {
-        self.execute_agentic_with_approval_registry(
+    ) -> std::pin::Pin<Box<impl Future<Output = anyhow::Result<ToolResult>>>> {
+        Box::pin(self.execute_agentic_with_approval_registry(
             agent_name,
             agent_config,
             provider_type,
@@ -5568,8 +5825,7 @@ impl DelegateTool {
                 target_config,
                 registry: &crate::agent::loop_::live_approval_channel_registry,
             },
-        )
-        .await
+        ))
     }
 
     async fn execute_agentic_with_approval_registry(
@@ -5694,6 +5950,11 @@ impl DelegateTool {
         let mut sub_tools: crate::tools::scoped::ScopedToolRegistry = match target_mode {
             DelegateExecutionMode::Independent => {
                 let Some(config) = target_config.or(self.root_config.as_deref()) else {
+                    if crate::goal_accounting::GoalForegroundContext::current().is_some() {
+                        anyhow::bail!(
+                            "independent delegation requires an authoritative config snapshot"
+                        );
+                    }
                     return Ok(ToolResult {
                         success: false,
                         output: ToolOutput::default(),
@@ -5720,6 +5981,9 @@ impl DelegateTool {
                         independent.tools
                     }
                     Err(e) => {
+                        if crate::goal_accounting::GoalForegroundContext::current().is_some() {
+                            return Err(e);
+                        }
                         return Ok(ToolResult {
                             success: false,
                             output: ToolOutput::default(),
@@ -5789,7 +6053,14 @@ impl DelegateTool {
                         .await
                     {
                         Ok(Some(memory)) => Some(memory),
-                        Ok(None) | Err(_) => return Ok(Self::bounded_tools_refusal(agent_name)),
+                        Ok(None) => return Ok(Self::bounded_tools_refusal(agent_name)),
+                        Err(error)
+                            if crate::goal_accounting::GoalForegroundContext::current()
+                                .is_some() =>
+                        {
+                            return Err(error);
+                        }
+                        Err(_) => return Ok(Self::bounded_tools_refusal(agent_name)),
                     }
                 } else {
                     None
@@ -6025,11 +6296,13 @@ impl DelegateTool {
         // keeps the caller's `self.workspace_dir`.
         let prompt_workspace = sub_workspace.as_deref().unwrap_or(&self.workspace_dir);
         let hidden_builtin_names = sub_tools.hidden_builtin_names();
-        if let Some(state) = &sub_activated {
+        if let Some(state) = &sub_activated
+            && !goal_channel_excludes("tool_search")
+        {
             let section = state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .deferred_builtin_prompt_section();
+                .deferred_builtin_prompt_section_filtered(|name| !goal_channel_excludes(name));
             if !section.is_empty() {
                 if !sub_deferred_section.is_empty() {
                     sub_deferred_section.push_str("\n\n");
@@ -6125,115 +6398,138 @@ impl DelegateTool {
             ExecutionTreeBudget::current(),
             loop_runtime.max_execution_tree_iterations,
         );
-        let execution = tokio::time::timeout(
-            Duration::from_secs(agentic_timeout_secs),
-            run_tool_call_loop(ToolLoop {
-                served_route_sink: None,
-                // No SOP reassembly: an agentic helper never re-assembles
-                // cross-agent SOP steps.
-                sop_reassembly: None,
-                // The helper's loop runs on the owner's binding, so a provider
-                // change it makes itself (the vision route for an image in the
-                // prompt or a tool result) still asks the owner's source, for
-                // the owner's principal. An unbound delegate keeps config.
-                capability_binding: self.capabilities.get(),
-                exec: ResolvedAgentExecution::resolve(
-                    ResolvedModelAccess {
-                        model_provider,
-                        provider_name: agent_config.model_provider.as_str(),
-                        model,
-                        dispatch_model: model,
-                        temperature: effective_temperature,
+        let operation = run_tool_call_loop(ToolLoop {
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: self.capabilities.get(),
+            exec: ResolvedAgentExecution::resolve(
+                ResolvedModelAccess {
+                    model_provider,
+                    provider_name: agent_config.model_provider.as_str(),
+                    model,
+                    dispatch_model: model,
+                    temperature: effective_temperature,
+                },
+                ResolvedIo {
+                    tools_registry: &sub_tools,
+                    observer: loop_observer,
+                    silent: true,
+                    live_sop_interactive: false,
+                    approval: approval_manager.as_ref(),
+                    multimodal_config: target_config
+                        .map_or(&self.multimodal_config, |config| &config.multimodal),
+                    // Full config so the delegated sub-agent's vision route
+                    // resolves the configured `vision_model_provider`'s alias
+                    // options (the `vision` override, endpoint URI, credentials),
+                    // exactly as the parent turn does. `None` only on the
+                    // configless test builder (`root_config` unset).
+                    config: target_config.or(self.root_config.as_deref()),
+                    hooks: None,
+                    // Thread the target's deferred-MCP activated set so `tool_search`
+                    // can activate the target's deferred tools mid-turn (Some only for
+                    // an independent target with granted deferred-MCP bundles).
+                    activated_tools: sub_activated.as_ref(),
+                    model_switch_callback: None,
+                    receipt_generator,
+                    // Gate policy = the policy that assembled this child's
+                    // FILE tools: `target_policy` for independent children
+                    // (it assembled their registry), the parent's
+                    // `self.security` for bounded children (they run the
+                    // parent's prebuilt registry; `bounded_security` is
+                    // only an assembly identity seal, never the
+                    // tool-authoring policy, so it must not gate).
+                    security: match target_mode {
+                        DelegateExecutionMode::Independent => Some(target_policy.as_ref()),
+                        DelegateExecutionMode::Bounded => Some(self.security.as_ref()),
                     },
-                    ResolvedIo {
-                        tools_registry: &sub_tools,
-                        observer: loop_observer,
-                        silent: true,
-                        live_sop_interactive: false,
-                        approval: approval_manager.as_ref(),
-                        multimodal_config: target_config
-                            .map_or(&self.multimodal_config, |config| &config.multimodal),
-                        // Full config so the delegated sub-agent's vision route
-                        // resolves the configured `vision_model_provider`'s alias
-                        // options (the `vision` override, endpoint URI, credentials),
-                        // exactly as the parent turn does. `None` only on the
-                        // configless test builder (`root_config` unset).
-                        config: target_config.or(self.root_config.as_deref()),
-                        hooks: None,
-                        // Thread the target's deferred-MCP activated set so `tool_search`
-                        // can activate the target's deferred tools mid-turn (Some only for
-                        // an independent target with granted deferred-MCP bundles).
-                        activated_tools: sub_activated.as_ref(),
-                        model_switch_callback: None,
-                        receipt_generator,
-                        // Gate policy = the policy that assembled this child's
-                        // FILE tools: `target_policy` for independent children
-                        // (it assembled their registry), the parent's
-                        // `self.security` for bounded children (they run the
-                        // parent's prebuilt registry; `bounded_security` is
-                        // only an assembly identity seal, never the
-                        // tool-authoring policy, so it must not gate).
-                        security: match target_mode {
-                            DelegateExecutionMode::Independent => Some(target_policy.as_ref()),
-                            DelegateExecutionMode::Bounded => Some(self.security.as_ref()),
+                },
+                ResolvedRuntimeKnobs {
+                    max_tool_iterations: loop_runtime.max_tool_iterations,
+                    excluded_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                    dedup_exempt_tools: &loop_runtime.tool_call_dedup_exempt,
+                    pacing: &pacing,
+                    strict_tool_parsing: loop_runtime.strict_tool_parsing,
+                    parallel_tools: loop_runtime.parallel_tools,
+                    max_tool_result_chars: loop_runtime.max_tool_result_chars,
+                    keep_tool_context_turns: loop_runtime.keep_tool_context_turns,
+                    // Resolve from the target's provider alias and model, not the
+                    // delegating agent's route.
+                    context_limits: self.root_config.as_deref().map_or_else(
+                        || loop_runtime.context_limits(),
+                        |config| {
+                            config.resolved_context_limits_for_route(
+                                agent_name,
+                                &agent_config.model_provider,
+                                model,
+                            )
                         },
-                    },
-                    ResolvedRuntimeKnobs {
-                        max_tool_iterations: loop_runtime.max_tool_iterations,
-                        excluded_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
-                        dedup_exempt_tools: &loop_runtime.tool_call_dedup_exempt,
-                        pacing: &pacing,
-                        strict_tool_parsing: loop_runtime.strict_tool_parsing,
-                        parallel_tools: loop_runtime.parallel_tools,
-                        max_tool_result_chars: loop_runtime.max_tool_result_chars,
-                        keep_tool_context_turns: loop_runtime.keep_tool_context_turns,
-                        // Resolve from the target's provider alias and model, not the
-                        // delegating agent's route.
-                        context_limits: self.root_config.as_deref().map_or_else(
-                            || loop_runtime.context_limits(),
-                            |config| {
-                                config.resolved_context_limits_for_route(
-                                    agent_name,
-                                    &agent_config.model_provider,
-                                    model,
-                                )
-                            },
-                        ),
-                        context_limits_resolver: None,
-                        knobs: &loop_knobs,
-                    },
-                ),
-                history: &mut history,
-                // Delegate subagents start a fresh transcript: no prior trim,
-                // so no crumb exists and none outlives this scoped loop.
-                history_has_trim_breadcrumb: &mut subagent_crumb_present,
-                injected_memory_preamble: &mut subagent_injected_memory_preamble,
-                channel_name: "delegate",
-                channel_reply_target: None,
-                cancellation_token: Some(self.turn_bound_child_token()),
-                on_delta: None,
-                shared_budget: execution_tree_budget.clone(),
-                channel: approval_channel
-                    .as_ref()
-                    .map(|channel| channel as &dyn zeroclaw_api::channel::Channel),
-                collected_receipts,
-                event_tx: None,
-                steering: None,
-                new_messages_out: None,
-                image_cache: None,
-                // Nested work keeps the parent turn's provenance. Internal
-                // dispatch alone must not upgrade trust.
-                memory: None,
-                ingress: zeroclaw_api::ingress::IngressContext::derived_or_sub_turn(),
-                agent_alias: Some(agent_name),
-                parent_agent_alias: (target_mode == DelegateExecutionMode::Independent)
-                    .then_some(self.caller_alias.as_str()),
-                turn_id: &turn_id,
-            })
-            .instrument(::zeroclaw_log::attribution_span!(
-                &crate::agent::AgentAttribution(agent_name)
-            )),
-        );
+                    ),
+                    context_limits_resolver: None,
+                    knobs: &loop_knobs,
+                },
+            ),
+            history: &mut history,
+            // Delegate subagents start a fresh transcript: no prior trim,
+            // so no crumb exists and none outlives this scoped loop.
+            history_has_trim_breadcrumb: &mut subagent_crumb_present,
+            injected_memory_preamble: &mut subagent_injected_memory_preamble,
+            channel_name: "delegate",
+            channel_reply_target: None,
+            cancellation_token: Some(self.turn_bound_child_token()),
+            on_delta: None,
+            shared_budget: execution_tree_budget.clone(),
+            channel: approval_channel
+                .as_ref()
+                .map(|channel| channel as &dyn zeroclaw_api::channel::Channel),
+            collected_receipts,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: zeroclaw_api::ingress::IngressContext::derived_or_sub_turn(),
+            agent_alias: Some(agent_name),
+            parent_agent_alias: (target_mode == DelegateExecutionMode::Independent)
+                .then_some(self.caller_alias.as_str()),
+            turn_id: &turn_id,
+        })
+        .instrument(::zeroclaw_log::attribution_span!(
+            &crate::agent::AgentAttribution(agent_name)
+        ));
+        let execution = async {
+            if let Some(context) = crate::goal_accounting::GoalForegroundContext::current() {
+                let local_deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(agentic_timeout_secs);
+                let deadline = context
+                    .deadline()
+                    .map_or(local_deadline, |parent| parent.min(local_deadline));
+                let mut operation = Box::pin(operation);
+                let result = tokio::select! {
+                    biased;
+                    () = context.token().cancelled() => {
+                        context.token().cancel();
+                        let result = operation.await;
+                        match result {
+                            Ok(_) => Err(anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled)),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        context.token().cancel();
+                        let result = operation.await;
+                        let diagnostic = zeroclaw_api::turn_stop::TurnStop::recoverable(zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout, format!("Agent '{agent_name}' timed out after {agentic_timeout_secs}s"));
+                        match result {
+                            Ok(_) => Err(anyhow::Error::new(diagnostic)),
+                            Err(error) => Err(error.context(diagnostic)),
+                        }
+                    }
+                    result = &mut operation => result,
+                };
+                Ok(result)
+            } else {
+                tokio::time::timeout(Duration::from_secs(agentic_timeout_secs), operation).await
+            }
+        };
         // A delegate the child runs reports one level deeper, still against
         // the parent's delegate call. The child loop is type-erased first so
         // the extra scope does not deepen the `Send` proof for `execute`.
@@ -6268,6 +6564,14 @@ impl DelegateTool {
         };
 
         match result {
+            Ok(Ok(response))
+                if response.trim().is_empty()
+                    && crate::goal_accounting::GoalForegroundContext::current().is_some() =>
+            {
+                Err(anyhow::Error::new(
+                    zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
+                ))
+            }
             Ok(Ok(response)) if response.trim().is_empty() => Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -6281,6 +6585,9 @@ impl DelegateTool {
                 .into(),
                 error: None,
             }),
+            Ok(Err(e)) if crate::goal_accounting::GoalForegroundContext::current().is_some() => {
+                Err(e)
+            }
             Ok(Err(e)) => Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -6325,6 +6632,9 @@ impl ::zeroclaw_api::attribution::Attributable for ToolArcRef {
 #[cfg(test)]
 #[async_trait]
 impl Tool for ToolArcRef {
+    fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+        self.inner.may_invoke_agent_child(args)
+    }
     fn requires_unrestricted_principal(&self) -> bool {
         self.inner.requires_unrestricted_principal()
     }
@@ -6396,6 +6706,52 @@ impl Observer for NoopObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_predicate_proves_only_literal_management_actions() {
+        let tool: Arc<dyn Tool> = Arc::new(DelegateTool::new(
+            HashMap::new(),
+            None,
+            Arc::new(SecurityPolicy::default()),
+        ));
+        let wrapped = ToolArcRef::new(Arc::clone(&tool));
+        for action in [
+            "check_result",
+            "list_results",
+            "cancel_task",
+            "await_sessions",
+        ] {
+            assert!(!tool.may_invoke_agent_child(&serde_json::json!({"action": action})));
+            assert!(!wrapped.may_invoke_agent_child(&serde_json::json!({"action": action})));
+        }
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"action": "delegate"}),
+            serde_json::json!({"action": "{{step.output}}"}),
+            serde_json::json!({"action": 4}),
+        ] {
+            assert!(tool.may_invoke_agent_child(&args));
+            assert!(wrapped.may_invoke_agent_child(&args));
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_sentinel_without_accountant_or_root_rejects_delegate_before_effects() {
+        let tool = DelegateTool::new(HashMap::new(), None, Arc::new(SecurityPolicy::default()));
+        let context = zeroclaw_api::tool::ToolExecutionContext::default().with_goal_foreground();
+        let error = tool
+            .execute_with_context(
+                serde_json::json!({"agent": "unused", "prompt": "unused"}),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                .is_some()
+        );
+    }
 
     /// A delegate bound to supplied capabilities never resolves a target
     /// through the concrete provider factory. Without the root config it
@@ -6494,10 +6850,7 @@ mod tests {
     }
 
     fn task_control_plane(store: Arc<dyn TaskRegistry>) -> ControlPlaneHandle {
-        ControlPlaneHandle {
-            store,
-            boot_id: "test-boot".into(),
-        }
+        ControlPlaneHandle::task_only(store, "test-boot")
     }
 
     #[tokio::test]
@@ -11555,6 +11908,37 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.unwrap().contains("must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn goal_scope_rejects_background_and_parallel_before_child_creation() {
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+
+        let tool = DelegateTool::new(HashMap::new(), None, test_security());
+        let fixture = delegate_cost_fixture("http://127.0.0.1:1".into(), 1.0, true, 0).await;
+        let (root, accountant, _) = goal_scope_for_delegate_fixture(&fixture).await;
+        let expected = crate::i18n::get_required_cli_string("goal-mode-child-foreground-only");
+
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async {
+                    let background = tool
+                        .execute(json!({"agent": "missing", "prompt": "test", "background": true}))
+                        .await
+                        .unwrap();
+                    assert!(!background.success);
+                    assert_eq!(background.error.as_deref(), Some(expected.as_str()));
+
+                    let parallel = tool
+                        .execute(json!({"parallel": [{"agent": "missing", "prompt": "test"}]}))
+                        .await
+                        .unwrap();
+                    assert!(!parallel.success);
+                    assert_eq!(parallel.error.as_deref(), Some(expected.as_str()));
+                }),
+            )
+            .await;
     }
 
     #[tokio::test]
@@ -20572,6 +20956,47 @@ mod tests {
             .clone()
     }
 
+    #[test]
+    fn agentic_delegate_future_does_not_inline_the_child_turn() {
+        // Nested delegate turns must not retain the whole child future inline
+        // in every forwarding frame on the executor's stack.
+        let temp = TempDir::new().unwrap();
+        let config = bounded_subdelegation_fixture(
+            &temp,
+            "http://127.0.0.1:9",
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            3,
+            true,
+            false,
+        );
+        let tool = bounded_subdelegation_tool(&config);
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let future = tool.execute_agentic_with_admission(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "run",
+            None,
+            DelegateAdmission::Required,
+            None,
+        );
+        let size = std::mem::size_of_val(&future);
+        drop(future);
+        assert!(provider.tool_message().is_none());
+        assert!(
+            size <= 2 * std::mem::size_of::<usize>(),
+            "agentic delegation future is {size} bytes"
+        );
+    }
+
     #[tokio::test]
     async fn bounded_delegate_stripped_when_target_policy_forbids_delegation() {
         // Regression guard for the bounded-gating default: a target whose risk
@@ -24124,6 +24549,68 @@ command = "rm independent-delegate-marker"
     }
 
     #[tokio::test]
+    async fn single_call_delegate_refuses_unaccounted_goal_before_request() {
+        let (primary, primary_requests) = start_failing_chat_server(503).await;
+        let backup = start_final_chat_server(vec!["unexpected"]).await;
+        let (config, _fixture_dir) =
+            fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), false);
+        let tool = fallback_delegate_tool(config, None);
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            tool.execute(json!({"agent": "target", "prompt": "respond"})),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success, "{result:?}");
+        assert!(result.error.unwrap().contains("No request was sent"));
+        assert_eq!(
+            primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let collector = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            collector.scope(tool.execute(json!({"agent": "target", "prompt": "respond"}))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !result.success,
+            "an outer collector cannot account a private child scope"
+        );
+        assert!(result.error.unwrap().contains("No request was sent"));
+        assert_eq!(
+            primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn spawned_delegate_refuses_unaccounted_goal_before_request() {
+        for agentic in [false, true] {
+            let (primary, primary_requests) = start_failing_chat_server(503).await;
+            let backup = start_final_chat_server(vec!["unexpected"]).await;
+            let (config, _fixture_dir) =
+                fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), agentic);
+            let tool = fallback_delegate_tool(config, None);
+            for args in [
+                json!({"agent": "target", "prompt": "respond", "background": true}),
+                json!({"parallel": ["target"], "prompt": "respond"}),
+            ] {
+                let result =
+                    zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args))
+                        .await
+                        .unwrap();
+                assert!(!result.success, "agentic={agentic}: {result:?}");
+                assert!(result.error.unwrap().contains("No request was sent"));
+                assert_eq!(
+                    primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn non_agentic_delegate_preserves_generic_fallback_warning() {
         let (primary, primary_requests) = start_failing_chat_server(503).await;
         let backup = start_final_chat_server(vec!["non-agentic fallback reply"]).await;
@@ -25258,6 +25745,2832 @@ command = "rm independent-delegate-marker"
         data_dir: PathBuf,
         config: Arc<Config>,
         tool: DelegateTool,
+    }
+
+    async fn goal_scope_for_delegate_fixture(
+        fixture: &DelegateCostFixture,
+    ) -> (
+        crate::goal_accounting::GoalForegroundContext,
+        Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        Arc<crate::cost::CostTracker>,
+    ) {
+        let rates = HashMap::from([
+            ("delegate-cost-model.input".to_string(), 3.0),
+            ("delegate-cost-model.output".to_string(), 15.0),
+        ]);
+        goal_scope_for_priced_delegate(fixture, HashMap::from([("ollama.default".into(), rates)]))
+            .await
+    }
+
+    async fn goal_scope_for_priced_delegate(
+        fixture: &DelegateCostFixture,
+        pricing: HashMap<String, HashMap<String, f64>>,
+    ) -> (
+        crate::goal_accounting::GoalForegroundContext,
+        Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        Arc<crate::cost::CostTracker>,
+    ) {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        let cp = ControlPlaneHandle::open(&fixture.data_dir).unwrap();
+        let scope =
+            zeroclaw_goal::GoalExecutionScope::new("child-proof-goal", "child-proof-session", 1)
+                .unwrap();
+        let goal_store = cp.goal_store().unwrap();
+        let task = TaskRecord {
+            id: scope.task_id().into(),
+            kind: TaskKind::Goal,
+            agent: "caller".into(),
+            status: TaskStatus::Running,
+            owner_pid: std::process::id(),
+            owner_boot_id: cp.boot_id.clone(),
+            heartbeat_at: None,
+            depth: 0,
+            parent_id: None,
+            originator_route: None,
+            originator_chain: Vec::new(),
+            delivered: false,
+            idem_key: None,
+            principal_id: None,
+            session_id: Some(scope.session_id().into()),
+            execution_epoch: 1,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: None,
+        };
+        let goal = zeroclaw_goal::GoalTaskRecord {
+            task_id: task.id.clone(),
+            objective: "child proof".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            goal_store
+                .create_or_replace_session_goal(task, goal)
+                .await
+                .unwrap(),
+            zeroclaw_goal::GoalTransitionResult::Applied
+        );
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(fixture.config.cost.clone(), &fixture.data_dir).unwrap(),
+        );
+        let pricer = Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+            Arc::new(pricing),
+        ));
+        let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            goal_store,
+            Arc::clone(&tracker),
+            "caller",
+            pricer,
+        )
+        .unwrap();
+        let accountant = factory.for_scope(scope.clone());
+        let root = crate::goal_accounting::GoalForegroundContext::new_root(
+            scope,
+            cp,
+            CancellationToken::new(),
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        (root, accountant, tracker)
+    }
+
+    struct DelegateGoalSettlementObservation {
+        settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        usage: TurnUsage,
+        agent_alias: Option<String>,
+    }
+
+    struct AdmissionCountingDelegateAccounting {
+        inner: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        admits: Arc<std::sync::atomic::AtomicUsize>,
+        settlements: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for AdmissionCountingDelegateAccounting {
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            self.inner.admission_guard()
+        }
+
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            self.inner.begin_dispatch().await
+        }
+
+        fn mark_dispatch_entered(&self) {
+            self.inner.mark_dispatch_entered();
+        }
+
+        fn set_abandonment_settlement(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalAbandonmentSettlement,
+        ) {
+            self.inner.set_abandonment_settlement(settlement);
+        }
+
+        async fn quiesce(&self) {
+            self.inner.quiesce().await;
+        }
+
+        fn unsettled_failure(&self) -> Option<zeroclaw_goal::accounting::GoalAccountingFailure> {
+            self.inner.unsettled_failure()
+        }
+
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            self.inner.release_unstarted().await
+        }
+
+        async fn admit(
+            &self,
+            request: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            self.admits.fetch_add(1, Ordering::SeqCst);
+            self.inner.admit(request).await
+        }
+
+        async fn settle(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            self.settlements.fetch_add(1, Ordering::SeqCst);
+            self.inner.settle(settlement).await
+        }
+
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            self.inner.pricing_complete().await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_spend_refusal_precedes_notice_admission_and_provider() {
+        use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalOrdinarySpendRefusal};
+
+        let (server, requests) =
+            start_scripted_chat_server(&[usage_completion("allowed child")]).await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1.0, true, 0).await;
+        let (root, inner, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        tracker
+            .record_usage(crate::cost::types::TokenUsage::new(
+                "seed", 1_000_000, 0, 0, 2.0, 0.0, 0.0,
+            ))
+            .unwrap();
+        let ledger_path = fixture.data_dir.join("state/costs.jsonl");
+        let before = std::fs::read(&ledger_path).unwrap();
+        let mut config = (*fixture.config).clone();
+        config
+            .runtime_profiles
+            .get_mut("delegate_cost_runtime")
+            .unwrap()
+            .agentic = false;
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let mut tool = DelegateTool::new(config.agents.clone(), None, security)
+            .with_root_config(Arc::clone(&config))
+            .with_workspace_dir(fixture._tmp.path().join("workspace"))
+            .with_runtime(Arc::new(DelegateTestRuntime))
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_caller_alias("caller");
+        // Bind the real target cost scope and Goal writer to this same fixture
+        // tracker rather than the process-global singleton used by other tests.
+        tool.inherited_cost_tracker = Some(Arc::clone(&tracker));
+        let progress = super::super::delegate_progress::DelegateProgressSink::new(None);
+        tool.progress = Some(Arc::clone(&progress));
+        let admits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let settlements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(AdmissionCountingDelegateAccounting {
+                inner,
+                admits: Arc::clone(&admits),
+                settlements: Arc::clone(&settlements),
+            });
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async {
+                    let error = tool
+                        .execute(json!({"agent": "target", "prompt": "respond"}))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        turn_stop(&error).unwrap().code,
+                        TurnStopCode::BudgetExhausted
+                    );
+                    assert!(
+                        error
+                            .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                            .is_some()
+                    );
+                    let refusal = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+                        .unwrap();
+                    assert!(refusal.clean_tool_phase());
+                    assert_eq!(admits.load(Ordering::SeqCst), 0);
+                    assert_eq!(settlements.load(Ordering::SeqCst), 0);
+                    assert!(requests.lock().unwrap().is_empty());
+                    let snapshot = progress.snapshot();
+                    assert_eq!(snapshot.iterations, 0);
+                    assert!(snapshot.timeout_budget_secs.is_none());
+                    assert!(snapshot.last_activity_at.is_none());
+                    assert_eq!(std::fs::read(&ledger_path).unwrap(), before);
+                    let goal = root
+                        .control_plane()
+                        .goal_store()
+                        .unwrap()
+                        .get_goal_task("child-proof-goal")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        goal.accounting_state,
+                        zeroclaw_goal::GoalAccountingState::Complete
+                    );
+                    assert!(goal.pending_call_id.is_none());
+                    assert!(goal.pending_call_epoch.is_none());
+
+                    let mut allowed = config.cost.clone();
+                    allowed.daily_limit_usd = 1000.0;
+                    tracker.update_config(allowed);
+                    let result = tool
+                        .execute(json!({"agent": "target", "prompt": "respond"}))
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{result:?}");
+                    assert!(result.output.contains("allowed child"));
+                }),
+            )
+            .await;
+        assert_eq!(admits.load(Ordering::SeqCst), 1);
+        assert_eq!(settlements.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(progress.snapshot().iterations, 1);
+        assert!(progress.snapshot().timeout_budget_secs.is_some());
+        let ledger = delegate_goal_ledger(&fixture.data_dir);
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger[1].task_id.as_deref(), Some("child-proof-goal"));
+        assert_eq!(ledger[1].agent_alias.as_deref(), Some("caller"));
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            1200
+        );
+    }
+
+    struct ObservedDelegateGoalAccounting {
+        inner: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        observations: Arc<std::sync::Mutex<Vec<DelegateGoalSettlementObservation>>>,
+    }
+
+    #[async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for ObservedDelegateGoalAccounting {
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            self.inner.admission_guard()
+        }
+
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            self.inner.begin_dispatch().await
+        }
+
+        fn mark_dispatch_entered(&self) {
+            self.inner.mark_dispatch_entered();
+        }
+
+        fn set_abandonment_settlement(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalAbandonmentSettlement,
+        ) {
+            self.inner.set_abandonment_settlement(settlement);
+        }
+
+        async fn quiesce(&self) {
+            self.inner.quiesce().await;
+        }
+
+        fn unsettled_failure(&self) -> Option<zeroclaw_goal::accounting::GoalAccountingFailure> {
+            self.inner.unsettled_failure()
+        }
+
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            self.inner.release_unstarted().await
+        }
+
+        async fn admit(
+            &self,
+            request: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.admit(request).await
+        }
+
+        async fn settle(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            let child = crate::goal_accounting::GoalForegroundContext::current().unwrap();
+            assert_eq!(child.depth(), 1);
+            assert_eq!(child.scope_identity().task_id(), "child-proof-goal");
+            assert_eq!(child.scope_identity().session_id(), "child-proof-session");
+            assert_eq!(child.scope_identity().execution_epoch(), 1);
+            let context = TOOL_LOOP_COST_TRACKING_CONTEXT.with(Clone::clone).unwrap();
+            self.observations
+                .lock()
+                .unwrap()
+                .push(DelegateGoalSettlementObservation {
+                    settlement: settlement.clone(),
+                    usage: context.snapshot_turn_usage(),
+                    agent_alias: context.agent_alias,
+                });
+            self.inner.settle(settlement).await
+        }
+
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            self.inner.pricing_complete().await
+        }
+    }
+
+    fn delegate_goal_ledger(data_dir: &Path) -> Vec<crate::cost::types::CostRecord> {
+        let path = data_dir.join("state/costs.jsonl");
+        if !path.exists() {
+            return Vec::new();
+        }
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DelegateGoalFailureCase {
+        Missing,
+        Invalid,
+        Provider,
+        Settlement,
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_delegate_keeps_malformed_cache_usage_unpriced() {
+        use crate::control_plane::GoalAccountingState;
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+
+        for (cache, invalid, write_only) in [
+            (None, false, false),
+            (Some(json!(0)), false, false),
+            (Some(json!("bad")), true, false),
+            (None, true, true),
+        ] {
+            let mut reply = json!({
+                "choices":[{"message":{"content":"accepted handoff"}}],
+                "usage":{"prompt_tokens":150,"completion_tokens":60}
+            });
+            if let Some(cache) = cache {
+                reply["usage"]["prompt_tokens_details"] = json!({"cached_tokens":cache});
+            }
+            let expected = if write_only {
+                reply["usage"] = json!({"cache_creation_input_tokens":7});
+                (7, 0)
+            } else {
+                (150, 60)
+            };
+            let (server, requests) = start_scripted_chat_server(&[reply]).await;
+            let (config, tmp) =
+                fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+            let mut config = (*config).clone();
+            config.cost.enabled = true;
+            let config = Arc::new(config);
+            let fixture = DelegateCostFixture {
+                data_dir: config.data_dir.clone(),
+                tool: fallback_delegate_tool(
+                    Arc::clone(&config),
+                    Some(tmp.path().join("workspace")),
+                ),
+                config,
+                _tmp: tmp,
+            };
+            let pricing = HashMap::from([(
+                "custom.primary".into(),
+                HashMap::from([
+                    ("primary-model.input".into(), 3.0),
+                    ("primary-model.cached_input".into(), 0.5),
+                    ("primary-model.output".into(), 15.0),
+                ]),
+            )]);
+            let (root, accountant, tracker) =
+                goal_scope_for_priced_delegate(&fixture, pricing).await;
+            let result = GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(accountant),
+                    root.scope(
+                        fixture
+                            .tool
+                            .execute(json!({"agent":"target","prompt":"respond"})),
+                    ),
+                )
+                .await;
+            if invalid {
+                let err = result.unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<GoalAccountingFailure>()
+                        .unwrap()
+                        .accounting_state(),
+                    GoalAccountingState::Invalid
+                );
+            } else {
+                assert!(result.unwrap().success);
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            let rows = delegate_goal_ledger(&fixture.data_dir);
+            let [row] = rows.as_slice() else {
+                panic!("expected one settled ledger row");
+            };
+            assert_eq!(row.provider_ref.as_deref(), Some("custom.primary"));
+            assert_eq!(row.usage.model, "primary-model");
+            assert_eq!((row.usage.input_tokens, row.usage.output_tokens), expected);
+            assert_eq!(row.usage.pricing_available, !invalid);
+            assert_eq!(
+                row.usage.unpriced_tokens,
+                if invalid { expected.0 + expected.1 } else { 0 }
+            );
+            let expected_usd = if invalid { 0.0 } else { 0.00135 };
+            assert!((row.usage.cost_usd - expected_usd).abs() < 1e-9);
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                    .unwrap()
+                    .0,
+                expected.0 + expected.1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_anthropic_server_fallback_prices_each_model_once() {
+        check_goal_non_agentic_anthropic_server_fallback(AnthropicDelegateUsageCase::Complete)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_anthropic_fallback_retains_known_counts_after_overflow() {
+        check_goal_non_agentic_anthropic_server_fallback(AnthropicDelegateUsageCase::Overflow)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_anthropic_fallback_keeps_malformed_terminal_unpriced() {
+        check_goal_non_agentic_anthropic_server_fallback(
+            AnthropicDelegateUsageCase::MalformedTerminal,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_anthropic_fallback_keeps_missing_base_input_unpriced() {
+        check_goal_non_agentic_anthropic_server_fallback(
+            AnthropicDelegateUsageCase::MissingBaseInput,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_anthropic_rejected_text_keeps_malformed_prior_unpriced() {
+        check_goal_non_agentic_anthropic_server_fallback(
+            AnthropicDelegateUsageCase::RejectedMalformedPrior,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_anthropic_rejected_wire_keeps_malformed_prior_unpriced() {
+        check_goal_non_agentic_anthropic_server_fallback(
+            AnthropicDelegateUsageCase::RejectedWireMalformedPrior,
+        )
+        .await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AnthropicDelegateUsageCase {
+        Complete,
+        Overflow,
+        MalformedTerminal,
+        MissingBaseInput,
+        RejectedMalformedPrior,
+        RejectedWireMalformedPrior,
+    }
+
+    async fn check_goal_non_agentic_anthropic_server_fallback(case: AnthropicDelegateUsageCase) {
+        use crate::control_plane::GoalAccountingState;
+        use AnthropicDelegateUsageCase::*;
+        use zeroclaw_config::schema::{AnthropicModelProviderConfig, ModelProviderConfig};
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+
+        let prior = match case {
+            Overflow => json!({"type":"message","model":"model-a","input_tokens":u64::MAX,
+                "cache_read_input_tokens":1,"output_tokens":5}),
+            MissingBaseInput => json!({"type":"message","model":"model-a",
+                "cache_creation_input_tokens":7,"output_tokens":3}),
+            RejectedMalformedPrior | RejectedWireMalformedPrior => {
+                json!({"type":"message","model":"model-a","input_tokens":100,
+                "cache_read_input_tokens":"bad","output_tokens":10})
+            }
+            _ => json!({"type":"message","model":"model-a","input_tokens":100,"output_tokens":10}),
+        };
+        let mut terminal = json!({"type":"fallback_message","model":"model-b","input_tokens":50,"output_tokens":5});
+        if case == MalformedTerminal {
+            terminal["cache_read_input_tokens"] = json!("bad");
+        }
+        let content = match case {
+            RejectedMalformedPrior => json!([]),
+            RejectedWireMalformedPrior => serde_json::Value::Null,
+            _ => json!([{"type":"text","text":"accepted handoff"}]),
+        };
+        let (server, requests) = start_scripted_chat_server(&[json!({
+            "model":"model-b",
+            "content":content,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":50,"output_tokens":5,"iterations":[
+                prior,
+                terminal
+            ]}
+        })])
+        .await;
+        let (config, tmp) = fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+        let mut config = (*config).clone();
+        config.cost.enabled = true;
+        config.agents.get_mut("target").unwrap().model_provider = "anthropic.fixture".into();
+        config.providers.models.anthropic.insert(
+            "fixture".into(),
+            AnthropicModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(server.uri.clone()),
+                    model: Some("model-a".into()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+                server_fallback_models: vec!["model-b".into()],
+            },
+        );
+        let config = Arc::new(config);
+        let fixture = DelegateCostFixture {
+            data_dir: config.data_dir.clone(),
+            tool: fallback_delegate_tool(Arc::clone(&config), Some(tmp.path().join("workspace"))),
+            config,
+            _tmp: tmp,
+        };
+        let pricing = HashMap::from([(
+            "anthropic.fixture".into(),
+            HashMap::from([
+                ("model-a.input".into(), 3.0),
+                ("model-a.output".into(), 15.0),
+                ("model-b.input".into(), 5.0),
+                ("model-b.output".into(), 20.0),
+            ]),
+        )]);
+        let (root, accountant, tracker) = goal_scope_for_priced_delegate(&fixture, pricing).await;
+        let result = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(
+                    fixture
+                        .tool
+                        .execute(json!({"agent":"target","prompt":"respond"})),
+                ),
+            )
+            .await;
+        if case != Complete {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<GoalAccountingFailure>()
+                    .unwrap()
+                    .accounting_state(),
+                GoalAccountingState::Invalid
+            );
+        } else {
+            let result = result.unwrap();
+            assert!(
+                result.success && result.output.contains("accepted handoff"),
+                "{result:?}"
+            );
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("\"fallbacks\"") && requests[0].contains("model-b"));
+        drop(requests);
+        let rows = delegate_goal_ledger(&fixture.data_dir);
+        assert_eq!(rows.len(), 2);
+        let (prior_tokens, prior_price) = match case {
+            Overflow => (6, None),
+            MissingBaseInput => (10, None),
+            RejectedMalformedPrior | RejectedWireMalformedPrior => (110, None),
+            Complete | MalformedTerminal => (110, Some(0.00045)),
+        };
+        for (row, model, tokens, price) in [
+            (&rows[0], "model-a", prior_tokens, prior_price),
+            (
+                &rows[1],
+                "model-b",
+                55,
+                (case != MalformedTerminal).then_some(0.00035),
+            ),
+        ] {
+            assert_eq!(row.provider_ref.as_deref(), Some("anthropic.fixture"));
+            assert_eq!(row.task_id.as_deref(), Some("child-proof-goal"));
+            assert_eq!(row.usage.model, model);
+            assert_eq!(row.usage.total_tokens, tokens);
+            assert_eq!(row.usage.pricing_available, price.is_some());
+            assert_eq!(
+                row.usage.unpriced_tokens,
+                if price.is_none() { tokens } else { 0 }
+            );
+            assert!((row.usage.cost_usd - price.unwrap_or_default()).abs() < 1e-9);
+        }
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            prior_tokens + 55
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_non_agentic_actual_fallback_preserves_routes_rows_and_accepted_context() {
+        use crate::control_plane::GoalAccountingState;
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationRequest,
+        };
+
+        // None is the fully accounted, semantically rejected primary control.
+        for failure in [
+            None,
+            Some(DelegateGoalFailureCase::Missing),
+            Some(DelegateGoalFailureCase::Invalid),
+            Some(DelegateGoalFailureCase::Provider),
+        ] {
+            let mut primary_response = json!({
+                "choices": [{"message": {"content": ""}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 3},
+            });
+            match failure {
+                Some(DelegateGoalFailureCase::Missing) => {
+                    primary_response.as_object_mut().unwrap().remove("usage");
+                }
+                Some(DelegateGoalFailureCase::Invalid) => {
+                    primary_response["usage"]["prompt_tokens_details"] =
+                        json!({"cached_tokens": 9});
+                }
+                Some(DelegateGoalFailureCase::Provider) => {
+                    primary_response = json!({"fixture_error": "primary response malformed"});
+                }
+                None => {}
+                Some(DelegateGoalFailureCase::Settlement) => unreachable!(),
+            }
+            let (primary, primary_requests) = start_scripted_chat_server(&[primary_response]).await;
+            let (backup, backup_requests) = start_scripted_chat_server(&[json!({
+                "choices": [{"message": {"content": "accepted fallback"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            })])
+            .await;
+            let (config, directory) =
+                fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), false);
+            let mut config = (*config).clone();
+            config.cost.enabled = true;
+            // Materialize the real Router around the existing Reliable chain;
+            // its default route must not become a physical accounting leaf.
+            config.model_routes.push(ModelRouteConfig {
+                hint: "fixture-fallback".into(),
+                model_provider: "custom.primary".into(),
+                model: "primary-model".into(),
+                api_key: None,
+            });
+            let config = Arc::new(config);
+            let fixture = DelegateCostFixture {
+                data_dir: config.data_dir.clone(),
+                tool: fallback_delegate_tool(
+                    Arc::clone(&config),
+                    Some(directory.path().join("workspace")),
+                ),
+                config,
+                _tmp: directory,
+            };
+            let (root, inner, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+            let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                Arc::new(ObservedDelegateGoalAccounting {
+                    inner,
+                    observations: Arc::clone(&observations),
+                });
+            let expected_state = match failure {
+                None => GoalAccountingState::Complete,
+                Some(DelegateGoalFailureCase::Missing) => GoalAccountingState::Missing,
+                Some(DelegateGoalFailureCase::Invalid) => GoalAccountingState::Invalid,
+                Some(DelegateGoalFailureCase::Provider) => GoalAccountingState::OutcomeUnknown,
+                Some(DelegateGoalFailureCase::Settlement) => unreachable!(),
+            };
+            GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(Arc::clone(&accountant)),
+                    root.scope(async {
+                        let result = fixture
+                            .tool
+                            .execute(
+                                json!({"agent": "target", "prompt": "respond through fallback"}),
+                            )
+                            .await;
+                        if failure.is_none() {
+                            let result = result.unwrap();
+                            assert!(result.success, "{result:?}");
+                            assert!(result.output.contains("accepted fallback"));
+                            assert_generic_fallback_warning(&result.output, &primary.uri);
+                            assert_explicit_fallback_attribution(&result.output, false);
+                        } else {
+                            let error = result.unwrap_err();
+                            assert!(
+                                error
+                                    .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                                    .is_some()
+                            );
+                            let accounting = error.downcast_ref::<GoalAccountingFailure>().unwrap();
+                            assert_eq!(accounting.accounting_state(), expected_state);
+                            assert!(!accounting.has_pending_operation());
+                            let chain = format!("{error:#}");
+                            assert!(chain.contains("custom.primary"), "{chain}");
+                            assert!(chain.contains("primary-model"), "{chain}");
+                        }
+                        assert_eq!(
+                            crate::goal_accounting::GoalForegroundContext::current()
+                                .unwrap()
+                                .depth(),
+                            0
+                        );
+                    }),
+                )
+                .await;
+
+            assert_eq!(primary_requests.lock().unwrap().len(), 1);
+            assert_eq!(backup_requests.lock().unwrap().len(), 1);
+            for requests in [&primary_requests, &backup_requests] {
+                assert!(requests.lock().unwrap()[0].contains("primary-model"));
+            }
+            let (primary_tokens, expected_routes) = {
+                let observations = observations.lock().unwrap();
+                assert_eq!(observations.len(), 1);
+                let observation = &observations[0];
+                assert_eq!(observation.agent_alias.as_deref(), Some("target"));
+                assert_eq!(observation.usage.last_input_tokens, 2);
+                assert_eq!(
+                    observation.usage.input_tokens,
+                    if failure.is_none() { 10 } else { 2 }
+                );
+                assert_eq!(
+                    observation.usage.output_tokens,
+                    if failure.is_none() { 4 } else { 1 }
+                );
+                let settlement = &observation.settlement;
+                assert_eq!(settlement.accounting_state, expected_state);
+                assert_eq!(settlement.issues.len(), usize::from(failure.is_some()));
+                if let Some(failure) = failure {
+                    let issue = &settlement.issues[0];
+                    assert_eq!(issue.provider_ref, "custom.primary");
+                    assert_eq!(issue.model, "primary-model");
+                    assert_eq!(issue.accounting_state, expected_state);
+                    assert_eq!(
+                        issue.reason,
+                        match failure {
+                            DelegateGoalFailureCase::Missing => "missing usage",
+                            DelegateGoalFailureCase::Invalid => "CachedInputExceedsInput",
+                            DelegateGoalFailureCase::Provider => "usage outcome unknown",
+                            DelegateGoalFailureCase::Settlement => unreachable!(),
+                        }
+                    );
+                }
+                let primary_tokens = match failure {
+                    None => 11,
+                    Some(DelegateGoalFailureCase::Invalid) => 12,
+                    _ => 0,
+                };
+                let expected_routes = if primary_tokens == 0 {
+                    vec!["custom.backup"]
+                } else {
+                    vec!["custom.primary", "custom.backup"]
+                };
+                assert_eq!(
+                    settlement
+                        .events
+                        .iter()
+                        .map(|event| event.provider_ref.as_str())
+                        .collect::<Vec<_>>(),
+                    expected_routes
+                );
+                if primary_tokens > 0 {
+                    let primary = &settlement.events[0];
+                    assert_eq!(
+                        primary.usage.input_tokens,
+                        Some(if failure.is_none() { 8 } else { 9 })
+                    );
+                    assert_eq!(primary.usage.output_tokens, Some(3));
+                    assert_eq!(
+                        primary.pricing,
+                        if failure.is_none() {
+                            zeroclaw_goal::accounting::GoalUsagePricing::RateSheet
+                        } else {
+                            zeroclaw_goal::accounting::GoalUsagePricing::Untrusted
+                        }
+                    );
+                }
+                assert_eq!(
+                    settlement.events.last().unwrap().usage.input_tokens,
+                    Some(2)
+                );
+                assert_eq!(
+                    settlement.events.last().unwrap().usage.output_tokens,
+                    Some(1)
+                );
+                (primary_tokens, expected_routes)
+            };
+            let rows = delegate_goal_ledger(&fixture.data_dir);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.provider_ref.as_deref().unwrap())
+                    .collect::<Vec<_>>(),
+                expected_routes
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.task_id.as_deref() == Some("child-proof-goal")
+                        && row.usage.model == "primary-model")
+            );
+            assert_eq!(
+                rows.iter().map(|row| row.usage.total_tokens).sum::<u64>(),
+                primary_tokens + 3
+            );
+            let reopened =
+                crate::cost::CostTracker::new(fixture.config.cost.clone(), &fixture.data_dir)
+                    .unwrap();
+            for reader in [tracker.as_ref(), &reopened] {
+                assert_eq!(
+                    reader
+                        .get_summary_in_bounds(None, None)
+                        .unwrap()
+                        .request_count,
+                    expected_routes.len()
+                );
+                assert_eq!(
+                    reader
+                        .get_summary_for_task("child-proof-goal")
+                        .unwrap()
+                        .request_count,
+                    expected_routes.len()
+                );
+                assert_eq!(
+                    reader
+                        .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                        .unwrap()
+                        .0,
+                    primary_tokens + 3
+                );
+            }
+            let goal = root
+                .control_plane()
+                .goal_store()
+                .unwrap()
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(goal.accounting_state, expected_state);
+            assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+            let next = accountant
+                .admit(GoalOperationRequest::new("custom.primary", "primary-model"))
+                .await;
+            if failure.is_none() {
+                next.unwrap();
+                assert!(
+                    root.control_plane()
+                        .goal_store()
+                        .unwrap()
+                        .get_goal_task("child-proof-goal")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .pending_call_id
+                        .is_some()
+                );
+            } else {
+                let error = next.unwrap_err();
+                let accounting = error.downcast_ref::<GoalAccountingFailure>().unwrap();
+                assert_eq!(accounting.accounting_state(), expected_state);
+                assert!(!accounting.has_pending_operation());
+            }
+            assert_eq!(primary_requests.lock().unwrap().len(), 1);
+            assert_eq!(backup_requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                delegate_goal_ledger(&fixture.data_dir).len(),
+                expected_routes.len()
+            );
+            primary._task.abort();
+            backup._task.abort();
+            assert!(primary._task.await.unwrap_err().is_cancelled());
+            assert!(backup._task.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    async fn assert_goal_agentic_delegate_stops_on_accounting_failure(independent: bool) {
+        use crate::control_plane::GoalAccountingState;
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationRequest,
+        };
+
+        for failure in [
+            DelegateGoalFailureCase::Missing,
+            DelegateGoalFailureCase::Invalid,
+            DelegateGoalFailureCase::Provider,
+            DelegateGoalFailureCase::Settlement,
+        ] {
+            let (tool_name, arguments) = if independent {
+                (
+                    "file_write",
+                    json!({"path": "must-not-exist.txt", "content": "unexecuted tool body"}),
+                )
+            } else {
+                ("echo_tool", json!({"value": "unexecuted tool body"}))
+            };
+            let mut response =
+                tool_call_completion_with_usage(tool_name, "unexecuted_call", arguments);
+            response["usage"] = json!({"prompt_tokens": 8, "completion_tokens": 3});
+            match failure {
+                DelegateGoalFailureCase::Missing => {
+                    response.as_object_mut().unwrap().remove("usage");
+                }
+                DelegateGoalFailureCase::Invalid => {
+                    response["usage"]["prompt_tokens_details"] = json!({"cached_tokens": 9});
+                }
+                DelegateGoalFailureCase::Provider => {
+                    response = json!({"fixture_error": "agentic response malformed"});
+                }
+                DelegateGoalFailureCase::Settlement => {}
+            }
+            let (server, requests) = start_scripted_chat_server(&[
+                response,
+                usage_completion("unreachable child continuation"),
+            ])
+            .await;
+            let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+            let (root, inner, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+            let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                Arc::new(ObservedDelegateGoalAccounting {
+                    inner,
+                    observations: Arc::clone(&observations),
+                });
+            let workspace = fixture._tmp.path().join("failure-target-workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let mut config = (*fixture.config).clone();
+            config.reliability.provider_retries = 0;
+            config.reliability.provider_backoff_ms = 1;
+            let profile = config
+                .risk_profiles
+                .get_mut("delegate_cost_profile")
+                .unwrap();
+            profile.allowed_tools = vec!["delegate".into(), tool_name.into()];
+            profile.auto_approve.push(tool_name.into());
+            if independent {
+                config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+                    agent: "target".into(),
+                    mode: DelegateExecutionMode::Independent,
+                }];
+                config.agents.get_mut("target").unwrap().workspace.path = Some(workspace.clone());
+            }
+            let config = Arc::new(config);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+            let tool = DelegateTool::new(config.agents.clone(), None, security)
+                .with_root_config(Arc::clone(&config))
+                .with_workspace_dir(fixture._tmp.path().join("caller-workspace"))
+                .with_runtime(Arc::new(DelegateTestRuntime))
+                .with_risk_profiles(config.risk_profiles.clone())
+                .with_runtime_profiles(config.runtime_profiles.clone())
+                .with_caller_alias("caller")
+                .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(CountingEchoTool {
+                    name: "echo_tool",
+                    executions: Arc::clone(&calls),
+                })])));
+            let database =
+                rusqlite::Connection::open(fixture.data_dir.join("control_plane.db")).unwrap();
+            if failure == DelegateGoalFailureCase::Settlement {
+                database
+                    .execute_batch(
+                        "CREATE TRIGGER reject_delegate_goal_settlement
+                     BEFORE UPDATE OF pending_call_id ON goal_tasks
+                     WHEN OLD.pending_call_id IS NOT NULL AND NEW.pending_call_id IS NULL
+                     BEGIN SELECT RAISE(FAIL, 'fixture delegate Goal settlement failure'); END;",
+                    )
+                    .unwrap();
+            }
+            drop(database);
+            let error = GOAL_OPERATION_ACCOUNTING.scope(Some(Arc::clone(&accountant)), root.scope(async {
+                let error = tool.execute(json!({"agent": "target", "prompt": "invoke the allowed tool then continue"})).await.unwrap_err();
+                assert_eq!(crate::goal_accounting::GoalForegroundContext::current().unwrap().depth(), 0);
+                assert!(zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING.with(|current| Arc::ptr_eq(current.as_ref().unwrap(), &accountant)));
+                error
+            })).await;
+            assert!(
+                error
+                    .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                    .is_some()
+            );
+            let expected_state = match failure {
+                DelegateGoalFailureCase::Missing => GoalAccountingState::Missing,
+                DelegateGoalFailureCase::Invalid => GoalAccountingState::Invalid,
+                DelegateGoalFailureCase::Provider => GoalAccountingState::OutcomeUnknown,
+                DelegateGoalFailureCase::Settlement => GoalAccountingState::Complete,
+            };
+            if failure == DelegateGoalFailureCase::Settlement {
+                assert!(error.downcast_ref::<GoalAccountingFailure>().is_none());
+                let native = error.downcast_ref::<rusqlite::Error>().unwrap();
+                assert!(
+                    matches!(native, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "fixture delegate Goal settlement failure")
+                );
+            } else {
+                let accounting = error.downcast_ref::<GoalAccountingFailure>().unwrap();
+                assert_eq!(accounting.accounting_state(), expected_state);
+                assert!(!accounting.has_pending_operation());
+            }
+            if failure == DelegateGoalFailureCase::Provider {
+                assert!(
+                    error
+                        .chain()
+                        .any(|source| source.is::<ReliableProviderTerminalFailure>()),
+                    "{error:#}"
+                );
+                assert!(
+                    error.chain().any(|source| source
+                        .to_string()
+                        .contains("unexpected chat-completions payload")),
+                    "{error:#}"
+                );
+            }
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                1,
+                "{independent}/{failure:?}: {error:#}"
+            );
+            assert!(
+                requests.lock().unwrap()[0].contains(tool_name),
+                "the allowed tool must be exposed before the accounting failure"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!workspace.join("must-not-exist.txt").exists());
+            {
+                let observations = observations.lock().unwrap();
+                assert_eq!(observations.len(), 1);
+                let observation = &observations[0];
+                assert_eq!(observation.agent_alias.as_deref(), Some("target"));
+                let settlement = &observation.settlement;
+                assert_eq!(settlement.accounting_state, expected_state);
+                assert_eq!(
+                    settlement.issues.len(),
+                    usize::from(failure != DelegateGoalFailureCase::Settlement)
+                );
+                if let Some(issue) = settlement.issues.first() {
+                    assert_eq!(issue.provider_ref, "ollama.default");
+                    assert_eq!(issue.model, "delegate-cost-model");
+                    assert_eq!(issue.accounting_state, expected_state);
+                    assert_eq!(
+                        issue.reason,
+                        match failure {
+                            DelegateGoalFailureCase::Missing => "missing usage",
+                            DelegateGoalFailureCase::Invalid => "CachedInputExceedsInput",
+                            DelegateGoalFailureCase::Provider => "usage outcome unknown",
+                            DelegateGoalFailureCase::Settlement => unreachable!(),
+                        }
+                    );
+                }
+            }
+            let expected_tokens = match failure {
+                DelegateGoalFailureCase::Invalid => 12,
+                DelegateGoalFailureCase::Settlement => 11,
+                _ => 0,
+            };
+            let rows = delegate_goal_ledger(&fixture.data_dir);
+            assert_eq!(rows.len(), usize::from(expected_tokens > 0));
+            assert!(
+                rows.iter()
+                    .all(|row| row.task_id.as_deref() == Some("child-proof-goal")
+                        && row.provider_ref.as_deref() == Some("ollama.default")
+                        && row.usage.model == "delegate-cost-model")
+            );
+            let reopened =
+                crate::cost::CostTracker::new(fixture.config.cost.clone(), &fixture.data_dir)
+                    .unwrap();
+            for reader in [tracker.as_ref(), &reopened] {
+                assert_eq!(
+                    reader
+                        .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                        .unwrap()
+                        .0,
+                    expected_tokens
+                );
+                assert_eq!(
+                    reader
+                        .get_summary_in_bounds(None, None)
+                        .unwrap()
+                        .request_count,
+                    rows.len()
+                );
+            }
+            let goal_store = root.control_plane().goal_store().unwrap();
+            let goal = goal_store
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(goal.accounting_state, expected_state);
+            assert_eq!(
+                goal.pending_call_id.is_some(),
+                failure == DelegateGoalFailureCase::Settlement
+            );
+            assert_eq!(
+                goal.pending_call_epoch,
+                if failure == DelegateGoalFailureCase::Settlement {
+                    Some(1)
+                } else {
+                    None
+                }
+            );
+            let task = root
+                .control_plane()
+                .store
+                .get("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.status, TaskStatus::Running);
+            assert_eq!(task.execution_epoch, 1);
+            let refusal = accountant
+                .admit(GoalOperationRequest::new(
+                    "ollama.default",
+                    "delegate-cost-model",
+                ))
+                .await
+                .unwrap_err();
+            if failure == DelegateGoalFailureCase::Settlement {
+                assert_eq!(refusal.to_string(), "Goal already has a pending operation");
+            } else {
+                let accounting = refusal.downcast_ref::<GoalAccountingFailure>().unwrap();
+                assert_eq!(accounting.accounting_state(), expected_state);
+                assert!(!accounting.has_pending_operation());
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(delegate_goal_ledger(&fixture.data_dir).len(), rows.len());
+            server._task.abort();
+            assert!(server._task.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_bounded_agentic_delegate_accounting_failures_stop_before_tool_and_continuation() {
+        assert_goal_agentic_delegate_stops_on_accounting_failure(false).await;
+    }
+
+    #[tokio::test]
+    async fn goal_independent_agentic_delegate_accounting_failures_stop_before_tool_and_continuation()
+     {
+        assert_goal_agentic_delegate_stops_on_accounting_failure(true).await;
+    }
+
+    struct GoalContextProbeTool {
+        accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        root_deadline: Instant,
+    }
+
+    struct HeldGoalSettlement {
+        inner: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for HeldGoalSettlement {
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            self.inner.admission_guard()
+        }
+
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            self.inner.begin_dispatch().await
+        }
+
+        fn mark_dispatch_entered(&self) {
+            self.inner.mark_dispatch_entered();
+        }
+
+        fn set_abandonment_settlement(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalAbandonmentSettlement,
+        ) {
+            self.inner.set_abandonment_settlement(settlement);
+        }
+
+        async fn quiesce(&self) {
+            self.inner.quiesce().await;
+        }
+
+        fn unsettled_failure(&self) -> Option<zeroclaw_goal::accounting::GoalAccountingFailure> {
+            self.inner.unsettled_failure()
+        }
+
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            self.inner.release_unstarted().await
+        }
+
+        async fn admit(
+            &self,
+            request: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.admit(request).await
+        }
+        async fn settle(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.settle(settlement).await
+        }
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            self.inner.pricing_complete().await
+        }
+    }
+
+    struct HeldTaskTerminal {
+        inner: Arc<dyn TaskRegistry>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        fail_create: bool,
+        fail_terminal: bool,
+    }
+
+    #[async_trait]
+    impl TaskRegistry for HeldTaskTerminal {
+        async fn create(&self, record: TaskRecord) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_create, "fixture child row create failure");
+            self.inner.create(record).await
+        }
+        async fn heartbeat(&self, id: &str, boot: &str) -> anyhow::Result<()> {
+            self.inner.heartbeat(id, boot).await
+        }
+        async fn update_status(
+            &self,
+            id: &str,
+            status: TaskStatus,
+            output: Option<String>,
+            error: Option<String>,
+        ) -> anyhow::Result<()> {
+            self.inner.update_status(id, status, output, error).await
+        }
+        async fn transition_terminal_if_owner(
+            &self,
+            id: &str,
+            pid: u32,
+            boot: &str,
+            status: TaskStatus,
+            output: Option<String>,
+            error: Option<String>,
+        ) -> anyhow::Result<bool> {
+            anyhow::ensure!(!self.fail_terminal, "fixture child row terminal failure");
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner
+                .transition_terminal_if_owner(id, pid, boot, status, output, error)
+                .await
+        }
+        async fn claim_owner(&self, id: &str, pid: u32, boot: &str) -> anyhow::Result<()> {
+            self.inner.claim_owner(id, pid, boot).await
+        }
+        async fn get(&self, id: &str) -> anyhow::Result<Option<TaskRecord>> {
+            self.inner.get(id).await
+        }
+        async fn get_snapshot(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<crate::control_plane::TaskSnapshot>> {
+            self.inner.get_snapshot(id).await
+        }
+        async fn list_running(&self) -> anyhow::Result<Vec<TaskRecord>> {
+            self.inner.list_running().await
+        }
+        async fn list_by_agent(&self, agent: &str) -> anyhow::Result<Vec<TaskRecord>> {
+            self.inner.list_by_agent(agent).await
+        }
+        async fn reconcile_lost(&self, id: &str, boot: &str) -> anyhow::Result<bool> {
+            self.inner.reconcile_lost(id, boot).await
+        }
+    }
+
+    zeroclaw_api::mock_tool_attribution!(GoalContextProbeTool);
+
+    #[async_trait]
+    impl Tool for GoalContextProbeTool {
+        fn name(&self) -> &str {
+            "echo_tool"
+        }
+        fn description(&self) -> &str {
+            "Check the inherited Goal child context."
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            EchoTool.parameters_schema()
+        }
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            let context =
+                crate::goal_accounting::GoalForegroundContext::current_for_child()?.unwrap();
+            anyhow::ensure!(
+                context.depth() == 1
+                    && context.scope_identity().task_id() == "child-proof-goal"
+                    && context.scope_identity().session_id() == "child-proof-session"
+                    && context.scope_identity().execution_epoch() == 1,
+                "wrong Goal child identity"
+            );
+            anyhow::ensure!(
+                context
+                    .deadline()
+                    .is_some_and(|deadline| deadline <= self.root_deadline)
+                    && !context.token().is_cancelled(),
+                "wrong Goal child lifetime"
+            );
+            anyhow::ensure!(
+                zeroclaw_api::tool::ToolExecutionContext::current()
+                    .is_some_and(|current| current.is_goal_foreground()
+                        && current.cancellation_token().is_some()),
+                "missing child tool context"
+            );
+            anyhow::ensure!(
+                zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                    .try_with(|active| active
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &self.accountant)))
+                    .unwrap_or(false),
+                "different Goal accountant"
+            );
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            EchoTool.execute(args).await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_bounded_agentic_delegate_runs_tool_and_two_metered_calls_inline() {
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+        let (server, captured) = start_scripted_chat_server(&[
+            tool_call_completion_with_usage("echo_tool", "call_echo", json!({"value": "probe"})),
+            usage_completion("bounded child finished"),
+        ])
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let mut config = (*fixture.config).clone();
+        config
+            .risk_profiles
+            .get_mut("delegate_cost_profile")
+            .unwrap()
+            .auto_approve
+            .push("echo_tool".into());
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool = DelegateTool::new(config.agents.clone(), None, security)
+            .with_root_config(Arc::clone(&config))
+            .with_workspace_dir(fixture._tmp.path().join("workspace"))
+            .with_runtime(Arc::new(DelegateTestRuntime))
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_caller_alias("caller")
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(
+                GoalContextProbeTool {
+                    accountant: Arc::clone(&accountant),
+                    calls: Arc::clone(&calls),
+                    root_deadline: root.deadline().unwrap(),
+                },
+            )])));
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async {
+                    let result = tool
+                        .execute(json!({"agent": "target", "prompt": "invoke echo"}))
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{:?}", result.error);
+                    assert!(result.output.contains("bounded child finished"));
+                    assert_eq!(
+                        crate::goal_accounting::GoalForegroundContext::current()
+                            .unwrap()
+                            .depth(),
+                        0
+                    );
+                }),
+            )
+            .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(captured.lock().unwrap().len(), 2);
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            2400
+        );
+        assert!(
+            root.control_plane()
+                .goal_store()
+                .unwrap()
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_call_id
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_independent_agentic_delegate_runs_target_tool_and_two_metered_calls() {
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+        let (server, captured) = start_scripted_chat_server(&[
+            tool_call_completion_with_usage("file_read", "call_read", json!({"path": "proof.txt"})),
+            usage_completion("independent child finished"),
+        ])
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let workspace = fixture._tmp.path().join("independent-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("proof.txt"), "independent fixture content").unwrap();
+        let mut config = (*fixture.config).clone();
+        config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+            agent: "target".into(),
+            mode: DelegateExecutionMode::Independent,
+        }];
+        config.agents.get_mut("target").unwrap().workspace.path = Some(workspace);
+        let profile = config
+            .risk_profiles
+            .get_mut("delegate_cost_profile")
+            .unwrap();
+        profile.allowed_tools = vec!["delegate".into(), "file_read".into()];
+        profile.auto_approve.push("file_read".into());
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let tool = DelegateTool::new(config.agents.clone(), None, security)
+            .with_root_config(Arc::clone(&config))
+            .with_workspace_dir(fixture._tmp.path().join("caller-workspace"))
+            .with_runtime(Arc::new(DelegateTestRuntime))
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_caller_alias("caller");
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async {
+                    let result = tool
+                        .execute(json!({"agent": "target", "prompt": "read proof.txt"}))
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{:?}", result.error);
+                    assert!(result.output.contains("independent child finished"));
+                    assert_eq!(
+                        crate::goal_accounting::GoalForegroundContext::current()
+                            .unwrap()
+                            .depth(),
+                        0
+                    );
+                }),
+            )
+            .await;
+        {
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1].contains("independent fixture content"),
+                "target tool result must reach its next model call"
+            );
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                    .unwrap()
+                    .0,
+                2400
+            );
+        }
+        assert!(
+            root.control_plane()
+                .goal_store()
+                .unwrap()
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_call_id
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_runs_real_child_and_settles_parented_row_before_return() {
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+        let (server, captured) =
+            start_scripted_chat_server(&[usage_completion("spawn child finished")]).await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let security = Arc::new(SecurityPolicy::for_agent(&fixture.config, "caller").unwrap());
+        let spawn =
+            crate::tools::SpawnSubagentTool::new(Arc::clone(&fixture.config), "caller", security);
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async {
+                    let result = spawn
+                        .execute(json!({"prompt": "produce a short status"}))
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{:?}", result.error);
+                    assert!(result.output.contains("spawn child finished"));
+                    let rows = root
+                        .control_plane()
+                        .store
+                        .list_by_agent("caller")
+                        .await
+                        .unwrap();
+                    let children: Vec<_> = rows
+                        .iter()
+                        .filter(|row| row.kind == TaskKind::Subagent)
+                        .collect();
+                    assert_eq!(children.len(), 1);
+                    let child = children[0];
+                    assert_eq!(child.parent_id.as_deref(), Some("child-proof-goal"));
+                    assert_eq!(child.depth, 1);
+                    assert_eq!(child.status, TaskStatus::Completed);
+                    assert_eq!(child.owner_pid, std::process::id());
+                    assert_eq!(child.owner_boot_id, root.control_plane().boot_id);
+                    let snapshot = root
+                        .control_plane()
+                        .store
+                        .get_snapshot(&child.id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        snapshot
+                            .output
+                            .as_deref()
+                            .is_some_and(|output| output.contains("spawn child finished"))
+                    );
+                    assert_eq!(
+                        crate::goal_accounting::GoalForegroundContext::current()
+                            .unwrap()
+                            .depth(),
+                        0
+                    );
+                }),
+            )
+            .await;
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            1200
+        );
+        assert!(
+            root.control_plane()
+                .goal_store()
+                .unwrap()
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_call_id
+                .is_none()
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum GoalRestrictionChild {
+        Spawn,
+        Delegate(DelegateExecutionMode),
+    }
+
+    struct GoalRestrictionProbe {
+        name: &'static str,
+        description: &'static str,
+        parameter: &'static str,
+        output: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(GoalRestrictionProbe);
+
+    #[async_trait]
+    impl Tool for GoalRestrictionProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            self.description
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {(self.parameter): {"type": "string"}},
+                "required": [self.parameter],
+            })
+        }
+
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(args[self.parameter].is_string(), "missing probe argument");
+            Ok(ToolResult {
+                success: true,
+                output: self.output.into(),
+                error: None,
+            })
+        }
+    }
+
+    fn goal_restriction_call(
+        native: bool,
+        name: &str,
+        id: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        if native {
+            tool_call_completion_with_usage(name, id, args)
+        } else {
+            let call = json!({"name": name, "arguments": args});
+            usage_completion(&format!("<tool_call>\n{call}\n</tool_call>"))
+        }
+    }
+
+    fn goal_restriction_system_prompt(request: &serde_json::Value) -> &str {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "system")
+            .and_then(|message| message["content"].as_str())
+            .expect("child provider request contains a system prompt")
+    }
+
+    fn assert_goal_restriction_offer(
+        request: &serde_json::Value,
+        spec: &zeroclaw_api::tool::ToolSpec,
+        native: bool,
+        offered: bool,
+    ) {
+        let prompt = goal_restriction_system_prompt(request);
+        let listing = format!("**{}**:", spec.name);
+        let localized_description =
+            crate::i18n::get_tool_description(&spec.name).unwrap_or(&spec.description);
+        let has_description =
+            prompt.contains(localized_description) || prompt.contains(&spec.description);
+        let schema = format!("Parameters: `{}`", spec.parameters.as_ref());
+        for (kind, present) in [
+            ("list entry", prompt.contains(&listing)),
+            ("description", has_description),
+            ("schema", prompt.contains(&schema)),
+        ] {
+            assert_eq!(
+                present,
+                offered && !native,
+                "unexpected generated text {kind} for {} (native={native}, offered={offered})",
+                spec.name,
+            );
+        }
+        if native {
+            let specs = request["tools"].as_array().expect("native tool specs");
+            let matches: Vec<_> = specs
+                .iter()
+                .map(|tool| &tool["function"])
+                .filter(|function| function["name"].as_str() == Some(spec.name.as_str()))
+                .collect();
+            assert_eq!(matches.len(), usize::from(offered), "{}", spec.name);
+            if let Some(function) = matches.first() {
+                assert_eq!(function["description"], spec.description);
+                assert_eq!(&function["parameters"], spec.parameters.as_ref());
+            }
+        } else {
+            assert!(
+                request.get("tools").is_none(),
+                "text-only request sent specs"
+            );
+            assert!(prompt.contains("## Tool Use Protocol"));
+        }
+    }
+
+    async fn goal_child_channel_restriction_case(
+        child: GoalRestrictionChild,
+        native: bool,
+        restricted: bool,
+        truncated_agents: bool,
+    ) {
+        use crate::security::channel_restriction::with_inherited_channel_tool_restriction;
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+
+        const PRIVATE_OUTPUT: &str = "H6_PRIVATE_FILE_CONTENT";
+        const ALLOWED_OUTPUT: &str = "h6-allowed-result.txt";
+        let bounded = matches!(
+            child,
+            GoalRestrictionChild::Delegate(DelegateExecutionMode::Bounded)
+        );
+        let private_probe = Arc::new(GoalRestrictionProbe {
+            name: "h6_private_probe",
+            description: "H6 private counting-tool description.",
+            parameter: "path",
+            output: PRIVATE_OUTPUT,
+            calls: Default::default(),
+        });
+        let allowed_probe = Arc::new(GoalRestrictionProbe {
+            name: "h6_allowed_probe",
+            description: "H6 allowed counting-tool description.",
+            parameter: "pattern",
+            output: ALLOWED_OUTPUT,
+            calls: Default::default(),
+        });
+        let (private_name, allowed_name) = if bounded {
+            (private_probe.name(), allowed_probe.name())
+        } else {
+            ("file_read", "glob_search")
+        };
+        let (server, captured) = start_scripted_chat_server(&[
+            goal_restriction_call(
+                native,
+                private_name,
+                "h6_private_call",
+                json!({"path": "h6-proof.txt"}),
+            ),
+            goal_restriction_call(
+                native,
+                allowed_name,
+                "h6_allowed_call",
+                json!({"pattern": "h6-allowed-*.txt"}),
+            ),
+            usage_completion("H6 child finished"),
+        ])
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, inner, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let admits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let settlements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(AdmissionCountingDelegateAccounting {
+                inner,
+                admits: Arc::clone(&admits),
+                settlements: Arc::clone(&settlements),
+            });
+
+        let mut config = (*fixture.config).clone();
+        config
+            .providers
+            .models
+            .ollama
+            .get_mut("default")
+            .unwrap()
+            .base
+            .native_tools = Some(native);
+        let profile = config
+            .runtime_profiles
+            .get_mut("delegate_cost_runtime")
+            .unwrap();
+        profile.strict_tool_parsing = false;
+        profile.compact_context = Some(false);
+        let risk = config
+            .risk_profiles
+            .get_mut("delegate_cost_profile")
+            .unwrap();
+        risk.allowed_tools = ["delegate", "spawn_subagent", private_name, allowed_name]
+            .map(str::to_string)
+            .to_vec();
+        risk.auto_approve
+            .extend([private_name, allowed_name].map(str::to_string));
+        let caller_workspace = fixture._tmp.path().join("caller-workspace");
+        let target_workspace = fixture._tmp.path().join("target-workspace");
+        let workspace = match child {
+            GoalRestrictionChild::Delegate(DelegateExecutionMode::Independent) => &target_workspace,
+            _ => &caller_workspace,
+        };
+        std::fs::create_dir_all(workspace).unwrap();
+        std::fs::write(workspace.join("h6-proof.txt"), PRIVATE_OUTPUT).unwrap();
+        std::fs::write(workspace.join(ALLOWED_OUTPUT), "allowed glob match").unwrap();
+        if truncated_agents {
+            let identity = format!(
+                "H6_AUTHORED_IDENTITY\n{}\nH6_UNLOADED_IDENTITY_TAIL",
+                "x".repeat(crate::agent::personality::MAX_FILE_CHARS),
+            );
+            std::fs::write(workspace.join("AGENTS.md"), identity).unwrap();
+        }
+        config.agents.get_mut("caller").unwrap().workspace.path = Some(caller_workspace.clone());
+        config.agents.get_mut("target").unwrap().workspace.path = Some(target_workspace);
+        if let GoalRestrictionChild::Delegate(mode) = child {
+            config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+                agent: "target".into(),
+                mode,
+            }];
+        }
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let (private_spec, allowed_spec) = if bounded {
+            (private_probe.spec(), allowed_probe.spec())
+        } else {
+            (
+                crate::tools::FileReadTool::new(Arc::clone(&security)).spec(),
+                crate::tools::GlobSearchTool::new(Arc::clone(&security)).spec(),
+            )
+        };
+        let (tool, args): (Box<dyn Tool>, _) = match child {
+            GoalRestrictionChild::Spawn => (
+                Box::new(crate::tools::SpawnSubagentTool::new(
+                    config, "caller", security,
+                )),
+                json!({"prompt": "Run the scripted child checks"}),
+            ),
+            GoalRestrictionChild::Delegate(_) => {
+                let mut tool = DelegateTool::new(config.agents.clone(), None, security)
+                    .with_root_config(Arc::clone(&config))
+                    .with_workspace_dir(caller_workspace)
+                    .with_runtime(Arc::new(DelegateTestRuntime))
+                    .with_risk_profiles(config.risk_profiles.clone())
+                    .with_runtime_profiles(config.runtime_profiles.clone())
+                    .with_caller_alias("caller");
+                if bounded {
+                    tool = tool.with_parent_tools(Arc::new(RwLock::new(vec![
+                        private_probe.clone(),
+                        allowed_probe.clone(),
+                    ])));
+                }
+                (
+                    Box::new(tool),
+                    json!({"agent": "target", "prompt": "Run the scripted child checks"}),
+                )
+            }
+        };
+        let restriction = restricted.then(|| Arc::from([private_name.to_string()]));
+        let result = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(with_inherited_channel_tool_restriction(
+                    restriction,
+                    Box::pin(tool.execute(args)),
+                )),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{child:?}: {result:?}");
+        assert!(result.output.contains("H6 child finished"), "{result:?}");
+        let requests: Vec<_> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| http_request_json(request.as_bytes()))
+            .collect();
+        assert_eq!(requests.len(), 3, "{child:?}");
+        assert_eq!(admits.load(Ordering::SeqCst), requests.len());
+        assert_eq!(settlements.load(Ordering::SeqCst), requests.len());
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            3600
+        );
+        if bounded {
+            assert_eq!(
+                private_probe.calls.load(Ordering::SeqCst),
+                usize::from(!restricted)
+            );
+            assert_eq!(allowed_probe.calls.load(Ordering::SeqCst), 1);
+        }
+
+        let second = requests[1]["messages"].as_array().unwrap();
+        // Text-compatible providers can coalesce adjacent user messages.
+        let feedback_count = second
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .map(|content| {
+                content
+                    .matches(
+                        "[Tool call parse error]\n\
+                         Your previous response looked like an internal tool-call protocol payload, \
+                         but ZeroClaw could not parse it into a valid tool call, so nothing was \
+                         executed. Use the supported \
+                         tool-call schema, or answer in natural language if no tool is needed.",
+                    )
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(feedback_count, usize::from(restricted && !native));
+        assert_eq!(
+            requests[1].to_string().contains(PRIVATE_OUTPUT),
+            !restricted
+        );
+        let has_native_denial = |message: &serde_json::Value| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "h6_private_call"
+                && message["content"].as_str().is_some_and(|content| {
+                    content.contains(&format!("Tool not available in this turn: {private_name}"))
+                })
+        };
+        assert_eq!(
+            second
+                .iter()
+                .filter(|message| has_native_denial(message))
+                .count(),
+            usize::from(restricted && native)
+        );
+        if restricted && !native {
+            assert!(second.iter().all(|message| {
+                message["role"] != "tool"
+                    && (message["role"] == "system"
+                        || message["content"].as_str().is_none_or(|content| {
+                            !content.contains("<tool_result")
+                                && !content.contains("Tool not available in this turn")
+                        }))
+            }));
+        }
+        let third = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(
+            third
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(ALLOWED_OUTPUT))
+                        && if native {
+                            message["role"] == "tool"
+                                && message["tool_call_id"] == "h6_allowed_call"
+                        } else {
+                            message["role"] == "user"
+                        }
+                })
+                .count(),
+            1,
+            "allowed child result must reach the provider once"
+        );
+        for request in &requests {
+            assert_goal_restriction_offer(request, &allowed_spec, native, true);
+            assert_goal_restriction_offer(request, &private_spec, native, !restricted);
+        }
+        if truncated_agents {
+            let prompt = goal_restriction_system_prompt(&requests[0]);
+            assert!(prompt.contains("H6_AUTHORED_IDENTITY"));
+            assert!(prompt.contains("AGENTS.md truncated at"));
+            assert!(!prompt.contains("H6_UNLOADED_IDENTITY_TAIL"));
+            let read_guidance =
+                "The rest of this file is not loaded: read `AGENTS.md` with file_read";
+            assert_eq!(prompt.contains(read_guidance), !restricted);
+            assert_eq!(
+                prompt.contains("The rest of this file is not loaded.]"),
+                restricted
+            );
+        }
+    }
+
+    async fn assert_goal_child_channel_restriction(child: GoalRestrictionChild) {
+        for restricted in [false, true] {
+            for native in [true, false] {
+                goal_child_channel_restriction_case(child, native, restricted, false).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_spawn_filters_prompt_and_denies() {
+        assert_goal_child_channel_restriction(GoalRestrictionChild::Spawn).await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_bounded_delegate_filters_prompt_and_denies() {
+        assert_goal_child_channel_restriction(GoalRestrictionChild::Delegate(
+            DelegateExecutionMode::Bounded,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_independent_delegate_filters_prompt_and_denies() {
+        assert_goal_child_channel_restriction(GoalRestrictionChild::Delegate(
+            DelegateExecutionMode::Independent,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_independent_delegate_truncation_omits_read_guidance() {
+        for restricted in [false, true] {
+            goal_child_channel_restriction_case(
+                GoalRestrictionChild::Delegate(DelegateExecutionMode::Independent),
+                true,
+                restricted,
+                true,
+            )
+            .await;
+        }
+    }
+
+    fn goal_restriction_prompt_section<'a>(prompt: &'a str, heading: &str) -> Option<&'a str> {
+        let (_, section) = prompt.split_once(heading)?;
+        Some(section.split("\n## ").next().unwrap())
+    }
+
+    #[tokio::test]
+    async fn goal_scope_filters_generated_blocks() {
+        use crate::agent::system_prompt::build_system_prompt_with_mode_and_effective_tools;
+        use crate::security::channel_restriction::with_channel_tool_restriction;
+        use zeroclaw_config::schema::{RiskProfileConfig, SkillsPromptInjectionMode};
+
+        let fixture = delegate_cost_fixture("http://127.0.0.1:1".into(), 1000.0, true, 0).await;
+        let (root, _, _) = goal_scope_for_delegate_fixture(&fixture).await;
+        let profile = RiskProfileConfig {
+            level: crate::security::AutonomyLevel::Full,
+            always_ask: vec!["file_edit".into()],
+            ..Default::default()
+        };
+        let render = |tools: &[(&str, &str)]| {
+            build_system_prompt_with_mode_and_effective_tools(
+                fixture._tmp.path(),
+                "h6-fixture-model",
+                tools,
+                |name| tools.iter().any(|(tool, _)| *tool == name),
+                &[],
+                None,
+                None,
+                Some(&profile),
+                false,
+                SkillsPromptInjectionMode::Full,
+                false,
+                0,
+                false,
+                false,
+                None,
+            )
+        };
+        let power_tools = [
+            ("shell", "H6 shell fixture"),
+            ("file_write", "H6 write fixture"),
+        ];
+        let gpio_tools = [
+            ("gpio_read", "H6 read fixture"),
+            ("gpio_write", "H6 pin fixture"),
+        ];
+        let capability_tools = [
+            ("gpio_read", "H6 read fixture"),
+            ("hardware_capabilities", "H6 capabilities fixture"),
+        ];
+        let auth = "## Tool Authorization\n";
+        let hardware = "## Hardware Access\n";
+        let unscoped = render(&power_tools);
+        let restriction = |names: &[&str]| {
+            Arc::<[String]>::from(names.iter().map(|name| (*name).into()).collect::<Vec<_>>())
+        };
+        assert_eq!(root.scope(async { render(&power_tools) }).await, unscoped);
+        assert_eq!(
+            with_channel_tool_restriction(restriction(&[" SHELL "]), async {
+                render(&power_tools)
+            })
+            .await,
+            unscoped
+        );
+        let original_auth = goal_restriction_prompt_section(&unscoped, auth).unwrap();
+        assert!(original_auth.contains("registered under Full autonomy: shell, file_write."));
+        let original_gpio = render(&gpio_tools);
+        assert!(goal_restriction_prompt_section(&original_gpio, hardware).is_some());
+        assert_eq!(
+            root.scope(async { render(&gpio_tools) }).await,
+            original_gpio
+        );
+        assert_eq!(
+            with_channel_tool_restriction(restriction(&["gpio_write"]), async {
+                render(&gpio_tools)
+            })
+            .await,
+            original_gpio
+        );
+        let original_capabilities = render(&capability_tools);
+        let original_hardware =
+            goal_restriction_prompt_section(&original_capabilities, hardware).unwrap();
+
+        root.scope(async {
+            let result = with_channel_tool_restriction(restriction(&["gpio_write"]), async {
+                render(&gpio_tools)
+            })
+            .await;
+            assert!(
+                goal_restriction_prompt_section(&result, hardware).is_none(),
+                "excluded gpio_write is still named in the hardware block"
+            );
+            let result =
+                with_channel_tool_restriction(restriction(&["hardware_capabilities"]), async {
+                    render(&capability_tools)
+                })
+                .await;
+            assert_eq!(
+                goal_restriction_prompt_section(&result, hardware),
+                Some(original_hardware)
+            );
+            for (excluded, kept, wording, removed) in [
+                (
+                    " SHELL ",
+                    "file_write",
+                    "write or edit a file",
+                    "run a shell command",
+                ),
+                (
+                    "file_write",
+                    "shell",
+                    "run a shell command, edit a file",
+                    "write or edit a file",
+                ),
+            ] {
+                let result = with_channel_tool_restriction(restriction(&[excluded]), async {
+                    render(&power_tools)
+                })
+                .await;
+                let section = goal_restriction_prompt_section(&result, auth).unwrap();
+                assert!(
+                    section.contains(&format!("registered under Full autonomy: {kept}.")),
+                    "{section}"
+                );
+                assert!(
+                    section.contains(&format!(
+                        "asks you to {wording}, or otherwise act through these tools"
+                    )),
+                    "{section}"
+                );
+                assert!(
+                    section.contains("the request uses these tools"),
+                    "{section}"
+                );
+                assert!(!section.contains(removed), "{section}");
+                assert!(
+                    !section.contains("shell or file-write tooling"),
+                    "{section}"
+                );
+                for line in original_auth.lines().filter(|line| {
+                    line.contains("still require operator approval")
+                        || line.starts_with("Full autonomy auto-approves")
+                }) {
+                    assert!(section.contains(line), "missing unchanged guidance: {line}");
+                }
+            }
+            let result =
+                with_channel_tool_restriction(restriction(&["shell", "file_write"]), async {
+                    render(&power_tools)
+                })
+                .await;
+            assert!(goal_restriction_prompt_section(&result, auth).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_child_builder_keeps_allowed_hardware_tool_and_schema() {
+        use crate::security::channel_restriction::with_channel_tool_restriction;
+        use zeroclaw_config::schema::SkillsPromptInjectionMode;
+
+        let fixture = delegate_cost_fixture("http://127.0.0.1:1".into(), 1000.0, true, 0).await;
+        let (root, _, _) = goal_scope_for_delegate_fixture(&fixture).await;
+        let tools: Vec<Box<dyn Tool>> = [
+            ("gpio_read", "H6 allowed GPIO description", "allowed_pin"),
+            ("gpio_write", "H6 excluded GPIO description", "excluded_pin"),
+        ]
+        .into_iter()
+        .map(|(name, description, parameter)| {
+            Box::new(GoalRestrictionProbe {
+                name,
+                description,
+                parameter,
+                output: "unused",
+                calls: Default::default(),
+            }) as Box<dyn Tool>
+        })
+        .collect();
+        let descriptions: Vec<_> = tools
+            .iter()
+            .map(|tool| (tool.name(), tool.description()))
+            .collect();
+        let render = || {
+            crate::agent::loop_::build_system_prompt_for_turn(
+                fixture._tmp.path(),
+                "h6-fixture-model",
+                &descriptions,
+                "",
+                &[],
+                None,
+                None,
+                &RiskProfileConfig::default(),
+                &FinalOnlyModelProvider,
+                &tools,
+                &[],
+                None,
+                false,
+                SkillsPromptInjectionMode::Full,
+                false,
+                0,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let unrestricted = root.scope(async { render() }).await;
+        let restricted = root
+            .scope(with_channel_tool_restriction(
+                Arc::from([" GPIO_WRITE ".into()]),
+                async { render() },
+            ))
+            .await;
+        for tool in &tools {
+            let entry = format!("**{}**:", tool.name());
+            let schema = format!("Parameters: `{}`", tool.parameters_schema());
+            for fragment in [entry.as_str(), tool.description(), schema.as_str()] {
+                assert!(unrestricted.contains(fragment), "{fragment}");
+                assert_eq!(
+                    restricted.contains(fragment),
+                    tool.name() == "gpio_read",
+                    "{fragment}"
+                );
+            }
+        }
+        assert!(unrestricted.contains("## Hardware Access\n"));
+        assert!(!restricted.contains("## Hardware Access\n"));
+    }
+
+    async fn assert_goal_spawn_cancel_drains_unknown_and_terminal_row(unbounded_parent: bool) {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (server, captured) = start_scripted_chat_server_released_by(
+            &[usage_completion("must not be delivered")],
+            Some(gate),
+        )
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let settlement_entered = Arc::new(tokio::sync::Notify::new());
+        let settlement_release = Arc::new(tokio::sync::Notify::new());
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(HeldGoalSettlement {
+                inner: accountant,
+                entered: Arc::clone(&settlement_entered),
+                release: Arc::clone(&settlement_release),
+            });
+        let terminal_entered = Arc::new(tokio::sync::Notify::new());
+        let terminal_release = Arc::new(tokio::sync::Notify::new());
+        let mut handle = root.control_plane().clone();
+        handle.store = Arc::new(HeldTaskTerminal {
+            inner: Arc::clone(&handle.store),
+            entered: Arc::clone(&terminal_entered),
+            release: Arc::clone(&terminal_release),
+            fail_create: false,
+            fail_terminal: false,
+        });
+        let root = crate::goal_accounting::GoalForegroundContext::new_root(
+            root.scope_identity().clone(),
+            handle,
+            root.token().clone(),
+            if unbounded_parent {
+                None
+            } else {
+                root.deadline()
+            },
+        );
+        assert_eq!(root.deadline().is_none(), unbounded_parent);
+        let security = Arc::new(SecurityPolicy::for_agent(&fixture.config, "caller").unwrap());
+        let spawn =
+            crate::tools::SpawnSubagentTool::new(Arc::clone(&fixture.config), "caller", security);
+        let context = zeroclaw_api::tool::ToolExecutionContext::new(Some(root.token().clone()))
+            .with_goal_foreground();
+        GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), root.scope(async {
+            let execution = spawn.execute_with_context(json!({"prompt": "wait for the provider"}), &context);
+            tokio::pin!(execution);
+            tokio::select! {
+                result = &mut execution => panic!("child returned before the provider was held: {result:?}"),
+                () = async {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while captured.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+                    }).await.expect("child must reach held provider");
+                } => {}
+            }
+            let pending = root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap();
+            assert!(pending.pending_call_id.is_some());
+            let running = root.control_plane().store.list_by_agent("caller").await.unwrap();
+            let child = running.iter().find(|row| row.kind == TaskKind::Subagent).unwrap();
+            assert_eq!(child.status, TaskStatus::Running);
+            let child_id = child.id.clone();
+            root.token().cancel();
+            tokio::select! {
+                result = &mut execution => panic!("child returned before durable settlement was released: {result:?}"),
+                observed = tokio::time::timeout(Duration::from_secs(10), settlement_entered.notified()) => {
+                    observed.expect("settlement must be reached after cancellation");
+                }
+            }
+            assert!(root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap().pending_call_id.is_some());
+            assert_eq!(root.control_plane().store.get_snapshot(&child_id).await.unwrap().unwrap().task.status, TaskStatus::Running);
+            assert_eq!(captured.lock().unwrap().len(), 1, "no successor provider call may start while settlement is held");
+            settlement_release.notify_one();
+            tokio::select! {
+                result = &mut execution => panic!("child returned before terminal cleanup release: {result:?}"),
+                observed = tokio::time::timeout(Duration::from_secs(10), terminal_entered.notified()) => {
+                    observed.expect("owner-bound terminal cleanup must start");
+                }
+            }
+            assert!(root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap().pending_call_id.is_none());
+            assert_eq!(root.control_plane().store.get_snapshot(&child_id).await.unwrap().unwrap().task.status, TaskStatus::Running);
+            assert_eq!(captured.lock().unwrap().len(), 1, "no successor may start while terminal cleanup is held");
+            terminal_release.notify_one();
+            let error = execution.await.unwrap_err();
+            assert!(error.downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>().is_some());
+            assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+            let row = root.control_plane().store.get_snapshot(&child_id).await.unwrap().unwrap();
+            assert_eq!(row.task.status, TaskStatus::Cancelled);
+            assert_eq!(row.task.parent_id.as_deref(), Some("child-proof-goal"));
+            let goal = root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, crate::control_plane::GoalAccountingState::OutcomeUnknown);
+            assert!(goal.pending_call_id.is_none());
+        })).await;
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_active_provider_cancel_drains_unknown_and_terminal_row() {
+        assert_goal_spawn_cancel_drains_unknown_and_terminal_row(false).await;
+    }
+
+    #[tokio::test]
+    async fn goal_unbounded_parent_cancel_drains_spawn_settlement_and_terminal_row() {
+        assert_goal_spawn_cancel_drains_unknown_and_terminal_row(true).await;
+    }
+
+    #[tokio::test]
+    async fn goal_agentic_delegate_cancel_waits_for_real_settlement_before_return() {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let (server, captured) = start_scripted_chat_server_released_by(
+            &[usage_completion("must not be delivered")],
+            Some(Arc::new(tokio::sync::Notify::new())),
+        )
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(HeldGoalSettlement {
+                inner: accountant,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        let context = zeroclaw_api::tool::ToolExecutionContext::new(Some(root.token().clone()))
+            .with_goal_foreground();
+        GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), root.scope(async {
+            let execution = fixture.tool.execute_with_context(json!({"agent": "target", "prompt": "wait"}), &context);
+            tokio::pin!(execution);
+            tokio::select! {
+                result = &mut execution => panic!("delegate returned before provider was held: {result:?}"),
+                () = async {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while captured.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+                    }).await.expect("delegate must reach held provider");
+                } => {}
+            }
+            root.token().cancel();
+            tokio::select! {
+                result = &mut execution => panic!("delegate returned before settlement release: {result:?}"),
+                observed = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => {
+                    observed.expect("delegate settlement must start");
+                }
+            }
+            assert!(root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap().pending_call_id.is_some());
+            assert_eq!(captured.lock().unwrap().len(), 1);
+            release.notify_one();
+            let error = execution.await.unwrap_err();
+            assert!(error.downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>().is_some());
+            assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+            let goal = root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, crate::control_plane::GoalAccountingState::OutcomeUnknown);
+            assert!(goal.pending_call_id.is_none());
+        })).await;
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            0
+        );
+    }
+
+    async fn await_goal_deadline_request(
+        captured: &std::sync::Mutex<Vec<String>>,
+        timeout: Duration,
+    ) {
+        // Keep the paused Tokio clock from auto-advancing while waiting for
+        // real socket I/O. The watchdog uses wall time so a missing request
+        // still fails instead of hanging with virtual time paused.
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(request) = captured.lock().unwrap().first() {
+                assert!(http_request_json(request.as_bytes())["messages"].is_array());
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "provider request did not reach the server before the capture watchdog"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn assert_goal_agentic_profile_deadline_drains(unbounded_parent: bool) {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let (server, captured) = start_scripted_chat_server_released_by(
+            &[usage_completion("must not be delivered")],
+            Some(Arc::new(tokio::sync::Notify::new())),
+        )
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, _tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let root = if unbounded_parent {
+            crate::goal_accounting::GoalForegroundContext::new_root(
+                root.scope_identity().clone(),
+                root.control_plane().clone(),
+                root.token().clone(),
+                None,
+            )
+        } else {
+            root
+        };
+        assert_eq!(root.deadline().is_none(), unbounded_parent);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(HeldGoalSettlement {
+                inner: accountant,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        let mut config = (*fixture.config).clone();
+        config
+            .runtime_profiles
+            .get_mut("delegate_cost_runtime")
+            .unwrap()
+            .agentic_timeout_secs = Some(1);
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let tool = DelegateTool::new(config.agents.clone(), None, security)
+            .with_root_config(Arc::clone(&config))
+            .with_workspace_dir(fixture._tmp.path().join("workspace"))
+            .with_runtime(Arc::new(DelegateTestRuntime))
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_caller_alias("caller");
+        let context = zeroclaw_api::tool::ToolExecutionContext::new(Some(root.token().clone()))
+            .with_goal_foreground();
+        GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), root.scope(async {
+            tokio::time::pause();
+            let frozen_at = tokio::time::Instant::now();
+            let execution = tool.execute_with_context(json!({"agent": "target", "prompt": "wait"}), &context);
+            tokio::pin!(execution);
+            tokio::select! {
+                result = &mut execution => panic!("delegate returned before request capture: {result:?}"),
+                () = entered.notified() => panic!("delegate settlement started before request capture"),
+                () = await_goal_deadline_request(&captured, Duration::from_secs(10)) => {}
+            }
+            assert_eq!(tokio::time::Instant::now(), frozen_at);
+            tokio::time::resume();
+            tokio::select! {
+                result = &mut execution => panic!("delegate returned before settlement release: {result:?}"),
+                observed = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => {
+                    observed.expect("profile timeout must reach settlement");
+                }
+            }
+            assert_eq!(captured.lock().unwrap().len(), 1);
+            assert!(!root.token().is_cancelled(), "child profile timeout must not cancel its parent token");
+            assert!(root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap().pending_call_id.is_some());
+            release.notify_one();
+            let error = execution.await.unwrap_err();
+            assert!(error.downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>().is_some());
+            assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+            assert_eq!(error.downcast_ref::<zeroclaw_api::turn_stop::TurnStop>().unwrap().code, zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout);
+            let goal = root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, crate::control_plane::GoalAccountingState::OutcomeUnknown);
+            assert!(goal.pending_call_id.is_none());
+        })).await;
+    }
+
+    #[tokio::test]
+    async fn goal_agentic_profile_deadline_preserves_timeout_through_held_settlement() {
+        assert_goal_agentic_profile_deadline_drains(false).await;
+    }
+
+    #[tokio::test]
+    async fn goal_unbounded_parent_still_drains_agentic_profile_timeout() {
+        assert_goal_agentic_profile_deadline_drains(true).await;
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_row_create_failure_stops_before_provider() {
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+        let (server, captured) =
+            start_scripted_chat_server(&[usage_completion("unexpected")]).await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let mut handle = root.control_plane().clone();
+        handle.store = Arc::new(HeldTaskTerminal {
+            inner: Arc::clone(&handle.store),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_create: true,
+            fail_terminal: false,
+        });
+        let root = crate::goal_accounting::GoalForegroundContext::new_root(
+            root.scope_identity().clone(),
+            handle,
+            root.token().clone(),
+            root.deadline(),
+        );
+        let security = Arc::new(SecurityPolicy::for_agent(&fixture.config, "caller").unwrap());
+        let spawn =
+            crate::tools::SpawnSubagentTool::new(Arc::clone(&fixture.config), "caller", security);
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async { spawn.execute(json!({"prompt": "must not run"})).await }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                .is_some()
+        );
+        assert!(format!("{error:#}").contains("fixture child row create failure"));
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(
+            root.control_plane()
+                .store
+                .list_by_agent("caller")
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.kind != TaskKind::Subagent)
+        );
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            0
+        );
+        assert!(
+            root.control_plane()
+                .goal_store()
+                .unwrap()
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_call_id
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_terminal_store_failure_retains_running_row_and_stops() {
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+        let (server, captured) =
+            start_scripted_chat_server(&[usage_completion("body finished")]).await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let mut handle = root.control_plane().clone();
+        handle.store = Arc::new(HeldTaskTerminal {
+            inner: Arc::clone(&handle.store),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_create: false,
+            fail_terminal: true,
+        });
+        let root = crate::goal_accounting::GoalForegroundContext::new_root(
+            root.scope_identity().clone(),
+            handle,
+            root.token().clone(),
+            root.deadline(),
+        );
+        let security = Arc::new(SecurityPolicy::for_agent(&fixture.config, "caller").unwrap());
+        let spawn =
+            crate::tools::SpawnSubagentTool::new(Arc::clone(&fixture.config), "caller", security);
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async { spawn.execute(json!({"prompt": "produce a status"})).await }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                .is_some()
+        );
+        assert!(format!("{error:#}").contains("fixture child row terminal failure"));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        let rows = root
+            .control_plane()
+            .store
+            .list_by_agent("caller")
+            .await
+            .unwrap();
+        let child = rows
+            .iter()
+            .find(|row| row.kind == TaskKind::Subagent)
+            .unwrap();
+        assert_eq!(child.status, TaskStatus::Running);
+        assert_eq!(child.parent_id.as_deref(), Some("child-proof-goal"));
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            1200
+        );
+        assert!(
+            root.control_plane()
+                .goal_store()
+                .unwrap()
+                .get_goal_task("child-proof-goal")
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_call_id
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_body_and_cleanup_failures_preserve_primary_and_unknown_accounting() {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let (server, captured) =
+            start_scripted_chat_server(&[json!({"fixture_error": "provider response malformed"})])
+                .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, _tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let mut handle = root.control_plane().clone();
+        handle.store = Arc::new(HeldTaskTerminal {
+            inner: Arc::clone(&handle.store),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_create: false,
+            fail_terminal: true,
+        });
+        let root = crate::goal_accounting::GoalForegroundContext::new_root(
+            root.scope_identity().clone(),
+            handle,
+            root.token().clone(),
+            root.deadline(),
+        );
+        let mut config = (*fixture.config).clone();
+        config.reliability.provider_retries = 0;
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let spawn = crate::tools::SpawnSubagentTool::new(config, "caller", security);
+        let error = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(async { spawn.execute(json!({"prompt": "produce a status"})).await }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                .is_some()
+        );
+        assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("unexpected chat-completions payload"),
+            "primary provider failure must survive: {chain}"
+        );
+        assert!(
+            chain.contains("fixture child row terminal failure"),
+            "cleanup failure must be retained: {chain}"
+        );
+        let rows = root
+            .control_plane()
+            .store
+            .list_by_agent("caller")
+            .await
+            .unwrap();
+        let child = rows
+            .iter()
+            .find(|row| row.kind == TaskKind::Subagent)
+            .unwrap();
+        assert_eq!(child.status, TaskStatus::Running);
+        let goal = root
+            .control_plane()
+            .goal_store()
+            .unwrap()
+            .get_goal_task("child-proof-goal")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            goal.accounting_state,
+            crate::control_plane::GoalAccountingState::OutcomeUnknown
+        );
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_deadline_waits_for_settlement_and_marks_row_timed_out() {
+        assert_goal_spawn_deadline_settles(2, 300).await;
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_shorter_configured_timeout_waits_for_settlement() {
+        assert_goal_spawn_deadline_settles(60, 1).await;
+    }
+
+    async fn assert_goal_spawn_deadline_settles(goal_timeout_secs: u64, spawn_timeout_secs: u64) {
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
+        let (server, captured) = start_scripted_chat_server_released_by(
+            &[usage_completion("must not be delivered")],
+            Some(Arc::new(tokio::sync::Notify::new())),
+        )
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, accountant, _tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let mut config = (*fixture.config).clone();
+        config.delegate.agentic_timeout_secs = spawn_timeout_secs;
+        let config = Arc::new(config);
+        tokio::time::pause();
+        let frozen_at = tokio::time::Instant::now();
+        let root = crate::goal_accounting::GoalForegroundContext::new_root(
+            root.scope_identity().clone(),
+            root.control_plane().clone(),
+            root.token().clone(),
+            Some(Instant::now() + Duration::from_secs(goal_timeout_secs)),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(HeldGoalSettlement {
+                inner: accountant,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let spawn = crate::tools::SpawnSubagentTool::new(config, "caller", security);
+        let context = zeroclaw_api::tool::ToolExecutionContext::new(Some(root.token().clone()))
+            .with_goal_foreground();
+        GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), root.scope(async {
+            let execution = spawn.execute_with_context(json!({"prompt": "wait"}), &context);
+            tokio::pin!(execution);
+            tokio::select! {
+                result = &mut execution => panic!("spawn returned before request capture: {result:?}"),
+                () = entered.notified() => panic!("spawn settlement started before request capture"),
+                () = await_goal_deadline_request(&captured, Duration::from_secs(15)) => {}
+            }
+            assert_eq!(tokio::time::Instant::now(), frozen_at);
+            tokio::time::resume();
+            tokio::select! {
+                result = &mut execution => panic!("spawn returned before settlement release: {result:?}"),
+                observed = tokio::time::timeout(Duration::from_secs(15), entered.notified()) => {
+                    observed.expect("deadline must reach settlement");
+                }
+            }
+            assert_eq!(captured.lock().unwrap().len(), 1, "deadline must expire after an actual provider call");
+            assert!(!root.token().is_cancelled(), "child timeout must not cancel its parent token");
+            let rows = root.control_plane().store.list_by_agent("caller").await.unwrap();
+            let child = rows.iter().find(|row| row.kind == TaskKind::Subagent).unwrap();
+            assert_eq!(child.status, TaskStatus::Running);
+            let child_id = child.id.clone();
+            assert!(root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap().pending_call_id.is_some());
+            release.notify_one();
+            let error = execution.await.unwrap_err();
+            assert!(error.downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>().is_some());
+            assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+            assert_eq!(error.downcast_ref::<zeroclaw_api::turn_stop::TurnStop>().unwrap().code, zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout);
+            assert_eq!(root.control_plane().store.get_snapshot(&child_id).await.unwrap().unwrap().task.status, TaskStatus::TimedOut);
+            let goal = root.control_plane().goal_store().unwrap().get_goal_task("child-proof-goal").await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, crate::control_plane::GoalAccountingState::OutcomeUnknown);
+            assert!(goal.pending_call_id.is_none());
+        })).await;
     }
 
     fn usage_completion(content: &str) -> serde_json::Value {
@@ -27179,6 +30492,96 @@ command = "rm independent-delegate-marker"
         fn alias(&self) -> &str {
             "ToolCallsThenFinalModelProvider"
         }
+    }
+
+    struct GoalConversationModelProvider;
+
+    #[async_trait]
+    impl ModelProvider for GoalConversationModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("done".to_owned())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: Some("done".to_owned()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for GoalConversationModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "GoalConversationModelProvider"
+        }
+    }
+
+    #[tokio::test]
+    async fn agentic_goal_delegate_records_originating_conversation() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        let (_store, factory, _tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let scope = scope
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
+        let accountant = factory.for_scope(scope);
+        let (server, _requests) = start_usage_chat_server(1).await;
+        let fixture =
+            delegate_cost_fixture_opts(server.uri.clone(), 1000.0, false, 500, true).await;
+        let target = fixture.config.agents.get("target").cloned().unwrap();
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                fixture.tool.execute_agentic(
+                    "target",
+                    &target,
+                    "fallback",
+                    "model",
+                    &GoalConversationModelProvider,
+                    "respond",
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+            std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
+        );
     }
 
     #[tokio::test]

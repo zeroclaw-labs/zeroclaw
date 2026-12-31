@@ -466,6 +466,14 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             return Err(AgentWakeError::AccessDenied);
         }
 
+        // Detached wake turns do not inherit Goal accounting. Restore this
+        // path only when Goal policy permits it and child usage is accounted.
+        if zeroclaw_providers::dispatch::goal_tool_usage_required()
+            || crate::agent::cost::goal_operation_accounting_is_scoped()
+        {
+            return Err(AgentWakeError::AccessDenied);
+        }
+
         let depth = zeroclaw_spawn::current_plugin_wake_depth();
         if depth >= MAX_PLUGIN_WAKE_DEPTH {
             return Err(AgentWakeError::AccessDenied);
@@ -1361,6 +1369,46 @@ mod tests {
             Err(AgentWakeError::AccessDenied),
             "a scope without agent_dispatch is refused before its target list"
         );
+    }
+
+    #[tokio::test]
+    async fn goal_scoped_wake_is_refused_before_registering_or_claiming_a_slot() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        let workspace = tempfile::TempDir::new().expect("temp data dir");
+        let mut config = base_config(workspace.path());
+        config.plugins.entries = vec![entry(&instance_key(), &["recipient"], None)];
+        let control_plane = ControlPlaneHandle::open(workspace.path()).expect("control plane");
+        let store = Arc::clone(&control_plane.store);
+        let coordinator = Arc::new(SharedWakeCoordinator::new());
+        let backend = RuntimeAgentWakeBackend::for_tests(
+            Arc::new(config),
+            None,
+            None,
+            Some(control_plane),
+            Arc::clone(&coordinator),
+        );
+
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(backend.wake(
+            &scope(),
+            Some("sender"),
+            "recipient",
+            "work",
+        ))
+        .await;
+        assert_eq!(result, Err(AgentWakeError::AccessDenied));
+
+        let (_goal_store, factory, _tracker, goal_scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(factory.for_scope(goal_scope)),
+                backend.wake(&scope(), Some("sender"), "recipient", "work"),
+            )
+            .await;
+        assert_eq!(result, Err(AgentWakeError::AccessDenied));
+        assert_eq!(coordinator.slot_count(), 0);
+        assert!(tasks_for(store.as_ref(), "recipient").await.is_empty());
     }
 
     #[tokio::test]
@@ -2597,22 +2645,19 @@ mod tests {
         entered: &Arc<tokio::sync::Notify>,
         release: &Arc<tokio::sync::Notify>,
     ) -> (ControlPlaneHandle, Arc<dyn TaskRegistry>) {
-        let real = ControlPlaneHandle::open(dir).expect("isolated control plane");
-        let store = Arc::clone(&real.store);
-        let gated = ControlPlaneHandle {
-            store: Arc::new(GatedCreateRegistry {
-                inner: Arc::clone(&store),
-                creates: std::sync::atomic::AtomicUsize::new(0),
-                gated_call,
-                entered: Arc::clone(entered),
-                release: Arc::clone(release),
-                failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                failed: Arc::new(tokio::sync::Notify::new()),
-                settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                settle_failed: Arc::new(tokio::sync::Notify::new()),
-            }),
-            boot_id: real.boot_id,
-        };
+        let mut gated = ControlPlaneHandle::open(dir).expect("isolated control plane");
+        let store = Arc::clone(&gated.store);
+        gated.store = Arc::new(GatedCreateRegistry {
+            inner: Arc::clone(&store),
+            creates: std::sync::atomic::AtomicUsize::new(0),
+            gated_call,
+            entered: Arc::clone(entered),
+            release: Arc::clone(release),
+            failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            failed: Arc::new(tokio::sync::Notify::new()),
+            settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            settle_failed: Arc::new(tokio::sync::Notify::new()),
+        });
         (gated, store)
     }
 
@@ -2623,22 +2668,19 @@ mod tests {
         failing: &Arc<std::sync::atomic::AtomicBool>,
         failed: &Arc<tokio::sync::Notify>,
     ) -> (ControlPlaneHandle, Arc<dyn TaskRegistry>) {
-        let real = ControlPlaneHandle::open(dir).expect("isolated control plane");
-        let store = Arc::clone(&real.store);
-        let flaky = ControlPlaneHandle {
-            store: Arc::new(GatedCreateRegistry {
-                inner: Arc::clone(&store),
-                creates: std::sync::atomic::AtomicUsize::new(0),
-                gated_call: 0,
-                entered: Arc::new(tokio::sync::Notify::new()),
-                release: Arc::new(tokio::sync::Notify::new()),
-                failing: Arc::clone(failing),
-                failed: Arc::clone(failed),
-                settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                settle_failed: Arc::new(tokio::sync::Notify::new()),
-            }),
-            boot_id: real.boot_id,
-        };
+        let mut flaky = ControlPlaneHandle::open(dir).expect("isolated control plane");
+        let store = Arc::clone(&flaky.store);
+        flaky.store = Arc::new(GatedCreateRegistry {
+            inner: Arc::clone(&store),
+            creates: std::sync::atomic::AtomicUsize::new(0),
+            gated_call: 0,
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            failing: Arc::clone(failing),
+            failed: Arc::clone(failed),
+            settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            settle_failed: Arc::new(tokio::sync::Notify::new()),
+        });
         (flaky, store)
     }
 
@@ -2650,22 +2692,19 @@ mod tests {
         settle_failing: &Arc<std::sync::atomic::AtomicBool>,
         settle_failed: &Arc<tokio::sync::Notify>,
     ) -> (ControlPlaneHandle, Arc<dyn TaskRegistry>) {
-        let real = ControlPlaneHandle::open(dir).expect("isolated control plane");
-        let store = Arc::clone(&real.store);
-        let flaky = ControlPlaneHandle {
-            store: Arc::new(GatedCreateRegistry {
-                inner: Arc::clone(&store),
-                creates: std::sync::atomic::AtomicUsize::new(0),
-                gated_call: 0,
-                entered: Arc::new(tokio::sync::Notify::new()),
-                release: Arc::new(tokio::sync::Notify::new()),
-                failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                failed: Arc::new(tokio::sync::Notify::new()),
-                settle_failing: Arc::clone(settle_failing),
-                settle_failed: Arc::clone(settle_failed),
-            }),
-            boot_id: real.boot_id,
-        };
+        let mut flaky = ControlPlaneHandle::open(dir).expect("isolated control plane");
+        let store = Arc::clone(&flaky.store);
+        flaky.store = Arc::new(GatedCreateRegistry {
+            inner: Arc::clone(&store),
+            creates: std::sync::atomic::AtomicUsize::new(0),
+            gated_call: 0,
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            failed: Arc::new(tokio::sync::Notify::new()),
+            settle_failing: Arc::clone(settle_failing),
+            settle_failed: Arc::clone(settle_failed),
+        });
         (flaky, store)
     }
 

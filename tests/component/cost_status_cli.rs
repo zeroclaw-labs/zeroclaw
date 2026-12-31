@@ -131,6 +131,20 @@ fn unpriced_status_fixture_warns_for_its_tokens() {
 }
 
 #[test]
+fn status_caps_unpriced_tokens_across_distinct_models() {
+    let output = run_status(&[
+        usage_record_with_unpriced_tokens("first", 7, 0, 0.0, 7),
+        usage_record_with_unpriced_tokens("second", u64::MAX, 0, 0.0, u64::MAX),
+    ]);
+    let (_, stderr) = output_text(&output);
+    assert!(stderr.contains(&format!(
+        "Pricing unavailable for 2 model(s) ({} tokens uncosted)",
+        u64::MAX
+    )));
+    assert!(stderr.contains("first") && stderr.contains("second"));
+}
+
+#[test]
 fn mixed_status_fixture_counts_only_the_unpriced_subset() {
     let output = run_status(&[
         usage_record("mixed-model", 100, 50, 0.1, Some(true)),
