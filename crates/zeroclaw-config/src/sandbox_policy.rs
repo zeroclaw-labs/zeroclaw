@@ -103,6 +103,28 @@ impl EffectiveSandboxInputs {
     ///    guardrail entries per-entry (RFC 6996).
     #[must_use]
     pub fn from_profile(profile: &RiskProfileConfig) -> Self {
+        let inputs = Self::resolve(profile);
+        inputs.warn_relaxed_guardrails();
+        inputs
+    }
+
+    /// Say that this policy relaxes default write guardrails.
+    pub(crate) fn warn_relaxed_guardrails(&self) {
+        if !self.guardrail_exceptions.is_empty() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                "sandbox_policy: guardrail exception(s) active: default write-deny \
+                 guardrails are relaxed for the named paths only; operator deny_write \
+                 entries remain enforced"
+            );
+        }
+    }
+
+    /// [`Self::from_profile`] without the warning, for callers that compare a
+    /// policy instead of installing one.
+    pub(crate) fn resolve(profile: &RiskProfileConfig) -> Self {
         let sp = &profile.sandbox_policy;
         // Single decision point for the Full-autonomy rule (RFC 6996): at
         // `Full`, `workspace_only` is always treated as `false`, matching the
@@ -134,17 +156,6 @@ impl EffectiveSandboxInputs {
             && !legacy_allowed_roots(profile).is_empty();
         let allow_write = resolve_allow_write(sp, effective_workspace_only, profile);
         let deny_write = resolve_deny_write(sp);
-
-        if !sp.guardrail_exceptions.is_empty() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                "sandbox_policy: guardrail exception(s) active: default write-deny \
-                 guardrails are relaxed for the named paths only; operator deny_write \
-                 entries remain enforced"
-            );
-        }
 
         Self {
             deny_read,
@@ -908,12 +919,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn tilde_expanded_in_deny_read() {
+    #[tokio::test]
+    async fn tilde_expanded_in_deny_read() {
+        // Keep HOME stable across both lookups while schema tests override it.
+        let _env_guard = crate::env_overrides::env_test_lock().await;
+        let user_dirs = directories::UserDirs::new().expect("test requires a home directory");
         let mut profile = RiskProfileConfig::default();
         profile.sandbox_policy.deny_read = Some(vec!["~/.ssh".to_string()]);
         let policy = SandboxPolicy::from_risk_profile(&profile, ws());
-        assert!(policy.deny_read.iter().all(|p| p.is_absolute()));
+        assert_eq!(policy.deny_read, [user_dirs.home_dir().join(".ssh")]);
     }
 
     #[test]

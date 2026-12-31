@@ -9,6 +9,18 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Copy a real binary onto `dest` from a child process so this test process
+/// never holds the executable open for writing before a sibling thread forks.
+fn copy_executable(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> bool {
+    Command::new("/bin/sh")
+        .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+        .arg(src.as_ref())
+        .arg(dest.as_ref())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
 use zeroclaw_security::security::landlock::LandlockSandbox;
 use zeroclaw_security::security::traits::Sandbox;
 
@@ -91,7 +103,7 @@ fn find_outside_dir() -> PathBuf {
             continue;
         }
 
-        // Execution test — copy /bin/true, set +x, and run it.
+        // Execution test — copy /usr/bin/true, set +x, and run it.
         // If the filesystem is mounted `noexec`, this fails and we
         // continue to the next candidate instead of returning a
         // directory where execution denial cannot be proven.
@@ -99,10 +111,7 @@ fn find_outside_dir() -> PathBuf {
         let exec_ok = {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::copy("/bin/true", &exec_probe).is_ok()
-                    && std::fs::set_permissions(&exec_probe, std::fs::Permissions::from_mode(0o755))
-                        .is_ok()
+                copy_executable("/usr/bin/true", &exec_probe)
                     && Command::new(&exec_probe)
                         .status()
                         .map(|s| s.success())
@@ -254,7 +263,7 @@ fn landlock_workspace_boundary() {
 
     // Baseline 2: execution from the outside path.
     //
-    // The parent copies `/bin/true` to the outside path and executes
+    // The parent copies `/usr/bin/true` to the outside path and executes
     // it. If the filesystem is mounted `noexec`, execution will fail
     // — in that case, we FAIL the test rather than silently skipping
     // the execution denial assertion.
@@ -263,14 +272,10 @@ fn landlock_workspace_boundary() {
     // denial when `/dev/shm` was `noexec`, meaning the execution boundary
     // was never exercised. We now try multiple directories and fail loud
     // if none of them support execution.
-    std::fs::copy("/bin/true", &outside_exec)
-        .expect("parent must be able to copy /bin/true to outside path");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&outside_exec, std::fs::Permissions::from_mode(0o755))
-            .expect("parent must be able to set executable permissions");
-    }
+    assert!(
+        copy_executable("/usr/bin/true", &outside_exec),
+        "parent must be able to copy /usr/bin/true to outside path"
+    );
     assert!(
         Command::new(&outside_exec)
             .status()
@@ -353,16 +358,12 @@ fn landlock_workspace_boundary() {
     let inside_dir = ws.join("inside_dir");
     let inside_exec = ws.join("inside_exec");
 
-    // Parent copies /bin/true into the workspace so the child can
+    // Parent copies /usr/bin/true into the workspace so the child can
     // exercise its granted Execute right on a workspace binary.
-    std::fs::copy("/bin/true", &inside_exec)
-        .expect("parent must be able to copy /bin/true into workspace");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&inside_exec, std::fs::Permissions::from_mode(0o755))
-            .expect("parent must set exec permissions on workspace test binary");
-    }
+    assert!(
+        copy_executable("/usr/bin/true", &inside_exec),
+        "parent must be able to copy /usr/bin/true into workspace"
+    );
 
     let mut script = String::new();
     script.push_str("set -e\n");

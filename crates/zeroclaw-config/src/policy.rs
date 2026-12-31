@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
 
+pub mod dispatch;
+
 // Re-export from zeroclaw-config.
 pub use crate::autonomy::AutonomyLevel;
 
@@ -5072,6 +5074,15 @@ fn command_allowlist_entries_equivalent(left: &str, right: &str) -> bool {
     }
 }
 
+/// Whether `allowed` already grants what `entry` does. A blank entry grants
+/// nothing, so any list covers it.
+fn allowlist_covers(allowed: &[String], entry: &str) -> bool {
+    parse_allowlist_entry(entry).is_none()
+        || allowed
+            .iter()
+            .any(|other| command_allowlist_entries_equivalent(other, entry))
+}
+
 fn is_allowlist_entry_match(
     entry: AllowlistEntry<'_>,
     executable: &str,
@@ -8120,11 +8131,7 @@ impl SecurityPolicy {
             }
         }
         for cmd in &self.allowed_commands {
-            if !parent
-                .allowed_commands
-                .iter()
-                .any(|p| command_allowlist_entries_equivalent(p, cmd))
-            {
+            if !allowlist_covers(&parent.allowed_commands, cmd) {
                 return Err(EscalationViolation::CommandNotInParent {
                     command: cmd.clone(),
                 });
@@ -8228,13 +8235,23 @@ impl SecurityPolicy {
                 parent: parent.max_actions_per_hour,
             });
         }
-        if self.max_cost_per_day_cents > parent.max_cost_per_day_cents {
+        // Zero inherits the global limit. An explicit cap can only tighten
+        // that limit, so a child must not drop or raise its parent's cap.
+        if parent.max_cost_per_day_cents > 0
+            && (self.max_cost_per_day_cents == 0
+                || self.max_cost_per_day_cents > parent.max_cost_per_day_cents)
+        {
             return Err(EscalationViolation::MaxCostExceeded {
                 child: self.max_cost_per_day_cents,
                 parent: parent.max_cost_per_day_cents,
             });
         }
-        if self.shell_timeout_secs > parent.shell_timeout_secs {
+        // An explicit timeout replaces the global timeout. Without that
+        // global value, neither switch between explicit and inherited
+        // timeouts can be proven to preserve the parent's ceiling.
+        if self.shell_timeout_secs > parent.shell_timeout_secs
+            || (self.shell_timeout_secs == 0 && parent.shell_timeout_secs > 0)
+        {
             return Err(EscalationViolation::ShellTimeoutExceeded {
                 child: self.shell_timeout_secs,
                 parent: parent.shell_timeout_secs,
@@ -8271,6 +8288,17 @@ impl SecurityPolicy {
         runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
         workspace_dir: &Path,
     ) -> Self {
+        let policy = Self::project_profiles(risk_profile, runtime_profile, workspace_dir);
+        policy.sandbox_inputs.warn_relaxed_guardrails();
+        policy
+    }
+
+    /// [`Self::from_profiles`] without its warning.
+    fn project_profiles(
+        risk_profile: &crate::schema::RiskProfileConfig,
+        runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
+        workspace_dir: &Path,
+    ) -> Self {
         let runtime_default = crate::schema::RuntimeProfileConfig::default();
         let runtime = runtime_profile.unwrap_or(&runtime_default);
 
@@ -8290,8 +8318,7 @@ impl SecurityPolicy {
         // `effective_workspace_only` (the Full-autonomy ⇒ `false` rule) is
         // decided INSIDE the resolver, not re-derived here, so both surfaces
         // consume the same decision (RFC 6996 single-resolver contract).
-        let sandbox_inputs =
-            crate::sandbox_policy::EffectiveSandboxInputs::from_profile(risk_profile);
+        let sandbox_inputs = crate::sandbox_policy::EffectiveSandboxInputs::resolve(risk_profile);
         let effective_workspace_only = sandbox_inputs.effective_workspace_only;
         let tiers = sandbox_derived_tiers(&sandbox_inputs, workspace_dir);
 
@@ -8385,7 +8412,6 @@ impl SecurityPolicy {
                 "agents.{agent_alias} has no resolvable risk_profile (load-time validation should have caught this)"
             ))
         })?;
-        let runtime_profile = config.runtime_profile_for_agent(agent_alias);
         // Per-agent workspace becomes the SecurityPolicy boundary so
         // file_read/write/edit and the shell tool jail to the agent's
         // own dir, not the install-wide legacy path.
@@ -8400,7 +8426,30 @@ impl SecurityPolicy {
                 agent_workspace.display()
             )
         })?;
-        let mut policy = Self::from_profiles(risk_profile, runtime_profile, &agent_workspace);
+        let policy =
+            Self::project_agent_policy(config, agent_alias, risk_profile, &agent_workspace);
+        // RFC 6996 upgrade boundary: a profile with effective
+        // `workspace_only = false` and a non-empty legacy `allowed_roots` went
+        // from unrestricted writes to a compat-derived write allowlist. Warn
+        // once per profile per UPGRADE — deduped in-process by a latch and
+        // across restarts by a marker under `data_dir` — naming the profile
+        // and the restoring edit, so the narrowing is never silent.
+        warn_once_compat_allowlist_narrowing(&policy);
+        policy.sandbox_inputs.warn_relaxed_guardrails();
+        Ok(policy)
+    }
+
+    // Pure projection shared with dispatch admission. Never create a
+    // workspace, write a marker or repeat a warning while holding the live
+    // configuration read guard.
+    fn project_agent_policy(
+        config: &crate::schema::Config,
+        agent_alias: &str,
+        risk_profile: &crate::schema::RiskProfileConfig,
+        agent_workspace: &std::path::Path,
+    ) -> Self {
+        let runtime_profile = config.runtime_profile_for_agent(agent_alias);
+        let mut policy = Self::project_profiles(risk_profile, runtime_profile, agent_workspace);
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             policy.risk_profile_name = agent_cfg.risk_profile.trim().to_string();
         }
@@ -8410,19 +8459,11 @@ impl SecurityPolicy {
         // (`webauthn_credentials.json` for WebAuthnManager) are protected
         // from agent overwrites when `data_dir` overlaps an allowed root.
         //
-        // Assigned BEFORE the compat-narrowing warning below, which reads it
-        // to find its persistent once-per-upgrade marker; with `data_dir`
-        // still `None` the marker would be neither read nor written and the
-        // warning would silently fall back to once-per-process.
+        // The compat-narrowing warning in `for_agent` also reads it to find its
+        // persistent once-per-upgrade marker; with `data_dir` still `None` the
+        // marker would be neither read nor written and the warning would
+        // silently fall back to once-per-process.
         policy.data_dir = Some(config.data_dir.clone());
-        // RFC 6996 upgrade boundary: a profile with effective
-        // `workspace_only = false` and a non-empty legacy `allowed_roots` went
-        // from unrestricted writes to a compat-derived write allowlist. Warn
-        // once per profile per UPGRADE — deduped in-process by a latch and
-        // across restarts by a marker under `data_dir` — naming the profile
-        // and the restoring edit, so the narrowing is never silent.
-        warn_once_compat_allowlist_narrowing(&policy);
-
         policy
             .allowed_roots_read_only
             .push(config.shared_workspace_dir().join("skills"));
@@ -8451,7 +8492,7 @@ impl SecurityPolicy {
             }
         }
 
-        Ok(policy)
+        policy
     }
 
     pub fn prompt_summary(&self) -> String {
@@ -13831,6 +13872,7 @@ mod tests {
     }
 
     /// A policy with its sandbox off, so the host program runs.
+    #[cfg(unix)]
     fn unsandboxed_wildcard_policy() -> SecurityPolicy {
         SecurityPolicy {
             allowed_commands: vec!["*".into()],
@@ -14002,6 +14044,7 @@ mod tests {
     }
 
     /// A config with one agent on a sandbox-free risk profile.
+    #[cfg(all(unix, not(target_os = "android")))]
     fn one_agent_config(dir: &Path) -> crate::schema::Config {
         use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
