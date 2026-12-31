@@ -377,6 +377,20 @@ fn no_match_diagnostic(content: &str, old_string: &str) -> String {
             .join("\n")
     }
 
+    // A CRLF file searched with an LF old_string: `lines()` below hides the
+    // `\r`, so without this check the mismatch would be blamed on indentation.
+    if content.contains("\r\n") && old_string.contains('\n') && !old_string.contains('\r') {
+        let lf_matches = content.replace("\r\n", "\n").matches(old_string).count();
+        if lf_matches > 0 {
+            return format!(
+                "old_string not found exactly: the file uses CRLF (\\r\\n) line endings \
+                 but old_string uses LF (\\n), and with LF line endings it would match \
+                 {lf_matches} time(s). Write each line break in old_string and new_string \
+                 as \\r\\n, then retry."
+            );
+        }
+    }
+
     let needle_norm = strip_leading_ws(old_string);
     let haystack_norm = strip_leading_ws(content);
     let near = haystack_norm.matches(needle_norm.as_str()).count();
@@ -596,6 +610,31 @@ mod tests {
         let msg = no_match_diagnostic(content, old);
         assert!(msg.contains("ignoring leading whitespace"), "got: {msg}");
         assert!(msg.contains("indentation"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn file_edit_reports_line_endings_not_indentation_for_crlf_file() {
+        // A CRLF file edited with an LF old_string: indentation is identical,
+        // only the line breaks differ, so the hint must not blame indentation.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("notes.txt");
+        let original = "fn main() {\r\n    let x = 1;\r\n}\r\n";
+        std::fs::write(&path, original).unwrap();
+        let tool = test_tool(dir.path().to_path_buf());
+
+        let result = tool
+            .execute(json!({
+                "path": "notes.txt",
+                "old_string": "fn main() {\n    let x = 1;",
+                "new_string": "fn main() {\n    let x = 2;"
+            }))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        let error = result.error.as_deref().unwrap();
+        assert!(error.contains("CRLF"), "got: {error}");
+        assert!(!error.contains("indentation"), "got: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
     }
 
     #[test]
