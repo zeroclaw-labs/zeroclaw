@@ -57781,41 +57781,54 @@ channel = "notion"
     /// `xai`, a `custom:` URL is `custom`) do not make a V2 profile's own
     /// map field look like a V3 alias: each loads, migrates and saves as the
     /// same file stated as V1.
-    #[test]
-    async fn v4_review_r4_legacy_provider_synonyms_still_load() {
-        for family in [
-            "grok",
-            "together-ai",
-            "lm-studio",
-            "github-copilot",
-            "qwen-intl",
-            "anthropic-custom",
-            "custom:https://llm.example.invalid/v1",
-        ] {
-            let raw = format!(
-                "[providers.models.\"{family}\"]\nmodel = \"keep-model\"\n\n\
-                 [providers.models.\"{family}\".extra_headers]\nX-Trace = \"keep-header\"\n"
-            );
-            assert_eq!(
-                crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
-                Some(1),
-                "{raw}"
-            );
-            reads_like(
-                &raw,
-                &format!("schema_version = 1\n{raw}"),
-                &["providers", "agents"],
-                None,
-            )
-            .await;
-        }
-        // Negative control: content that cannot be the field still makes an
-        // alias beside V2 fields, under a canonical name too.
-        refused_on_every_path(
-            "[providers.models.grok]\nmodel = \"legacy-model\"\n\n\
-             [providers.models.grok.extra_headers]\nmodel = \"keep-model\"\ntemperature = 0.25\n",
-        )
-        .await;
+    #[::core::prelude::v1::test]
+    fn v4_review_r4_legacy_provider_synonyms_still_load() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        for family in [
+                            "grok",
+                            "together-ai",
+                            "lm-studio",
+                            "github-copilot",
+                            "qwen-intl",
+                            "anthropic-custom",
+                            "custom:https://llm.example.invalid/v1",
+                        ] {
+                            let raw = format!(
+                                "[providers.models.\"{family}\"]\nmodel = \"keep-model\"\n\n\
+                                 [providers.models.\"{family}\".extra_headers]\nX-Trace = \"keep-header\"\n"
+                            );
+                            assert_eq!(
+                                crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
+                                Some(1),
+                                "{raw}"
+                            );
+                            reads_like(
+                                &raw,
+                                &format!("schema_version = 1\n{raw}"),
+                                &["providers", "agents"],
+                                None,
+                            )
+                            .await;
+                        }
+                        // Negative control: content that cannot be the field still makes an
+                        // alias beside V2 fields, under a canonical name too.
+                        refused_on_every_path(
+                            "[providers.models.grok]\nmodel = \"legacy-model\"\n\n\
+                             [providers.models.grok.extra_headers]\nmodel = \"keep-model\"\ntemperature = 0.25\n",
+                        )
+                        .await;
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// The shared `[transcription]` table beside a V3 alias of the family its
