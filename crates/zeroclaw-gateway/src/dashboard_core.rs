@@ -839,11 +839,16 @@ impl CoreChat {
                     return Ok(());
                 }
                 Err(ClientError::Disconnected(_)) => {}
-                Err(ClientError::Rpc(error))
-                    if error.code == AUTH_REQUIRED || error.code == FORBIDDEN =>
-                {
+                Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED => {
                     self.caller.end_session();
                     return Err(CoreFailure::SessionEnded);
+                }
+                Err(ClientError::Rpc(error)) if error.code == FORBIDDEN => {
+                    // A live grant can be narrowed while the bearer remains
+                    // valid. Preserve that distinction for the dashboard: its
+                    // socket must close as access-lost (4403), not as an
+                    // expired session (1001).
+                    return Err(CoreFailure::Forbidden(error.message));
                 }
                 Err(error) => return Err(CoreFailure::Lost(error.to_string())),
             }

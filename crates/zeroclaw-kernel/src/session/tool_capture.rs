@@ -72,6 +72,33 @@ impl ToolScope {
             _ => anyhow::bail!("tool_proposal_content_unavailable"),
         }
     }
+
+    fn approval_resolution_event(&self) -> anyhow::Result<Option<SessionEvent>> {
+        let mut through = self.owner.store.head(&self.stream)?;
+        while through.sequence > 0 {
+            let after = EventCursor {
+                stream_id: self.stream,
+                sequence: through.sequence.saturating_sub(256),
+            };
+            let page = self
+                .owner
+                .store
+                .read_page(&self.stream, &after, Some(&through), 256)?;
+            if let Some(event) = page.events.into_iter().rev().find(|event| {
+                event.branch_id.as_ref() == Some(&self.branch)
+                    && event.turn_id.as_ref() == Some(&self.turn)
+                    && matches!(
+                        &event.body.data,
+                        EventData::ApprovalResolved { request_id, .. }
+                            if request_id == &self.request_id
+                    )
+            }) {
+                return Ok(Some(event));
+            }
+            through = after;
+        }
+        Ok(None)
+    }
     fn append(
         &self,
         key: String,
@@ -483,27 +510,43 @@ impl PreparedToolPort for PreparedTool {
                         "tool_policy_denies_execution"
                     );
                     let confirmation = if prompt {
-                        let receipt = scope
+                        if let Some(receipt) = scope
                             .owner
                             .store
                             .lookup_receipt(&scope.stream, &format!("tool-resolve:{policy_id}"))?
-                            .ok_or_else(|| anyhow::Error::msg("approval_resolution_absent"))?;
-                        let page = scope.owner.store.read_page(
-                            &scope.stream,
-                            &EventCursor {
-                                stream_id: scope.stream,
-                                sequence: receipt.first.sequence - 1,
-                            },
-                            Some(&receipt.last),
-                            1,
-                        )?;
-                        Some(
-                            page.events
-                                .first()
-                                .ok_or_else(|| anyhow::Error::msg("approval_resolution_missing"))?
-                                .event_id
-                                .clone(),
-                        )
+                        {
+                            let page = scope.owner.store.read_page(
+                                &scope.stream,
+                                &EventCursor {
+                                    stream_id: scope.stream,
+                                    sequence: receipt.first.sequence - 1,
+                                },
+                                Some(&receipt.last),
+                                1,
+                            )?;
+                            Some(
+                                page.events
+                                    .first()
+                                    .ok_or_else(|| {
+                                        anyhow::Error::msg("approval_resolution_missing")
+                                    })?
+                                    .event_id
+                                    .clone(),
+                            )
+                        } else {
+                            // The event is authoritative; the receipt is only
+                            // an idempotency index. A repaired/imported store
+                            // may retain the event while rebuilding that index.
+                            Some(
+                                scope
+                                    .approval_resolution_event()?
+                                    .ok_or_else(|| {
+                                        anyhow::Error::msg("approval_resolution_absent")
+                                    })?
+                                    .event_id
+                                    .clone(),
+                            )
+                        }
                     } else {
                         None
                     };
