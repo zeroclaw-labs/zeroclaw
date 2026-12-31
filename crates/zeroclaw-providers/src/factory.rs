@@ -787,11 +787,12 @@ pub(crate) fn fallback_auth_ready_for_alias(
 use zeroclaw_config::schema::{
     Ai21ModelProviderConfig, AiapiNetworkModelProviderConfig, AigrowModelProviderConfig,
     AihubmixModelProviderConfig, AimlapiModelProviderConfig, AnthropicModelProviderConfig,
-    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
-    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
-    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
-    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    AntigravityCliModelProviderConfig, AnubisRouterModelProviderConfig,
+    AnyscaleModelProviderConfig, ArceeModelProviderConfig, AstraiModelProviderConfig,
+    AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig, AtomicChatModelProviderConfig,
+    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CommentLlmModelProviderConfig,
     CopilotModelProviderConfig, CrusoeModelProviderConfig, CustomModelProviderConfig,
     DeepinfraModelProviderConfig, DeepmystModelProviderConfig, DeepseekModelProviderConfig,
@@ -1000,6 +1001,11 @@ impl CompatFamilySpec for GutsverseModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AnubisRouterModelProviderConfig {
+    const DISPLAY: &'static str = "Anubis Router";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AnubisRouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for Synap402ModelProviderConfig {
     const DISPLAY: &'static str = "Synap";
@@ -3549,6 +3555,20 @@ mod tests {
         assert_eq!(
             InferenceNetEndpoint::default().uri(),
             "https://api.inference.net/v1"
+        );
+    }
+
+    #[test]
+    fn anubisrouter_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AnubisRouterEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AnubisRouterModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AnubisRouterEndpoint::default().uri(),
+            "schema AnubisRouterEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AnubisRouterEndpoint::default().uri(),
+            "https://api.anubisrouter.com/v1"
         );
     }
 

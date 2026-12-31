@@ -877,13 +877,9 @@ fn reject_masked_secret_value(
     value: &str,
 ) -> Result<(), ConfigApiError> {
     if is_sensitive
-        && (value == zeroclaw_config::traits::MASKED_SECRET || value == "****" || value.is_empty())
+        && let Some(refusal) = zeroclaw_config::helpers::secret_api_write_refusal(path, value)
     {
-        return Err(ConfigApiError::new(
-            ConfigApiCode::ValidationFailed,
-            format!("Refusing to overwrite secret `{path}` with a masked or empty value"),
-        )
-        .with_path(path));
+        return Err(ConfigApiError::new(ConfigApiCode::ValidationFailed, refusal).with_path(path));
     }
     Ok(())
 }
