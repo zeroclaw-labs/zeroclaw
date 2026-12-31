@@ -4328,7 +4328,7 @@ mod tests {
             job.allowed_tools = Some(vec![]);
             job.uses_memory = false;
             job.session_target = SessionTarget::Main;
-            let (success, _) = zeroclaw_kernel::session::engine::scope_engine_session_source(
+            let (success, output) = zeroclaw_kernel::session::engine::scope_engine_session_source(
                 source.clone(),
                 Box::pin(execute_job_with_retry(
                     &config,
@@ -4346,7 +4346,7 @@ mod tests {
             assert_eq!(
                 calls.load(std::sync::atomic::Ordering::SeqCst),
                 1,
-                "{backend}"
+                "{backend}: {output}"
             );
             let family = format!("main-{TEST_AGENT}");
             let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())

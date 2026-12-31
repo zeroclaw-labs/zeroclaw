@@ -6987,11 +6987,7 @@ mod tests {
             ChatMessage::system("you are brief"),
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello"),
-            ChatMessage::user(format!(
-                "look at this [{}:{}]",
-                "IMAGE",
-                image_path.display()
-            )),
+            crate::test_util::user_image("look at this", image_path.display().to_string()),
         ];
         let result = provider
             .chat(
@@ -7045,11 +7041,7 @@ mod tests {
             ChatMessage::system("you are brief"),
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello"),
-            ChatMessage::user(format!(
-                "look at this [{}:{}]",
-                "IMAGE",
-                image_path.display()
-            )),
+            crate::test_util::user_image("look at this", image_path.display().to_string()),
         ];
         let events = provider
             .stream_chat(
@@ -7112,7 +7104,7 @@ mod tests {
             ChatMessage::system("you are brief"),
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello"),
-            ChatMessage::user(format!("[{}:{}]", "IMAGE", image_path.display())),
+            crate::test_util::user_image("", image_path.display().to_string()),
         ];
         let result = provider
             .chat(
@@ -7235,11 +7227,7 @@ mod tests {
             ChatMessage::system("you are brief"),
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello"),
-            ChatMessage::user(format!(
-                "look at this [{}:{}]",
-                "IMAGE",
-                image_path.display()
-            )),
+            crate::test_util::user_image("look at this", image_path.display().to_string()),
         ];
         let result = provider
             .chat(
@@ -12761,8 +12749,8 @@ mod tests {
         // co-locating both in a single message would exercise that eviction
         // granularity rather than whether the operator's cap is honoured.
         let messages = vec![
-            ChatMessage::user(format!("first [IMAGE:{}]", first.display())),
-            ChatMessage::user(format!("second [IMAGE:{}]", second.display())),
+            crate::test_util::user_image("first", first.display().to_string()),
+            crate::test_util::user_image("second", second.display().to_string()),
         ];
 
         let build = |multimodal| {
@@ -12781,7 +12769,7 @@ mod tests {
             .await
             .expect("default policy prepares both images");
         assert_eq!(
-            crate::multimodal::count_image_markers(&prepared),
+            crate::multimodal::count_image_attachments(&prepared),
             2,
             "default policy admits both images"
         );
@@ -12795,7 +12783,7 @@ mod tests {
             .await
             .expect("capped policy still prepares the message");
         assert_eq!(
-            crate::multimodal::count_image_markers(&prepared),
+            crate::multimodal::count_image_attachments(&prepared),
             1,
             "an operator capping max_images must bound the outbound request"
         );
@@ -13286,8 +13274,9 @@ mod tests {
 
     #[test]
     fn convert_messages_for_native_keeps_direct_user_images_under_omit_policy() {
-        let input = vec![ChatMessage::user(
-            "describe this [IMAGE:data:image/png;base64,USER]",
+        let input = [crate::test_util::user_image(
+            "describe this",
+            "data:image/png;base64,USER",
         )];
         let provider = OpenAiCompatibleModelProvider::builder("test")
             .display_name("test")
@@ -14717,12 +14706,11 @@ mod tests {
     }
 
     #[test]
-    fn to_message_content_converts_image_markers_to_openai_parts() {
-        let content = "Describe this\n\n[IMAGE:data:image/png;base64,abcd]";
-        let value = serde_json::to_value(OpenAiCompatibleModelProvider::to_message_content(
-            "user", content, true,
-        ))
-        .unwrap();
+    fn message_content_converts_image_attachments_to_openai_parts() {
+        let message = crate::test_util::user_image("Describe this", "data:image/png;base64,abcd");
+        let provider = make_model_provider("test", "https://example.com", None);
+        let value =
+            serde_json::to_value(provider.message_content_for_role(&message, true)).unwrap();
         let parts = value
             .as_array()
             .expect("multimodal content should be an array");
@@ -14756,8 +14744,7 @@ mod tests {
 
     #[tokio::test]
     async fn normalize_messages_for_upstream_rewrites_local_image_path_to_data_uri() {
-        // bare local paths inside `[IMAGE:...]` markers
-        // must be base64-encoded at the provider boundary so strict upstreams
+        // Local image attachments must be base64-encoded at the provider boundary so strict upstreams
         // (vLLM 0.20+) never see `image_url.url = "/home/.../photo.png"`.
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path = tmp.path().join("pixel.png");
@@ -14789,15 +14776,12 @@ mod tests {
             .expect("normalize ok");
 
         assert_eq!(normalized.len(), 1);
-        let content = &normalized[0].content;
-        assert!(
-            content.contains("[IMAGE:data:image/png;base64,"),
-            "expected base64 data URI in normalized content, got: {content}"
-        );
-        assert!(
-            !content.contains(&path_str),
-            "raw local path must not leak to upstream, got: {content}"
-        );
+        assert_eq!(normalized[0].content, "Caption please");
+        let [image] = normalized[0].attachments.as_slice() else {
+            panic!("expected one prepared attachment");
+        };
+        assert_eq!(image.kind, AttachmentKind::Image);
+        assert!(image.target.starts_with("data:image/png;base64,"));
     }
 
     /// A real 1x1 PNG. Content validation drops undecodable bytes, so a bare
@@ -14823,13 +14807,15 @@ mod tests {
         // configured `max_images = 8`. The configured policy must reach the
         // provider.
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let mut markers = String::from("compare these");
+        let mut attachments = Vec::new();
         for index in 0..5 {
             let path = tmp.path().join(format!("shot{index}.png"));
             std::fs::write(&path, boundary_test_png()).expect("write fixture");
-            markers.push_str(&format!(" [IMAGE:{}]", path.display()));
+            attachments.push(crate::test_util::image_attachment(
+                path.display().to_string(),
+            ));
         }
-        let msg = ChatMessage::user(markers);
+        let msg = ChatMessage::user("compare these").with_attachments(attachments);
 
         let configured = zeroclaw_config::schema::MultimodalConfig {
             max_images: 8,
@@ -14850,12 +14836,11 @@ mod tests {
             .await
             .expect("normalization succeeds");
 
-        let content = &normalized[0].content;
-        let surviving = content.matches("[IMAGE:data:image/png;base64,").count();
+        let surviving = multimodal::count_image_attachments(&normalized);
         assert_eq!(
             surviving, 5,
             "all five images must survive the configured max_images = 8; \
-             a default-config boundary pass would have evicted down to 2: {content}"
+             a default-config boundary pass would have evicted down to 2"
         );
 
         // The default policy is what the boundary used before this fix. The
@@ -14875,10 +14860,7 @@ mod tests {
             .normalize_messages_for_upstream(std::slice::from_ref(&msg))
             .await
             .expect("normalization succeeds");
-        let default_surviving = default_normalized[0]
-            .content
-            .matches("[IMAGE:data:image/png;base64,")
-            .count();
+        let default_surviving = multimodal::count_image_attachments(&default_normalized);
         assert_eq!(
             default_surviving, 2,
             "under the default max_images = 4 the boundary pass evicts down to two images; \
@@ -19692,10 +19674,11 @@ mod tests {
 
     #[test]
     fn convert_builds_image_parts_from_prompt_carrier_attachments() {
-        // The send path for prompt-mode carriers: parts come from the count
-        // header's marker lines, never from the body.
-        let carrier = "[Tool results]\n[Tool attachments: 1]\n[IMAGE:data:image/png;base64,QUJD]\n<tool_result name=\"image_info\">File: /tmp/a.png</tool_result>";
-        let input = vec![ChatMessage::user(carrier.to_string())];
+        let carrier = "<tool_result name=\"image_info\">File: /tmp/a.png</tool_result>";
+        let input = [crate::test_util::user_image(
+            carrier,
+            "data:image/png;base64,QUJD",
+        )];
         let provider = make_model_provider("test", "https://example.com", None);
         let converted = provider.convert_messages_for_native(&input, true);
         let value =
@@ -19706,19 +19689,7 @@ mod tests {
         assert_eq!(parts[1]["type"], "image_url");
         assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUJD");
         let text = parts[0]["text"].as_str().expect("text part");
-        assert!(text.contains("<tool_result name=\"image_info\">"));
-        assert!(!text.contains("data:image"));
-        // The fixture's only marker is the declared header marker, so the
-        // neighboring assertions alone would also pass under a reversion to
-        // raw whole-string marker scanning (the scan lifts the same marker
-        // and keeps the envelope). The declared count header must NOT ride
-        // the delivered text: the carrier-aware path re-renders the
-        // envelope without the lifted image line, so the count it leaves
-        // behind says zero, not the one the raw scan would leave.
-        assert!(
-            !text.contains("[Tool attachments: 1]"),
-            "the declared count header must not ride the delivered text: {text}"
-        );
+        assert_eq!(text, carrier);
     }
 
     #[tokio::test]

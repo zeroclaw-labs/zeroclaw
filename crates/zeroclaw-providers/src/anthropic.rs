@@ -7208,31 +7208,28 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    // The seam sanitizer rewrites an assistant tool-call envelope
-    // field-wise, so the thinking text (marker included) and its signature
-    // survive to the adapter. This converts the sanitized envelope through
-    // the real conversion path and asserts the native blocks the provider
-    // would send: the leading thinking block replays the exact signed bytes
-    // and the following text block carries the placeholder, not the path.
+    // The signed thinking and visible text are separate fields and both
+    // must survive projection to the Anthropic wire format byte for byte.
     #[test]
-    fn convert_messages_replays_sanitized_envelope_thinking_and_signature_byte_for_byte() {
+    fn convert_messages_replays_thinking_and_signature_byte_for_byte() {
         let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
         let thinking_text = format!("look at {marker} first");
         let reasoning = format!(r#"{{"thinking":"{thinking_text}","signature":"sig_abc"}}"#);
-        let envelope = serde_json::json!({
-            "content": format!("saved {marker}"),
-            "tool_calls": [{
-                "id": "toolu_1",
-                "name": "shell",
-                "arguments": "{}",
-                "extra_content": {"google": {"thought_signature": "sig_gemini"}},
-            }],
-            "reasoning_content": reasoning,
-        })
-        .to_string();
+        let visible = format!("saved {marker}");
         let messages = vec![
             ChatMessage::user("describe the screenshot"),
-            ChatMessage::assistant(envelope),
+            ChatMessage::assistant_tool_calls(
+                &visible,
+                vec![ProviderToolCall {
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: Some(
+                        serde_json::json!({"google": {"thought_signature": "sig_gemini"}}),
+                    ),
+                }],
+                Some(reasoning),
+            ),
             ChatMessage::tool(
                 serde_json::json!({
                     "content": "done",
@@ -7241,9 +7238,8 @@ data: {\"type\":\"message_stop\"}\n\n";
                 .to_string(),
             ),
         ];
-        let sanitized = crate::multimodal::sanitize_image_markers(&messages);
         let (_, native_msgs) =
-            AnthropicModelProvider::convert_messages(&sanitized, CacheTtl::default());
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
         let assistant = native_msgs
             .iter()
             .find(|m| m.role == "assistant")
@@ -7266,16 +7262,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             other => panic!("expected a leading thinking block, got {other:?}"),
         }
         match &assistant.content[1] {
-            NativeContentOut::Text { text, .. } => {
-                assert!(
-                    text.contains(crate::multimodal::MEDIA_PLACEHOLDER),
-                    "the content marker must be replaced with the placeholder: {text}"
-                );
-                assert!(
-                    !text.contains("/tmp/shot.png"),
-                    "no raw path may reach the provider as visible text: {text}"
-                );
-            }
+            NativeContentOut::Text { text, .. } => assert_eq!(text, &visible),
             other => panic!("expected a text block after the thinking block, got {other:?}"),
         }
     }
@@ -7757,6 +7744,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     id: "orphan_1".into(),
                     name: "shell".into(),
                     arguments: r#"{"command":"ls"}"#.into(),
+                    extra_content: None,
                 }],
                 None,
             ),
@@ -7806,6 +7794,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     id: "trailing_1".into(),
                     name: "shell".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 }],
                 None,
             ),
@@ -8588,11 +8577,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             target: png.display().to_string(),
             kind: zeroclaw_api::media::AttachmentKind::Image,
         };
-        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            &body,
-            std::slice::from_ref(&marker),
-        );
-        let messages = vec![ChatMessage::user(carrier)];
+        let messages = [ChatMessage::user(&body).with_attachments(vec![marker])];
 
         let prepared = crate::multimodal::prepare_messages_for_provider(
             &messages,
@@ -8622,8 +8607,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             .and_then(|block| block["text"].as_str())
             .expect("one text block");
         assert_eq!(
-            text,
-            zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]),
+            text, body,
             "the body rides the text block byte-identical, quoted data URI included"
         );
         let wire = serde_json::to_string(&native_msgs).expect("serialize");
@@ -8680,11 +8664,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             target: format!("data:image/png;base64,{DECODABLE_PNG_B64}"),
             kind: zeroclaw_api::media::AttachmentKind::Image,
         };
-        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            body,
-            std::slice::from_ref(&marker),
-        );
-        let messages = vec![ChatMessage::user(carrier)];
+        let messages = [ChatMessage::user(body).with_attachments(vec![marker])];
 
         let prepared = crate::multimodal::prepare_messages_for_provider(
             &messages,
@@ -8709,11 +8689,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             .find(|block| block["type"] == "text")
             .and_then(|block| block["text"].as_str())
             .expect("one text block");
-        assert_eq!(
-            text,
-            zeroclaw_api::tool_carrier::render_prompt_tool_carrier(body, &[]),
-            "the body rides the text block verbatim"
-        );
+        assert_eq!(text, body, "the body rides the text block verbatim");
     }
 
     /// A legacy native carrier (no `attachments` key) whose body quotes a
@@ -8938,9 +8914,10 @@ data: {\"type\":\"message_stop\"}\n\n";
             ChatMessage::system("You look at pictures."),
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello"),
-            ChatMessage::user(format!(
-                "look at this [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
-            )),
+            crate::test_util::user_image(
+                "look at this",
+                format!("data:image/png;base64,{CANONICAL_PNG_B64}"),
+            ),
         ];
 
         let (_, mut native_msgs) =
@@ -9883,19 +9860,15 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// A quoted data URI survives even when the *same message* also attaches a
     /// working image.
     ///
-    /// The sweep gate reads the cleaned text, not the raw message. A loadable
-    /// marker is lifted out whole by `parse_image_markers`, taking its `[IMAGE:`
-    /// prefix with it, so an attachment alone leaves nothing residual behind and
-    /// must not open the gate for the prose around it. Gating on the raw message
-    /// did open it, and this exact message came back as "here is my shot — also
-    /// what does [truncated inline data removed] decode to?".
+    /// A structured attachment is separate from the prose and must not
+    /// cause a quoted URI in the prose to be removed.
     #[test]
     fn a_working_attachment_does_not_sweep_the_prose_beside_it() {
         let quoted = format!("data:application/json;base64,{CANONICAL_PNG_B64}");
-        let messages = vec![ChatMessage::user(format!(
-            "here is my shot [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}] \
-             — also what does {quoted} decode to?"
-        ))];
+        let messages = [crate::test_util::user_image(
+            format!("here is my shot — also what does {quoted} decode to?"),
+            format!("data:image/png;base64,{CANONICAL_PNG_B64}"),
+        )];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -10290,7 +10263,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ("missing local path", "/definitely/not/here.png"),
             ("remote url", "http://example.com/a.png"),
         ] {
-            let messages = vec![ChatMessage::user(format!("look at [IMAGE:{reference}]"))];
+            let messages = [crate::test_util::user_image("look at this", reference)];
 
             let (_, native_msgs) =
                 AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -10433,9 +10406,12 @@ data: {\"type\":\"message_stop\"}\n\n";
         ];
 
         for (label, rejected) in cases {
-            let messages = vec![ChatMessage::user(format!(
-                "prose [IMAGE:{rejected}] [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
-            ))];
+            let messages = [ChatMessage::user("prose").with_attachments(vec![
+                crate::test_util::image_attachment(rejected),
+                crate::test_util::image_attachment(format!(
+                    "data:image/png;base64,{CANONICAL_PNG_B64}"
+                )),
+            ])];
 
             let (_, native_msgs) =
                 AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -10523,18 +10499,14 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// branches exhaustive, and this case fails if that trim is ever dropped.
     #[test]
     fn no_converted_message_ends_on_an_image_block() {
-        let marker = format!("[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]");
+        let image = |text| {
+            crate::test_util::user_image(text, format!("data:image/png;base64,{CANONICAL_PNG_B64}"))
+        };
 
         let histories = [
-            ("image only", vec![ChatMessage::user(marker.clone())]),
-            (
-                "prose and image",
-                vec![ChatMessage::user(format!("look at this {marker}"))],
-            ),
-            (
-                "blank prose and image",
-                vec![ChatMessage::user(format!(" {marker} "))],
-            ),
+            ("image only", vec![image("")]),
+            ("prose and image", vec![image("look at this")]),
+            ("blank prose and image", vec![image("  ")]),
             (
                 "image merged in behind a tool result",
                 vec![
@@ -10550,7 +10522,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                         serde_json::json!({"tool_call_id": "toolu_a", "content": "done"})
                             .to_string(),
                     ),
-                    ChatMessage::user(marker.clone()),
+                    image(""),
                 ],
             ),
         ];
@@ -10687,8 +10659,9 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// validation and also why it cannot demonstrate it.
     #[test]
     fn user_message_images_still_become_image_blocks() {
-        let messages = vec![ChatMessage::user(
-            "what is this [IMAGE:data:image/jpeg;base64,/9j/4AAQ]",
+        let messages = [crate::test_util::user_image(
+            "what is this",
+            "data:image/jpeg;base64,/9j/4AAQ",
         )];
 
         let (_, native_msgs) =
@@ -10701,7 +10674,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert!(has_image, "user-message images must still be delivered");
     }
 
-    /// A user-message image marker pointing at a real file on disk must not
+    /// An unprepared image attachment pointing at a real file on disk must not
     /// be read: the reference is counted as omitted exactly like the
     /// tool-result arm, no `Image` block is built, and the omission note says
     /// so. The file carries a genuine PNG signature, so under the old
@@ -10709,7 +10682,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     /// an extension-inferred MIME type and no size or content validation; the
     /// note's count of one is the proof no read happened.
     #[test]
-    fn user_message_path_image_marker_is_omitted_not_read() {
+    fn unprepared_local_image_attachment_is_omitted_not_read() {
         let temp = tempfile::tempdir().expect("temp dir");
         let image_path = temp.path().join("photo.png");
         std::fs::write(
@@ -10718,10 +10691,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         )
         .expect("write png");
 
-        let messages = vec![ChatMessage::user(format!(
-            "what is this [IMAGE:{}]",
-            image_path.display()
-        ))];
+        let messages = [crate::test_util::user_image(
+            "what is this",
+            image_path.display().to_string(),
+        )];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -13725,11 +13698,14 @@ data: {\"type\":\"message_stop\"}\n\n";
         let mut history = vec![ChatMessage::system("sys")];
         for i in 0..4 {
             let content = if i == 1 {
-                format!("[IMAGE:{}]", img(i).display())
+                String::new()
             } else {
-                format!("[IMAGE:{}]\ncaption {i}", img(i).display())
+                format!("caption {i}")
             };
-            history.push(ChatMessage::user(content));
+            history.push(crate::test_util::user_image(
+                content,
+                img(i).display().to_string(),
+            ));
             history.push(ChatMessage::assistant(format!("saw {i}")));
         }
 
@@ -13765,10 +13741,10 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // Fifth image arrives: the count drops to the mark of two, so the
         // three oldest image messages lose their images.
-        history.push(ChatMessage::user(format!(
-            "[IMAGE:{}]\ncaption 4",
-            img(4).display()
-        )));
+        history.push(crate::test_util::user_image(
+            "caption 4",
+            img(4).display().to_string(),
+        ));
         let p1 = convert_stripped(&history, &config).await;
         // The fixtures must reach the wire as image blocks; otherwise the
         // stability assertions below hold with no image in play.

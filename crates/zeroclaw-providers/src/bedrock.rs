@@ -2390,14 +2390,7 @@ pub(crate) mod tests {
             "source example: {} in prose",
             image_marker("data:image/png;base64,QUJD")
         );
-        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            &body,
-            &[zeroclaw_api::media::AttachmentReference {
-                target: declared.to_string(),
-                kind: zeroclaw_api::media::AttachmentKind::Image,
-            }],
-        );
-        let messages = vec![ChatMessage::user(carrier)];
+        let messages = [crate::test_util::user_image(&body, declared)];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         assert_eq!(msgs.len(), 1);
         let images: Vec<&ImageBlock> = msgs[0]
@@ -2423,15 +2416,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect();
-        let expected = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
-        assert_eq!(
-            text, expected,
-            "the body text is verbatim in the rebuilt count-zero carrier"
-        );
-        assert!(
-            text.contains(&body),
-            "the quoted marker stays in the body verbatim"
-        );
+        assert_eq!(text, body, "the quoted marker stays in the body verbatim");
     }
 
     /// Control for the carrier branch: a plain user message whose text carries

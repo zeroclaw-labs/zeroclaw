@@ -612,7 +612,7 @@ impl OpenRouterModelProvider {
 
     fn message_content(message: &ChatMessage) -> MessageContent {
         if message.role != "user" {
-            return MessageContent::Text(message.content.clone());
+            return Self::to_message_content(&message.role, &message.content);
         }
         let (text, references) = multimodal::parse_user_message(message);
         Self::content_with_image_references(&text, references)
@@ -1662,11 +1662,18 @@ data: [DONE]
             .await
             .expect("silent streaming request should receive headers");
         let mut stream = sse_bytes_to_events(response, false, provider.stream_idle_bound());
-        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
-            .await
-            .expect("first event must arrive before the stall")
-            .expect("event stream must yield an event")
-            .expect("first event must be valid");
+        let first = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(StreamEvent::ContentPosition(_))) => continue,
+                    event => break event,
+                }
+            }
+        })
+        .await
+        .expect("first event must arrive before the stall")
+        .expect("event stream must yield an event")
+        .expect("first event must be valid");
         match first {
             StreamEvent::TextDelta(chunk) => assert_eq!(chunk.delta, "hi"),
             event => panic!("expected first text delta, got {event:?}"),
@@ -2268,11 +2275,10 @@ data: [DONE]
     }
 
     #[test]
-    fn to_message_content_converts_image_markers_to_openai_parts() {
-        let content = "Describe this\n\n[IMAGE:data:image/png;base64,abcd]";
+    fn message_content_converts_image_attachments_to_openai_parts() {
+        let message = crate::test_util::user_image("Describe this", "data:image/png;base64,abcd");
         let value =
-            serde_json::to_value(OpenRouterModelProvider::to_message_content("user", content))
-                .unwrap();
+            serde_json::to_value(OpenRouterModelProvider::message_content(&message)).unwrap();
         let parts = value
             .as_array()
             .expect("multimodal content should be an array");
@@ -2348,10 +2354,8 @@ data: [DONE]
 
     #[test]
     fn cache_control_absent_on_user_image_text_part() {
-        let content = OpenRouterModelProvider::to_message_content(
-            "user",
-            "Describe this\n\n[IMAGE:data:image/png;base64,abcd]",
-        );
+        let message = crate::test_util::user_image("Describe this", "data:image/png;base64,abcd");
+        let content = OpenRouterModelProvider::message_content(&message);
         let json = serde_json::to_value(&content).unwrap();
         let parts = json
             .as_array()

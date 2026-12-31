@@ -597,7 +597,8 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
             );
             let stored: ProviderResponsePayload = h.payload(response_ref);
             let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
-            assert_eq!(usage["input_tokens"], 120);
+            // Bedrock reports the uncached portion separately from cache reads and writes.
+            assert_eq!(usage["input_tokens"], 190);
             assert_eq!(usage["output_tokens"], 40);
             assert_eq!(usage["cached_input_tokens"], 50);
             assert_eq!(usage["cache_creation_input_tokens"], 20);

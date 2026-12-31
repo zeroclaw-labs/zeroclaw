@@ -1248,18 +1248,18 @@ pub(crate) mod tests {
 
     #[test]
     fn to_api_content_user_with_image_returns_parts() {
-        let content = "describe this [IMAGE:data:image/png;base64,abc123]";
-        let result = CopilotModelProvider::to_api_content("user", content).unwrap();
+        let message = crate::test_util::user_image("describe this", "data:image/png;base64,QUJD");
+        let result = CopilotModelProvider::to_api_content_message(&message).unwrap();
         match result {
             ApiContent::Parts(parts) => {
                 assert_eq!(parts.len(), 2);
                 assert!(matches!(&parts[0], ContentPart::Text { text } if text == "describe this"));
                 assert!(
-                    matches!(&parts[1], ContentPart::ImageUrl { image_url } if image_url.url == "data:image/png;base64,abc123")
+                    matches!(&parts[1], ContentPart::ImageUrl { image_url } if image_url.url == "data:image/png;base64,QUJD")
                 );
             }
             ApiContent::Text(_) => {
-                panic!("expected ApiContent::Parts for user message with image marker")
+                panic!("expected ApiContent::Parts for user message with an image attachment")
             }
         }
     }

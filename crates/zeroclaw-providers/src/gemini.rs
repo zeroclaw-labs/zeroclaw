@@ -4744,7 +4744,7 @@ pub(crate) mod tests {
     fn chat_with_history_maps_roles_correctly() {
         let messages = vec![
             ChatMessage::system("You are helpful"),
-            ChatMessage::user("Hello [IMAGE:data:image/png;base64,AA==]"),
+            crate::test_util::user_image("Hello", "data:image/png;base64,AA=="),
         ];
 
         let (contents, system_instruction) =

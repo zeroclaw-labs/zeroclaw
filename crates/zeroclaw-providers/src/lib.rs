@@ -2667,6 +2667,19 @@ pub fn canonical_model_provider_slots() -> Vec<&'static str> {
 #[cfg(test)]
 pub mod test_util {
     use std::sync::{Mutex, MutexGuard, OnceLock};
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+    use zeroclaw_api::model_provider::ChatMessage;
+
+    pub(crate) fn image_attachment(target: impl Into<String>) -> AttachmentReference {
+        AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: target.into(),
+        }
+    }
+
+    pub(crate) fn user_image(text: impl Into<String>, target: impl Into<String>) -> ChatMessage {
+        ChatMessage::user(text).with_attachments(vec![image_attachment(target)])
+    }
 
     /// Process-wide lock for tests that mutate environment variables.
     pub fn env_lock() -> MutexGuard<'static, ()> {
@@ -5349,22 +5362,20 @@ model = "{MODEL}"
             0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-        let mut markers = Vec::new();
+        let mut prompts = Vec::new();
         for index in 0..2 {
             let path = temp.path().join(format!("bare-{index}.png"));
             std::fs::write(&path, DECODABLE_PNG).unwrap();
-            markers.push(format!("[IMAGE:{}]", path.display()));
+            prompts.push(crate::test_util::user_image(
+                "look",
+                path.display().to_string(),
+            ));
         }
         // One image per message: `trim_old_images` evicts whole messages, so
         // co-locating both would measure that eviction granularity instead of
         // whether the operator policy reached this adapter at all.
-        let prompts: Vec<String> = markers
-            .iter()
-            .map(|marker| format!("look {marker}"))
-            .collect();
-
         // Same server, same ref, same messages; only the operator policy differs.
-        let outbound_images = |max_images: usize, prompts: Vec<String>| async move {
+        let outbound_images = |max_images: usize, messages: Vec<ChatMessage>| async move {
             let capture: Capture = Arc::new(Mutex::new(None));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -5386,7 +5397,6 @@ model = "{MODEL}"
             )
             .expect("bare custom:<url> ref builds a provider");
 
-            let messages: Vec<ChatMessage> = prompts.into_iter().map(ChatMessage::user).collect();
             let _ = resolved
                 .provider
                 .chat(

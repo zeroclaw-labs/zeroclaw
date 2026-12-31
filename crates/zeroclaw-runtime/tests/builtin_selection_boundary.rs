@@ -222,6 +222,7 @@ async fn named_prompt_tools_do_not_bypass_prerequisites() {
         config.channels.session_backend = backend.into();
         config.tools.optional = zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
             .iter()
+            .chain(&["sessions_current", "sessions_list", "sessions_history"])
             .map(|name| (*name).into())
             .collect();
         let assembled = assemble(&tmp, &config, None, None, None).await;

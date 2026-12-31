@@ -2390,6 +2390,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let tools = request.tools.map(|items| items.to_vec());
         let thinking_level = request.thinking_level;
         let reasoning_effort = zeroclaw_api::reasoning_effort_override();
+        let prompt_cache_key = self.prompt_cache_key();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
@@ -2453,7 +2454,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 tools,
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(true),
-                prompt_cache_key: provider.prompt_cache_key(),
+                prompt_cache_key,
             };
             if ::zeroclaw_log::debug_enabled() {
                 ::zeroclaw_log::record!(
@@ -2777,7 +2778,7 @@ mod tests {
     fn build_responses_input_gpt62_image_suffix_matches_legacy() {
         let messages = vec![
             ChatMessage::system("sys"),
-            ChatMessage::user("look [IMAGE:data:image/png;base64,abc]"),
+            crate::test_util::user_image("look", "data:image/png;base64,QUJD"),
         ];
         let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
         let (_, input) = build_responses_input(&messages, "gpt-6.2-sol");
@@ -4683,17 +4684,24 @@ data: [DONE]
     fn image_tool_history(target: &str) -> Vec<ChatMessage> {
         vec![
             ChatMessage::user("Inspect the tool image."),
-            ChatMessage::assistant(
-                r#"{"tool_calls":[{"id":"call_image","name":"snapshot","arguments":"{}"}]}"#,
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "call_image".into(),
+                    name: "snapshot".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "call_image",
-                    "content": "Tool caption [IMAGE:quoted.png]",
-                    "attachments": [{"kind": "image", "target": target}],
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_image".into(),
+                tool_name: "snapshot".into(),
+                content: "Tool caption [IMAGE:quoted.png]".into(),
+                success: Some(true),
+                session_prompt_tool_result: false,
+                attachments: vec![crate::test_util::image_attachment(target)],
+            }),
         ]
     }
 
@@ -5077,9 +5085,10 @@ data: [DONE]
     }
 
     #[test]
-    fn build_responses_input_handles_image_markers() {
-        let messages = vec![ChatMessage::user(
-            "Describe this\n\n[IMAGE:data:image/png;base64,abc]",
+    fn build_responses_input_handles_image_attachment() {
+        let messages = [crate::test_util::user_image(
+            "Describe this",
+            "data:image/png;base64,QUJD",
         )];
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -5095,7 +5104,7 @@ data: [DONE]
 
         // Second content = image
         assert_eq!(json[1]["type"], "input_image");
-        assert_eq!(json[1]["image_url"], "data:image/png;base64,abc");
+        assert_eq!(json[1]["image_url"], "data:image/png;base64,QUJD");
     }
 
     #[test]
@@ -5129,9 +5138,10 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_handles_multiple_images() {
-        let messages = vec![ChatMessage::user(
-            "Compare these: [IMAGE:data:image/png;base64,img1] and [IMAGE:data:image/jpeg;base64,img2]",
-        )];
+        let messages = [ChatMessage::user("Compare these:").with_attachments(vec![
+            crate::test_util::image_attachment("data:image/png;base64,QUJD"),
+            crate::test_util::image_attachment("data:image/jpeg;base64,REVG"),
+        ])];
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);

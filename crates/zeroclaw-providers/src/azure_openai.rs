@@ -993,7 +993,7 @@ auth_method = "managed_identity"
     async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
         use axum::{Json, Router, routing::post};
         use serde_json::{Value, json};
-        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+        use zeroclaw_api::model_provider::{ToolCall, ToolResultMessage};
 
         const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1012,18 +1012,14 @@ auth_method = "managed_identity"
         let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
         let _server_guard = scopeguard::guard(server, |server| server.abort());
 
-        let caption = format!("Describe this image.\n\n[IMAGE:{IMAGE}]");
+        let caption = "Describe this image.";
         let system = "Be concise.";
         let direct = provider
-            .chat_with_system(Some(system), &caption, "gpt-4o", None)
+            .chat_with_system(Some(system), caption, "gpt-4o", None)
             .await?;
         let direct: Value = serde_json::from_str(&direct)?;
-        let expected_parts = json!([
-            {"type": "text", "text": "Describe this image."},
-            {"type": "image_url", "image_url": {"url": IMAGE}}
-        ]);
         assert_eq!(direct["messages"][0]["content"], system);
-        assert_eq!(direct["messages"][1]["content"], expected_parts);
+        assert_eq!(direct["messages"][1]["content"], caption);
 
         let raw_markers =
             "[IMAGE:https://example.invalid/image.png] [IMAGE:data:image/png;base64,A]";
@@ -1034,23 +1030,26 @@ auth_method = "managed_identity"
         assert_eq!(text["messages"][0]["content"], raw_markers);
 
         let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
-        let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            &tool_text,
-            &[AttachmentReference {
-                target: IMAGE.to_string(),
-                kind: AttachmentKind::Image,
-            }],
-        );
         let messages = [
-            ChatMessage::user(caption),
-            ChatMessage::assistant(
-                json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
-                    .to_string(),
+            crate::test_util::user_image(caption, IMAGE),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_fixture".into(),
+                    name: "fixture".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
-            ),
-            ChatMessage::user(&prompt_tool),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call_fixture".into(),
+                tool_name: "fixture".into(),
+                content: tool_text.clone(),
+                success: Some(true),
+                session_prompt_tool_result: false,
+                attachments: Vec::new(),
+            }),
         ];
         let tools = [ToolSpec::new(
             "fixture",
@@ -1077,11 +1076,11 @@ auth_method = "managed_identity"
             .await?;
         for response in [structured, tools_chat] {
             let body: Value = serde_json::from_str(&response.text.unwrap())?;
-            assert_eq!(body["messages"][0]["content"], expected_parts);
+            assert_eq!(body["messages"][0]["content"][0]["text"], caption);
+            assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], IMAGE);
             assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_fixture");
             assert_eq!(body["messages"][2]["tool_call_id"], "call_fixture");
             assert_eq!(body["messages"][2]["content"], tool_text);
-            assert_eq!(body["messages"][3]["content"], prompt_tool);
             assert_eq!(body["tools"][0]["function"]["name"], "fixture");
         }
         Ok(())
