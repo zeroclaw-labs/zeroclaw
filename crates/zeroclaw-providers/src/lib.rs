@@ -1333,6 +1333,7 @@ pub(crate) struct StreamIdleBound(std::time::Duration);
 impl StreamIdleBound {
     /// Construct a bound for a caller that owns an explicit duration, such as
     /// a deterministic stream failure fixture.
+    #[cfg(test)]
     pub(crate) const fn from_duration(duration: std::time::Duration) -> Self {
         Self(duration)
     }
