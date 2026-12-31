@@ -3087,6 +3087,7 @@ async fn send_terminal_ws_frame(
     }
 }
 
+#[cfg(test)]
 fn record_session_prompt_load_failure(session_key: &str, error: &std::io::Error) {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
