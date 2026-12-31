@@ -92,9 +92,12 @@ credentials.json
 
 # Claude Code project settings (machine-specific directory config)
 .claude/settings.json
+.claude/settings.local.json
+# Keep local overrides ignored if they were moved with the skills directory.
+.agents/settings.local.json
 
 # Skill eval workspaces (test outputs, transcripts, grading)
-.claude/skills/*-workspace/
+.agents/skills/*-workspace/
 
 # Claude Code agent worktrees (temporary isolated workspaces)
 .claude/worktrees/
