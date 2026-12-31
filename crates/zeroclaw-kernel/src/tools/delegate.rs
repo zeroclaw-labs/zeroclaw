@@ -369,6 +369,7 @@ struct OwnedParentTools {
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
     dispatch: Option<Arc<NativeToolPolicy>>,
     origins: crate::tools::NativeMemoryOrigins,
+    mcp_registry: Arc<std::sync::OnceLock<Arc<zeroclaw_tools::mcp_client::McpRegistry>>>,
     memory_policies: Option<Arc<BoundedMemoryPolicyChain>>,
     /// Sticky isolation choice from an ACP / `exclude_memory` ancestor.
     /// Once set, nested bounded hops keep withholding `MEMORY.md` even when
@@ -492,6 +493,7 @@ impl Default for OwnedParentTools {
             tools: Arc::new(RwLock::new(Vec::new())),
             dispatch: None,
             origins: Default::default(),
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory: false,
         }
@@ -706,15 +708,6 @@ pub struct IndependentTargetTools {
 }
 
 impl DelegateTool {
-    /// The scoped assembler may hand a shared MCP registry to a delegate.
-    /// Delegate construction in this branch does not retain a second registry;
-    /// the parent registry remains the canonical owner, so this binding is a
-    /// compatibility no-op for the common assembled path.
-    pub(crate) fn bind_mcp_registry(
-        &self,
-        _registry: Arc<zeroclaw_tools::mcp_client::McpRegistry>,
-    ) {
-    }
     /// Canonical tool name. Referenced by `REENTRANT_AGENT_TOOLS` so a
     /// rename cannot desync the two.
     pub const NAME: &'static str = "delegate";
@@ -871,6 +864,7 @@ impl DelegateTool {
             tools: parent_tools,
             dispatch: self.parent_tools.dispatch,
             origins: Default::default(),
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory,
         };
@@ -887,6 +881,7 @@ impl DelegateTool {
             tools,
             dispatch: self.parent_tools.dispatch,
             origins,
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory,
         };
@@ -1878,6 +1873,7 @@ impl DelegateTool {
             tools,
             dispatch,
             origins: self.parent_tools.origins.clone(),
+            mcp_registry: Arc::clone(&self.parent_tools.mcp_registry),
             memory_policies: Some(self.memory_policies_for_target(target)),
             // Sticky: a memory-excluded ancestor stays excluded across hops
             // even when this hop's inherited list is empty.
@@ -5914,10 +5910,7 @@ impl DelegateTool {
                     // `parent_tools` is the parent's build list, not its narrowed
                     // registry, so a withholding session filters it here too.
                     let withhold_unrestricted = self.withholds_unrestricted_tools();
-                    // This bounded registry does not own a connected MCP
-                    // registry; when a server opts out, fail closed for its
-                    // derived tools as well as the shared helpers.
-                    let mcp_registry = None;
+                    let mcp_registry = self.parent_tools.mcp_registry.get().map(Arc::as_ref);
                     // Snapshot actual objects once, with parent -> origin lock order.
                     // Neither guard survives a source call or an await.
                     let snapshot = {
@@ -5971,11 +5964,27 @@ impl DelegateTool {
                     } else {
                         None
                     };
+                    let child_dispatch = self
+                        .parent_tools
+                        .dispatch
+                        .as_ref()
+                        .map(|owner| {
+                            owner.bounded_child(
+                                self.root_config
+                                    .as_ref()
+                                    .ok_or(DispatchPolicyError::MissingScope)?,
+                                &self.caller_alias,
+                                agent_name,
+                                target_config,
+                            )
+                        })
+                        .transpose()?;
                     let target_memory_tools = target_memory.as_ref().map(|memory| {
                         self.memory_tools_for_target(
                             &memory_kinds,
                             Arc::clone(memory),
                             Arc::clone(&target_policy),
+                            child_dispatch.clone(),
                         )
                     });
                     let mut bounded_base_tools = Vec::with_capacity(inherited.len() + 1);
@@ -6060,6 +6069,7 @@ impl DelegateTool {
                             parent_tools: self.bounded_parent_tools(
                                 Arc::clone(&target_parent_tools),
                                 &target_policy,
+                                child_dispatch,
                             ),
                             unrestricted_tools: self.unrestricted_tools.for_child(),
                             runtime: Some(Arc::clone(&bounded_runtime)),
