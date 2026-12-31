@@ -83,11 +83,11 @@ pub fn create_runtime_with_path(
                 })
                 .transpose()?
             };
+            #[cfg(unix)]
+            let runtime = NativeRuntime::with_shell_and_resolved_path(shell, shell_path);
             #[cfg(not(unix))]
-            let shell_path = None;
-            Ok(Box::new(NativeRuntime::with_shell_and_resolved_path(
-                shell, shell_path,
-            )))
+            let runtime = NativeRuntime::with_shell(shell);
+            Ok(Box::new(runtime))
         }
         RuntimeKind::Docker => {
             #[cfg(unix)]
@@ -101,12 +101,11 @@ pub fn create_runtime_with_path(
                         })
                 })
                 .transpose()?;
+            #[cfg(unix)]
+            let runtime = DockerRuntime::with_resolved_launcher(config.docker.clone(), docker_path);
             #[cfg(not(unix))]
-            let docker_path = None;
-            Ok(Box::new(DockerRuntime::with_resolved_launcher(
-                config.docker.clone(),
-                docker_path,
-            )))
+            let runtime = DockerRuntime::new(config.docker.clone());
+            Ok(Box::new(runtime))
         }
     }
 }

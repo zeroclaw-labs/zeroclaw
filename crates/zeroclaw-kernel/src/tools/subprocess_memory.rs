@@ -1053,6 +1053,10 @@ mod tests {
         match case.as_str() {
             #[cfg(windows)]
             "root-first" => {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the root must exit while its child is still running"
+                )]
                 let child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", FIXTURE_TEST, "--nocapture", "--test-threads=1"])
                     .env(FIXTURE_ENV, "lingering")
