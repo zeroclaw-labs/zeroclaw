@@ -213,7 +213,8 @@ async fn named_prompt_tools_do_not_bypass_prerequisites() {
     for (enabled, persistence, backend) in [
         (false, true, "sqlite"),
         (true, false, "sqlite"),
-        (true, true, "jsonl"),
+        (false, true, "jsonl"),
+        (true, false, "jsonl"),
     ] {
         let tmp = TempDir::new().unwrap();
         let mut config = fixture(&tmp);

@@ -3440,6 +3440,10 @@ impl ReliableModelProvider {
 
 #[async_trait]
 impl ModelProvider for ReliableModelProvider {
+    fn dispatch_reference(&self) -> &str {
+        &self.alias
+    }
+
     fn is_dispatch_composite(&self) -> bool {
         true
     }

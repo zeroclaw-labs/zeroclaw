@@ -29730,7 +29730,11 @@ BTC is currently around $65,000 based on latest tool output."#
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<String> {
                     if self.fail_model_a && model == "model-a" {
-                        anyhow::bail!("primary model unavailable");
+                        return Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
+                            status: 503,
+                            message: "primary model unavailable".into(),
+                        }
+                        .into());
                     }
                     Ok("accepted answer".into())
                 }
@@ -29750,12 +29754,10 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: &str,
                     _temperature: Option<f64>,
                 ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
-                    if self.fail_model_a && model == "model-a" {
-                        anyhow::bail!("primary model unavailable");
-                    }
+                    let text = self.chat_with_system(None, "", model, _temperature).await?;
                     Ok(zeroclaw_api::model_provider::ChatResponse {
                         output_blocks: Vec::new(),
-                        text: Some("accepted answer".into()),
+                        text: Some(text),
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,

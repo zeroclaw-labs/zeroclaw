@@ -669,17 +669,14 @@ impl Recorder {
                         | zeroclaw_api::model_provider::StreamError::InvalidSse(_)
                 )
             );
-        // A syntactically invalid stream and an EOF before its terminal frame
-        // are terminal provider failures.  Keeping them as a progress
-        // observation would make the next turn appear recoverable even though
-        // the provider response is already unusable.
+        // Decode errors and premature EOF tell us why we lost the response,
+        // but not whether the provider completed the request. Persist the
+        // diagnostic with the partial response and stop automatic replay.
         let definite = http.is_some()
             || stream_http.is_some()
             || protocol.is_some()
             || refusal
-            || acp_rejection
-            || decode
-            || missing_final;
+            || acp_rejection;
         let detail = if let Some(http) = http {
             DiagnosticDetail::Available {
                 detail_ref: self.leaf(

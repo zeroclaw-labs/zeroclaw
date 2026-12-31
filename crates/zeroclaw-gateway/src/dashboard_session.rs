@@ -1572,6 +1572,17 @@ impl SessionWatch {
         watch
     }
 
+    pub(crate) fn for_acp_chat(
+        auth: Arc<DashboardAuth>,
+        session: Arc<SessionAuth>,
+        agent: &str,
+        state: &AppState,
+    ) -> Self {
+        let mut watch = Self::for_chat(auth, session, agent, state);
+        watch.require_same_grants = true;
+        watch
+    }
+
     pub(crate) fn principal_id(&self) -> &str {
         self.session.principal().id.as_str()
     }

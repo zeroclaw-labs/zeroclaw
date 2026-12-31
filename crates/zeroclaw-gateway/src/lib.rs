@@ -3099,6 +3099,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── SPA fallback: non-API GET requests serve index.html ──
         .fallback(get(static_files::handle_spa_fallback))
         .with_state(state.clone())
+        .layer(axum::Extension(Arc::new(acp::AcpTurnHub::new(
+            Arc::clone(&state.session_queue),
+        ))))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_SIZE))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,

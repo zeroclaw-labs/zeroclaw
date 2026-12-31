@@ -2607,6 +2607,9 @@ mod tests {
                 .route("/ws/chat", get(crate::ws::handle_ws_chat))
                 .route("/acp", get(crate::acp::handle_ws_acp))
                 .with_state(self.state.clone())
+                .layer(Extension(Arc::new(crate::acp::AcpTurnHub::new(
+                    Arc::clone(&self.state.session_queue),
+                ))))
                 .layer(Extension(self.core.clone()))
                 .layer(axum::middleware::from_fn_with_state(
                     DashboardLayer {
