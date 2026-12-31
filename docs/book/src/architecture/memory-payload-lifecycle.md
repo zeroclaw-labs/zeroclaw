@@ -144,14 +144,17 @@ refused.
 For a hosted service that needs a key, set `api_key`; it is stored as a secret
 and sent as `Authorization: Bearer <key>`. The key is sent over `https`, or over
 plain `http` only when every address of the endpoint is loopback, so a reranker
-elsewhere on your network needs `https` once it has a key. For an endpoint with
-a certificate from a private authority, set `tls_ca_cert_path` to the absolute
-path of a PEM file. Those certificates are trusted in addition to the public
-roots. The file is read on each call, and a file that cannot be read or used
-fails the call. So does a relative path, or a CA path on an `http` endpoint,
-even if ZeroClaw started with that config and only warned about it. The server
-certificate must be a leaf certificate: issue it from
-your own CA rather than using one self-signed certificate for both.
+elsewhere on your network needs `https` once it has a key.
+
+An `https` endpoint is trusted if its certificate chains to a public root or to
+a certificate in the operating system's trust store. For a private authority
+that is not in that store, set `tls_ca_cert_path` to the absolute path of a PEM
+file. Those certificates are trusted as well; the setting does not narrow what
+else is trusted. The file is read on each call, and a file that cannot be read
+or used fails the call. So does a relative path, or a CA path on an `http`
+endpoint, even if ZeroClaw started with that config and only warned about it.
+The server certificate must be a leaf certificate: issue it from your own CA
+rather than using one self-signed certificate for both.
 
 ```bash
 zeroclaw config set memory.external_rerank.api_key

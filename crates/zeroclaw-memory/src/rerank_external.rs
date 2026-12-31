@@ -21,7 +21,8 @@
 //!
 //! An API key, when set, goes in the `Authorization` header: over `https`, or
 //! over plain `http` to loopback only. A custom CA certificate is trusted in
-//! addition to the public roots.
+//! addition to the default roots: the public roots and the operating system's
+//! trust store.
 
 use crate::rerank::{self, RerankConfig};
 use crate::traits::MemoryEntry;
@@ -93,7 +94,7 @@ pub struct ExternalRerankSettings {
     pub min_score: Option<f64>,
     /// Sent as a bearer token. See `memory.external_rerank.api_key`.
     pub api_key: Option<RerankApiKey>,
-    /// PEM file of certificates to trust besides the public roots. See
+    /// PEM file of certificates to trust besides the default roots. See
     /// `memory.external_rerank.tls_ca_cert_path`.
     pub tls_ca_cert_path: Option<PathBuf>,
 }
@@ -495,7 +496,7 @@ impl ExternalRerankSettings {
             let Some(pem) = &ca else {
                 return builder.build().map_err(|_| RerankFailure::Transport);
             };
-            // No falling back to the public roots alone.
+            // No falling back to the default roots alone.
             let certificates = reqwest::Certificate::from_pem_bundle(pem)
                 .ok()
                 .filter(|certificates| !certificates.is_empty())

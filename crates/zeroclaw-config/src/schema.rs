@@ -15252,8 +15252,9 @@ pub struct MemoryExternalRerankConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     /// Absolute path to a PEM file of certificates to trust for this endpoint,
-    /// in addition to the public roots. Needs an `https` endpoint. If the file
-    /// cannot be read or holds no usable certificate, the call fails.
+    /// in addition to the public roots and the operating system's trust store.
+    /// Needs an `https` endpoint. If the file cannot be read or holds no usable
+    /// certificate, the call fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
 }
