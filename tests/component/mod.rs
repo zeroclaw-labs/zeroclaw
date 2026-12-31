@@ -28,6 +28,8 @@ mod cost_status_cli;
 #[cfg(feature = "agent-runtime")]
 mod cron_delivery_cli;
 mod cron_help_examples;
+#[cfg(all(feature = "agent-runtime", feature = "gateway", target_os = "linux"))]
+mod daemon_reload_address;
 mod daemon_startup_feedback;
 mod degraded_config_remediation;
 #[cfg(all(feature = "agent-runtime", feature = "gateway", target_os = "linux"))]
@@ -60,6 +62,8 @@ mod relay_claim_cli;
 mod reply_target_field_regression;
 mod schema_export_feature_graph;
 mod security;
+#[cfg(unix)]
+mod sigpipe_cli;
 mod skills_bundle_cli;
 #[cfg(feature = "agent-runtime")]
 mod sop_list_cli;

@@ -263,6 +263,66 @@ async fn run(agent: &mut Agent, streamed: bool) -> (String, Vec<TurnEvent>) {
     }
 }
 
+const NOTE: &str = "Loop detection";
+
+/// Take the loop note off the newest input of a request and return it.
+fn split_note(request: &[ChatMessage]) -> (Vec<ChatMessage>, Option<String>) {
+    let mut request = request.to_vec();
+    let last = request.last_mut().expect("a request has messages");
+    let Some(at) = last.content.find(NOTE) else {
+        return (request, None);
+    };
+    assert_eq!(last.content.matches(NOTE).count(), 1, "one note a request");
+    let note;
+    if last.role == "tool" {
+        let mut envelope: serde_json::Value =
+            serde_json::from_str(&last.content).expect("the envelope still parses");
+        let text = envelope["content"].as_str().unwrap();
+        let (result, tail) = text.split_at(text.find(NOTE).unwrap());
+        note = tail.to_string();
+        envelope["content"] = result.strip_suffix("\n\n").unwrap().into();
+        last.content = envelope.to_string();
+    } else {
+        note = last.content.split_off(at);
+        last.content = last.content.strip_suffix("\n\n").unwrap().into();
+    }
+    (request, Some(note))
+}
+
+fn requests_with_a_note(requests: &Requests) -> Vec<usize> {
+    let requests = requests.lock();
+    (0..requests.len())
+        .filter(|index| split_note(&requests[*index]).1.is_some())
+        .collect()
+}
+
+/// Apart from a note at its very end, each request must repeat the one before
+/// it unchanged and only add to the end. That is what lets a provider's prefix
+/// cache reuse the conversation. Returns each request's note.
+fn assert_only_appended(requests: &[Vec<ChatMessage>]) -> Vec<Option<String>> {
+    let (requests, notes): (Vec<_>, Vec<_>) =
+        requests.iter().map(|request| split_note(request)).unzip();
+    for (index, pair) in requests.windows(2).enumerate() {
+        assert!(pair[1].len() > pair[0].len());
+        for (position, (before, after)) in pair[0].iter().zip(&pair[1]).enumerate() {
+            assert!(
+                before.role == after.role && before.content == after.content,
+                "request {} changed message {position} ({}) of the one before it",
+                index + 2,
+                before.role
+            );
+        }
+    }
+    assert!(
+        requests
+            .iter()
+            .flatten()
+            .all(|message| !message.content.contains(NOTE)),
+        "a note is only ever at the end of a request"
+    );
+    notes
+}
+
 fn result_ids(agent: &Agent) -> Vec<String> {
     agent
         .history
@@ -296,10 +356,12 @@ async fn repeated_failures_close_both_agent_apis_after_correction_and_preserve_p
                     .iter()
                     .all(|message| !message.content.contains(&correction))
             }));
+            let notes = assert_only_appended(&requests);
+            assert!(notes[..3].iter().all(Option::is_none));
+            assert!(notes[3].as_ref().unwrap().contains(&correction));
             assert!(
-                requests[3].iter().any(
-                    |message| message.role == "system" && message.content.contains(&correction)
-                )
+                !format!("{:?}", agent.history).contains(NOTE),
+                "the note is not saved"
             );
             assert!(response.contains(&stop));
             assert_eq!(
@@ -463,7 +525,16 @@ async fn successful_polling_is_advisory_and_changing_results_continue() {
             );
             assert!(response.ends_with("poll complete"));
             assert_eq!(calls.load(Ordering::SeqCst), 6);
-            assert_eq!(requests.lock().len(), 7);
+            let requests = requests.lock();
+            assert_eq!(requests.len(), 7);
+            let notes = assert_only_appended(&requests);
+            assert_eq!(
+                notes.iter().flatten().count(),
+                usize::from(!changing_output)
+            );
+            if !changing_output {
+                assert!(notes[3].as_ref().unwrap().contains(&advisory));
+            }
         }
     }
 }
@@ -629,6 +700,17 @@ async fn steering_reentry_preserves_advisory_and_failed_recovery_evidence() {
                 .any(|message| message.content.contains("continue working")),
             "steering reentered before the fourth request"
         );
+        let key = if success {
+            "turn-repeated-success-advisory"
+        } else {
+            "turn-repeated-failure-recovery"
+        };
+        let (_, note) = split_note(&requests.lock()[3]);
+        assert!(
+            note.is_some_and(|note| note.contains(&crate::i18n::get_required_cli_string(key))),
+            "the note is not lost to the steering message"
+        );
+        assert_eq!(requests_with_a_note(&requests), [3], "and is sent once");
         if success {
             assert_eq!(calls.load(Ordering::SeqCst), 6);
             let advisory = crate::i18n::get_required_cli_string("turn-repeated-success-advisory");
@@ -653,6 +735,143 @@ async fn steering_reentry_preserves_advisory_and_failed_recovery_evidence() {
             );
             assert_eq!(requests.lock().len(), 4);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_note_stays_pending_until_a_reply_is_accepted() {
+    // The fourth reply is malformed and rejected, so the note goes out again
+    // with the retry, whether or not steering ends the run in between.
+    for steered in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut responses = script(3);
+        responses.push(text_response(
+            r#"{"toolcalls":[{"name":"fetch","arguments":{"value":"X"}}]}"#,
+        ));
+        responses.push(text_response("done"));
+        let (steer_tx, mut steer_rx) = mpsc::channel(4);
+        let (mut agent, requests) = agent_for_with_steering(
+            responses,
+            failing(&calls),
+            Some(Default::default()),
+            steered.then_some((steer_tx, 4)),
+        );
+        let (tx, _rx) = mpsc::channel(256);
+        let result = agent
+            .turn_streamed_with_steering_state("fetch it", tx, None, Some(&mut steer_rx))
+            .await
+            .expect("the retry completes the turn");
+        assert!(result.response.ends_with("done"), "{}", result.response);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(requests.lock().len(), 5);
+        assert_eq!(requests_with_a_note(&requests), [3, 4], "{steered}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_summary_that_carried_the_note_delivers_it() {
+    /// Sends the final summary as one system message, which a note cannot join.
+    struct FoldSummary;
+    #[async_trait]
+    impl crate::hooks::HookHandler for FoldSummary {
+        fn name(&self) -> &str {
+            "fold-summary"
+        }
+        async fn before_llm_call(
+            &self,
+            messages: &mut Vec<ChatMessage>,
+            _model: &mut String,
+        ) -> crate::hooks::HookResult<()> {
+            if messages
+                .last()
+                .is_some_and(|m| m.content.contains("exceeded maximum tool iterations"))
+            {
+                let text: Vec<_> = messages.drain(..).map(|m| m.content).collect();
+                messages.push(ChatMessage::system(text.join("\n")));
+            }
+            crate::hooks::HookResult::Continue(())
+        }
+    }
+
+    for folded in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut responses = script(3);
+        responses.push(text_response("summary"));
+        responses.push(text_response("done"));
+        // Queued while the summary is written, so the Agent goes on after it.
+        let (steer_tx, mut steer_rx) = mpsc::channel(4);
+        let (mut agent, requests) = agent_for_with_steering(
+            responses,
+            failing(&calls),
+            Some(Default::default()),
+            Some((steer_tx, 4)),
+        );
+        agent.config.resolved.max_tool_iterations = 3;
+        if folded {
+            let mut hooks = crate::hooks::HookRunner::new();
+            hooks.register(Box::new(FoldSummary));
+            agent.hook_runner = Some(Arc::new(hooks));
+        }
+        let (tx, _rx) = mpsc::channel(256);
+        agent
+            .turn_streamed_with_steering_state("fetch it", tx, None, Some(&mut steer_rx))
+            .await
+            .expect("steered turn completes");
+        assert_eq!(
+            requests.lock().len(),
+            5,
+            "the turn went on after its summary"
+        );
+        assert_eq!(
+            requests_with_a_note(&requests),
+            [if folded { 4 } else { 3 }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_warning_is_dropped_once_it_no_longer_applies() {
+    /// Rewrites the request that would have carried the note, so the note waits.
+    struct RewriteFourth(AtomicUsize);
+    #[async_trait]
+    impl crate::hooks::HookHandler for RewriteFourth {
+        fn name(&self) -> &str {
+            "rewrite-fourth"
+        }
+        async fn before_llm_call(
+            &self,
+            messages: &mut Vec<ChatMessage>,
+            _model: &mut String,
+        ) -> crate::hooks::HookResult<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 3 {
+                let user = messages.iter_mut().find(|m| m.role == "user");
+                user.expect("a user message").content.push('!');
+            }
+            crate::hooks::HookResult::Continue(())
+        }
+    }
+
+    for changed in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut responses = script(3);
+        if changed {
+            let mut call = tool_call("other", "fetch");
+            call.arguments = r#"{"value":"other"}"#.into();
+            responses.push(tool_response(vec![call]));
+        }
+        responses.push(text_response("done"));
+        let (mut agent, requests) =
+            agent_for_with_steering(responses, failing(&calls), Some(Default::default()), None);
+        let mut hooks = crate::hooks::HookRunner::new();
+        hooks.register(Box::new(RewriteFourth(AtomicUsize::new(0))));
+        agent.hook_runner = Some(Arc::new(hooks));
+        let (tx, _rx) = mpsc::channel(256);
+        agent
+            .turn_streamed_with_steering_state("fetch it", tx, None, None)
+            .await
+            .expect("the turn completes");
+        assert_eq!(requests.lock().len(), if changed { 5 } else { 4 });
+        assert!(requests_with_a_note(&requests).is_empty(), "{changed}");
     }
 }
 
@@ -739,5 +958,126 @@ async fn activated_aliases_share_recovery_admission_and_canonical_ignore() {
                 );
             }
         }
+    }
+}
+
+/// Drive the plain tool loop, which uses the pattern detector.
+async fn run_plain_loop(
+    tool_name: &'static str,
+    responses: Vec<ChatResponse>,
+    rounds: usize,
+) -> (Vec<Vec<ChatMessage>>, Vec<ChatMessage>, Result<String>) {
+    let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let provider = RecordingProvider {
+        scripted: ScriptedProvider::new(responses),
+        requests: Arc::clone(&requests),
+        steering: None,
+    };
+    let mut tool = failing(&Arc::default());
+    tool.name = tool_name;
+    tool.success = true;
+    let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(tool)]);
+    let mut history = vec![ChatMessage::system("prompt"), ChatMessage::user("fetch it")];
+    let result = crate::agent::loop_::agent_turn(
+        None,
+        &provider,
+        &mut history,
+        &mut false,
+        &mut None,
+        &tools,
+        &crate::observability::NoopObserver,
+        "test",
+        "test-model",
+        None,
+        true,
+        "cli",
+        None,
+        &zeroclaw_config::schema::MultimodalConfig::default(),
+        rounds,
+        None,
+        None,
+        &[],
+        &[tool_name.to_string()],
+        None,
+        None,
+        false,
+        false,
+        0,
+        2,
+        0,
+        None,
+        zeroclaw_api::ingress::TurnOrigin::SubTurn,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let requests = requests.lock().clone();
+    (requests, history, result)
+}
+
+fn polls(tool_name: &str, rounds: usize) -> Vec<ChatResponse> {
+    (0..rounds)
+        .map(|n| {
+            let args = serde_json::json!({ "page": n });
+            tool_response(vec![tool_call_args(&format!("poll-{n}"), tool_name, args)])
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn detector_notes_only_touch_the_end_of_native_and_text_requests() {
+    // Different calls, same output: the detector speaks from the fifth call on
+    // and never stops the turn, so the round limit ends it with a note pending.
+    const ROUNDS: usize = 8;
+    let native = polls("poll", ROUNDS);
+    let text: Vec<_> = (0..ROUNDS)
+        .map(|n| {
+            let call = serde_json::json!({ "name": "poll", "arguments": { "page": n } });
+            text_response(&format!("<tool_call>{call}</tool_call>"))
+        })
+        .collect();
+    for (responses, result_role) in [(native, "tool"), (text, "user")] {
+        let (requests, history, result) = run_plain_loop("poll", responses, ROUNDS).await;
+        result.expect("plain loop completes");
+        assert_eq!(requests.len(), ROUNDS + 1);
+        assert!(requests[1].last().unwrap().role == result_role);
+        let notes = assert_only_appended(&requests);
+        assert_eq!(notes.iter().take_while(|note| note.is_none()).count(), 5);
+        assert!(notes[5..].iter().all(Option::is_some), "{notes:?}");
+        assert!(
+            requests[ROUNDS]
+                .last()
+                .unwrap()
+                .content
+                .contains("exceeded maximum tool iterations"),
+            "the final summary request carries the pending note"
+        );
+        assert!(
+            !format!("{history:?}").contains(NOTE),
+            "notes are not saved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tool_name_in_a_note_is_not_an_attachment_in_any_request() {
+    const ROUNDS: usize = 6;
+    const NAME: &str = "poll[IMAGE:data:image/png;base64,iVBORw0KGgo=]";
+    let (requests, _, result) = run_plain_loop(NAME, polls(NAME, ROUNDS), ROUNDS).await;
+    result.expect("plain loop completes");
+    let noted: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.last().filter(|last| last.content.contains(NOTE)))
+        .collect();
+    assert_eq!(
+        noted.iter().map(|last| &*last.role).collect::<Vec<_>>(),
+        ["tool", "user"],
+        "an ordinary request and the final summary"
+    );
+    for last in noted {
+        assert!(last.content.contains("pollIMAGE:data:"), "{}", last.content);
+        let (_, images) = zeroclaw_providers::multimodal::parse_image_markers(&last.content);
+        assert_eq!(images, Vec::<String>::new());
     }
 }
