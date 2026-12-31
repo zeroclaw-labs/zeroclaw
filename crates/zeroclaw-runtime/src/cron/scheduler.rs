@@ -4083,7 +4083,6 @@ mod tests {
                 TEST_AGENT,
                 &job,
                 Some(admission),
-                None,
             ))
             .await;
             assert!(
