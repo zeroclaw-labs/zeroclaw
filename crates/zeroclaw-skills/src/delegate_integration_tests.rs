@@ -19,8 +19,11 @@ use zeroclaw_kernel::platform::{NativeRuntime, RuntimeAdapter};
 use zeroclaw_kernel::ports::skills::Skill;
 use zeroclaw_kernel::tools::{DelegateTool, Tool, ToolResult};
 use zeroclaw_memory::{AgentScopedMemory, Memory, SqliteMemory};
+#[cfg(unix)]
 use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
-use zeroclaw_security::security::{AutonomyLevel, SecurityPolicy};
+#[cfg(unix)]
+use zeroclaw_security::security::AutonomyLevel;
+use zeroclaw_security::security::SecurityPolicy;
 
 zeroclaw_api::mock_tool_attribution!(EchoTool);
 
