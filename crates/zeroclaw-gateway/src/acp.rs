@@ -439,10 +439,15 @@ async fn handle_codex_usage_request(
             .inspect_idle_gateway_session(
                 session_id,
                 |agent, current_alias, current_revision, current_generation| {
+                    let live_config = state.config.read();
+                    let live_route =
+                        crate::codex_usage_route::configured(&live_config, current_alias);
                     current_alias == alias
+                        && live_config.revision() == revision
                         && current_revision == revision
                         && current_generation == generation
-                        && crate::codex_usage_route::installed(agent)
+                        && live_route == Some(route.as_str())
+                        && crate::codex_usage_route::installed_for_session(agent)
                             .is_some_and(|(_, current_route)| current_route == route)
                 },
             )
