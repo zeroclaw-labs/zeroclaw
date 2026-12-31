@@ -952,6 +952,25 @@ To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
 
+**AI API (aiapi.network)**: slot `aiapi_network`. Hosted API that serves models
+from several labs, with prepaid credit and optional monthly limits on each key
+or sub-key. OpenAI-compatible endpoint `https://api.aiapi.network/v1` with
+bearer-token auth. `GET /v1/models` requires a key, so the model picker stays
+empty until you paste a credential. It lists every model the key can use,
+including image, video, audio and embedding models, so pick a text model. Browse
+the [models](https://aiapi.network/models) for model IDs, or see the
+[quickstart](https://docs.aiapi.network/quickstart) to create a key.
+
+```toml
+[providers.models.aiapi_network.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
+To bridge an existing `AI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__aiapi_network__default__api_key="$AI_API_KEY"`.
+
 **AI/ML API**: slot `aimlapi`. An OpenAI-compatible gateway to chat models
 from OpenAI, Anthropic, Google, DeepSeek, Qwen and other labs under one key.
 The endpoint is `https://api.aimlapi.com/v1` with bearer-token auth.

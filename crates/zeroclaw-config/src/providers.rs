@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use zeroclaw_macros::Configurable;
 
 use super::schema::{
-    Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
-    AimlapiModelProviderConfig, AnthropicModelProviderConfig, AntigravityCliModelProviderConfig,
-    AnyscaleModelProviderConfig, ArceeModelProviderConfig, AstraiModelProviderConfig,
-    AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig, AtomicChatModelProviderConfig,
-    AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
-    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    Ai21ModelProviderConfig, AiapiNetworkModelProviderConfig, AigrowModelProviderConfig,
+    AihubmixModelProviderConfig, AimlapiModelProviderConfig, AnthropicModelProviderConfig,
+    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
+    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
+    AtomicChatModelProviderConfig, AvianModelProviderConfig, AzureModelProviderConfig,
+    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
+    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CommentLlmModelProviderConfig,
     CopilotModelProviderConfig, CrusoeModelProviderConfig, CustomModelProviderConfig,
     DeepinfraModelProviderConfig, DeepmystModelProviderConfig, DeepseekModelProviderConfig,
@@ -226,6 +226,7 @@ macro_rules! for_each_model_provider_slot {
             (droprouter, "droprouter", DropRouterModelProviderConfig),
             (synap402, "synap402", Synap402ModelProviderConfig),
             (gmicloud, "gmicloud", GmiCloudModelProviderConfig),
+            (aiapi_network, "aiapi_network", AiapiNetworkModelProviderConfig),
             (ovh, "ovh", OvhModelProviderConfig),
             (copilot, "copilot", CopilotModelProviderConfig),
             (lmstudio, "lmstudio", LmstudioModelProviderConfig),
