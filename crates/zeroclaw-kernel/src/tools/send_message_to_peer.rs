@@ -6,6 +6,7 @@ use crate::agent::cost::{
     tool_loop_cost_tracking_context_for_agent,
 };
 use crate::announcement::deliver_announcement_addressed;
+use crate::control_plane::task_registry::OwnedTask;
 use crate::control_plane::{
     ControlPlaneHandle, TaskKind, TaskRecord, TaskRegistry, TaskStatus,
     control_plane as global_control_plane,
@@ -26,7 +27,6 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::channel::{PeerAddressing, PeerRouteError};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
@@ -34,8 +34,6 @@ use zeroclaw_config::multi_agent::{PeerRouteLookup, lookup_peer_route};
 use zeroclaw_config::schema::Config;
 use zeroclaw_tools::send_via::routed_peer;
 
-const PEER_SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(25);
-const PEER_SETTLEMENT_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 const PEER_CANCEL_ERROR: &str = "cancelled by sender request";
 
 fn peer_inbox_cancels() -> &'static Mutex<HashMap<String, CancellationToken>> {
@@ -63,13 +61,6 @@ fn peer_inbox_visible_to_sender(task: &TaskRecord, sender_alias: &str) -> bool {
             .originator_route
             .as_deref()
             .is_none_or(|route| !route.starts_with("plugin:"))
-}
-
-#[derive(Debug, Clone)]
-struct PeerInboxTask {
-    id: String,
-    owner_pid: u32,
-    owner_boot_id: String,
 }
 
 /// Send a message to a peer on a shared channel. Bound to a single
@@ -235,10 +226,25 @@ impl SendMessageToPeerTool {
             });
         }
 
+        // A standalone caller can read the daemon's store, but only the
+        // process running this turn can signal it. Keep the token registered
+        // until the worker exits, including if the store write fails.
+        let Some(token) = peer_inbox_cancels().lock().get(task_id).cloned() else {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string_with_args(
+                    "peer-delivery-cancel-not-local",
+                    &[("task_id", task_id)],
+                )),
+            });
+        };
         let won = control_plane
             .store
-            .transition_terminal(
+            .transition_terminal_if_owner(
                 task_id,
+                std::process::id(),
+                &control_plane.boot_id,
                 TaskStatus::Cancelled,
                 None,
                 Some(PEER_CANCEL_ERROR.into()),
@@ -261,17 +267,11 @@ impl SendMessageToPeerTool {
             });
         }
 
-        let aborted = take_peer_inbox_cancel(task_id)
-            .inspect(CancellationToken::cancel)
-            .is_some();
+        token.cancel();
         Ok(ToolResult {
             success: true,
             output: crate::i18n::get_required_cli_string_with_args(
-                if aborted {
-                    "peer-delivery-cancelled"
-                } else {
-                    "peer-delivery-cancel-marked"
-                },
+                "peer-delivery-cancelled",
                 &[("task_id", task_id)],
             )
             .into(),
@@ -577,8 +577,6 @@ impl Tool for SendMessageToPeerTool {
                 .map(|_| Arc::new(Mutex::new(TurnUsage::default())));
             let bound = self.capabilities.get().cloned();
             let task_id = task.id.clone();
-            let task_owner_pid = task.owner_pid;
-            let task_owner_boot_id = task.owner_boot_id.clone();
             // Captured here and restored inside the task: a detached spawn does
             // not inherit task-locals, so the recipient would otherwise rebuild
             // its full tool surface and escape the headless step's boundary.
@@ -641,48 +639,24 @@ impl Tool for SendMessageToPeerTool {
                     ),
                 )
                 .await;
-                let settlement = if cancel_token.is_cancelled() {
-                    settle_peer_inbox_cancelled(
+                if cancel_token.is_cancelled() {
+                    task.settle(
                         task_store.as_ref(),
-                        &PeerInboxTask {
-                            id: task_id.clone(),
-                            owner_pid: task_owner_pid,
-                            owner_boot_id: task_owner_boot_id.clone(),
-                        },
+                        TaskStatus::Cancelled,
+                        None,
+                        Some(PEER_CANCEL_ERROR.into()),
+                        None,
                     )
-                    .await
+                    .await;
                 } else {
-                    settle_peer_inbox_task(
-                        task_store.as_ref(),
-                        &PeerInboxTask {
-                            id: task_id.clone(),
-                            owner_pid: task_owner_pid,
-                            owner_boot_id: task_owner_boot_id.clone(),
-                        },
-                        result,
-                    )
-                    .await
-                };
-                take_peer_inbox_cancel(&task_id);
-                if let Err(error) = settlement {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "task_id": task_id,
-                                "sender": sender,
-                                "recipient": recipient_alias,
-                                "error": format!("{error:#}"),
-                            })),
-                        "peer-message terminal settlement failed"
-                    );
+                    settle_peer_inbox_task(task_store.as_ref(), &task, result).await;
                 }
+                take_peer_inbox_cancel(&task.id);
             });
 
             return Ok(ToolResult {
                 success: true,
-                output: peer_acceptance_output(&canonical, &task.id).into(),
+                output: peer_acceptance_output(&canonical, &task_id).into(),
                 error: None,
             });
         }
@@ -845,14 +819,14 @@ async fn admit_peer_inbox_task<F>(
     recipient_alias: &str,
     channel: &str,
     dispatch: F,
-) -> Result<PeerInboxTask>
+) -> Result<OwnedTask>
 where
     F: FnOnce(),
 {
     let registry = registry.ok_or_else(|| {
         anyhow::Error::msg("in-process peer delivery requires an available durable task store")
     })?;
-    let task = PeerInboxTask {
+    let task = OwnedTask {
         id: uuid::Uuid::new_v4().to_string(),
         owner_pid: std::process::id(),
         owner_boot_id: owner_boot_id.to_string(),
@@ -884,102 +858,16 @@ where
     Ok(task)
 }
 
-async fn settle_peer_inbox_cancelled(
-    registry: &dyn TaskRegistry,
-    task: &PeerInboxTask,
-) -> Result<bool> {
-    settle_peer_inbox_terminal(
-        registry,
-        task,
-        TaskStatus::Cancelled,
-        None,
-        Some(PEER_CANCEL_ERROR.into()),
-    )
-    .await
-}
-
 async fn settle_peer_inbox_task(
     registry: &dyn TaskRegistry,
-    task: &PeerInboxTask,
+    task: &OwnedTask,
     result: Result<String>,
-) -> Result<bool> {
+) -> bool {
     let (status, output, error) = match result {
         Ok(response) => (TaskStatus::Completed, Some(response), None),
         Err(error) => (TaskStatus::Failed, None, Some(format!("{error:#}"))),
     };
-    settle_peer_inbox_terminal(registry, task, status, output, error).await
-}
-
-async fn settle_peer_inbox_terminal(
-    registry: &dyn TaskRegistry,
-    task: &PeerInboxTask,
-    status: TaskStatus,
-    output: Option<String>,
-    error: Option<String>,
-) -> Result<bool> {
-    let mut failures = 0_u32;
-    loop {
-        match registry
-            .transition_terminal_if_owner(
-                &task.id,
-                task.owner_pid,
-                &task.owner_boot_id,
-                status,
-                output.clone(),
-                error.clone(),
-            )
-            .await
-        {
-            Ok(won) => {
-                if failures > 0 {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                            .with_attrs(::serde_json::json!({
-                                "task_id": &task.id,
-                                "attempts": failures + 1,
-                                "transition_won": won,
-                            })),
-                        "peer-message terminal transition recovered"
-                    );
-                }
-                if won {
-                    return Ok(true);
-                }
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                        .with_attrs(::serde_json::json!({ "task_id": &task.id })),
-                    "peer-message terminal winner already recorded"
-                );
-                return Ok(false);
-            }
-            Err(error) => {
-                failures = failures.saturating_add(1);
-                if failures == 1 || failures.is_power_of_two() {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "task_id": &task.id,
-                                "attempt": failures,
-                                "error": format!("{error:#}"),
-                            })),
-                        "peer-message terminal transition will retry"
-                    );
-                }
-            }
-        }
-
-        let multiplier = 1_u32 << failures.saturating_sub(1).min(8);
-        let delay = PEER_SETTLEMENT_RETRY_DELAY
-            .saturating_mul(multiplier)
-            .min(PEER_SETTLEMENT_MAX_RETRY_DELAY);
-        tokio::time::sleep(delay).await;
-    }
+    task.settle(registry, status, output, error, None).await
 }
 
 /// Run `inner` under the recipient's cost-tracking task-locals so its usage
@@ -1228,6 +1116,7 @@ fn format_prompt_list(values: &[String]) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use crate::control_plane::{SqliteTaskStore, TaskSnapshot};
     use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig, PeerUsername};
@@ -1340,8 +1229,8 @@ mod tests {
         }
     }
 
-    fn task_for_settlement(task_id: &str) -> PeerInboxTask {
-        PeerInboxTask {
+    fn task_for_settlement(task_id: &str) -> OwnedTask {
+        OwnedTask {
             id: task_id.to_string(),
             owner_pid: 7,
             owner_boot_id: "boot-test".to_string(),
@@ -1512,11 +1401,7 @@ mod tests {
         )
         .await
         .expect("registration");
-        assert!(
-            settle_peer_inbox_task(&store, &success_task, Ok("response".into()))
-                .await
-                .expect("success settlement")
-        );
+        assert!(settle_peer_inbox_task(&store, &success_task, Ok("response".into())).await);
         let success = store
             .get_snapshot(&success_task.id)
             .await
@@ -1544,7 +1429,6 @@ mod tests {
                 Err(anyhow::Error::msg("recipient failed")),
             )
             .await
-            .expect("failure settlement")
         );
         let failure = store
             .get_snapshot(&failure_task.id)
@@ -1576,11 +1460,7 @@ mod tests {
         .await;
         assert!(result.is_err(), "panic must become a failed turn result");
 
-        assert!(
-            settle_peer_inbox_task(&store, &task, result)
-                .await
-                .expect("panic settlement")
-        );
+        assert!(settle_peer_inbox_task(&store, &task, result).await);
         let snapshot = store
             .get_snapshot(&task.id)
             .await
@@ -1617,11 +1497,7 @@ mod tests {
                 .await
                 .expect("cancel transition")
         );
-        assert!(
-            !settle_peer_inbox_task(&store, &task, Ok("late completion".into()))
-                .await
-                .expect("late settlement")
-        );
+        assert!(!settle_peer_inbox_task(&store, &task, Ok("late completion".into())).await);
         let snapshot = store
             .get_snapshot(&task.id)
             .await
@@ -1639,10 +1515,32 @@ mod tests {
             &task_for_settlement("task-retry"),
             Ok("response".into()),
         )
-        .await
-        .expect("fifth settlement attempt should succeed");
+        .await;
         assert!(settled);
         assert_eq!(registry.terminal_calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_settlement_releases_caller_before_background_retry() {
+        let registry = Arc::new(MockRegistry::retrying_terminal_settlement(1));
+        let store = registry.clone();
+        let (attempted, ready) = tokio::sync::oneshot::channel();
+        let writer = zeroclaw_spawn::spawn!(async move {
+            task_for_settlement("foreground")
+                .settle(
+                    store.as_ref(),
+                    TaskStatus::Completed,
+                    Some("done".into()),
+                    None,
+                    Some(attempted),
+                )
+                .await
+        });
+        ready.await.unwrap();
+        assert_eq!(registry.terminal_calls.load(Ordering::SeqCst), 1);
+        assert!(!writer.is_finished());
+        assert!(writer.await.unwrap());
+        assert_eq!(registry.terminal_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1654,8 +1552,7 @@ mod tests {
             &task_for_settlement("task-winner"),
             Err(anyhow::Error::msg("recipient failed")),
         )
-        .await
-        .expect("losing CAS is not a settlement error");
+        .await;
         assert!(!settled);
         assert_eq!(registry.terminal_calls.load(Ordering::SeqCst), 1);
     }
@@ -3471,16 +3368,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_inbox_cancel_without_a_local_token_preserves_the_running_task() {
+        let install = tempfile::TempDir::new().unwrap();
+        let config = peer_policy_config(install.path());
+        let cp = ControlPlaneHandle::open(&config.data_dir).unwrap();
+        let task = admit_peer_inbox_task(
+            Some(cp.store.as_ref()),
+            &cp.boot_id,
+            "sender",
+            "recipient",
+            "telegram.prod",
+            || {},
+        )
+        .await
+        .unwrap();
+        let sender = SendMessageToPeerTool::new(Arc::new(config), "sender")
+            .unwrap()
+            .with_control_plane(cp.clone());
+        let result = sender
+            .execute(json!({"action": "cancel", "task_id": task.id}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error.unwrap(),
+            crate::i18n::get_required_cli_string_with_args(
+                "peer-delivery-cancel-not-local",
+                &[("task_id", &task.id)],
+            )
+        );
+        assert_eq!(
+            cp.store.get(&task.id).await.unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+        assert!(settle_peer_inbox_task(cp.store.as_ref(), &task, Ok("finished".into())).await);
+    }
+
+    #[tokio::test]
     async fn send_message_to_peer_cancels_only_the_senders_running_recipient_turn() {
+        assert_recipient_cancellation(false).await;
+    }
+
+    #[tokio::test]
+    async fn peer_inbox_cancel_settles_a_pending_subagent() {
+        // Daemon installation is process-global and cannot be reset between tests.
+        const CHILD: &str = "ZEROCLAW_PEER_SUBAGENT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tools::send_message_to_peer::tests::peer_inbox_cancel_settles_a_pending_subagent"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_recipient_cancellation(true).await;
+    }
+
+    async fn assert_recipient_cancellation(with_subagent: bool) {
         use axum::{Json, Router, extract::State, routing::post};
         use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
 
         #[derive(Clone)]
         struct RequestState {
+            with_subagent: bool,
             requests: Arc<AtomicUsize>,
             entered: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
-            first_dropped: Arc<AtomicBool>,
+            request_dropped: Arc<AtomicBool>,
         }
         struct DropFlag(Arc<AtomicBool>);
         impl Drop for DropFlag {
@@ -3488,13 +3443,23 @@ mod tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        async fn hang_first_request(
+        async fn pause_provider_call(
             State(state): State<RequestState>,
             Json(_body): Json<serde_json::Value>,
         ) -> Json<serde_json::Value> {
             let request = state.requests.fetch_add(1, Ordering::SeqCst);
-            if request == 0 {
-                let _dropped = DropFlag(Arc::clone(&state.first_dropped));
+            if state.with_subagent && request == 0 {
+                return Json(json!({"choices": [{"message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "child", "type": "function", "function": {
+                        "name": "spawn_subagent",
+                        "arguments": r#"{"prompt":"wait for cancellation"}"#
+                    }}]
+                }, "finish_reason": "tool_calls"}]}));
+            }
+            if request == usize::from(state.with_subagent) {
+                let _dropped = DropFlag(Arc::clone(&state.request_dropped));
                 state.entered.notify_one();
                 state.release.notified().await;
             }
@@ -3504,16 +3469,17 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let first_dropped = Arc::new(AtomicBool::new(false));
+        let request_dropped = Arc::new(AtomicBool::new(false));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = Router::new()
-            .route("/v1/chat/completions", post(hang_first_request))
+            .route("/v1/chat/completions", post(pause_provider_call))
             .with_state(RequestState {
+                with_subagent,
                 requests: Arc::clone(&requests),
                 entered: Arc::clone(&entered),
                 release: Arc::clone(&release),
-                first_dropped: Arc::clone(&first_dropped),
+                request_dropped: Arc::clone(&request_dropped),
             });
         let server = zeroclaw_spawn::spawn!(async move {
             axum::serve(listener, router).await.expect("local provider");
@@ -3549,6 +3515,18 @@ mod tests {
             },
         );
 
+        if with_subagent {
+            config
+                .risk_profiles
+                .get_mut("default")
+                .unwrap()
+                .auto_approve
+                .push("spawn_subagent".into());
+            let owner = crate::control_plane::ControlPlaneRecoveryOwner::start(&config.data_dir)
+                .await
+                .unwrap();
+            assert!(crate::control_plane::init_control_plane(owner));
+        }
         let control_plane = ControlPlaneHandle::open(&config.data_dir).expect("task store");
         let task_store = Arc::clone(&control_plane.store);
         let authority = crate::LiveConfigAuthority::new(config.clone());
@@ -3587,6 +3565,18 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("recipient reaches the paused provider");
+
+        let child_id = if with_subagent {
+            let tasks = task_store.list_by_agent("recipient").await.unwrap();
+            let child = tasks
+                .iter()
+                .find(|t| t.kind == TaskKind::Subagent)
+                .unwrap_or_else(|| panic!("expected a registered subagent: {tasks:?}"));
+            assert_eq!(child.status, TaskStatus::Running);
+            Some(child.id.clone())
+        } else {
+            None
+        };
 
         let foreign = other
             .execute(json!({
@@ -3629,12 +3619,27 @@ mod tests {
         assert_eq!(terminal.task.status, TaskStatus::Cancelled);
         assert!(terminal.output.is_none());
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !first_dropped.load(Ordering::SeqCst) {
+            while !request_dropped.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("cancelling the peer task must drop the recipient's provider call");
+
+        if let Some(child_id) = child_id {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let child = task_store.get(&child_id).await.unwrap().unwrap();
+                    if child.status.is_terminal() {
+                        assert_eq!(child.status, TaskStatus::Cancelled);
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the dropped subagent row must settle before restart");
+        }
 
         release.notify_waiters();
         let again = sender

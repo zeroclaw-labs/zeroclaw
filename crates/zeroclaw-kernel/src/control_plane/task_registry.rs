@@ -203,6 +203,106 @@ pub trait TaskRegistry: Send + Sync {
     }
 }
 
+/// Identity captured when registering a task. Retries must never adopt a new
+/// owner or overwrite a terminal outcome that won the race.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedTask {
+    pub(crate) id: String,
+    pub(crate) owner_pid: u32,
+    pub(crate) owner_boot_id: String,
+}
+
+impl OwnedTask {
+    /// Retry store errors until this owner settles the task or loses the CAS.
+    /// A foreground caller can wait for the first write without waiting for
+    /// retries, which remain the responsibility of the detached writer.
+    pub(crate) async fn settle(
+        &self,
+        registry: &dyn TaskRegistry,
+        status: TaskStatus,
+        output: Option<String>,
+        error: Option<String>,
+        mut first_attempt: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> bool {
+        use std::time::Duration;
+        const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(25);
+        const SETTLEMENT_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+        let mut failures = 0_u32;
+        loop {
+            let result = registry
+                .transition_terminal_if_owner(
+                    &self.id,
+                    self.owner_pid,
+                    &self.owner_boot_id,
+                    status,
+                    output.clone(),
+                    error.clone(),
+                )
+                .await;
+            if let Some(done) = first_attempt.take() {
+                let _ = done.send(());
+            }
+            match result {
+                Ok(won) => {
+                    if failures > 0 {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Write
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                            .with_attrs(::serde_json::json!({
+                                "task_id": &self.id,
+                                "attempts": failures.saturating_add(1),
+                                "transition_won": won,
+                            })),
+                            "task terminal transition recovered"
+                        );
+                    }
+                    if won {
+                        return true;
+                    }
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                            .with_attrs(::serde_json::json!({ "task_id": &self.id })),
+                        "task terminal winner already recorded"
+                    );
+                    return false;
+                }
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    if failures == 1 || failures.is_power_of_two() {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Write
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "task_id": &self.id,
+                                "attempt": failures,
+                                "error": format!("{error:#}"),
+                            })),
+                            "task terminal transition will retry"
+                        );
+                    }
+                }
+            }
+
+            let multiplier = 1_u32 << failures.saturating_sub(1).min(8);
+            let delay = SETTLEMENT_RETRY_DELAY
+                .saturating_mul(multiplier)
+                .min(SETTLEMENT_MAX_RETRY_DELAY);
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
