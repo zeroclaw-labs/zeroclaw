@@ -197,8 +197,10 @@ fn landlock_network_config_grants_stay_read_only_and_narrow() {
         "/run/systemd/resolve/stub-resolv.conf",
     ] {
         if Path::new(state).exists() {
+            // Open for append without writing. A successful probe must fail
+            // the test without truncating the host's live resolver state.
             script.push_str(&format!(
-                "if : > {state} 2>/dev/null; then \
+                "if : >> {state} 2>/dev/null; then \
                     echo 'FAIL: resolver state {state} must not be writable' >&2; \
                     exit 1; \
                  fi\n",

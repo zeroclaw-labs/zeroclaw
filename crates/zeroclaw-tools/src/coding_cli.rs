@@ -363,9 +363,8 @@ mod tests {
     fn host_native_program_leaves_names_neutral_on_non_windows() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("codex");
-        std::fs::write(&program, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
         assert_eq!(
             host_native_non_windows_program_with_path(OsStr::new("codex"), [dir.path()]).unwrap(),
             program.canonicalize().unwrap().into_os_string()
@@ -377,9 +376,8 @@ mod tests {
     fn host_native_non_windows_program_resolves_every_program_before_workspace_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
-        std::fs::write(&program, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
         assert_eq!(
             host_native_non_windows_program_with_path(OsStr::new("claude"), [dir.path()]).unwrap(),
             program.canonicalize().unwrap().into_os_string()
@@ -401,9 +399,8 @@ mod tests {
         let first = tempfile::tempdir().unwrap();
         let selected = tempfile::tempdir().unwrap();
         let program = selected.path().join("codex");
-        std::fs::write(&program, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
 
         let mut command = CodingCliCommand::new("codex", PathBuf::from("."), 5);
         command.env("PATH", first.path().as_os_str());

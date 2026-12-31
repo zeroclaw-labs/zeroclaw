@@ -67,7 +67,11 @@ pub use zeroclaw_infra::restart;
 pub mod rpc;
 pub use zeroclaw_security::security;
 pub use zeroclaw_service as service;
-pub mod skills;
+// Re-export skills from zeroclaw-skills crate.
+// The `skills` module now lives in `crates/zeroclaw-skills`; this re-export
+// preserves existing `zeroclaw_runtime::skills::*` and `crate::skills::*`
+// paths so downstream crates and open PRs don't churn on move days.
+pub use zeroclaw_skills as skills;
 pub mod sop;
 pub use zeroclaw_kernel::subagent;
 pub mod tools;

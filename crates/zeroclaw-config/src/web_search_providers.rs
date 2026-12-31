@@ -30,11 +30,12 @@ pub enum WebSearchProvider {
     Codex,
     Exa,
     Seltz,
+    AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -57,6 +58,7 @@ impl WebSearchProvider {
         Self::Codex,
         Self::Exa,
         Self::Seltz,
+        Self::AimlApi,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -87,6 +89,7 @@ impl WebSearchProvider {
             Self::Codex => "codex",
             Self::Exa => "exa",
             Self::Seltz => "seltz",
+            Self::AimlApi => "aimlapi",
         }
     }
 
@@ -124,6 +127,7 @@ impl WebSearchProvider {
             "codex" => Self::Codex,
             "exa" | "exa-search" | "exa_search" => Self::Exa,
             "seltz" | "seltz-search" | "seltz_search" => Self::Seltz,
+            "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };
         Some(provider)
