@@ -211,7 +211,7 @@ Other boundaries worth naming:
 - A committed publication is not rolled back when a later side effect fails. Quickstart publishes the committed config even when installing personality files subsequently fails. The CLI reports the saved alias and directs workspace-file recovery instead of rerunning Quickstart. Web and RPC still return the same error outcome used for refusal, without a distinct committed outcome, even though they signal reload after this partial success.
 - The config migrate endpoint prepares a fully hydrated candidate (secrets decrypted, env overrides applied, strict validation) *before* replacing the file, so a candidate that cannot hydrate or validate is refused with the original file untouched.
 - The `model_routing_config` and `proxy_config` tools still save independently loaded disk snapshots without config-commit admission or publication. `model_routing_config upsert_agent` uses dirty-path persistence so unrelated values and comments survive, but its other actions and `proxy_config` still write full typed snapshots. These non-participating writers can lose same-path concurrent edits or leave published readers stale. Migrating them into the participating writer contract remains separate work.
-- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes, from RPC sessions that rebuild their `knowledge` tool between turns, and from the gateway when it takes a new `gateway.port` without a reload. The daemon's cost tracker takes a `[cost]` edit made over RPC at once, without an acknowledgement. Most other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
+- The application ledger records which revision a consumer has acknowledged. For example, the gateway can acknowledge a new `gateway.port` without a reload. The daemon’s cost tracker takes a `[cost]` edit made over RPC at once, without an acknowledgement. Most other daemon-owned components still require `/admin/reload`. See [Application status](#application-status) for supported changes and [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md) for the remaining policy and channel requirements.
 
 ## Application status
 
@@ -228,16 +228,31 @@ The daemon target reports `queued_for_reload` with `daemon_reload_required`, exc
 
 A daemon whose gateway couldn't bind its port keeps trying. If edits through the daemon have changed only the port since it started or last reloaded, the next attempt uses the new one within the same limits, and the record stays `queued_for_reload`.
 
-Apart from that port, a session record can report `applied_live` for its captured session incarnation in two cases: an existing, selected RPC model-provider refresh, and an RPC session that rebuilt its `knowledge` tool for `knowledge.enabled` before its next turn. The record is `pending` until the owning consumer acknowledges. A refused model-provider update is `rejected`; a session that cannot rebuild its tools is `queued_for_reload`. A rebuild changes nothing but the `knowledge` tool, so no other edit reaches the session this way. It removes that tool whatever else was edited. It adds the tool only if nothing else has changed since the session opened, because another edit may be the one that denies it. Edits to the `pacing`, `cost`, `observability`, `scheduler` and `heartbeat` sections, to an agent's `model_provider`, or to a provider's `model`, `max_tokens`, `temperature` or `timeout_secs` don't count here. If the tool was turned off and the session cannot be rebuilt, it refuses further prompts until the reload or until the change is undone. A save outside RPC cannot name live sessions, so its session record appears only once a session adopts the change. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
-
-The session keeps its native browser across a knowledge toggle, so the same
-open page is available afterwards. If a skill still holds the disabled
-knowledge tool and the session cannot refresh its registry, the next prompt
-is refused until reload or until knowledge is enabled again.
+An RPC model-provider refresh can report `applied_live` for the session instance it updated. Its record is `pending` until the owning consumer acknowledges, and a refused instance update is `rejected`. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
 
 The HTTP view contains daemon records only. RPC session records additionally require current session-read grants, the agent selector, authenticated principal ownership, connection ownership and the current live incarnation. Administrators and the shared operator retain the existing principal-ownership bypass. No config values, credentials, transcripts or provider error text enter these records. Removing or replacing a session retires its record at the guarded status-read boundary; an old callback cannot recreate it or acknowledge its successor.
 
 The ledger keeps the latest observed change or attempt for each path and target, not a durable event history or an inventory of every subsystem. Retention is bounded by `record_limit`; `truncated` reports eviction. A missing record is not application evidence. An unrelated edit does not relabel earlier acknowledgements with the latest revision. A new authority after full reload starts a new epoch with no recorded live-change acknowledgements. Clearing `pending_reload` or returning a healthy response cannot change application outcomes. This slice adds no watcher delivery or watcher-health claim.
+
+### Changing the knowledge tool between turns
+
+An eligible RPC session can rebuild its tools to apply `knowledge.enabled`
+before the next turn. The session reports `pending` until it applies the
+change, then `applied_live`. If it cannot rebuild, the status is
+`queued_for_reload`. A save outside RPC cannot identify live sessions,
+so a record appears only after the session adopts the change.
+
+The session can give up the knowledge tool after other edits. It can add
+the tool only if the settings that govern the registry still match those
+at session creation. Edits to `pacing`, `cost`, `observability`, `scheduler`,
+`heartbeat`, an agent’s `model_provider` or a provider’s `model`,
+`max_tokens`, `temperature` or `timeout_secs` do not prevent a rebuild.
+Other changes still need a reload.
+
+The session keeps its native browser across a knowledge toggle, so the same
+open page is available afterwards. If the session still holds the disabled
+knowledge tool directly or through a skill, it refuses the next prompt
+until reload or until knowledge is enabled again.
 
 ### Changing one agent's default model
 
