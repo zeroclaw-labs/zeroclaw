@@ -675,9 +675,12 @@ pub(crate) fn register_prepared_skill_tools<T>(
         skill_tools.len(),
     );
     let mut registered = 0;
+    let mut batch_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for tool in skill_tools {
+        let tool_name = name(&tool).to_string();
         // Reserve the sensitive native names even when the tools are disabled.
-        if existing_names.contains(name(&tool)) || SESSION_PROMPT_TOOL_NAMES.contains(&name(&tool))
+        if existing_names.contains(&tool_name)
+            || SESSION_PROMPT_TOOL_NAMES.contains(&tool_name.as_str())
         {
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record("skill-decision", "duplicate", 0, 0);
@@ -687,7 +690,19 @@ pub(crate) fn register_prepared_skill_tools<T>(
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 &format!(
                     "Skill tool '{}' has the name of a registered native tool, skipping",
-                    name(&tool)
+                    tool_name
+                )
+            );
+        } else if batch_names.contains(&tool_name) {
+            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record("skill-decision", "duplicate", 0, 0);
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                &format!(
+                    "Skill tool '{}' is registered more than once in this skill batch, skipping the duplicate",
+                    tool_name
                 )
             );
         } else if policy
@@ -702,10 +717,10 @@ pub(crate) fn register_prepared_skill_tools<T>(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 &format!(
                     "Skill tool '{}' denied by empty allowed_tools (deny-all), skipping",
-                    name(&tool)
+                    tool_name
                 )
             );
-        } else if policy.is_tool_excluded(name(&tool)) {
+        } else if policy.is_tool_excluded(tool_name.as_str()) {
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record("skill-decision", "excluded", 0, 0);
             ::zeroclaw_log::record!(
@@ -713,12 +728,13 @@ pub(crate) fn register_prepared_skill_tools<T>(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 &format!(
                     "Skill tool '{}' denied by excluded_tools, skipping",
-                    name(&tool)
+                    tool_name
                 )
             );
         } else {
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record("skill-decision", "register", 0, 0);
+            batch_names.insert(tool_name);
             register(tool);
             registered += 1;
         }
@@ -4101,6 +4117,46 @@ mod tests {
             |name| registered.push(name),
         );
         assert_eq!(registered, ["synthetic_skill"]);
+    }
+
+    #[test]
+    fn register_prepared_skill_tools_deduplicates_within_batch() {
+        let mut registered: Vec<String> = Vec::new();
+        register_prepared_skill_tools(
+            vec![
+                "shared_name".to_string(),
+                "shared_name".to_string(),
+                "unique_name".to_string(),
+            ],
+            &std::collections::HashSet::new(),
+            &[],
+            &SecurityPolicy::default(),
+            |tool: &String| tool.as_str(),
+            |tool| registered.push(tool),
+        );
+        assert_eq!(
+            registered,
+            ["shared_name".to_string(), "unique_name".to_string()],
+            "the second same-named tool in one batch must not register"
+        );
+    }
+
+    #[test]
+    fn register_prepared_skill_tools_keeps_native_name_precedence_over_batch_order() {
+        let mut registered: Vec<String> = Vec::new();
+        register_prepared_skill_tools(
+            vec!["native_tool".to_string(), "fresh_name".to_string()],
+            &["native_tool".to_string()].into_iter().collect(),
+            &[],
+            &SecurityPolicy::default(),
+            |tool: &String| tool.as_str(),
+            |tool| registered.push(tool),
+        );
+        assert_eq!(
+            registered,
+            ["fresh_name".to_string()],
+            "a skill tool must not shadow an already-registered native tool"
+        );
     }
 
     use super::*;
