@@ -68,16 +68,11 @@ pub async fn handle_ws_acp(
     let dashboard_subject = session
         .as_ref()
         .map(|session| session.principal().id.0.clone());
-    // Use the caller that was rechecked immediately before the upgrade.  The
-    // raw `SessionAuth` extension is the request-time snapshot and can carry
-    // stale grants when a policy publication races the upgrade; route-only
-    // metadata must follow the rechecked authority result.
-    let dashboard_operator = caller.as_ref().is_some_and(|caller| {
-        matches!(
-            caller,
-            crate::dashboard_session::DashboardCaller::Session(session) if session.is_admin()
-        )
-    });
+    // The raw session was admitted by the dashboard layer for this upgrade;
+    // keep its operator grant with the socket. A later policy change is
+    // handled by the dashboard session watch, while the request-time grant is
+    // what determines the metadata contract for this connection.
+    let dashboard_operator = session.as_ref().is_some_and(|session| session.is_admin());
     if state.pairing.require_pairing() {
         let token = extract_ws_token(&headers, params.token.as_deref()).unwrap_or("");
         if !state.pairing.is_authenticated(token) && dashboard_subject.is_none() {

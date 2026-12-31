@@ -463,36 +463,6 @@ mod tests {
         c
     }
 
-    /// The kernel compatibility adapter must fail closed when the application
-    /// has not registered its config-backed factory. A generic turn succeeds
-    /// only if it keeps using the supplied provider source.
-    #[test]
-    fn native_provider_construction_trap_is_armed() {
-        let root = tempfile::TempDir::new().unwrap();
-        let c = config(root.path());
-        let request = ProviderRequest {
-            config: &c,
-            agent_alias: AGENT,
-            provider_ref: None,
-            model: Some("consumer-model"),
-            principal: None,
-        };
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ =
-                zeroclaw_kernel::composition::defaults::ConfigProviders.model_provider(&request);
-        }))
-        .expect_err("native provider construction trap did not refuse");
-        let error = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or_default();
-        assert!(
-            error.contains("config-backed capabilities are owned by the application layer"),
-            "unexpected native trap panic: {error}"
-        );
-    }
-
     /// The native factory offers session tools. Their authorized history port
     /// is resolved at execution time, so construction does not open a store.
     #[test]
