@@ -4536,4 +4536,39 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn daemon_socket_conflict_message_formats_with_and_without_recorded_pid() {
+        let path = "/run/zeroclaw/daemon.sock";
+        let with_pid = get_english_cli_string_with_args(
+            "cli-daemon-socket-owned",
+            &[("path", path), ("recorded_pid", "4321")],
+        );
+        assert_eq!(
+            with_pid,
+            format!(
+                "another ZeroClaw daemon is already running and owns the local IPC endpoint at {path}. \
+                 The lock file records pid 4321 as the last owner. A held lock means a live process \
+                 still owns this endpoint; this is not a stale socket, so do not delete it. If \
+                 ZeroCode is running, it supervises its daemon and restarts it when killed; quit \
+                 ZeroCode to stop that daemon. Stop a standalone daemon with SIGTERM, or `zeroclaw \
+                 service stop` if it runs as a managed service."
+            )
+        );
+
+        let without_pid = get_english_cli_string_with_args(
+            "cli-daemon-socket-owned",
+            &[("path", path), ("recorded_pid", "none")],
+        );
+        assert_eq!(
+            without_pid,
+            format!(
+                "another ZeroClaw daemon is already running and owns the local IPC endpoint at {path}. \
+                 A held lock means a live process still owns this endpoint; this is not a stale \
+                 socket, so do not delete it. If ZeroCode is running, it supervises its daemon and \
+                 restarts it when killed; quit ZeroCode to stop that daemon. Stop a standalone \
+                 daemon with SIGTERM, or `zeroclaw service stop` if it runs as a managed service."
+            )
+        );
+    }
 }

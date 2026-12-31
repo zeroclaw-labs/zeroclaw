@@ -1843,6 +1843,14 @@ cli-gateway-restart-hint-process = restart the `zeroclaw daemon` process
 # a supervisor retry loop. The two variants differ only by who holds the port.
 cli-daemon-gateway-already-running = A ZeroClaw gateway is already running on {$host}:{$port}. The daemon supervises its own gateway and will not start a second one on the same address. Stop that gateway (or point the daemon at a free port with `zeroclaw config set gateway.port <port>`), then run the daemon again.
 cli-daemon-gateway-port-occupied = Gateway address {$host}:{$port} is already in use by another process. Free the port or point the daemon at a free port (`zeroclaw config set gateway.port <port>`), then run the daemon again.
+# Returned when a second process cannot acquire the local IPC endpoint
+# lifecycle lock. `recorded_pid` is the pid stored in the lock file, or `none`
+# when an older daemon did not record one.
+cli-daemon-socket-owned =
+    another ZeroClaw daemon is already running and owns the local IPC endpoint at {$path}.{ $recorded_pid ->
+        [none] {""}
+       *[other] {" "}The lock file records pid {$recorded_pid} as the last owner.
+    } A held lock means a live process still owns this endpoint; this is not a stale socket, so do not delete it. If ZeroCode is running, it supervises its daemon and restarts it when killed; quit ZeroCode to stop that daemon. Stop a standalone daemon with SIGTERM, or `zeroclaw service stop` if it runs as a managed service.
 cli-daemon-starting-title = 🧠 ZeroClaw daemon starting…
 cli-daemon-starting-detail = Preparing configured daemon endpoints
 cli-daemon-started-title = 🧠 ZeroClaw daemon ready
