@@ -400,8 +400,8 @@ impl BlueskyChannel {
     }
 
     /// Walk the unread notification pages newest-first and collect every
-    /// accepted message, or `None` if the walk did not reach the read
-    /// boundary.
+    /// accepted message, oldest first, or `None` if the walk did not reach the
+    /// read boundary.
     ///
     /// Nothing is returned for a partial walk, so delivery and the seen
     /// watermark can only move together: page one is not handed to the caller
@@ -423,6 +423,9 @@ impl BlueskyChannel {
             messages.extend(page.messages);
 
             let Some(next_cursor) = page.next_cursor else {
+                // Pages arrive newest-first; hand the batch over in the order
+                // the posts were written.
+                messages.reverse();
                 return Some(CompletedWalk {
                     messages,
                     newest_unread,
@@ -981,13 +984,67 @@ mod tests {
             .collect();
         assert_eq!(
             delivered,
-            vec!["@testbot first page", "@testbot second page"],
+            vec!["@testbot second page", "@testbot first page"],
             "page one is delivered by the retry, and only by the retry"
         );
         assert!(
             retried.newest_unread.is_some(),
             "the watermark commits with the delivery, not before it"
         );
+    }
+
+    #[tokio::test]
+    async fn a_completed_walk_yields_messages_oldest_first_across_pages() {
+        // listNotifications is newest-first. Handing that order straight to
+        // the dispatcher put a follow-up ahead of the question it follows
+        // when both were unread in one poll.
+        let ch = make_channel_with_peers(vec!["*".to_string()]);
+        let post = |text: &str| {
+            make_notification(
+                "reply",
+                "allowed.bsky.social",
+                "did:plc:allowed",
+                text,
+                false,
+            )
+        };
+        let page_one = || NotificationListResponse {
+            notifications: vec![post("fourth"), post("third")],
+            cursor: Some("second-page".to_string()),
+        };
+        let page_two = || NotificationListResponse {
+            notifications: vec![
+                post("second"),
+                post("first"),
+                make_notification(
+                    "reply",
+                    "allowed.bsky.social",
+                    "did:plc:allowed",
+                    "already read",
+                    true,
+                ),
+            ],
+            cursor: Some("third-page".to_string()),
+        };
+
+        let walk = ch
+            .walk_unread_notifications(|cursor| {
+                let listing = match cursor.as_deref() {
+                    None => Some(page_one()),
+                    Some("second-page") => Some(page_two()),
+                    other => panic!("unexpected cursor {other:?}"),
+                };
+                async move { listing }
+            })
+            .await
+            .expect("the walk reaches the read boundary on page two");
+
+        let delivered: Vec<&str> = walk
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(delivered, vec!["first", "second", "third", "fourth"]);
     }
 
     #[test]
