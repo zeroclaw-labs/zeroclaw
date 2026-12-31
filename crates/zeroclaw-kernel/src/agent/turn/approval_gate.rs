@@ -384,7 +384,7 @@ fn generic_approval_arguments(tool_name: &str, tool_args: &serde_json::Value) ->
     };
 
     serde_json::json!({
-        "storage_domain": "sqlite chat session prompts",
+        "storage_domain": if zeroclaw_infra::session_backend::SessionPromptBinding::current_is_acp() { "sqlite ACP session prompts" } else { "sqlite chat session prompts" },
         "action": action,
         "attachment_id": attachment_id,
         "content_sha256": content_sha256,
@@ -399,7 +399,7 @@ fn session_prompt_approval_summary(
         .try_with(Clone::clone)
         .ok()
         .flatten()
-        .ok_or("no active chat session is available for confirmation")?;
+        .ok_or("no active session is available for confirmation")?;
     let raw_id = tool_args
         .get("id")
         .and_then(serde_json::Value::as_str)
@@ -420,7 +420,13 @@ fn session_prompt_approval_summary(
     // exact IDs, digests and proposed content must remain unchanged. The
     // structured approval identity is independent of this display description.
     let _ = writeln!(summary, "action: {action}");
-    let domain = crate::i18n::get_required_cli_string("session-prompt-approval-domain");
+    let domain = crate::i18n::get_required_cli_string(
+        if zeroclaw_infra::session_backend::SessionPromptBinding::current_is_acp() {
+            "session-prompt-approval-acp-domain"
+        } else {
+            "session-prompt-approval-domain"
+        },
+    );
     let _ = writeln!(summary, "storage_domain: {domain}");
     let _ = writeln!(
         summary,
@@ -1543,6 +1549,42 @@ mod tests {
         assert!(summary.contains(
             "content_sha256: 16e48f498e379a0e5530eb194069ef5ce3f2133b53b6bdd28c80472425e552de"
         ));
+    }
+
+    #[tokio::test]
+    async fn session_prompt_acp_confirmation_uses_the_bound_domain_and_redacts_audit() {
+        use zeroclaw_infra::session_backend::{SessionPromptBinding, SessionPromptTurn};
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(dir.path()).unwrap());
+        store
+            .create_session("code", "test-agent", ".", None)
+            .unwrap();
+        let (binding, _) = store
+            .admit_prompt_snapshot("code", "test-agent", |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let context = SessionPromptTurn {
+            binding: Some(SessionPromptBinding::Acp(binding)),
+            budget: None,
+        };
+        SessionPromptTurn::scope(
+            true,
+            Some(context),
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some("code".into()), async {
+                let args = serde_json::json!({"id":" task ", "content":"private marker"});
+                let preview = session_prompt_approval_summary("session_prompt_set", &args).unwrap();
+                assert!(preview.contains("storage_domain: sqlite ACP session prompts"));
+                assert!(preview.contains("session_id: \"code\""));
+                assert!(preview.contains("attachment_id: task"));
+                assert!(preview.contains("content_escaped: \"private marker\""));
+                let audit = generic_approval_arguments("session_prompt_set", &args);
+                assert_eq!(audit["storage_domain"], "sqlite ACP session prompts");
+                assert!(preview.contains(audit["content_sha256"].as_str().unwrap()));
+                assert!(!audit.to_string().contains("private marker"));
+            }),
+        )
+        .await;
     }
 
     #[tokio::test]

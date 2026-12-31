@@ -1519,13 +1519,14 @@ cli-plugin-interrupted-command-unavailable = No se pudo actualizar {$name}: {$er
 
 session-prompt-approval-description = Apruebe este cambio de instrucciones persistentes de la sesión una sola vez. Esta aprobación no se puede recordar.
 session-prompt-approval-domain = instrucciones de sesión de chat en SQLite
+session-prompt-approval-acp-domain = instrucciones de sesión ACP en SQLite
 session-prompt-approval-denied = No se ejecutó el cambio de instrucciones de la sesión: { $reason }
 session-prompt-approval-binding-failed = el sistema no pudo vincular una confirmación exacta de la sesión
 session-prompt-approval-manager-unavailable = no hay un gestor de aprobaciones disponible
 session-prompt-approval-channel-unavailable = no hay un canal que permita aprobar disponible
 session-prompt-approval-runtime-denial = no hubo una decisión del operador, por lo que el sistema denegó la operación según la política. No fue una decisión del usuario.
 session-prompt-approval-not-granted = no se concedió una aprobación de un solo uso
-session-prompt-context-unavailable = Error: No hay un contexto de sesión de chat activo. Esta herramienta no está disponible para llamadas auxiliares.
+session-prompt-context-unavailable = Error: No hay un contexto de sesión activo. Esta herramienta no está disponible para llamadas auxiliares.
 # Generated with the official Fluent fill workflow for channel turn progress.
 channel-runtime-task-deadline = ⚠️ La tarea alcanzó su plazo de procesamiento. Es posible que algunas acciones se hayan completado; verifica su estado antes de volver a intentarlo.
 channel-runtime-still-working = Todavía estoy trabajando en tu solicitud ({ $seconds } segundos transcurridos). Aún no hay un resultado final.

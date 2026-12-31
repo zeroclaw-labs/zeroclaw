@@ -13535,13 +13535,11 @@ mod tests {
                     .sync_scope(true, || agent.session_prompt_budget())
                     .unwrap();
                 assert!(agent.take_turn_model_switch());
-                let context = SessionPromptTurn {
-                    backend: Arc::new(
-                        zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap(),
-                    ),
-                    owner: None,
-                    budget: has_budget.then_some(budget),
-                };
+                let context = SessionPromptTurn::chat(
+                    Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap()),
+                    None,
+                    has_budget.then_some(budget),
+                );
                 cfg.runtime_profiles
                     .get_mut("default")
                     .unwrap()

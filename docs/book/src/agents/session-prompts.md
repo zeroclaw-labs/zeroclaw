@@ -1,12 +1,17 @@
 # Persistent session prompts
 
-Persistent session prompts are short, durable instructions attached to one chat
-session. They help an agent retain the task or operating constraints that must
+Persistent session prompts are short, durable instructions attached to one Chat
+or ACP session, including ZeroCode Code. They help an agent retain the task or operating constraints that must
 survive a long conversation, history compression, or a daemon restart.
 
-They are session-scoped, not agent-scoped: another chat session never sees
-them. Resetting or deleting the session removes them atomically with its chat
-history. They are stored only by the SQLite session backend.
+Each session has its own collection. Chat uses the SQLite session backend.
+Native ACP and ZeroCode Code use the separate ACP SQLite database. Identical
+session IDs in those databases never share attachments.
+
+## Chat session lifecycle
+
+Resetting or deleting a Chat session removes its attachments atomically
+with its chat history.
 
 Reopening the same Chat session under a different configured agent preserves
 its history and prompt attachments; changing agent attribution is not a session
@@ -76,7 +81,7 @@ open at startup: with prompt injection disabled, `/new` cannot remove old
 durable rows in that state. After the backend is available again, reset the
 session before relying on those rows or their attachments being gone.
 
-## External database tools, upgrades, and downgrades
+## Chat database tools, upgrades, and downgrades
 
 Each attachment row records its owning session incarnation. Reads and writes
 use that binding, not just the reusable session key. Deleting or recreating
@@ -111,7 +116,35 @@ reconciliation and do not carry the current lifetime guarantee.
 
 ## Enable the feature
 
-The feature is off by default. Enable durable SQLite sessions and then opt in:
+Both settings default to off. For native ACP and ZeroCode Code, enable:
+
+```toml
+[acp]
+session_prompts_enabled = true
+```
+
+Restart the server and reopen the session after changing this setting.
+ACP needs its native store even when Chat persistence is off. If the store
+is unavailable, enabled session creation fails. Failure to load a collection
+stops the turn before provider dispatch.
+
+ACP stores attachments as children of the session row in `acp-sessions.db`.
+Restart, load, resume, close, stop, disconnect and idle eviction retain them.
+A terminal kill also retains them but prevents further use. Existing durable
+row deletion cascades to attachments. Closing a Code pane does not erase them.
+If the original agent is missing or disabled, the native ACP fallback agent
+can resume ordinary history without receiving the original attachments or
+access to the prompt tools. Restore the original agent to use them again.
+This feature adds no ACP reset or delete command. To stop injection and tool
+access without erasing the rows, disable the setting and restart the server.
+
+In Code, ask the agent to set a prompt, inspect the exact one-time confirmation
+and approve only the intended text. A list shows the change immediately.
+The model receives the new system section on the next top-level turn.
+Code continues to exclude long-term memory and never promotes the transcript
+to memory. WebChat rows in the ACP database do not opt in through this setting.
+
+For Chat, enable durable SQLite sessions and opt in separately:
 
 ```toml
 [channels]
@@ -130,12 +163,12 @@ optional = ["session_prompt_list", "session_prompt_set", "session_prompt_delete"
 
 Selection does not enable the feature or grant execution permission. It controls
 the mutation/list tools, not injection of already-stored prompts into an enabled
-primary Chat turn. Reload after changing tool selection.
+primary turn. Reload after changing tool selection.
 
 RPC Chat sessions may set the `session/new` parameter `exclude_memory: true`
 without losing these tools or their attached prompts. That option disables
-long-term memory, not durable Chat-session metadata. ACP sessions remain
-unsupported regardless of their memory setting.
+long-term memory, not durable Chat-session metadata. ACP uses its own
+setting regardless of the Chat configuration.
 
 The gateway's operator WebSocket chat also requires gateway session persistence:
 
@@ -183,7 +216,7 @@ ordinary tool-call capture is unchanged.
 
 ## Agent tools
 
-The current chat session receives three tools when the feature is enabled and
+The current session receives three tools when the feature is enabled and
 the tools are selected. Full selection includes them by default; minimal
 selection requires their names as described above.
 
@@ -224,9 +257,8 @@ If either the initial primary-turn check or a later request-only instruction
 check prevents primary dispatch, the session cannot use its tools to repair the
 collection. Best-effort admission does not reserve the later single-tool
 instruction, so a collection accepted near the cap may still need this recovery.
-Reset or delete the session, which atomically removes its attachments; raising
-`max_system_prompt_chars` is an alternative when the host-prompt limit is
-intentionally too small.
+Increase `max_system_prompt_chars` to recover access. For Chat, you can also
+reset or delete the session to remove its attachments.
 
 Changes take effect on the next top-level turn. The runtime appends a dedicated
 `## Session Prompts` section to the host-built system prompt. Entries are JSON
@@ -240,7 +272,7 @@ approval by default. This gate is separate from ordinary tool approval and
 cannot be bypassed by full autonomy, `auto_approve`, or an "always approve"
 session allowlist.
 
-The confirmation identifies the SQLite prompt domain, canonical chat session,
+The confirmation identifies the SQLite prompt domain, canonical session,
 action, attachment ID, and, when setting content, the exact content and its
 SHA-256 digest. If the active approval surface cannot show that binding, the
 mutation is denied.
@@ -265,10 +297,11 @@ uses preformatted text for proposed content, including an explicit preformatted
 entity on its HTML-failure fallback. These are display encodings only: the
 approved content and its digest remain unchanged. Ordinary approvals retain
 their existing presentation.
-Discord, Lark, Mattermost, WhatsApp Cloud, WhatsApp Web, ACP clients and channel
+Discord, Lark, Mattermost, WhatsApp Cloud, WhatsApp Web, direct ACP clients and channel
 plugins cannot currently guarantee that literal preview and therefore deny
 mutations when this policy is required. This does not disable ordinary tool
-approval or change the separately configurable policy below.
+approval or change the separately configurable policy below. ZeroCode Code
+uses the daemon RPC approval overlay, which supports one-time confirmation.
 
 For Matrix, this guarantee covers the daemon's plain-text message: it does not
 expand file markers, upload attachments, or format proposed text as rich text.

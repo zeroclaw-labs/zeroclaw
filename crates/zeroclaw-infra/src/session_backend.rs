@@ -58,12 +58,69 @@ impl SessionPromptBudget {
     }
 }
 
+/// Exactly one native domain is bound at admission. Never search by key.
+#[derive(Clone)]
+pub enum SessionPromptBinding {
+    Chat {
+        backend: Arc<dyn SessionBackend>,
+        owner: SessionPromptOwner,
+    },
+    Acp(crate::acp_session_store::AcpPromptBinding),
+}
+
+impl SessionPromptBinding {
+    pub fn belongs_to(&self, key: &str) -> bool {
+        match self {
+            Self::Chat { owner, .. } => owner.belongs_to(key),
+            Self::Acp(binding) => binding.belongs_to(key),
+        }
+    }
+
+    pub async fn list(&self) -> anyhow::Result<Vec<SessionPrompt>> {
+        match self {
+            Self::Chat { backend, owner } => Ok(backend.list_session_prompts_for_owner(owner)?),
+            Self::Acp(binding) => binding.list().await,
+        }
+    }
+
+    pub async fn set(
+        &self,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> anyhow::Result<SessionPromptSetOutcome> {
+        match self {
+            Self::Chat { backend, owner } => {
+                Ok(backend.set_session_prompt_for_owner(owner, id, content, budget)?)
+            }
+            Self::Acp(binding) => binding.set(id, content, budget).await,
+        }
+    }
+
+    pub async fn delete(&self, id: &str) -> anyhow::Result<bool> {
+        match self {
+            Self::Chat { backend, owner } => {
+                Ok(backend.delete_session_prompt_for_owner(owner, id)?)
+            }
+            Self::Acp(binding) => binding.delete(id).await,
+        }
+    }
+
+    pub fn current_is_acp() -> bool {
+        TOOL_LOOP_SESSION_PROMPT_TURN
+            .try_with(|turn| {
+                matches!(
+                    turn.as_ref().and_then(|t| t.binding.as_ref()),
+                    Some(Self::Acp(_))
+                )
+            })
+            .unwrap_or(false)
+    }
+}
+
 /// Durable storage and admission evidence for one primary turn.
 pub struct SessionPromptTurn {
-    /// The host's canonical backend. Tools reuse it instead of opening their own store.
-    pub backend: Arc<dyn SessionBackend>,
-    /// The durable owner captured at admission. Tools never reconstruct it.
-    pub owner: Option<SessionPromptOwner>,
+    pub binding: Option<SessionPromptBinding>,
     /// Best-effort admission budget derived from the host prompt.
     pub budget: Option<SessionPromptBudget>,
 }
@@ -75,6 +132,17 @@ tokio::task_local! {
 }
 
 impl SessionPromptTurn {
+    pub fn chat(
+        backend: Arc<dyn SessionBackend>,
+        owner: Option<SessionPromptOwner>,
+        budget: Option<SessionPromptBudget>,
+    ) -> Self {
+        Self {
+            binding: owner.map(|owner| SessionPromptBinding::Chat { backend, owner }),
+            budget,
+        }
+    }
+
     /// Install the turn's context and the independent host capability gate.
     pub async fn scope<T>(
         allowed: bool,

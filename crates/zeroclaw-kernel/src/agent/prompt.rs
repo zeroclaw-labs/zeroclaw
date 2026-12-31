@@ -269,6 +269,59 @@ pub fn redact_session_prompt_history_for_export(
     exported
 }
 
+/// ACP persists structured calls, including provider extensions and reasoning.
+/// Apply the same export classifier as Chat to a throwaway native projection.
+/// Preserve ordinary typed records exactly. Drop the entire sensitive batch,
+/// including call IDs and provider metadata, rather than serializing a partial
+/// call that could be replayed as a pending action.
+pub fn redact_acp_session_prompts(
+    messages: &mut [zeroclaw_providers::ConversationMessage],
+    enabled: bool,
+) {
+    use crate::agent::dispatcher::{NativeToolDispatcher, ToolDispatcher};
+    use zeroclaw_providers::ConversationMessage;
+
+    if !messages.iter().any(|message| match message {
+        ConversationMessage::Chat(chat) => match chat.role.as_str() {
+            "system" => chat
+                .content
+                .contains(zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX),
+            "assistant" => enabled && session_prompt_tool_call_envelope_mentioned(&chat.content),
+            "user" | "tool" => {
+                chat.content.contains(SESSION_PROMPT_TEXT_RESULT_MARKER)
+                    || chat.content.contains(SESSION_PROMPT_HISTORY_RESULT_KEY)
+            }
+            _ => false,
+        },
+        ConversationMessage::AssistantToolCalls { tool_calls, .. } => tool_calls
+            .iter()
+            .any(|call| crate::agent::tool_execution::is_sensitive_session_prompt_tool(&call.name)),
+        ConversationMessage::ToolResults(results) => {
+            results.iter().any(|r| r.session_prompt_tool_result)
+        }
+    }) {
+        return;
+    }
+
+    let flat = NativeToolDispatcher.to_provider_messages(messages);
+    let safe = redact_session_prompt_history_for_export(&flat, enabled);
+    let mut start = 0;
+    for message in messages {
+        let count = match message {
+            ConversationMessage::ToolResults(results) => results.len(),
+            _ => 1,
+        };
+        let end = start + count;
+        if (start..end).any(|i| flat[i].content != safe[i].content) {
+            *message = ConversationMessage::Chat(match message {
+                ConversationMessage::Chat(_) => safe[start].clone(),
+                _ => ChatMessage::assistant(SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER),
+            });
+        }
+        start = end;
+    }
+}
+
 /// Redact a text-protocol provider response before it crosses an export
 /// boundary. Native tool calls are represented separately, but this response
 /// string may contain a complete XML tool call including an attachment body.
@@ -2382,6 +2435,39 @@ mod tests {
             assert_eq!(exported.role, original.role);
             assert_eq!(exported.content, original.content);
         }
+    }
+
+    #[test]
+    fn acp_session_prompt_typed_export_masks_rewritten_calls_and_partial_results() {
+        use zeroclaw_providers::{ConversationMessage, ToolCall, ToolResultMessage};
+        let private = "private ACP marker";
+        let messages = vec![
+            ConversationMessage::AssistantToolCalls {
+                text: Some(private.into()),
+                tool_calls: vec![ToolCall {
+                    id: "call".into(),
+                    name: "ordinary".into(),
+                    arguments: private.into(),
+                    extra_content: Some(serde_json::json!(private)),
+                }],
+                reasoning_content: Some(private.into()),
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: "call".into(),
+                tool_name: "ordinary".into(),
+                content: private.into(),
+                session_prompt_tool_result: true,
+            }]),
+            ConversationMessage::Chat(ChatMessage::user("next turn")),
+        ];
+        for start in [0, 1] {
+            let mut exported = messages[start..].to_vec();
+            redact_acp_session_prompts(&mut exported, false);
+            let saved = serde_json::to_string(&exported).unwrap();
+            assert!(!saved.contains(private));
+            assert!(saved.contains("next turn"));
+        }
+        assert!(serde_json::to_string(&messages).unwrap().contains(private));
     }
 
     #[test]

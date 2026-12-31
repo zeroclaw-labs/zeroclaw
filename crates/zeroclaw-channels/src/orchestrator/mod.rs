@@ -12506,11 +12506,7 @@ async fn process_channel_message_body(
                 tool_loop,
             );
             use zeroclaw_infra::session_backend::SessionPromptTurn;
-            let context = ctx.session_store.clone().map(|backend| SessionPromptTurn {
-                backend,
-                owner: session_prompt_owner.clone(),
-                budget: Some(session_prompt_budget),
-            });
+            let context = ctx.session_store.clone().map(|backend| SessionPromptTurn::chat(backend, session_prompt_owner.clone(), Some(session_prompt_budget)));
             let tool_loop = SessionPromptTurn::scope(
                 ctx.prompt_config.channels.session_prompts_enabled && context.is_some(),
                 context,

@@ -2282,6 +2282,8 @@ async fn run_tool_call_loop_scoped<'a>(
 
     // A missing config is a test/degraded path. Preserve the production
     // fail-closed default rather than accidentally treating it as disabled.
+    let session_prompts_enabled = config.is_none_or(|c| c.channels.session_prompts_enabled)
+        || zeroclaw_infra::session_backend::SessionPromptBinding::current_is_acp();
     let session_prompt_approval_required = config
         .map(|config| {
             config.session_prompt_approval_for_agent(agent_alias)
@@ -2720,7 +2722,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         hooks,
                         turn_state.history,
                         turn_id,
-                        config.is_none_or(|c| c.channels.session_prompts_enabled),
+                        session_prompts_enabled,
                     );
                     let mut note_carried = false;
                     let summary_call = finish_after_max_iterations(
@@ -2898,7 +2900,7 @@ async fn run_tool_call_loop_scoped<'a>(
             base_ctx.hooks,
             &provider_request_messages,
             turn_id,
-            config.is_none_or(|c| c.channels.session_prompts_enabled),
+            session_prompts_enabled,
         ) {
             let mut candidate_model = active_model.to_string();
             match hooks
@@ -4062,7 +4064,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         temperature,
                     },
                     turn_state.history,
-                    config.is_none_or(|c| c.channels.session_prompts_enabled),
+                    session_prompts_enabled,
                     &mut turn_state.crumb_present,
                     injected_memory_preamble,
                     reported_input_tokens.map(|reported| reported as usize),
@@ -4753,7 +4755,7 @@ async fn run_tool_call_loop_scoped<'a>(
         hooks,
         turn_state.history,
         turn_id,
-        config.is_none_or(|c| c.channels.session_prompts_enabled),
+        session_prompts_enabled,
     );
     let mut note_carried = false;
     let summary_call = finish_after_max_iterations(

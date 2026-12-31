@@ -74,10 +74,8 @@ async fn scope_websocket_session_prompt_context<T>(
     future: impl Future<Output = T>,
 ) -> T {
     use zeroclaw_infra::session_backend::SessionPromptTurn;
-    let context = session_backend.map(|backend| SessionPromptTurn {
-        backend,
-        owner: session_prompt_owner,
-        budget: session_prompt_budget,
+    let context = session_backend.map(|backend| {
+        SessionPromptTurn::chat(backend, session_prompt_owner, session_prompt_budget)
     });
     SessionPromptTurn::scope(
         session_prompt_tools_allowed,

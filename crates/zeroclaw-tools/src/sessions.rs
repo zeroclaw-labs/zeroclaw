@@ -55,20 +55,6 @@ fn current_session_prompt_key() -> Result<String, ToolResult> {
         })
 }
 
-fn current_session_backend() -> Result<Arc<dyn SessionBackend>, ToolResult> {
-    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
-        .try_with(|turn| turn.as_ref().map(|turn| turn.backend.clone()))
-        .ok()
-        .flatten()
-        .ok_or_else(|| ToolResult {
-            success: false,
-            output: ToolOutput::default(),
-            error: Some(session_prompt_tool_msg(
-                "tool-session-prompt-error-no-backend",
-            )),
-        })
-}
-
 fn current_session_prompt_budget() -> Option<zeroclaw_infra::session_backend::SessionPromptBudget> {
     zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
         .try_with(|turn| turn.as_ref().and_then(|turn| turn.budget))
@@ -76,11 +62,11 @@ fn current_session_prompt_budget() -> Option<zeroclaw_infra::session_backend::Se
         .flatten()
 }
 
-fn current_session_prompt_owner(
+fn current_session_prompt_binding(
     key: &str,
-) -> Result<zeroclaw_infra::session_backend::SessionPromptOwner, ToolResult> {
+) -> Result<zeroclaw_infra::session_backend::SessionPromptBinding, ToolResult> {
     zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
-        .try_with(|turn| turn.as_ref().and_then(|turn| turn.owner.clone()))
+        .try_with(|turn| turn.as_ref().and_then(|turn| turn.binding.clone()))
         .ok()
         .flatten()
         .filter(|owner| owner.belongs_to(key))
@@ -1117,15 +1103,11 @@ impl Tool for SessionPromptListTool {
             Ok(key) => key,
             Err(result) => return Ok(result),
         };
-        let backend = match current_session_backend() {
-            Ok(backend) => backend,
-            Err(result) => return Ok(result),
-        };
-        let owner = match current_session_prompt_owner(&key) {
+        let binding = match current_session_prompt_binding(&key) {
             Ok(owner) => owner,
             Err(result) => return Ok(result),
         };
-        match backend.list_session_prompts_for_owner(&owner) {
+        match binding.list().await {
             Ok(prompts) => Ok(ToolResult {
                 success: true,
                 output: serde_json::to_string(
@@ -1201,10 +1183,6 @@ impl Tool for SessionPromptSetTool {
             Ok(key) => key,
             Err(result) => return Ok(result),
         };
-        let backend = match current_session_backend() {
-            Ok(backend) => backend,
-            Err(result) => return Ok(result),
-        };
         let (id, content) = match validate_prompt(id, content) {
             Ok(values) => values,
             Err(error) => {
@@ -1218,16 +1196,14 @@ impl Tool for SessionPromptSetTool {
                 });
             }
         };
-        let owner = match current_session_prompt_owner(&key) {
+        let binding = match current_session_prompt_binding(&key) {
             Ok(owner) => owner,
             Err(result) => return Ok(result),
         };
-        match backend.set_session_prompt_for_owner(
-            &owner,
-            &id,
-            &content,
-            current_session_prompt_budget(),
-        ) {
+        match binding
+            .set(&id, &content, current_session_prompt_budget())
+            .await
+        {
             Ok(SessionPromptSetOutcome::Created) => Ok(ToolResult {
                 success: true,
                 output: session_prompt_tool_msg_with_args(
@@ -1302,15 +1278,11 @@ impl Tool for SessionPromptDeleteTool {
             Ok(key) => key,
             Err(result) => return Ok(result),
         };
-        let backend = match current_session_backend() {
-            Ok(backend) => backend,
-            Err(result) => return Ok(result),
-        };
-        let owner = match current_session_prompt_owner(&key) {
+        let binding = match current_session_prompt_binding(&key) {
             Ok(owner) => owner,
             Err(result) => return Ok(result),
         };
-        match backend.delete_session_prompt_for_owner(&owner, id) {
+        match binding.delete(id).await {
             Ok(true) => Ok(ToolResult {
                 success: true,
                 output: session_prompt_tool_msg_with_args(
@@ -2309,11 +2281,7 @@ mod tests {
         use zeroclaw_infra::session_backend::SessionPromptTurn;
         SessionPromptTurn::scope(
             true,
-            Some(SessionPromptTurn {
-                backend: backend.clone(),
-                owner,
-                budget,
-            }),
+            Some(SessionPromptTurn::chat(backend.clone(), owner, budget)),
             zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some(key.to_owned()), future),
         )
         .await
@@ -2505,12 +2473,7 @@ mod tests {
 
         let result = tool.execute(json!({})).await.unwrap();
         assert!(!result.success);
-        assert!(
-            result
-                .error
-                .unwrap()
-                .contains("No active chat-session context")
-        );
+        assert!(result.error.unwrap().contains("No active session context"));
 
         let result = scope_prompt_test(
             &backend,
@@ -2522,12 +2485,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!result.success);
-        assert!(
-            result
-                .error
-                .unwrap()
-                .contains("No active chat-session context")
-        );
+        assert!(result.error.unwrap().contains("No active session context"));
     }
 
     #[tokio::test]

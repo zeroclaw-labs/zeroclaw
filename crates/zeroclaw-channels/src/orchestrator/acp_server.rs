@@ -1,6 +1,6 @@
 //! ACP (Agent Control Protocol) Server — JSON-RPC 2.0 over stdio.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -168,6 +168,13 @@ impl AcpSessionPolicy {
         }
     }
 
+    fn owns_native_prompts(self, restored: Option<(&AcpSessionData, &str)>) -> bool {
+        self.interaction_surface != Some("webchat")
+            && restored.is_none_or(|(data, alias)| {
+                data.interaction_surface.as_deref() != Some("webchat") && data.agent_alias == alias
+            })
+    }
+
     fn resolved_enable_mcp(self, config: &Config, agent_alias: &str) -> bool {
         self.enable_mcp
             .unwrap_or_else(|| config.agent(agent_alias).is_some_and(|a| a.acp_enable_mcp))
@@ -177,6 +184,9 @@ impl AcpSessionPolicy {
 // ── Session state ────────────────────────────────────────────────
 
 struct Session {
+    /// The accepted surface and agent must both match the native owner.
+    /// A fallback agent may resume ordinary history but never its attachments.
+    native_prompt_owner: bool,
     consolidation_memory: Option<Arc<dyn Memory>>,
     agent: Agent,
     _lifecycle_lease: zeroclaw_runtime::live_config_authority::AgentSessionLease,
@@ -1180,9 +1190,23 @@ impl AcpServer {
             .unwrap_or_else(|| "default".to_string())
     }
 
+    fn prompt_store_error() -> RpcError {
+        RpcError {
+            code: INTERNAL_ERROR,
+            message: zeroclaw_runtime::i18n::get_required_cli_string(
+                "session-prompt-acp-unavailable",
+            ),
+            data: None,
+        }
+    }
+
     async fn handle_session_new(&self, params: &Value) -> RpcResult {
         let (config, config_revision) = self.config_snapshot_with_revision();
         let session_policy = self.resolve_new_session_policy(params)?;
+        let native_prompt_owner = session_policy.owns_native_prompts(None);
+        if native_prompt_owner && config.acp.session_prompts_enabled && self.store.is_none() {
+            return Err(Self::prompt_store_error());
+        }
 
         // WebChat operator sessions surface a structured `NEEDS_ONBOARDING`
         // error before agent/alias resolution when no model is configured yet,
@@ -1492,6 +1516,7 @@ impl AcpServer {
             sessions.insert(
                 session_id.clone(),
                 Arc::new(Mutex::new(Session {
+                    native_prompt_owner,
                     agent,
                     consolidation_memory,
                     _lifecycle_lease: lifecycle_lease,
@@ -1779,6 +1804,7 @@ impl AcpServer {
         // absent/unrecognized surface preserves standalone/IDE defaults).
         let session_policy =
             self.resolve_restored_session_policy(data.interaction_surface.as_deref());
+        let native_prompt_owner = session_policy.owns_native_prompts(Some((&data, &restore_alias)));
         let agent_result = self
             .build_agent(&config, &restore_alias, &workspace_dir, session_policy)
             .await
@@ -1846,6 +1872,7 @@ impl AcpServer {
                 session_id.clone(),
                 agent.history().to_vec(),
                 agent.history_has_trim_breadcrumb(),
+                native_prompt_owner && config.acp.session_prompts_enabled,
             )
             .await
             {
@@ -1928,6 +1955,7 @@ impl AcpServer {
             sessions.insert(
                 session_id.clone(),
                 Arc::new(Mutex::new(Session {
+                    native_prompt_owner,
                     agent,
                     consolidation_memory,
                     _lifecycle_lease: lifecycle_lease,
@@ -2115,6 +2143,7 @@ impl AcpServer {
         // absent/unrecognized surface preserves standalone/IDE defaults).
         let session_policy =
             self.resolve_restored_session_policy(data.interaction_surface.as_deref());
+        let native_prompt_owner = session_policy.owns_native_prompts(Some((&data, &restore_alias)));
         let agent_result = self
             .build_agent(&config, &restore_alias, &workspace_dir, session_policy)
             .await
@@ -2176,6 +2205,7 @@ impl AcpServer {
                 session_id.clone(),
                 agent.history().to_vec(),
                 agent.history_has_trim_breadcrumb(),
+                native_prompt_owner && config.acp.session_prompts_enabled,
             )
             .await
             {
@@ -2224,6 +2254,7 @@ impl AcpServer {
             sessions.insert(
                 session_id.clone(),
                 Arc::new(Mutex::new(Session {
+                    native_prompt_owner,
                     agent,
                     consolidation_memory,
                     _lifecycle_lease: lifecycle_lease,
@@ -2572,24 +2603,6 @@ impl AcpServer {
             })?
         };
 
-        // Snapshot attribution + workspace before releasing the outer lock.
-        // Workspace is required to materialize `resource.blob` into uploads/.
-        let (agent_alias, model_provider, model, workspace_dir) = {
-            // Try-lock: if the inner lock is held by an active turn, we'll
-            // reject below via register_cancel_token anyway. Use a brief
-            // non-blocking peek so we can log the alias even on the error path.
-            if let Ok(s) = session_arc.try_lock() {
-                (
-                    s.agent_alias.clone(),
-                    s.model_provider.clone(),
-                    s.model.clone(),
-                    s.workspace_dir.clone(),
-                )
-            } else {
-                (String::new(), String::new(), String::new(), String::new())
-            }
-        };
-
         // Reserve the session turn BEFORE materializing attachments. Materializing
         // `resource.blob` parts writes files into uploads/; two concurrent prompts for
         // the same session must not both perform that side effect before one is
@@ -2635,19 +2648,62 @@ impl AcpServer {
             }
         }
 
-        let (turn_lifecycle_alias, turn_lifecycle_generation) = {
+        // Read attribution, attachment ownership and the blob workspace only
+        // from the revalidated generation, after the non-blocking busy check.
+        let (
+            agent_alias,
+            model_provider,
+            model,
+            workspace_dir,
+            turn_lifecycle_generation,
+            native_prompt_owner,
+        ) = {
             let session = session_arc.lock().await;
-            (session.agent_alias.clone(), session.alias_generation)
+            (
+                session.agent_alias.clone(),
+                session.model_provider.clone(),
+                session.model.clone(),
+                session.workspace_dir.clone(),
+                session.alias_generation,
+                session.native_prompt_owner,
+            )
         };
         let lifecycle_turn = match self
             .agent_lifecycle
-            .reserve_turn_at(turn_lifecycle_alias, turn_lifecycle_generation)
+            .reserve_turn_at(agent_alias.clone(), turn_lifecycle_generation)
         {
             Ok(lease) => lease,
             Err(error) => {
                 self.remove_cancel_token(&session_id);
                 return Err(Self::agent_admission_error(error));
             }
+        };
+
+        use zeroclaw_infra::session_backend::{SessionPromptBinding, SessionPromptTurn};
+        let config = self.config_snapshot();
+        let snapshot = if native_prompt_owner && config.acp.session_prompts_enabled {
+            let store = self.store.clone();
+            let sid = session_id.clone();
+            let alias = agent_alias.clone();
+            let principal = self.principal_id.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                store
+                    .context("missing ACP store")?
+                    .admit_prompt_snapshot(&sid, &alias, |owner| {
+                        anyhow::ensure!(owner == principal.as_deref(), "ACP session owner changed");
+                        Ok(())
+                    })
+            })
+            .await;
+            match loaded {
+                Ok(Ok(snapshot)) => snapshot,
+                _ => {
+                    self.remove_cancel_token(&session_id);
+                    return Err(Self::prompt_store_error());
+                }
+            }
+        } else {
+            None
         };
 
         let prompt = match Self::materialize_prompt(
@@ -2691,7 +2747,6 @@ impl AcpServer {
         // Turn already reserved (and `cancel_token` created) before materialization.
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(100);
 
-        let config = self.config_snapshot();
         let cost_tracker = self.cost_tracker.clone().or_else(|| {
             CostTracker::get_or_init_global(config.cost.clone(), &config.data_dir)
         });
@@ -2717,6 +2772,23 @@ impl AcpServer {
         let turn_handle = zeroclaw_spawn::spawn!(async move {
             let _lifecycle_turn = lifecycle_turn;
             let mut session = session_arc.lock().await;
+            let prompts_enabled = snapshot.is_some();
+            let context = if let Some((binding, rendered)) = snapshot {
+                let budget = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                    .sync_scope(true, || session.agent.session_prompt_budget());
+                let Ok(budget) = budget else {
+                    return TerminalOutcome::Failed {
+                        error: "ACP session prompt budget unavailable".into(),
+                        rpc_error: Self::prompt_store_error(),
+                        persist_error: None,
+                    };
+                };
+                session.agent.set_session_prompt_attachments(rendered);
+                Some(SessionPromptTurn { binding: Some(SessionPromptBinding::Acp(binding)), budget: Some(budget) })
+            } else {
+                session.agent.set_session_prompt_attachments(String::new());
+                None
+            };
             let (turn_alias, turn_provider, turn_model) = session.agent.attribution_fields();
             let history_trim_generation_before_turn = session.agent.history_trim_generation();
             // Stamp the resolved per-turn alias so `/api/cost?agent=<alias>`
@@ -2740,7 +2812,7 @@ impl AcpServer {
                     model = %turn_model,
                     channel = "acp",
                 );
-                zeroclaw_runtime::agent::loop_::scope_session_key(
+                let turn = zeroclaw_runtime::agent::loop_::scope_session_key(
                     Some(session_id_for_task),
                     zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                         cost_context,
@@ -2754,8 +2826,8 @@ impl AcpServer {
                             )
                             .instrument(span),
                     ),
-                )
-                .await
+                );
+                SessionPromptTurn::scope(context.is_some(), context, turn).await
             };
             session.last_active = Instant::now();
 
@@ -2796,11 +2868,12 @@ impl AcpServer {
                             persist_session_id,
                             full_history,
                             trim_breadcrumb,
+                            prompts_enabled,
                         )
                         .await.is_ok()
                     } else {
                         let has_messages = !success.new_messages.is_empty();
-                        Self::append_transcript(persist_store, persist_session_id, success.new_messages)
+                        Self::append_transcript(persist_store, persist_session_id, success.new_messages, prompts_enabled)
                             .await.is_ok() && has_messages
                     } && has_store;
                     let (_, live_provider_ref, live_model) = session.agent.attribution_fields();
@@ -2841,6 +2914,7 @@ impl AcpServer {
                             persist_session_id,
                             Self::cancelled_turn_transcript(full_history),
                             trim_breadcrumb,
+                            prompts_enabled,
                         )
                         .await
                         .err()
@@ -2849,6 +2923,7 @@ impl AcpServer {
                             persist_store,
                             persist_session_id,
                             Self::cancelled_turn_transcript(failure.new_messages),
+                            prompts_enabled,
                         )
                         .await
                         .err()
@@ -2905,6 +2980,7 @@ impl AcpServer {
                                 persist_session_id,
                                 Self::failed_turn_transcript(full_history),
                                 trim_breadcrumb,
+                                prompts_enabled,
                             )
                             .await
                         } else {
@@ -2917,6 +2993,7 @@ impl AcpServer {
                                 persist_store,
                                 persist_session_id,
                                 Self::failed_turn_transcript(failure.new_messages),
+                                prompts_enabled,
                             )
                             .await
                         }
@@ -3663,7 +3740,8 @@ impl AcpServer {
     async fn append_transcript(
         store: Option<Arc<AcpSessionStore>>,
         session_id: String,
-        messages: Vec<ConversationMessage>,
+        mut messages: Vec<ConversationMessage>,
+        prompts_enabled: bool,
     ) -> Result<(), String> {
         let Some(store) = store else {
             return Ok(());
@@ -3671,6 +3749,7 @@ impl AcpServer {
         if messages.is_empty() {
             return Ok(());
         }
+        zeroclaw_runtime::agent::prompt::redact_acp_session_prompts(&mut messages, prompts_enabled);
         let persisted =
             tokio::task::spawn_blocking(move || store.append_turn(&session_id, &messages)).await;
         let error = match persisted {
@@ -3722,9 +3801,14 @@ impl AcpServer {
     async fn replace_transcript(
         store: Option<Arc<AcpSessionStore>>,
         session_id: String,
-        full_history: Vec<ConversationMessage>,
+        mut full_history: Vec<ConversationMessage>,
         trim_breadcrumb: bool,
+        prompts_enabled: bool,
     ) -> Result<(), String> {
+        zeroclaw_runtime::agent::prompt::redact_acp_session_prompts(
+            &mut full_history,
+            prompts_enabled,
+        );
         let Some(store) = store else {
             return Ok(());
         };
@@ -6525,6 +6609,15 @@ mod tests {
 
         let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<String>(64);
         let mut config = two_agent_config(cwd.path());
+        config.acp.session_prompts_enabled = true;
+        let (binding, _) = store
+            .admit_prompt_snapshot(session_id, "ghost-agent", |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        binding
+            .set("task", "private original objective", None)
+            .await
+            .unwrap();
         config.acp.default_agent = Some("agent-alpha".to_string());
         let server = AcpServer::new_with_writer_and_store(
             config,
@@ -6546,6 +6639,16 @@ mod tests {
         assert_eq!(
             session_agent_alias(&server, session_id).await,
             "agent-alpha"
+        );
+        let messages = recorded_prompt_turn(&server, session_id).await;
+        assert!(
+            messages
+                .iter()
+                .all(|m| !m.content.contains("private original objective"))
+        );
+        assert_eq!(
+            binding.list().await.unwrap()[0].content,
+            "private original objective"
         );
     }
 
@@ -6656,6 +6759,15 @@ mod tests {
 
         let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<String>(64);
         let mut config = two_agent_config(cwd.path());
+        config.acp.session_prompts_enabled = true;
+        let (binding, _) = store
+            .admit_prompt_snapshot(session_id, "agent-alpha", |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        binding
+            .set("task", "private original objective", None)
+            .await
+            .unwrap();
         config.agents.insert(
             "agent-gamma".to_string(),
             dispatchable_test_agent("anthropic.default"),
@@ -6680,6 +6792,16 @@ mod tests {
             .expect("session/resume must skip a disabled persisted owner");
 
         assert_eq!(session_agent_alias(&server, session_id).await, "agent-beta");
+        let messages = recorded_prompt_turn(&server, session_id).await;
+        assert!(
+            messages
+                .iter()
+                .all(|m| !m.content.contains("private original objective"))
+        );
+        assert_eq!(
+            binding.list().await.unwrap()[0].content,
+            "private original objective"
+        );
     }
 
     #[tokio::test]
@@ -8061,6 +8183,96 @@ mod tests {
         );
     }
 
+    async fn recorded_prompt_turn(server: &AcpServer, sid: &str) -> Vec<ChatMessage> {
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: requests.clone(),
+            }));
+        server
+            .handle_session_prompt(
+                &serde_json::json!({"sessionId": sid, "prompt": "continue"}),
+                &serde_json::json!(1),
+            )
+            .await
+            .unwrap();
+        requests.lock().remove(0)
+    }
+
+    #[tokio::test]
+    async fn session_prompt_storeless_webchat_can_still_run_a_turn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = make_test_config(cwd.path());
+        config.acp.session_prompts_enabled = true;
+        let server =
+            AcpServer::new(config, AcpServerConfig::default()).with_allow_webchat_policy(true);
+        let created = server
+            .handle_session_new(&serde_json::json!({
+                "agentAlias": "test-agent", "interactionSurface": "webchat"
+            }))
+            .await
+            .unwrap();
+        let sid = created["sessionId"].as_str().unwrap();
+        let messages = recorded_prompt_turn(&server, sid).await;
+        assert!(messages.iter().all(|m| {
+            !m.content
+                .contains(zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX)
+        }));
+    }
+
+    #[tokio::test]
+    async fn session_prompt_requires_store_and_follows_acp_close_and_resume() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = make_test_config(cwd.path());
+        config.acp.session_prompts_enabled = true;
+        let params = serde_json::json!({"cwd": cwd.path().to_string_lossy()});
+        let ephemeral = AcpServer::new(config.clone(), AcpServerConfig::default());
+        assert_eq!(
+            ephemeral
+                .handle_session_new(&params)
+                .await
+                .unwrap_err()
+                .code,
+            INTERNAL_ERROR
+        );
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        let server = AcpServer::new_with_store(config, AcpServerConfig::default(), store.clone());
+        let created = server.handle_session_new(&params).await.unwrap();
+        let sid = created["sessionId"].as_str().unwrap();
+        let request = serde_json::json!({"sessionId":sid, "prompt":"continue"});
+        let (binding, _) = store
+            .admit_prompt_snapshot(sid, "test-agent", |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        binding
+            .set("task", "private ACP objective", None)
+            .await
+            .unwrap();
+        server.handle_session_close(&request).await.unwrap();
+        server.handle_session_resume(&request).await.unwrap();
+        assert!(
+            recorded_prompt_turn(&server, sid)
+                .await
+                .iter()
+                .any(|m| m.role == "system" && m.content.contains("private ACP objective"))
+        );
+        let durable = store.load_session(sid).unwrap().unwrap();
+        assert!(
+            !serde_json::to_string(&durable.messages)
+                .unwrap()
+                .contains("private ACP objective")
+        );
+        server.handle_session_stop(&request).await.unwrap();
+        assert_eq!(
+            binding.list().await.unwrap()[0].content,
+            "private ACP objective"
+        );
+    }
+
     #[tokio::test]
     async fn session_new_without_store_still_works() {
         let cwd = tempfile::tempdir().unwrap();
@@ -8719,6 +8931,7 @@ mod tests {
             session_id.to_string(),
             AcpServer::failed_turn_transcript(failed_turn),
             false,
+            false,
         )
         .await
         .expect("failed-turn transcript must persist to a healthy store");
@@ -9100,6 +9313,7 @@ mod tests {
             "no-such-session".to_string(),
             vec![ConversationMessage::Chat(ChatMessage::user("hi"))],
             false,
+            false,
         )
         .await;
         assert!(
@@ -9111,6 +9325,7 @@ mod tests {
             Some(store),
             "no-such-session".to_string(),
             Vec::new(),
+            false,
             false,
         )
         .await;
@@ -9476,6 +9691,7 @@ mod tests {
             session_id.to_string(),
             old_turn,
             false,
+            false,
         )
         .await
         .expect("first terminal write must persist");
@@ -9495,6 +9711,7 @@ mod tests {
             session_id.to_string(),
             post_trim_history,
             true,
+            false,
         )
         .await
         .expect("second terminal write must persist the authoritative post-trim history");

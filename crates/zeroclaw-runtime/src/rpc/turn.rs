@@ -8,7 +8,9 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
-use zeroclaw_infra::session_backend::{SessionBackend, SessionPromptTurn};
+#[cfg(test)]
+use zeroclaw_infra::session_backend::SessionBackend;
+use zeroclaw_infra::session_backend::SessionPromptTurn;
 use zeroclaw_providers::turn_accounting::UsageFold;
 
 pub enum TurnOutcome {
@@ -100,13 +102,7 @@ pub struct TurnAttribution {
     pub local_file_diffs: bool,
 }
 
-/// Durable attachment capability captured when the primary Chat turn is admitted.
-/// The backend and its admitted owner travel together; neither may be resolved
-/// again after asynchronous turn preparation, which could adopt a successor.
-pub struct SessionPromptAdmission {
-    pub backend: Arc<dyn SessionBackend>,
-    pub owner: zeroclaw_infra::session_backend::SessionPromptOwner,
-}
+pub use zeroclaw_infra::session_backend::SessionPromptBinding as SessionPromptAdmission;
 
 pub async fn execute_turn<F, Fut>(
     agent: Arc<Mutex<Agent>>,
@@ -168,7 +164,7 @@ where
     if session_prompts.as_ref().is_some_and(|admitted| {
         !session_key
             .as_deref()
-            .is_some_and(|key| admitted.owner.belongs_to(key))
+            .is_some_and(|key| admitted.belongs_to(key))
     }) {
         return Err(TurnError::AgentError(
             "invalid session prompt admission".to_owned(),
@@ -212,8 +208,7 @@ where
             None
         };
         let context = session_prompts.map(|admitted| SessionPromptTurn {
-            backend: admitted.backend,
-            owner: Some(admitted.owner),
+            binding: Some(admitted),
             budget: session_prompt_budget,
         });
         let turn = zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
@@ -1582,7 +1577,7 @@ mod tests {
                 channel: "rpc",
             },
             None,
-            Some(SessionPromptAdmission {
+            Some(SessionPromptAdmission::Chat {
                 backend: backend.clone(),
                 owner: backend.admit_session_prompt_owner("rpc_alpha").unwrap(),
             }),

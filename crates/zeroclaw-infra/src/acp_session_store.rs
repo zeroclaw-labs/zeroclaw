@@ -1,5 +1,8 @@
 //! ACP session persistence.
 
+mod prompts;
+pub use prompts::AcpPromptBinding;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -432,6 +435,14 @@ impl AcpSessionStore {
              CREATE TABLE IF NOT EXISTS acp_legacy_gateway_imports (
                  legacy_key TEXT PRIMARY KEY NOT NULL,
                  pending INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS acp_session_prompts (
+                 session_id INTEGER NOT NULL REFERENCES acp_sessions(id) ON DELETE CASCADE,
+                 prompt_id TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (session_id, prompt_id)
              );
 
              CREATE TABLE IF NOT EXISTS acp_messages (
