@@ -2857,6 +2857,26 @@ impl SopEngine {
         };
 
         self.record_step_result(run_id, recorded.clone())?;
+
+        // Terminal stop tokens in step output end the run immediately without
+        // advancing to later steps. Keep reason concise (first token line).
+        if let Some(reason) = Self::extract_stop_reason(&recorded.output) {
+            let step_no = result.step_number;
+            let msg = format!("SOP run {run_id}: stopped at step {step_no} — {reason}");
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Reject)
+                    .with_outcome(zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "run_id": run_id,
+                        "step": step_no,
+                        "reason": reason,
+                    })),
+                msg,
+            );
+            return self.finish_run(run_id, SopRunStatus::Stopped, Some(reason));
+        }
+
         self.route_recorded_step(
             run_id,
             &sop,
@@ -2866,6 +2886,28 @@ impl SopEngine {
             retry_input,
             None,
         )
+    }
+
+    /// Terminal stop tokens that end a SOP run without advancing to later steps.
+    ///
+    /// Matches the stop tokens documented in SOP.md step procedures:
+    /// - `STOP_MERGED` — PR already merged
+    /// - `STOP_CI_NOT_GREEN` — CI not mergeable / not readable
+    /// - `STOP_IN_PROGRESS` — same-head review already in progress
+    ///
+    /// Returns the concise reason for logging/display.
+    fn extract_stop_reason(output: &str) -> Option<String> {
+        let output_upper = output.to_uppercase();
+        if output_upper.contains("STOP_MERGED") {
+            return Some("PR already merged".into());
+        }
+        if output_upper.contains("STOP_CI_NOT_GREEN") {
+            return Some("CI not mergeable or not readable".into());
+        }
+        if output_upper.contains("STOP_IN_PROGRESS") {
+            return Some("same-head review already in progress".into());
+        }
+        None
     }
 
     fn schema_input_failure_action(
@@ -3839,7 +3881,7 @@ impl SopEngine {
                 self.cancel_run_with_reason_and_actor(run_id, reason, actor)?;
                 Ok(Some(CancelOutcome::Cancelled))
             }
-            SopRunStatus::Completed | SopRunStatus::Failed | SopRunStatus::Cancelled => {
+            SopRunStatus::Completed | SopRunStatus::Failed | SopRunStatus::Cancelled | SopRunStatus::Stopped => {
                 Ok(Some(CancelOutcome::AlreadyTerminal(status)))
             }
         }
@@ -6614,6 +6656,11 @@ impl SopEngine {
                 run_id: run_id_owned,
                 sop_name,
             },
+            SopRunStatus::Stopped => SopRunAction::Stopped {
+                run_id: run_id_owned,
+                sop_name,
+                reason: reason.unwrap_or_default(),
+            },
             _ => SopRunAction::Completed {
                 run_id: run_id_owned,
                 sop_name,
@@ -6668,6 +6715,11 @@ impl SopEngine {
             SopRunStatus::Cancelled => SopRunAction::Cancelled {
                 run_id: run_id_owned,
                 sop_name,
+            },
+            SopRunStatus::Stopped => SopRunAction::Stopped {
+                run_id: run_id_owned,
+                sop_name,
+                reason: reason.unwrap_or_default(),
             },
             _ => SopRunAction::Completed {
                 run_id: run_id_owned,
@@ -7775,7 +7827,8 @@ mod tests {
             | SopRunAction::Pending { run_id, .. }
             | SopRunAction::Completed { run_id, .. }
             | SopRunAction::Cancelled { run_id, .. }
-            | SopRunAction::Failed { run_id, .. } => run_id,
+            | SopRunAction::Failed { run_id, .. }
+            | SopRunAction::Stopped { run_id, .. } => run_id,
         }
     }
 
@@ -8796,6 +8849,224 @@ mod tests {
         assert!(
             matches!(action, SopRunAction::Failed { ref reason, .. } if reason.contains("valve stuck"))
         );
+        assert!(engine.active_runs().is_empty());
+    }
+
+    #[test]
+    fn stop_merged_stops_run_immediately_without_advancing() {
+        let mut engine = engine_with_sops(vec![test_sop(
+            "stop-merged",
+            SopExecutionMode::Auto,
+            SopPriority::Normal,
+        )]);
+        let action = engine.start_run("stop-merged", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+
+        // Step 1 output contains STOP_MERGED -> run stops immediately
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 1,
+                    status: SopStepStatus::Completed,
+                    output: "STOP_MERGED: PR already merged, no further review needed".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            matches!(action, SopRunAction::Stopped { .. }),
+            "expected Stopped, got {action:?}"
+        );
+        assert!(engine.active_runs().is_empty());
+        let finished = engine.finished_runs(None)[0];
+        assert_eq!(finished.status, SopRunStatus::Stopped);
+    }
+
+    #[test]
+    fn stop_ci_not_green_stops_run_immediately() {
+        let mut engine = engine_with_sops(vec![test_sop(
+            "stop-ci",
+            SopExecutionMode::Auto,
+            SopPriority::Normal,
+        )]);
+        let action = engine.start_run("stop-ci", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 1,
+                    status: SopStepStatus::Completed,
+                    output: "STOP_CI_NOT_GREEN: CI is not mergeable".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            matches!(action, SopRunAction::Stopped { .. }),
+            "expected Stopped, got {action:?}"
+        );
+        assert!(engine.active_runs().is_empty());
+        let finished = engine.finished_runs(None)[0];
+        assert_eq!(finished.status, SopRunStatus::Stopped);
+    }
+
+    #[test]
+    fn stop_in_progress_stops_run_immediately() {
+        let mut engine = engine_with_sops(vec![test_sop(
+            "stop-in-progress",
+            SopExecutionMode::Auto,
+            SopPriority::Normal,
+        )]);
+        let action = engine.start_run("stop-in-progress", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 1,
+                    status: SopStepStatus::Completed,
+                    output: "STOP_IN_PROGRESS abc123: same-head review already in progress".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            matches!(action, SopRunAction::Stopped { .. }),
+            "expected Stopped, got {action:?}"
+        );
+        assert!(engine.active_runs().is_empty());
+        let finished = engine.finished_runs(None)[0];
+        assert_eq!(finished.status, SopRunStatus::Stopped);
+    }
+
+    #[test]
+    fn stop_token_is_case_insensitive() {
+        let mut engine = engine_with_sops(vec![test_sop(
+            "stop-case",
+            SopExecutionMode::Auto,
+            SopPriority::Normal,
+        )]);
+        let action = engine.start_run("stop-case", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 1,
+                    status: SopStepStatus::Completed,
+                    output: "stop_merged: pr already merged".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            matches!(action, SopRunAction::Stopped { .. }),
+            "expected Stopped, got {action:?}"
+        );
+        assert!(engine.active_runs().is_empty());
+    }
+
+    #[test]
+    fn normal_step_output_advances_to_next_step() {
+        let mut engine = engine_with_sops(vec![test_sop(
+            "normal-progression",
+            SopExecutionMode::Auto,
+            SopPriority::Normal,
+        )]);
+        let action = engine.start_run("normal-progression", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+
+        // Normal output without any stop token advances normally
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 1,
+                    status: SopStepStatus::Completed,
+                    output: "PR review complete, all checks passed".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            matches!(action, SopRunAction::ExecuteStep { .. }),
+            "expected ExecuteStep for step 2, got {action:?}"
+        );
+        assert!(!engine.active_runs().is_empty());
+    }
+
+    #[test]
+    fn stop_output_does_not_advance_to_step_2() {
+        let mut engine = engine_with_sops(vec![test_sop(
+            "stop-no-advance",
+            SopExecutionMode::Auto,
+            SopPriority::Normal,
+        )]);
+        let action = engine.start_run("stop-no-advance", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+
+        // Step 1 stops
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 1,
+                    status: SopStepStatus::Completed,
+                    output: "STOP_MERGED: already merged".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            matches!(action, SopRunAction::Stopped { .. }),
+            "expected Stopped, got {action:?}"
+        );
+
+        // Attempting to advance step 2 should be refused because the run has left step 1
+        let action = engine
+            .advance_step(
+                &run_id,
+                SopStepResult {
+                    step_number: 2,
+                    status: SopStepStatus::Completed,
+                    output: "this should not run".into(),
+                    started_at: now_iso8601(),
+                    completed_at: Some(now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap_err();
+
         assert!(engine.active_runs().is_empty());
     }
 

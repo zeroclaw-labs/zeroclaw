@@ -1273,6 +1273,19 @@ async fn drive_headless_run(
                 );
                 return;
             }
+            SopRunAction::Stopped { run_id, sop_name, reason } => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "run_id": run_id,
+                            "sop_name": sop_name,
+                            "reason": reason,
+                        })),
+                    "SOP headless driver: run stopped"
+                );
+                return;
+            }
             SopRunAction::Failed {
                 run_id,
                 sop_name,
@@ -1346,7 +1359,8 @@ fn advance_sop_step_as_driver(
     let finished_run = match &action {
         SopRunAction::Completed { run_id, .. }
         | SopRunAction::Failed { run_id, .. }
-        | SopRunAction::Cancelled { run_id, .. } => guard.get_run(run_id).cloned(),
+        | SopRunAction::Cancelled { run_id, .. }
+        | SopRunAction::Stopped { run_id, .. } => guard.get_run(run_id).cloned(),
         _ => None,
     };
     let released = if driven_run_id(&action).is_none() {

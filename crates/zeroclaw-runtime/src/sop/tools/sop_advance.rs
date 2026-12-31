@@ -195,11 +195,12 @@ impl Tool for SopAdvanceTool {
 
             match engine.advance_step(run_id, step_result) {
                 Ok(action) => {
-                    // Snapshot finished run for audit (Completed/Failed/Cancelled)
+                    // Snapshot finished run for audit (Completed/Failed/Cancelled/Stopped)
                     let finished = match &action {
                         SopRunAction::Completed { run_id, .. }
                         | SopRunAction::Cancelled { run_id, .. }
-                        | SopRunAction::Failed { run_id, .. } => engine.get_run(run_id).cloned(),
+                        | SopRunAction::Failed { run_id, .. }
+                        | SopRunAction::Stopped { run_id, .. } => engine.get_run(run_id).cloned(),
                         _ => None,
                     };
                     // Only audit step result when advance succeeded
@@ -267,6 +268,9 @@ impl Tool for SopAdvanceTool {
                     }
                     SopRunAction::Cancelled { run_id, sop_name } => {
                         format!("SOP '{sop_name}' run {run_id} was cancelled.")
+                    }
+                    SopRunAction::Stopped { run_id, sop_name, reason } => {
+                        format!("SOP '{sop_name}' run {run_id} stopped: {reason}")
                     }
                     SopRunAction::Failed {
                         run_id,

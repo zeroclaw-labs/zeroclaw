@@ -378,6 +378,19 @@ impl SopRuntimePort for DefaultSopRuntimePort {
                 );
                 Ok(LiveSopDirective::Done)
             }
+            SopRunAction::Stopped { run_id, sop_name, reason } => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "run_id": run_id,
+                            "sop_name": sop_name,
+                            "reason": reason,
+                        })),
+                    "SOP live executor stopped run"
+                );
+                Ok(LiveSopDirective::Done)
+            }
             SopRunAction::Cancelled { run_id, sop_name } => {
                 ::zeroclaw_log::record!(
                     INFO,

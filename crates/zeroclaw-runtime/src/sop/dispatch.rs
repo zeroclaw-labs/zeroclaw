@@ -313,7 +313,8 @@ pub(crate) fn extract_run_id_from_action(action: &SopRunAction) -> &str {
         | SopRunAction::Pending { run_id, .. }
         | SopRunAction::Completed { run_id, .. }
         | SopRunAction::Cancelled { run_id, .. }
-        | SopRunAction::Failed { run_id, .. } => run_id,
+        | SopRunAction::Failed { run_id, .. }
+        | SopRunAction::Stopped { run_id, .. } => run_id,
     }
 }
 
@@ -328,6 +329,7 @@ fn action_label(action: &SopRunAction) -> &'static str {
         SopRunAction::Completed { .. } => "Completed",
         SopRunAction::Cancelled { .. } => "Cancelled",
         SopRunAction::Failed { .. } => "Failed",
+        SopRunAction::Stopped { .. } => "Stopped",
     }
 }
 
@@ -1463,6 +1465,18 @@ pub fn process_headless_results(results: &[DispatchResult]) {
                                 ::serde_json::json!({"run_id": run_id, "sop_name": sop_name})
                             ),
                         &format!("SOP headless dispatch: run {run_id} ('{sop_name}') cancelled")
+                    );
+                }
+                SopRunAction::Stopped { sop_name, reason, .. } => {
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "run_id": run_id,
+                                "sop_name": sop_name,
+                                "reason": reason,
+                            })),
+                        &format!("SOP headless dispatch: run {run_id} ('{sop_name}') stopped: {reason}")
                     );
                 }
                 SopRunAction::Failed { reason, .. } => {

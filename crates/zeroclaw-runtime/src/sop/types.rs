@@ -745,6 +745,10 @@ pub enum SopRunStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Terminal stop: a step returned a stop token (`STOP_MERGED`,
+    /// `STOP_CI_NOT_GREEN`, `STOP_IN_PROGRESS`). The run ends immediately
+    /// without advancing to later steps — no further LLM processing.
+    Stopped,
 }
 
 impl fmt::Display for SopRunStatus {
@@ -758,6 +762,7 @@ impl fmt::Display for SopRunStatus {
             Self::Completed => write!(f, "completed"),
             Self::Failed => write!(f, "failed"),
             Self::Cancelled => write!(f, "cancelled"),
+            Self::Stopped => write!(f, "stopped"),
         }
     }
 }
@@ -1184,6 +1189,14 @@ pub enum SopRunAction {
     Cancelled { run_id: String, sop_name: String },
     /// The SOP run failed.
     Failed {
+        run_id: String,
+        sop_name: String,
+        reason: String,
+    },
+    /// Terminal stop: the run ended because a step returned a stop token
+    /// (`STOP_MERGED`, `STOP_CI_NOT_GREEN`, `STOP_IN_PROGRESS`) instead of
+    /// advancing to later steps. No further LLM processing occurs.
+    Stopped {
         run_id: String,
         sop_name: String,
         reason: String,
