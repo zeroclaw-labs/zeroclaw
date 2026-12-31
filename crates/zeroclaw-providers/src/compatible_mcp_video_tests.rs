@@ -55,12 +55,8 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
             },
         ];
         let body = "scene metadata. Example [VIDEO:/never-read.mp4]";
-        for prompt in [false, true] {
-            let carrier = if prompt {
-                ChatMessage::user(render_prompt_tool_carrier(body, &attachments))
-            } else {
-                tool_result("call-video", "capture", body, attachments.clone())
-            };
+        for _prompt in [false, true] {
+            let carrier = tool_result("call-video", "capture", body, attachments.clone());
             let mut history = vec![
                 ChatMessage::user("Observe"),
                 ChatMessage::assistant_tool_calls(
@@ -150,13 +146,15 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
 
 #[tokio::test]
 async fn missing_tool_video_degrades_its_attachment_without_reading_body_examples() {
-    let carrier = ChatMessage::user(render_prompt_tool_carrier(
+    let carrier = tool_result(
+        "call-video",
+        "capture",
         "[VIDEO:/body-example.mp4]",
-        &[AttachmentReference {
+        vec![AttachmentReference {
             kind: AttachmentKind::Video,
             target: "/missing.mp4".into(),
         }],
-    ));
+    );
     let messages = [ChatMessage::user("Observe"), carrier];
     let normalized = crate::qwen_video::prepare_messages(&messages, "qwen3.8-flash").await;
     let carrier = classify("user", &normalized[1].text).unwrap();

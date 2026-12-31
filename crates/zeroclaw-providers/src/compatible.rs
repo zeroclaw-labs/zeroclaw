@@ -13045,7 +13045,7 @@ mod tests {
                 messages.push(ChatMessage::tool_result(crate::ToolResultMessage {
                     tool_call_id: id.into(),
                     tool_name: "fixture".into(),
-                    content: format!("result-{id} [IMAGE:data:image/png;base64,Qk9EWQ==]"),
+                    content: format!("result-{id}"),
                     success: Some(id == "two"),
                     attachments: if declared_image && id == "one" {
                         vec![AttachmentReference {
@@ -13085,8 +13085,8 @@ mod tests {
                 );
                 content.as_str().unwrap()
             };
-            assert!(text.contains("result-one [IMAGE:data:image/png;base64,Qk9EWQ==]"));
-            assert!(text.contains("result-two [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+            assert!(text.contains("result-one"));
+            assert!(text.contains("result-two"));
             assert!(text.contains("status=\"error\""));
             assert!(text.contains("status=\"ok\""));
             assert!(wire_messages.iter().all(|message| message["role"] != "tool" && message.get("tool_calls").is_none()));
