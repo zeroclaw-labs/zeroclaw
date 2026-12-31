@@ -277,7 +277,7 @@ impl FirejailSandbox {
             "--nosound",      // No audio
             "--no3d",         // No 3D acceleration
             "--novideo",      // No video devices
-            "--nowheel",      // No input devices
+            "--noinput",      // No input devices
             "--notv",         // No TV devices
             "--noprofile",    // Skip profile loading
             "--quiet",        // Suppress warnings
@@ -482,7 +482,7 @@ mod tests {
             "--nosound",
             "--no3d",
             "--novideo",
-            "--nowheel",
+            "--noinput",
             "--notv",
             "--noprofile",
             "--quiet",
@@ -494,6 +494,10 @@ mod tests {
                 "must include security flag: {flag}"
             );
         }
+        assert!(
+            !args.contains(&"--nowheel".to_string()),
+            "--nowheel is not a Firejail option; input devices are disabled with --noinput"
+        );
     }
 
     #[test]
