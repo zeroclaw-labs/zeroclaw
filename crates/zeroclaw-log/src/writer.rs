@@ -158,6 +158,10 @@ enum WriterJob {
 /// `flush_for_test` to short-circuit on a dead worker rather than block.
 type WorkerDead = Arc<AtomicBool>;
 
+/// Looks up a rolling writer's row cap. The log crate cannot depend on the
+/// config crate. Only the disk worker calls it.
+type RollingLimit = Box<dyn Fn() -> Option<usize> + Send + Sync>;
+
 /// Why an event did not reach the log file. The discriminant indexes
 /// `LostEvents::counts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +294,9 @@ struct WriterShared {
     /// While it is stalled, producers that find the queue full do not wait.
     stalled_at: AtomicU64,
     lost: LostEvents,
+    /// Set at most once, by `bind_rolling_limit`. Without it the installed
+    /// policy's `max_entries` applies.
+    rolling_limit: OnceLock<RollingLimit>,
 }
 
 impl WriterShared {
@@ -299,6 +306,7 @@ impl WriterShared {
             progress: AtomicU64::new(0),
             stalled_at: AtomicU64::new(NOT_STALLED),
             lost: LostEvents::new(),
+            rolling_limit: OnceLock::new(),
         }
     }
 
@@ -507,6 +515,30 @@ pub fn init_from_config(config: &LogConfig, workspace_dir: &Path) {
         workspace_dir,
         migrate::migrate_legacy_jsonl_in_place,
     );
+}
+
+/// Bind a live row count to this installation's rolling file. The lookup
+/// returns `None` when it cannot tell the cap at that moment: the row is kept
+/// and the trim left to a later one, because nothing restores what a stale cap
+/// discards. An old generation cannot replace a writer's existing binding.
+pub fn bind_rolling_limit(
+    path: &Path,
+    resolve: impl Fn() -> Option<usize> + Send + Sync + 'static,
+) -> Result<()> {
+    let state = current_state().context("missing log writer")?;
+    anyhow::ensure!(
+        !state.worker_dead.load(Ordering::Acquire),
+        "log writer is unavailable"
+    );
+    anyhow::ensure!(
+        state.policy.storage == StoragePolicy::Rolling && state.policy.path == path,
+        "rolling limit does not belong to the installed log writer"
+    );
+    state
+        .shared
+        .rolling_limit
+        .set(Box::new(resolve))
+        .map_err(|_| anyhow::anyhow!("rolling limit already bound"))
 }
 
 fn init_from_config_with_migration<F>(config: &LogConfig, workspace_dir: &Path, migrate_file: F)
@@ -1363,7 +1395,15 @@ fn append_row(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Resu
 /// from under the next write) and the rolling trim.
 fn maintain_after_append(state: &Arc<WorkerState>) -> Result<()> {
     match state.policy.storage {
-        StoragePolicy::Rolling => trim_rolling_window(state)?,
+        StoragePolicy::Rolling => {
+            // One lookup per append, so that the decision to trim and the
+            // trim itself use the same number.
+            let max_entries = match state.shared.rolling_limit.get() {
+                Some(resolve) => resolve().map_or(usize::MAX, |limit| limit.max(1)),
+                None => state.policy.max_entries,
+            };
+            trim_rolling_window(state, max_entries)?;
+        }
         StoragePolicy::Rotating => {
             state.line_count.fetch_add(1, Ordering::Relaxed);
             // Triggers are mutually exclusive per write: the first one that
@@ -2122,13 +2162,13 @@ fn rolling_trim_threshold(max_entries: usize) -> u64 {
 /// can pass the threshold by that much until a worker next reads it. A file
 /// that a writer with no trim of its own keeps appending to is therefore cut
 /// back only as often as this worker's own appends pass the threshold.
-fn trim_rolling_window(state: &Arc<WorkerState>) -> Result<()> {
+fn trim_rolling_window(state: &Arc<WorkerState>, max_entries: usize) -> Result<()> {
     let rows = match state.rolling_rows.load(Ordering::Relaxed) {
         // The file already holds the row just appended.
         ROLLING_ROWS_UNKNOWN => count_nonempty_lines(&state.policy.path)? as u64,
         known => known.saturating_add(1),
     };
-    if rows <= rolling_trim_threshold(state.policy.max_entries) {
+    if rows <= rolling_trim_threshold(max_entries) {
         state.rolling_rows.store(rows, Ordering::Relaxed);
         return Ok(());
     }
@@ -2137,19 +2177,19 @@ fn trim_rolling_window(state: &Arc<WorkerState>) -> Result<()> {
     state
         .rolling_rows
         .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
-    trim_to_last_entries(state)
+    trim_to_last_entries(state, max_entries)
 }
 
 /// Rolling trim. Streams the file line-by-line into a temp file, keeping
 /// the last `max_entries` lines, then atomically renames. Never loads the
 /// whole file into memory.
-fn trim_to_last_entries(state: &Arc<WorkerState>) -> Result<()> {
+fn trim_to_last_entries(state: &Arc<WorkerState>, max_entries: usize) -> Result<()> {
     // Count lines first (cheap pass).
     let total = count_nonempty_lines(&state.policy.path)?;
-    if total <= state.policy.max_entries {
+    if total <= max_entries {
         return Ok(());
     }
-    let skip = total - state.policy.max_entries;
+    let skip = total - max_entries;
 
     // The temp file is staged in the log's staging directory and locked for as
     // long as the guard lives, which is what tells the orphan sweep it has an
@@ -3257,6 +3297,127 @@ mod tests {
     }
 
     #[test]
+    fn rolling_limit_belongs_to_one_writer_and_resolves_per_event() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("events.jsonl");
+        let mut cfg = LogConfig {
+            log_persistence: "full".into(),
+            log_persistence_path: path.display().to_string(),
+            log_persistence_max_entries: 12,
+            ..LogConfig::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        assert!(bind_rolling_limit(&path, || Some(1)).is_err());
+        cfg.log_persistence = "rolling".into();
+        init_from_config(&cfg, tmp.path());
+        assert!(bind_rolling_limit(&tmp.path().join("other"), || Some(1)).is_err());
+        let cap = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let active = cap.clone();
+        bind_rolling_limit(&path, move || Some(active.load(Ordering::Relaxed))).unwrap();
+        assert!(bind_rolling_limit(&path, || Some(1)).is_err());
+        let append = || {
+            record_event(LogEvent::new(
+                Severity::Info,
+                "fixture",
+                EventCategory::Agent,
+            ));
+            flush_for_test().unwrap();
+            count_nonempty_lines(&path).unwrap()
+        };
+        assert_eq!(append(), 1);
+        assert_eq!(append(), 2);
+        assert_eq!(append(), 2);
+        cap.store(0, Ordering::Relaxed);
+        assert_eq!(append(), 1);
+        init_from_config(&cfg, tmp.path());
+        assert_eq!(
+            append(),
+            2,
+            "a replacement writer must drop its old binding"
+        );
+        let state = current_state().unwrap();
+        state.worker_dead.store(true, Ordering::Release);
+        assert!(bind_rolling_limit(&path, || Some(1)).is_err());
+        state.worker_dead.store(false, Ordering::Release);
+    }
+
+    /// Installs a limit the test can change, `None` being a failed lookup.
+    fn bind_test_limit(
+        state: &Arc<WorkerState>,
+        limit: Option<usize>,
+    ) -> Arc<parking_lot::Mutex<Option<usize>>> {
+        let limit = Arc::new(parking_lot::Mutex::new(limit));
+        let current = Arc::clone(&limit);
+        let bound = state
+            .shared
+            .rolling_limit
+            .set(Box::new(move || *current.lock()));
+        assert!(bound.is_ok());
+        limit
+    }
+
+    /// The worker also writes rows no producer queued. Each has to look the
+    /// limit up for itself, because nothing restores what a wrong one trims.
+    #[test]
+    fn rows_from_outside_the_queue_follow_the_current_limit() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        for lost_event_notice in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = trim_state(tmp.path(), 4);
+            let limit = bind_test_limit(&state, Some(100));
+            let (tx, worker, write) = private_worker(&state);
+            let rows_after_one_more = || {
+                if lost_event_notice {
+                    state.shared.lost.add(LostReason::WriterStalled);
+                } else {
+                    tx.send(WriterJob::RecordHere(event_value("own"))).unwrap();
+                }
+                let (ack_tx, ack_rx) = sync_channel(0);
+                tx.send(WriterJob::Flush(ack_tx)).unwrap();
+                ack_rx.recv().unwrap().unwrap();
+                logged_messages(&state.policy.path).len()
+            };
+            for i in 0..8 {
+                write(&format!("row-{i}")).unwrap();
+            }
+
+            *limit.lock() = Some(2);
+            assert_eq!(rows_after_one_more(), 2, "notice: {lost_event_notice}");
+            *limit.lock() = Some(100);
+            assert_eq!(rows_after_one_more(), 3, "notice: {lost_event_notice}");
+
+            drop(write);
+            drop(tx);
+            worker.join().unwrap();
+        }
+    }
+
+    /// The limit may have been raised since the writer last read it. A row
+    /// that cannot look it up is kept and counted, and trims nothing.
+    #[test]
+    fn a_failed_limit_lookup_leaves_the_trim_to_a_later_row() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 2);
+        let limit = bind_test_limit(&state, None);
+        let rows_after = |message: &str| {
+            append_event(&state, message);
+            logged_messages(&state.policy.path).len()
+        };
+        assert_eq!(
+            [1, 2, 3, 4].map(|i| rows_after(&format!("row-{i}"))),
+            [1, 2, 3, 4]
+        );
+        *limit.lock() = Some(3);
+        assert_eq!(rows_after("row-5"), 3);
+        *limit.lock() = None;
+        assert_eq!([6, 7].map(|i| rows_after(&format!("row-{i}"))), [4, 5]);
+        *limit.lock() = Some(1);
+        assert_eq!(rows_after("row-8"), 1);
+    }
+
+    #[test]
     fn append_and_rolling_keeps_only_max_entries() {
         let _guard = WRITER_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
@@ -3411,7 +3572,7 @@ mod tests {
 
         {
             let _armed = FailTrimRename::arm();
-            assert!(trim_to_last_entries(&state).is_err());
+            assert!(trim_to_last_entries(&state, state.policy.max_entries).is_err());
         }
 
         assert_eq!(
@@ -3433,7 +3594,7 @@ mod tests {
         let state = trim_state(tmp.path(), 2);
         write_numbered_lines(&state.policy.path, 5);
 
-        trim_to_last_entries(&state).unwrap();
+        trim_to_last_entries(&state, state.policy.max_entries).unwrap();
 
         assert_eq!(
             trim_temp_names(state.policy.path.parent().unwrap()),
@@ -3640,13 +3801,13 @@ mod tests {
         };
 
         write_numbered_lines(&path, 5);
-        trim_rolling_window(&state).unwrap();
+        trim_rolling_window(&state, state.policy.max_entries).unwrap();
         assert_eq!(state.rolling_rows.load(Ordering::Relaxed), 5);
 
         append(5);
         {
             let _armed = FailTrimRename::arm();
-            assert!(trim_rolling_window(&state).is_err());
+            assert!(trim_rolling_window(&state, state.policy.max_entries).is_err());
         }
         assert_eq!(count_lines(&path), 6, "a failed trim drops nothing");
         assert_eq!(
@@ -3656,7 +3817,7 @@ mod tests {
         );
 
         append(6);
-        trim_rolling_window(&state).unwrap();
+        trim_rolling_window(&state, state.policy.max_entries).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "{\"n\":3}\n{\"n\":4}\n{\"n\":5}\n{\"n\":6}\n"
@@ -3668,7 +3829,7 @@ mod tests {
         );
 
         append(7);
-        trim_rolling_window(&state).unwrap();
+        trim_rolling_window(&state, state.policy.max_entries).unwrap();
         assert_eq!(state.rolling_rows.load(Ordering::Relaxed), 5);
     }
 
@@ -3777,7 +3938,7 @@ mod tests {
         Arc::get_mut(&mut state).unwrap().policy.path = path.clone();
         write_numbered_lines(&path, 5);
 
-        trim_to_last_entries(&state).unwrap();
+        trim_to_last_entries(&state, state.policy.max_entries).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":3}\n{\"n\":4}\n");
         let staged = crate::temp_guard::last_created_temp().unwrap();
@@ -3797,7 +3958,7 @@ mod tests {
 
         {
             let _armed = FailTrimRename::arm();
-            assert!(trim_to_last_entries(&state).is_err());
+            assert!(trim_to_last_entries(&state, state.policy.max_entries).is_err());
         }
 
         let temp = crate::temp_guard::last_created_temp()
@@ -3854,7 +4015,7 @@ mod tests {
     ) -> (Result<()>, SweepReport) {
         let (action, swept) = sweep_ahead_action(&state.policy.path, ahead, still_written);
         let _during = SweepDuringTrim::install(action);
-        let outcome = trim_to_last_entries(state);
+        let outcome = trim_to_last_entries(state, state.policy.max_entries);
         (outcome, swept.take())
     }
 

@@ -161,15 +161,50 @@ fn validate_shell_windows(shell: &str) -> anyhow::Result<()> {
 /// command and that it receives the `-c <command>` boundary.
 #[cfg(all(test, unix))]
 fn write_recording_shim(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let shim = dir.join("recording-shell");
-    std::fs::write(
+    std::os::unix::fs::symlink(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recording-shell.sh"),
         &shim,
-        "#!/bin/sh\necho SHIM_RAN\nfor a in \"$@\"; do echo \"arg:$a\"; done\n",
     )
     .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     shim
+}
+
+/// A directory holding an executable `sh` that the current user cannot
+/// search. Permissions are restored on drop so the tempdir can be removed.
+#[cfg(all(test, unix, not(target_os = "android")))]
+struct LockedDir {
+    _outer: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+#[cfg(all(test, unix, not(target_os = "android")))]
+impl Drop for LockedDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// `None` when the process ignores directory permissions (root): the case
+/// cannot be built there.
+#[cfg(all(test, unix, not(target_os = "android")))]
+fn unsearchable_dir_with_sh() -> Option<LockedDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = tempfile::tempdir().unwrap();
+    let path = outer.path().join("locked");
+    std::fs::create_dir(&path).unwrap();
+    let shell = path.join("sh");
+    std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = LockedDir {
+        _outer: outer,
+        path,
+    };
+    // Directory permissions are not enforced for this process.
+    std::fs::symlink_metadata(&shell).is_err().then_some(locked)
 }
 
 #[cfg(test)]
@@ -202,14 +237,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn factory_resolves_native_and_docker_launchers_from_injected_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let native_shell = dir.path().join("native-shell");
         let docker = dir.path().join("docker");
         for launcher in [&native_shell, &docker] {
-            std::fs::write(launcher, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/bin/sh", launcher).unwrap();
         }
 
         let native = create_runtime_with_path(
@@ -313,6 +345,12 @@ mod tests {
     }
 
     #[cfg(all(unix, not(target_os = "android")))]
+    fn io_error_kind(err: &anyhow::Error) -> Option<std::io::ErrorKind> {
+        err.downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind)
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn factory_native_unusable_shell_is_not_reported_as_missing() {
         use std::os::unix::fs::PermissionsExt;
@@ -330,12 +368,35 @@ mod tests {
         // Ambient PATH: unchanged, the failure surfaces when a command is built.
         let rt = create_runtime(&cfg).unwrap();
         assert!(rt.has_shell_access());
+        let err = rt
+            .build_shell_command("echo hi", &std::env::temp_dir())
+            .unwrap_err();
+        let message = err.to_string();
         assert!(
-            rt.build_shell_command("echo hi", &std::env::temp_dir())
-                .is_err()
+            message.contains("could not be resolved before setting workspace directory")
+                && message.contains("which is not executable"),
+            "the resolver diagnostic must be kept, got: {message}"
+        );
+        assert_eq!(
+            io_error_kind(&err),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "the resolver error kind must be kept, got: {err:#}"
         );
         // Injected PATH: still a construction error, as before.
-        assert!(create_runtime_with_path(&cfg, Some(dir.path().as_os_str())).is_err());
+        let err = create_runtime_with_path(&cfg, Some(dir.path().as_os_str()))
+            .err()
+            .expect("an unusable shell must stay a construction error");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("could not be resolved in the injected PATH")
+                && message.contains("which is not executable"),
+            "the injected PATH diagnostic must be kept, got: {message}"
+        );
+        assert_eq!(
+            io_error_kind(&err),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "the injected PATH error kind must be kept, got: {message}"
+        );
     }
 
     #[cfg(all(unix, not(target_os = "android")))]
@@ -365,32 +426,17 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn factory_native_unprobeable_path_entry_is_not_reported_as_missing_shell() {
-        use std::os::unix::fs::PermissionsExt;
-
         // The only PATH entry that could hold the shell cannot be searched, so
         // its absence is not established: the earlier behavior stays (an error
         // with an injected PATH, a failure at command build time otherwise).
-        let outer = tempfile::tempdir().unwrap();
-        let locked = outer.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        let shell = locked.join("sh");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        // Restore on exit (also on panic) so the tempdir can be removed.
-        struct Restore(std::path::PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-        let _restore = Restore(locked.clone());
-        if std::fs::symlink_metadata(&shell).is_ok() {
+        let Some(guard) = unsearchable_dir_with_sh() else {
             eprintln!(
                 "skipped: directory permissions are not enforced for this process (running as root?)"
             );
             return;
-        }
+        };
+        let locked = &guard.path;
+        let shell = locked.join("sh");
 
         let cfg = RuntimeConfig {
             kind: RuntimeKind::Native,
@@ -400,9 +446,16 @@ mod tests {
         let err = create_runtime_with_path(&cfg, Some(locked.as_os_str()))
             .err()
             .expect("an unprobeable entry must not be reported as an absent shell");
+        let message = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("could not be resolved in the injected PATH"),
-            "the resolver diagnostic must be kept, got: {err:#}"
+            message.contains("could not be resolved in the injected PATH")
+                && message.contains("could not be canonicalized at"),
+            "the injected PATH diagnostic must be kept, got: {message}"
+        );
+        assert_eq!(
+            io_error_kind(&err),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "the injected PATH error kind must be kept, got: {message}"
         );
 
         // Absolute shell path below the same directory, ambient PATH:
@@ -418,9 +471,20 @@ mod tests {
         let err = rt
             .build_shell_command("echo hi", &std::env::temp_dir())
             .unwrap_err();
+        let message = err.to_string();
         assert!(
-            !err.to_string().contains("no usable shell"),
-            "an unprobeable shell must report the resolver error, got: {err}"
+            message.contains("could not be resolved before setting workspace directory")
+                && message.contains("could not be canonicalized at"),
+            "the resolver diagnostic must be kept, got: {message}"
+        );
+        assert_eq!(
+            io_error_kind(&err),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "the resolver error kind must be kept, got: {err:#}"
+        );
+        assert!(
+            !message.contains("no usable shell"),
+            "an unprobeable shell must report the resolver error, got: {message}"
         );
     }
 
@@ -445,9 +509,20 @@ mod tests {
         let err = rt
             .build_shell_command("echo hi", &std::env::temp_dir())
             .unwrap_err();
+        let message = err.to_string();
         assert!(
-            !err.to_string().contains("no usable shell"),
-            "a present-but-broken shell must report the resolver error, got: {err}"
+            message.contains("could not be resolved before setting workspace directory")
+                && message.contains("does not exist"),
+            "the resolver diagnostic must be kept, got: {message}"
+        );
+        assert_eq!(
+            io_error_kind(&err),
+            Some(std::io::ErrorKind::NotFound),
+            "the resolver error kind must be kept, got: {err:#}"
+        );
+        assert!(
+            !message.contains("no usable shell"),
+            "a present-but-broken shell must report the resolver error, got: {message}"
         );
 
         // Bare name found only as a dangling symlink in an injected PATH:
@@ -457,7 +532,19 @@ mod tests {
             shell: Some("sh".into()),
             ..RuntimeConfig::default()
         };
-        assert!(create_runtime_with_path(&bare, Some(dir.path().as_os_str())).is_err());
+        let err = create_runtime_with_path(&bare, Some(dir.path().as_os_str()))
+            .err()
+            .expect("a dangling symlink must stay a construction error");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("could not be resolved in the injected PATH"),
+            "the injected PATH diagnostic must be kept, got: {message}"
+        );
+        assert_eq!(
+            io_error_kind(&err),
+            Some(std::io::ErrorKind::NotFound),
+            "the injected PATH error kind must be kept, got: {message}"
+        );
     }
 
     #[cfg(all(unix, not(target_os = "android")))]

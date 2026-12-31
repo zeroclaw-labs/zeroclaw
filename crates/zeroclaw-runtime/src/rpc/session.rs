@@ -169,6 +169,10 @@ pub struct RpcSession {
     pub overrides: SessionOverrides,
     pub uploads: HashMap<String, UploadEntry>,
     pub plan: Vec<PlanEntry>,
+    /// Active best-effort ACP plan-persistence failure for this live session.
+    /// Cleared on durable recovery and dropped automatically when the session
+    /// retires.
+    pub plan_persistence_failure: Option<zeroclaw_rpc_proto::types::PlanPersistenceOperation>,
     pub chat_mode: crate::rpc::types::ChatMode,
     pub interaction_surface: Option<crate::agent::prompt::InteractionSurface>,
     owner_binding: SessionOwnerBinding,
@@ -290,6 +294,7 @@ impl RpcSession {
             overrides: SessionOverrides::default(),
             uploads: HashMap::new(),
             plan: Vec::new(),
+            plan_persistence_failure: None,
             chat_mode,
             interaction_surface: None,
             owner_binding: SessionOwnerBinding::default(),
@@ -1939,6 +1944,56 @@ impl SessionStore {
     /// unknown; `Some(empty)` if the session exists with no/cleared plan.
     pub async fn get_plan(&self, id: &str) -> Option<Vec<PlanEntry>> {
         self.sessions.lock().await.get(id).map(|s| s.plan.clone())
+    }
+
+    /// Current active ACP plan-persistence failure for the matching live
+    /// session generation, or `None` if healthy, absent, or superseded.
+    pub async fn get_plan_persistence_failure(
+        &self,
+        id: &str,
+        expected_generation: u64,
+    ) -> Option<zeroclaw_rpc_proto::types::PlanPersistenceOperation> {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .filter(|s| s.generation == expected_generation)
+            .and_then(|s| s.plan_persistence_failure)
+    }
+
+    /// Record an active ACP plan-persistence failure on the matching live
+    /// session generation. Returns `true` when the recorded operation changed
+    /// (allowing consecutive write-failure notices to deduplicate), or `false`
+    /// when the same failure was already active or the session is absent or
+    /// superseded.
+    pub async fn set_plan_persistence_failure(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        operation: zeroclaw_rpc_proto::types::PlanPersistenceOperation,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions
+            .get_mut(id)
+            .filter(|s| s.generation == expected_generation)
+        else {
+            return false;
+        };
+        let previous = session.plan_persistence_failure.replace(operation);
+        previous != Some(operation)
+    }
+
+    /// Clear any active ACP plan-persistence failure on the matching live
+    /// session generation. No-op if the session is absent or superseded.
+    pub async fn clear_plan_persistence_failure(&self, id: &str, expected_generation: u64) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions
+            .get_mut(id)
+            .filter(|s| s.generation == expected_generation)
+        else {
+            return false;
+        };
+        session.plan_persistence_failure.take().is_some()
     }
 
     pub async fn seed_conversation_history(
@@ -3887,6 +3942,89 @@ mod tests {
     async fn get_plan_none_for_unknown_session() {
         let store = make_store(4);
         assert!(store.get_plan("does-not-exist").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_failure_is_generation_fenced_and_dropped_on_retire() {
+        use zeroclaw_rpc_proto::types::PlanPersistenceOperation;
+
+        let store = make_store(4);
+        let gen1 = store
+            .insert(
+                "s1".into(),
+                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Acp),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(store.get_plan_persistence_failure("s1", gen1).await, None);
+        assert!(
+            store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Load)
+                .await
+        );
+        assert_eq!(
+            store.get_plan_persistence_failure("s1", gen1).await,
+            Some(PlanPersistenceOperation::Load)
+        );
+
+        // Transitioning Load -> Write notifies; repeated Write deduplicates.
+        assert!(
+            store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+        assert!(
+            !store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+
+        // Mismatched generations cannot read, overwrite, or clear the live entry.
+        assert_eq!(
+            store.get_plan_persistence_failure("s1", gen1 + 1).await,
+            None
+        );
+        assert!(
+            !store
+                .set_plan_persistence_failure("s1", gen1 + 1, PlanPersistenceOperation::Load)
+                .await
+        );
+        assert!(!store.clear_plan_persistence_failure("s1", gen1 + 1).await);
+        assert_eq!(
+            store.get_plan_persistence_failure("s1", gen1).await,
+            Some(PlanPersistenceOperation::Write)
+        );
+
+        // Matching clear resets the status and re-arms future notices.
+        assert!(store.clear_plan_persistence_failure("s1", gen1).await);
+        assert!(!store.clear_plan_persistence_failure("s1", gen1).await);
+        assert_eq!(store.get_plan_persistence_failure("s1", gen1).await, None);
+
+        // Removing the session retires its failure state with the live entry.
+        assert!(
+            store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+        assert!(store.remove("s1").await);
+        assert_eq!(store.get_plan_persistence_failure("s1", gen1).await, None);
+
+        let gen2 = store
+            .insert(
+                "s1".into(),
+                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Acp),
+            )
+            .await
+            .unwrap();
+        assert!(gen2 > gen1);
+        assert_eq!(store.get_plan_persistence_failure("s1", gen2).await, None);
+        assert!(
+            !store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+        assert_eq!(store.get_plan_persistence_failure("s1", gen2).await, None);
     }
 
     #[tokio::test]

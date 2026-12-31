@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 
 pub use zeroclaw_rpc_proto::types::*;
 
+/// Adapter-owned extension to the shared config/set wire result.
+#[derive(Serialize)]
+pub(crate) struct ConfigSetAdapterResult {
+    #[serde(flatten)]
+    pub result: ConfigSetResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_existing_validation_error: Option<String>,
+}
+
 // ── Re-exports: runtime types that already derive Serialize + Deserialize ──
 
 pub use crate::cron::{CronJob, CronJobPatch, CronRun, DeliveryConfig, Schedule};
@@ -250,6 +259,28 @@ rpc_type! {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn config_set_adapter_keeps_shared_fields_and_only_adds_present_warning() {
+        let shared = json!({
+            "prop": "agents.demo.model_provider",
+            "set": true,
+            "revision": {"epoch": "test-epoch", "sequence": 7},
+        });
+        for warning in [None, Some("unrelated validation warning")] {
+            let result = serde_json::from_value(shared.clone()).unwrap();
+            let output = serde_json::to_value(ConfigSetAdapterResult {
+                result,
+                pre_existing_validation_error: warning.map(str::to_owned),
+            })
+            .unwrap();
+            let mut expected = shared.clone();
+            if let Some(warning) = warning {
+                expected["pre_existing_validation_error"] = json!(warning);
+            }
+            assert_eq!(output, expected);
+        }
+    }
 
     #[test]
     fn interaction_surface_is_closed_and_snake_case() {

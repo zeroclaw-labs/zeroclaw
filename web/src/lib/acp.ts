@@ -61,10 +61,16 @@ export interface AcpInitializeResult {
 export interface AcpSessionNewResult {
   sessionId?: string;
   workspaceDir?: string;
+  _meta?: {
+    zeroclaw?: Record<string, unknown>;
+  };
 }
 
 export interface AcpSessionResumeResult {
   messageCount?: number;
+  _meta?: {
+    zeroclaw?: Record<string, unknown>;
+  };
 }
 
 export interface AcpSessionPromptResult {

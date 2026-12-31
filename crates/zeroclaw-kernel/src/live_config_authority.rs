@@ -12,6 +12,50 @@ use crate::config_application::{
     ConfigApplicationLedger, ConfigApplicationStatus, ConfigApplicationTarget,
 };
 
+/// The listening socket stays in the gateway crate. Its accept loop owns
+/// the socket lifetime. A retained commit cannot keep a retired port open.
+pub trait GatewayPortOwner: Send + Sync {
+    fn bound_port(&self) -> Option<u16>;
+    /// Bind the candidate while the current socket still serves. Returning
+    /// None means the existing explicit reload path is required. An error
+    /// refuses the edit, and its text goes to the log, not to the client.
+    /// Activation is synchronous and must return false if its listener was
+    /// retired.
+    fn prepare(self: Arc<Self>, config: &Config) -> Result<Option<GatewayPortActivation>>;
+}
+
+pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
+
+/// Whether the gateway port is all that differs. A mixed edit may require new
+/// middleware or authorization or may already retire this generation, so it
+/// waits for the reload as a whole.
+pub fn only_gateway_port_changed(current: &Config, candidate: &Config) -> bool {
+    current.gateway.port != candidate.gateway.port
+        && Config::semantic_changed_paths(current, candidate)
+            .is_ok_and(|paths| paths == [["gateway", "port"]])
+}
+
+/// The running gateway could not take over the requested port, so the edit was
+/// refused before saving. Every config writer returns this localized text to
+/// its client. The cause goes only to the log.
+#[derive(Debug)]
+pub struct GatewayPortUnavailable {
+    port: u16,
+}
+
+impl std::fmt::Display for GatewayPortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::i18n::get_required_cli_string_with_args(
+            "gateway-port-unavailable",
+            &[("port", &self.port.to_string())],
+        ))
+    }
+}
+
+impl std::error::Error for GatewayPortUnavailable {}
+
+type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -29,6 +73,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[derive(Clone)]
 pub struct LiveConfigAuthority {
     live: LiveConfig,
+    gateway: GatewayOwnerSlot,
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
     agent_lifecycle: AgentLifecycleCoordinator,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
@@ -40,6 +85,7 @@ impl LiveConfigAuthority {
     pub fn new(config: Config) -> Self {
         Self {
             live: LiveConfig::new(config),
+            gateway: Arc::default(),
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::default(),
             application_results: Arc::default(),
@@ -92,6 +138,7 @@ impl LiveConfigAuthority {
     pub fn new_with_ownership(config: Config, ownership: ConfigOwnershipGuard) -> Self {
         Self {
             live: LiveConfig::new(config),
+            gateway: Arc::default(),
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::with_ownership(ownership),
             application_results: Arc::default(),
@@ -113,6 +160,30 @@ impl LiveConfigAuthority {
     /// The currently published revision.
     pub fn published_revision(&self) -> zeroclaw_config::live::ConfigRevision {
         self.live.published_revision()
+    }
+
+    /// A restarted gateway can replace only a retired registration.
+    pub fn register_gateway_port<T: GatewayPortOwner + 'static>(
+        &self,
+        owner: &Arc<T>,
+    ) -> Result<()> {
+        let mut slot = self.gateway.lock();
+        anyhow::ensure!(
+            slot.as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_none_or(|owner| owner.bound_port().is_none()),
+            "gateway listener already registered"
+        );
+        let weak = Arc::downgrade(owner);
+        *slot = Some(weak);
+        Ok(())
+    }
+
+    /// The actual port can differ from the configured port during recovery,
+    /// for an ephemeral listener or when an explicit override is in effect.
+    pub fn bound_gateway_port(&self) -> Option<u16> {
+        let gateway = self.gateway.lock().as_ref()?.upgrade()?;
+        gateway.bound_port()
     }
 
     /// Application facts for the daemon, without exposing RPC sessions.
@@ -191,6 +262,7 @@ impl LiveConfigAuthority {
             guard,
             lease,
             live: self.live.clone(),
+            gateway: Arc::clone(&self.gateway),
             application_results: Arc::clone(&self.application_results),
             application_attempts: Vec::new(),
         })
@@ -1500,6 +1572,7 @@ impl Drop for ConfigWriteLease {
 /// write without its publication.
 pub struct ConfigCommit {
     guard: tokio::sync::OwnedMutexGuard<()>,
+    gateway: GatewayOwnerSlot,
     lease: ConfigWriteLease,
     live: LiveConfig,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
@@ -1507,6 +1580,41 @@ pub struct ConfigCommit {
 }
 
 impl ConfigCommit {
+    /// Bind the port of a port-only edit on the running gateway. `None` leaves
+    /// the edit to the next gateway start or the reload.
+    pub fn prepare_gateway_port(
+        &self,
+        candidate: &Config,
+    ) -> Result<Option<GatewayPortActivation>, GatewayPortUnavailable> {
+        if !only_gateway_port_changed(&self.live.handle().read(), candidate) {
+            return Ok(None);
+        }
+        // During supervisor backoff there may be no listener. Let the
+        // operator repair the saved port for the next start attempt.
+        let Some(owner) = self
+            .gateway
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return Ok(None);
+        };
+        owner.prepare(candidate).map_err(|error| {
+            let port = candidate.gateway.port;
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "port": port,
+                        "error": format!("{error:#}"),
+                    })),
+                "gateway port change refused; the saved config and the listener are unchanged"
+            );
+            GatewayPortUnavailable { port }
+        })
+    }
+
     #[doc(hidden)]
     pub fn register_application(
         &mut self,
@@ -1545,6 +1653,19 @@ impl ConfigCommit {
         revision: zeroclaw_config::live::ConfigRevision,
         config: Config,
     ) -> Result<(), ConfigCommitError> {
+        self.publish_with_gateway_port(revision, config, None)
+            .map(|_| ())
+    }
+
+    /// The reserved listener is dropped automatically on any pre-publication
+    /// failure. Publish and activate under the original writer and lease.
+    /// The result is true only for a completed, port-only handover.
+    pub fn publish_with_gateway_port(
+        &self,
+        revision: zeroclaw_config::live::ConfigRevision,
+        config: Config,
+        activation: Option<GatewayPortActivation>,
+    ) -> Result<bool, ConfigCommitError> {
         let changed_paths = Config::semantic_changed_paths(&self.current_config(), &config).ok();
         let mut application_results = self.application_results.lock();
         self.live.publish(revision, config).map_err(|error| {
@@ -1559,12 +1680,22 @@ impl ConfigCommit {
             );
             ConfigCommitError::from(error)
         })?;
+        if let Some(activate) = activation {
+            let target = ConfigApplicationTarget::Daemon;
+            let path = vec!["gateway".to_owned(), "port".to_owned()];
+            let mut attempts = self.application_attempts.clone();
+            attempts.push((target.clone(), vec![path.clone()]));
+            application_results.published(revision, changed_paths.as_deref(), &attempts);
+            let applied = activate();
+            application_results.complete(revision, &target, &[path], applied);
+            return Ok(applied);
+        }
         application_results.published(
             revision,
             changed_paths.as_deref(),
             &self.application_attempts,
         );
-        Ok(())
+        Ok(false)
     }
 
     /// Read-only live handle over the storage this commit publishes to,
@@ -1614,6 +1745,91 @@ impl From<zeroclaw_config::live::LiveConfigError> for ConfigCommitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_port_refusal_keeps_its_cause_in_the_log() {
+        struct Busy;
+        impl GatewayPortOwner for Busy {
+            fn bound_port(&self) -> Option<u16> {
+                Some(41000)
+            }
+            fn prepare(self: Arc<Self>, _: &Config) -> Result<Option<GatewayPortActivation>> {
+                Err(anyhow::Error::msg("port is taken").context("cannot bind"))
+            }
+        }
+        let authority = LiveConfigAuthority::new(Config::default());
+        let owner = Arc::new(Busy);
+        authority.register_gateway_port(&owner).unwrap();
+        let commit = authority.begin_config_commit().await.unwrap();
+        let mut candidate = commit.current_config();
+        candidate.gateway.port = 41001;
+
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let refusal = commit
+            .prepare_gateway_port(&candidate)
+            .err()
+            .unwrap()
+            .to_string();
+
+        // The writers return this text as it is, so it must not hold the cause.
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args(
+                "gateway-port-unavailable",
+                &[("port", "41001")],
+            )
+        );
+        assert!(refusal.contains("41001"), "{refusal}");
+        assert!(!refusal.contains("cannot bind"), "{refusal}");
+        let logged = loop {
+            let event = events.try_recv().expect("the refusal must be logged");
+            if event["attributes"]["port"] == 41001 {
+                break event;
+            }
+        };
+        assert_eq!(logged["attributes"]["error"], "cannot bind: port is taken");
+    }
+
+    #[test]
+    fn gateway_port_refusal_follows_the_active_locale() {
+        const CHILD_ENV: &str = "ZEROCLAW_GATEWAY_PORT_LOCALE_TEST_CHILD";
+        const TEST_NAME: &str =
+            "live_config_authority::tests::gateway_port_refusal_follows_the_active_locale";
+
+        // The first lookup fixes the locale for the whole process. Choose one
+        // in a test subprocess: English can't tell a key from a literal.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable must be available"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn locale test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "locale test subprocess failed with status {}:\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::i18n::init("fr");
+        let args = [("port", "41001")];
+        let refusal = GatewayPortUnavailable { port: 41001 }.to_string();
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args("gateway-port-unavailable", &args)
+        );
+        assert_ne!(
+            refusal,
+            crate::i18n::get_english_cli_string_with_args("gateway-port-unavailable", &args)
+        );
+    }
 
     #[test]
     fn cloned_authority_preserves_storage_epoch_and_write_lock_identity() {

@@ -920,7 +920,7 @@ impl DiscordChannel {
             .action_row(row);
         let outgoing = DiscordOutgoing::with_v2_components(vec![card]);
         let client = self.http_client();
-        send_discord_outgoing(&client, &self.bot_token, channel_id, &outgoing)
+        send_discord_message_payload(&client, &self.bot_token, channel_id, &outgoing)
             .await
             .map(|_id| ())
     }
@@ -1715,6 +1715,19 @@ fn mention_tags(bot_user_id: &str) -> [String; 2] {
 fn contains_bot_mention(content: &str, bot_user_id: &str) -> bool {
     let tags = mention_tags(bot_user_id);
     content.contains(&tags[0]) || content.contains(&tags[1])
+}
+
+/// Whether the gateway payload's `mentions` array names `user_id`. Discord
+/// lists a user there both for a `<@id>` tag and for a reply sent with the
+/// mention toggle on; the reply leaves no tag in `content`.
+fn payload_mentions_user(d: &serde_json::Value, user_id: &str) -> bool {
+    d.get("mentions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|mentions| {
+            mentions
+                .iter()
+                .any(|m| m.get("id").and_then(serde_json::Value::as_str) == Some(user_id))
+        })
 }
 
 fn is_conversational_message_type(message_type: u64) -> bool {
@@ -3517,7 +3530,11 @@ impl Channel for DiscordChannel {
                     // inherently private and implicitly addressed to the bot, so bypass
                     // the mention gate — requiring a @mention in a DM is never correct.
                     let is_dm = d.get("guild_id").is_none();
-                    let effective_mention_only = self.mention_only && !is_dm;
+                    // A reply that pings the bot is an @-mention as well, even
+                    // though its content carries no `<@id>` tag.
+                    let effective_mention_only = self.mention_only
+                        && !is_dm
+                        && !payload_mentions_user(d, &bot_user_id);
                     let atts = d
                         .get("attachments")
                         .and_then(|a| a.as_array())
@@ -4383,7 +4400,7 @@ impl Channel for DiscordChannel {
             components: vec![components::action_row(buttons)],
             ..Default::default()
         };
-        let message_id = rest::send_discord_outgoing(
+        let message_id = rest::send_discord_message_payload(
             &self.http_client(),
             &self.bot_token,
             channel_id,
@@ -7221,6 +7238,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_that_pings_the_bot_counts_as_a_mention() {
+        // A reply with the mention toggle on: the bot is in `mentions`, but
+        // the content has no `<@id>` tag.
+        let reply = serde_json::json!({
+            "guild_id": "1",
+            "content": "and what about tomorrow?",
+            "mentions": [{ "id": "12345", "username": "zc", "bot": true }],
+            "referenced_message": { "author": { "id": "12345" } },
+        });
+        assert!(payload_mentions_user(&reply, "12345"));
+
+        let quiet_reply = serde_json::json!({
+            "guild_id": "1",
+            "content": "and what about tomorrow?",
+            "mentions": [],
+            "referenced_message": { "author": { "id": "12345" } },
+        });
+        assert!(!payload_mentions_user(&quiet_reply, "12345"));
+
+        let someone_else = serde_json::json!({ "mentions": [{ "id": "99999" }] });
+        assert!(!payload_mentions_user(&someone_else, "12345"));
+        assert!(!payload_mentions_user(&serde_json::json!({}), "12345"));
+    }
+
+    #[test]
     fn contains_bot_mention_supports_plain_and_nick_forms() {
         assert!(contains_bot_mention("hi <@12345>", "12345"));
         assert!(contains_bot_mention("hi <@!12345>", "12345"));
@@ -7503,11 +7545,11 @@ mod tests {
     fn split_chunks_always_within_discord_limit() {
         let msg = "x".repeat(12_345);
         let chunks = split_message_for_discord(&msg);
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH)
-        );
+        assert_eq!(chunks.concat(), msg);
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH);
+        }
     }
 
     #[test]
@@ -7866,17 +7908,9 @@ mod tests {
 
     #[test]
     fn split_message_emoji_at_boundary() {
-        // Emoji are multi-byte; ensure we don't split mid-emoji
-        let mut msg = "a".repeat(1998);
-        msg.push_str("🎉🎊"); // 2 emoji at the boundary (2000 chars total)
+        let msg = format!("{}🎉🎊", "a".repeat(DISCORD_MAX_MESSAGE_LENGTH - 2));
         let parts = split_message_for_discord(&msg);
-        for part in &parts {
-            // The function splits on character count, not byte count
-            assert!(
-                part.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH,
-                "emoji boundary split must respect limit"
-            );
-        }
+        assert_eq!(parts, [msg]);
     }
 
     #[test]
@@ -7885,7 +7919,9 @@ mod tests {
         msg.push_str("\n\n\n\n\n");
         msg.push_str(&"b".repeat(100));
         let parts = split_message_for_discord(&msg);
+        assert_eq!(parts.concat(), msg);
         for part in &parts {
+            assert!(!part.is_empty());
             assert!(part.len() <= DISCORD_MAX_MESSAGE_LENGTH);
         }
     }
