@@ -1023,7 +1023,10 @@ impl AcpServer {
         };
 
         let mut result = result;
-        if matches!(request.method.as_str(), "session/new" | "session/resume")
+        if matches!(
+            request.method.as_str(),
+            "session/new" | "session/resume" | "session/prompt"
+        )
             && let Ok(value) = &mut result
             // `session/new` names the session in its result, resume in its params.
             && let Some(session_id) = value
