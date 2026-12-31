@@ -100,6 +100,8 @@ pub async fn maybe_run_skill_review(
             runtime: Arc::new(crate::platform::NativeRuntime::new()),
             caller_allowed: None,
             connect_mcp: false,
+            // Background post-turn review: never interactive.
+            interactive: false,
             connect_peripherals: false,
             exclude_memory: false,
             acp_delivery: false,
@@ -146,6 +148,7 @@ pub async fn maybe_run_skill_review(
                         observer,
                         // low so the fork doesn't ramble
                         silent: true,
+                        live_sop_interactive: false,
                         approval: None,
                         multimodal_config: multimodal,
                         config: full_config,
@@ -209,10 +212,10 @@ pub async fn maybe_run_skill_review(
                 steering: None,
                 new_messages_out: Some(&mut fork_messages),
                 image_cache: None,
-                // Phase 1: stamp Internal/Trusted. Per-transport
-                // stamping lands in a later phase.
+                // Nested review keeps the parent turn's provenance when one
+                // is scoped; otherwise the unscoped placeholder remains.
                 memory: None,
-                ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
+                ingress: zeroclaw_api::ingress::IngressContext::derived_or_sub_turn(),
                 agent_alias,
                 parent_agent_alias: None,
                 turn_id: &turn_id,
