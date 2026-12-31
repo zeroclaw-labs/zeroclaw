@@ -254,6 +254,25 @@ open page is available afterwards. If the session still holds the disabled
 knowledge tool directly or through a skill, it refuses the next prompt
 until reload or until knowledge is enabled again.
 
+### Pausing and resuming local memory
+
+On Unix, eligible unowned RPC sessions can change `memory.backend` from
+`sqlite` to `none` and back before a new turn. A pause keeps the original
+connection open. Resuming requires that same healthy database and the
+same registry settings as above. A pause can still take effect after
+other edits. The session reports adoption separately for memory and
+knowledge. Work already delegated keeps its original memory until it ends.
+
+The session checks that `memory/brain.db` is a regular file when it
+records the database identity. If the file is missing or is a symlink at
+that point, restore a regular file and open a new session. Replacing a
+database at the same path also requires a new session.
+
+If the session cannot stop using a disabled store, cannot resume safely,
+or would have to use a different database, it refuses prompts until a
+reload or a corrective edit. A chat opened with memory disabled can
+continue with memory disabled, including when it has an owner.
+
 ### Changing one agent's default model
 
 With the supervised daemon running, select a configured V4 provider profile

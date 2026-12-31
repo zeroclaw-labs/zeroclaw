@@ -314,6 +314,10 @@ impl Memory for RetrievalPipeline {
         self.memory.name()
     }
 
+    fn backend_name(&self) -> &str {
+        self.memory.backend_name()
+    }
+
     // Private recalls bypass the shared-plane hot cache. Its key has no
     // principal dimension, so caching them there would cross owner boundaries.
     async fn store_for_principal(

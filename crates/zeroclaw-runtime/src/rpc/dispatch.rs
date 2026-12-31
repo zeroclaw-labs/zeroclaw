@@ -3612,7 +3612,14 @@ impl RpcDispatcher {
                 refresh.application_paths.clone(),
             );
         }
+        let mut registry_paths = Vec::new();
         if snapshot.knowledge.enabled != self.ctx.config.read().knowledge.enabled {
+            registry_paths.push(vec!["knowledge".into(), "enabled".into()]);
+        }
+        if snapshot.memory.backend != self.ctx.config.read().memory.backend {
+            registry_paths.push(vec!["memory".into(), "backend".into()]);
+        }
+        if !registry_paths.is_empty() {
             self.ctx
                 .sessions
                 .with_current_sessions(|sessions| {
@@ -3622,7 +3629,7 @@ impl RpcDispatcher {
                                 id: id.clone(),
                                 generation: session.generation,
                             },
-                            vec![vec!["knowledge".into(), "enabled".into()]],
+                            registry_paths.clone(),
                         );
                     }
                 })
@@ -8534,6 +8541,7 @@ impl RpcDispatcher {
                         Box::pin(guard.prepare_registry_refresh(config, revision)).await;
                 }
             }
+            let store_probe = guard.probe_local_store(&current.ctx.config).await;
             current
                 .ctx
                 .sessions
@@ -8552,10 +8560,20 @@ impl RpcDispatcher {
                         current.ensure_session_agent_channel_access(&guard).map_err(SessionEffectDenied)?;
                     }
                     let authority = current.live_effect_lease(Method::SessionPrompt, session).map_err(SessionEffectDenied)?;
+                    let revision = authority._config.revision();
+                    match guard.verify_active_store(&authority._config,store_probe) {
+                        Some(true) => {}
+                        None => return Err(SessionEffectDenied(rpc_err(SESSION_BUSY,
+                            "Memory configuration changed during admission, retry this turn")).into()),
+                        Some(false) => {
+                            registry_result = Some((revision, false, false, false));
+                            return Err(SessionEffectDenied(rpc_err(INVALID_PARAMS,
+                                "Memory database changed, reload before continuing")).into());
+                        }
+                    }
                     if let Some(grants) = authority.grants.as_ref() {
                         current.apply_principal_grants_to_agent(grants, &mut guard);
                     }
-                    let revision = authority._config.revision();
                     if registry_result.is_none() {
                         if session.owner_principal_id.is_some() || authority.grants.as_ref()
                             .is_some_and(|grants| !grants.admin || principal_tool_ceiling(grants).is_some()) {
@@ -8573,7 +8591,7 @@ impl RpcDispatcher {
                                     return Err(SessionEffectDenied(rpc_err(SESSION_BUSY,
                                         "Tool registry changed during admission, retry this turn")).into());
                                 };
-                                refreshed = guard.install_registry_refresh(candidate, revision);
+                                refreshed = guard.install_registry_refresh(candidate, &authority._config);
                                 if refreshed {
                                     session.refresh_reaction_channels(&guard);
                                     if let Some(grants) = authority.grants.as_ref() {
@@ -8585,7 +8603,17 @@ impl RpcDispatcher {
                                 refreshed
                             }
                         };
-                        registry_result = Some((revision, refreshed, installed));
+                        // A coalesced toggle may need no rebuild. Settle both
+                        // path-specific receipts even for that no-op, or when
+                        // the caller has no eligible replay source.
+                        registry_result = Some((
+                            revision, refreshed, installed && guard.knowledge_matches(&authority._config),
+                            guard.local_store_matches(&authority._config),
+                        ));
+                    }
+                    if guard.local_store_stale(&authority._config) {
+                        return Err(SessionEffectDenied(rpc_err(INVALID_PARAMS,
+                            "Memory backend requires a supported handover before this session can continue")).into());
                     }
                     // The backend may call admission more than once. An
                     // earlier refusal must never become a later success.
@@ -8621,14 +8649,13 @@ impl RpcDispatcher {
                 } else { work() };
                 // The final-effect lease is gone. Avoid taking the status
                 // ledger while a publication waits for the config read lock.
-                if let Some((revision, refreshed, installed)) = registry_result {
+                if let Some((revision, refreshed, installed, memory_live)) = registry_result {
                     current.ctx.config_authority.record_registry_admission(
                         revision,
                         crate::config_application::ConfigApplicationTarget::Session {
                             id: preparation_sid.clone(), generation: session.generation,
                         },
-                        refreshed,
-                        installed,
+                        refreshed, installed, memory_live,
                     );
                 }
                 result.map_err(|error| session_effect_error(error, "Failed to prepare RPC turn"))
@@ -30995,6 +31022,49 @@ mod tests {
         assert!(got.to_string().contains("alice-on-test-agent"), "{got}");
     }
 
+    #[tokio::test]
+    async fn live_store_owned_chat_with_memory_off_starts_and_restores() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = two_user_config_with_administrator_alice(&tmp);
+        config.memory.backend = "none".into();
+        config.memory.embedding_provider = "none".into();
+        config.reliability.provider_retries = 0;
+        let provider = config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap();
+        provider.uri = Some(server.uri());
+        provider.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        let data_dir = config.data_dir.clone();
+        let (fixture, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let owner = scoped_dispatcher(&fixture.ctx, 4242).await;
+        let sid = "owned-no-memory";
+        for restore in [false, true] {
+            if restore {
+                assert!(sessions.remove(sid).await);
+            }
+            owner
+                .handle_session_new_for_test(&json!({
+                    "agent_alias":"test-agent", "session_id":sid, "chat_mode":"chat"
+                }))
+                .await
+                .unwrap();
+            let agent = sessions.get_agent(sid).await.unwrap();
+            assert_eq!(agent.lock().await.memory_principal(), Some("user:alice"));
+            answer(&owner, sid)
+                .await
+                .expect("no backend change to apply");
+        }
+        let sent = server.received_requests().await.unwrap().len();
+        assert_eq!(sent, 2);
+        // A real switch still requires reconstruction for an owned session.
+        edit_after_opening(&owner, |config| config.memory.backend = "sqlite".into());
+        assert_eq!(answer(&owner, sid).await.unwrap_err().code, INVALID_PARAMS);
+        assert_eq!(server.received_requests().await.unwrap().len(), sent);
+    }
+
     /// An owned session's memory handle is pinned to the owner's private
     /// plane at construction and stays there whoever prompts it later; the
     /// shared operator's session keeps the shared handle.
@@ -49737,6 +49807,20 @@ mod tests {
             .clone()
     }
 
+    /// Save as the web dashboard and Quickstart do: through the same authority,
+    /// without naming the live sessions.
+    async fn save_outside_rpc(dispatcher: &RpcDispatcher, edit: impl FnOnce(&mut Config)) -> Value {
+        let authority = &dispatcher.ctx.config_authority;
+        let commit = authority.begin_config_commit().await.unwrap();
+        let revision = commit.next_revision().unwrap();
+        let mut config = commit.current_config();
+        edit(&mut config);
+        commit.publish(revision, config).unwrap();
+        json!(crate::config_application::PublishedConfigRevision::from(
+            revision
+        ))
+    }
+
     async fn knowledge_prompt(dispatcher: &RpcDispatcher, sid: &str) {
         // A deliberately failing fixture captures the final request including
         // tool schemas, without executing any external service or tool.
@@ -49818,6 +49902,1078 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_revalidates_database_after_prepare_before_install() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        let mut cfg = knowledge_fixture(&tmp, &server.uri());
+        cfg.providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        cfg.memory.backend = "sqlite".into();
+        cfg.memory.embedding_provider = "none".into();
+        let db = cfg.data_dir.join("memory/brain.db");
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"pause"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .get_agent(&sid)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .retained_store_for_test()
+                .name(),
+            "none"
+        );
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+            .await
+            .unwrap();
+        server.reset().await;
+        let (arrived, release) = sessions.set_test_effect_pause("registry-built");
+        let current = dispatcher.spawn_handle();
+        let busy = sid.clone();
+        let prompt = zeroclaw_spawn::spawn!(async move {
+            current
+                .handle_session_prompt(&json!({"session_id": busy, "prompt":"resume"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), arrived.notified())
+            .await
+            .unwrap();
+        std::fs::rename(&db, db.with_extension("before")).unwrap();
+        std::fs::write(&db, b"replacement").unwrap();
+        release.notify_one();
+        let result = prompt.await.unwrap();
+        assert_eq!(
+            sessions
+                .get_agent(&sid)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .retained_store_for_test()
+                .name(),
+            "none"
+        );
+        assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
+        assert_eq!(std::fs::read(&db).unwrap(), b"replacement");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn live_store_receipt(dispatcher: &RpcDispatcher, sid: &str) -> Value {
+        dispatcher.handle_config_status().await.unwrap()["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["target"]["id"] == sid && r["path"] == json!(["memory", "backend"]))
+            .cloned()
+            .expect("memory receipt")
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_settles_unavailable_and_coalesced_switches() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        for initial in ["sqlite", "none"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = knowledge_fixture(&tmp, &server.uri());
+            cfg.providers
+                .models
+                .ensure("openai", "test-provider")
+                .unwrap()
+                .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+            cfg.memory.backend = initial.into();
+            cfg.memory.embedding_provider = "none".into();
+            cfg.tools.optional.clear();
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let original = sessions
+                .get_agent(&sid)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .retained_store_for_test();
+            if initial == "sqlite" {
+                dispatcher
+                    .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+                    .await
+                    .unwrap();
+            }
+            let saved = dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                live_store_receipt(&dispatcher, &sid).await["outcome"],
+                "pending"
+            );
+            let before = server.received_requests().await.unwrap().len();
+            let result = dispatcher
+                .handle_session_prompt(&json!({"session_id":sid, "prompt":"question"}))
+                .await;
+            let installed = sessions
+                .get_agent(&sid)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .retained_store_for_test();
+            assert!(Arc::ptr_eq(&original, &installed));
+            let receipt = live_store_receipt(&dispatcher, &sid).await;
+            assert_eq!(receipt["revision"], saved["revision"]);
+            if initial == "sqlite" {
+                result.unwrap();
+                assert_eq!(receipt["outcome"], "applied_live");
+            } else {
+                assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
+                assert_eq!(server.received_requests().await.unwrap().len(), before);
+                assert_eq!(receipt["outcome"], "queued_for_reload");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_keeps_pause_and_knowledge_receipts_separate_across_stale_admission() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        let mut cfg = knowledge_fixture(&tmp, &server.uri());
+        cfg.providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        cfg.memory.backend = "sqlite".into();
+        cfg.memory.embedding_provider = "none".into();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let original = agent.lock().await.retained_store_for_test();
+        dispatcher
+            .handle_config_set_many(&json!({"sets":[
+                {"prop":"memory.backend","value":"none"},
+                {"prop":"knowledge.enabled","value":true}
+            ]}))
+            .await
+            .unwrap();
+        // set-many returns the changed properties. Pin this publication
+        // before the independent pacing edit advances the authority.
+        let saved =
+            dispatcher.handle_config_status().await.unwrap()["application"]["published_revision"]
+                .clone();
+        assert!(saved.is_object());
+        let (arrived, release) = sessions.set_test_effect_pause("registry-built");
+        let current = dispatcher.spawn_handle();
+        let busy = sid.clone();
+        let turn = zeroclaw_spawn::spawn!(async move {
+            current
+                .handle_session_prompt(&json!({"session_id":busy,"prompt":"race"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), arrived.notified())
+            .await
+            .unwrap();
+        dispatcher
+            .handle_config_set(&json!({"prop":"pacing.step_timeout_secs","value":90}))
+            .await
+            .unwrap();
+        release.notify_one();
+        assert_eq!(turn.await.unwrap().unwrap_err().code, SESSION_BUSY);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "pending"
+        );
+        assert_eq!(
+            registry_state(&dispatcher, &sid).await["outcome"],
+            "pending"
+        );
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"retry"}))
+            .await
+            .unwrap();
+        for record in [
+            live_store_receipt(&dispatcher, &sid).await,
+            registry_state(&dispatcher, &sid).await,
+        ] {
+            assert_eq!(record["outcome"], "applied_live");
+            assert_eq!(record["revision"], saved);
+        }
+        assert_eq!(agent.lock().await.retained_store_for_test().name(), "none");
+        assert!(agent.lock().await.tool_names().contains(&"knowledge"));
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"resume"}))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &agent.lock().await.retained_store_for_test(),
+            &original
+        ));
+        assert!(agent.lock().await.tool_names().contains(&"knowledge"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pause_and_resume_retains_the_original_agent_rows() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let mut config = knowledge_fixture(&tmp, &server.uri());
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"success"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        config.memory.min_relevance_score = 0.0;
+        config.tools.optional.clear();
+        config.memory.backend = "sqlite".into();
+        config.memory.embedding_provider = "none".into();
+        config.memory.auto_save = true;
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let first = handle.lock().await.retained_store_for_test();
+        assert_eq!(first.name(), "sqlite");
+        first
+            .store(
+                "live_fixture",
+                "silverpond amberquartz remembered",
+                zeroclaw_memory::MemoryCategory::Core,
+                None,
+            )
+            .await
+            .unwrap();
+        for kind in ["none", "sqlite"] {
+            let saved = dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":kind}))
+                .await
+                .unwrap();
+            let prompt = format!("silverpond {kind}");
+            dispatcher
+                .handle_session_prompt(&json!({"session_id":sid,"prompt":prompt}))
+                .await
+                .unwrap();
+            let calls = server.received_requests().await.unwrap();
+            let request: Value = calls.last().unwrap().body_json().unwrap();
+            assert_eq!(
+                request["messages"].to_string().contains("amberquartz"),
+                kind == "sqlite",
+                "automatic recall must use the same memory as the active agent"
+            );
+            assert!(Arc::ptr_eq(
+                &handle,
+                &sessions.get_agent(&sid).await.unwrap()
+            ));
+            let memory = handle.lock().await.retained_store_for_test();
+            assert_eq!(
+                memory.name(),
+                kind,
+                "installed store must follow the admitted turn"
+            );
+            let row = memory.get("live_fixture").await.unwrap();
+            if kind == "none" {
+                assert!(row.is_none());
+                assert!(first.get("user_msg").await.unwrap().is_none());
+                handle
+                    .lock()
+                    .await
+                    .store_through_tool_for_test("paused_tool")
+                    .await;
+                assert!(first.get("paused_tool").await.unwrap().is_none());
+                memory
+                    .store(
+                        "not_written",
+                        "disabled",
+                        zeroclaw_memory::MemoryCategory::Core,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(row.unwrap().content, "silverpond amberquartz remembered");
+                assert_eq!(
+                    first.get("user_msg").await.unwrap().unwrap().content,
+                    prompt
+                );
+                assert!(memory.get("not_written").await.unwrap().is_none());
+                assert!(Arc::ptr_eq(&first, &memory));
+                handle
+                    .lock()
+                    .await
+                    .store_through_tool_for_test("resumed_tool")
+                    .await;
+                assert_eq!(
+                    first.get("resumed_tool").await.unwrap().unwrap().content,
+                    "from retained tool"
+                );
+            }
+            let status = dispatcher.handle_config_status().await.unwrap();
+            assert!(
+                status["application"]["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["target"]["id"] == sid
+                        && r["path"] == json!(["memory", "backend"])
+                        && r["outcome"] == "applied_live"
+                        && r["revision"] == saved["revision"])
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_needs_a_regular_file_at_first_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = answering_model().await;
+        let config = live_store_fixture(&tmp, &server.uri());
+        let db = config.data_dir.join("memory/brain.db");
+        let target = db.with_extension("original");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&target, []).unwrap();
+        std::os::unix::fs::symlink(&target, &db).unwrap();
+        let (dispatcher, _rx, _sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        assert_eq!(
+            answer(&dispatcher, &sid).await.unwrap_err().code,
+            INVALID_PARAMS
+        );
+
+        // Even making the original inode visible as a regular file cannot
+        // retroactively establish the missing witness at session creation.
+        let link = db.with_extension("hardlink");
+        std::fs::hard_link(&target, &link).unwrap();
+        std::fs::rename(link, &db).unwrap();
+        assert_eq!(
+            answer(&dispatcher, &sid).await.unwrap_err().code,
+            INVALID_PARAMS
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_coalesced_resume_refuses_replaced_entries() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        for mode in ["replaced", "unlinked", "symlink"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+                ))
+                .mount(&server)
+                .await;
+            let mut cfg = knowledge_fixture(&tmp, &server.uri());
+            cfg.providers
+                .models
+                .ensure("openai", "test-provider")
+                .unwrap()
+                .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+            cfg.memory.backend = "sqlite".into();
+            cfg.memory.embedding_provider = "none".into();
+            cfg.tools.optional.clear();
+            let db = cfg.data_dir.join("memory/brain.db");
+            let (dispatcher, _rx, _sessions) = make_dispatcher_with_capture(cfg);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            dispatcher
+                .handle_session_prompt(&json!({"session_id":sid,"prompt":"initial"}))
+                .await
+                .unwrap();
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+                .await
+                .unwrap();
+            let old = db.with_extension("original");
+            std::fs::rename(&db, &old).unwrap();
+            match mode {
+                "symlink" => std::os::unix::fs::symlink(&old, &db).unwrap(),
+                "replaced" => std::fs::write(&db, b"replacement").unwrap(),
+                _ => {}
+            }
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let result = dispatcher
+                    .handle_session_prompt(&json!({"session_id":sid,"prompt":"must not run"}))
+                    .await;
+                assert_eq!(result.unwrap_err().code, INVALID_PARAMS, "{mode}");
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                assert_eq!(
+                    live_store_receipt(&dispatcher, &sid).await["outcome"],
+                    "queued_for_reload"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_refuses_to_resume_a_replaced_database() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        let mut cfg = knowledge_fixture(&tmp, &server.uri());
+        cfg.providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        cfg.memory.backend = "sqlite".into();
+        cfg.memory.embedding_provider = "none".into();
+        let db = cfg.data_dir.join("memory/brain.db");
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(cfg);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"pause"}))
+            .await
+            .unwrap();
+        let original = db.with_extension("original");
+        std::fs::rename(&db, &original).unwrap();
+        std::fs::write(&db, b"replacement").unwrap();
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+            .await
+            .unwrap();
+        let err = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"after"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(std::fs::read(&db).unwrap(), b"replacement");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+        let revert = dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"still paused"}))
+            .await
+            .unwrap();
+        let paused = live_store_receipt(&dispatcher, &sid).await;
+        assert_eq!(paused["outcome"], "applied_live");
+        assert_eq!(paused["revision"], revert["revision"]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(std::fs::read(&db).unwrap(), b"replacement");
+        assert_eq!(
+            sessions
+                .get_agent(&sid)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .retained_store_for_test()
+                .name(),
+            "none"
+        );
+    }
+
+    #[cfg(unix)]
+    fn live_store_fixture(tmp: &tempfile::TempDir, url: &str) -> Config {
+        let mut config = knowledge_fixture(tmp, url);
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        config.memory.backend = "sqlite".into();
+        config.memory.embedding_provider = "none".into();
+        config.memory.auto_save = true;
+        config.tools.optional.clear();
+        config
+    }
+
+    /// A running turn keeps the store it started with, so a pause saved during
+    /// it must stay unreported until that turn has ended. From then on neither
+    /// a tool call nor autosave may reach the paused store.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pause_is_reported_only_once_no_turn_can_write() {
+        use axum::{Json, Router, routing::post};
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stored = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        // Each turn makes one `memory_store` call. The first turn is held
+        // before its call until the pause has been saved.
+        let (entered, held, results) = (arrived.clone(), release.clone(), stored.clone());
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let (entered, held, results) = (entered.clone(), held.clone(), results.clone());
+                async move {
+                    let messages = body["messages"].as_array().unwrap();
+                    let last = messages.last().unwrap();
+                    if last["role"] == "tool" {
+                        results.lock().push(last["content"].to_string());
+                        return Json(json!({"choices":[{"message":{"content":"done"}}]}));
+                    }
+                    let key = if last["content"].to_string().contains("second") {
+                        "after_pause"
+                    } else {
+                        entered.notify_one();
+                        held.notified().await;
+                        "before_pause"
+                    };
+                    let arguments = json!({"key":key,"content":"from the model"}).to_string();
+                    Json(json!({"choices":[{"message":{"content":"","tool_calls":[{
+                        "id":key,
+                        "type":"function",
+                        "function":{"name":"memory_store","arguments":arguments}
+                    }]}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = live_store_fixture(&tmp, &url);
+        config
+            .risk_profiles
+            .get_mut("test-profile")
+            .unwrap()
+            .auto_approve
+            .push("memory_store".into());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        let (current, busy) = (dispatcher.spawn_handle(), sid.clone());
+        let turn = zeroclaw_spawn::spawn!(async move {
+            current
+                .handle_session_prompt(&json!({"session_id":busy,"prompt":"first"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrived.notified())
+            .await
+            .unwrap();
+        let saved = dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        assert!(agent.try_lock().is_err(), "the first turn is still running");
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "pending"
+        );
+        release.notify_one();
+        turn.await.unwrap().unwrap();
+        assert!(store.get("before_pause").await.unwrap().is_some());
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "pending",
+            "the turn wrote after the save, so nothing is paused yet"
+        );
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"second"}))
+            .await
+            .unwrap();
+        let receipt = live_store_receipt(&dispatcher, &sid).await;
+        assert_eq!(receipt["outcome"], "applied_live");
+        assert_eq!(receipt["revision"], saved["revision"]);
+        assert_eq!(stored.lock().len(), 2, "both turns made their tool call");
+        assert!(store.get("after_pause").await.unwrap().is_none());
+        assert_eq!(
+            store.get("user_msg").await.unwrap().unwrap().content,
+            "first"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_keeps_its_sandbox_across_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        rebuilds_in_its_own_sandbox(
+            &tmp,
+            live_store_fixture(&tmp, "http://127.0.0.1:1"),
+            "memory.backend",
+            [json!("none"), json!("sqlite")],
+            |agent| agent.retained_store_for_test().name() == "sqlite",
+        )
+        .await;
+    }
+
+    /// A session that cannot be paused has to stop. Carrying on would write to
+    /// the store its operator just turned off.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_stops_a_session_it_cannot_pause() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices":[{"message":{"content":"done"}}]})),
+            )
+            .mount(&server)
+            .await;
+        let mut config = live_store_fixture(&tmp, &server.uri());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .deferred_builtin_tools = true;
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        let refused = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"must not run"}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, INVALID_PARAMS);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(store.get("user_msg").await.unwrap().is_none());
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"allowed again"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get("user_msg").await.unwrap().unwrap().content,
+            "allowed again"
+        );
+    }
+
+    /// A session must not write to a store the settings no longer name, nor
+    /// drop what it is told while they name one it never opened.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_stops_when_the_settings_name_a_store_it_does_not_hold() {
+        for (opened, steps) in [
+            (
+                "sqlite",
+                &[
+                    ("markdown", false),
+                    ("sqlite", true),
+                    ("none", true),
+                    ("markdown", false),
+                    ("none", true),
+                ][..],
+            ),
+            ("none", &[("sqlite", false), ("none", true)][..]),
+        ] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = live_store_fixture(&tmp, &server.uri());
+            config.memory.backend = opened.into();
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            let store = agent.lock().await.retained_store_for_test();
+            let mut answered = 0;
+            for (step, (backend, answers)) in steps.iter().enumerate() {
+                dispatcher
+                    .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                    .await
+                    .unwrap();
+                let result = answer(&dispatcher, &sid).await;
+                assert_eq!(
+                    result.is_ok(),
+                    *answers,
+                    "opened {opened}, step {step} {backend}: {result:?}"
+                );
+                answered += usize::from(*answers);
+                assert_eq!(server.received_requests().await.unwrap().len(), answered);
+                if step == 0 {
+                    assert!(store.get("user_msg").await.unwrap().is_none(), "{opened}");
+                }
+            }
+        }
+    }
+
+    /// Memory can also be turned off for this agent alone, or for everyone
+    /// while the agent moves to files of its own. The session cannot follow
+    /// either, and must not go on writing to the shared database.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_stops_when_its_agent_no_longer_uses_the_shared_store() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = live_store_fixture(&tmp, &server.uri());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config.clone());
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        for (shared, own) in [
+            ("sqlite", MemoryBackendKind::None),
+            ("none", MemoryBackendKind::Markdown),
+        ] {
+            dispatcher
+                .ctx
+                .config_authority
+                .publish_for_test(config.clone());
+            edit_after_opening(&dispatcher, |config| {
+                config.memory.backend = shared.into();
+                config.agents.get_mut("test-agent").unwrap().memory.backend = own;
+            });
+            let refused = answer(&dispatcher, &sid).await.unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS, "{own:?}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(store.get("user_msg").await.unwrap().is_none());
+
+        dispatcher.ctx.config_authority.publish_for_test(config);
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(store.get("user_msg").await.unwrap().is_some());
+
+        // Nor does a session that is paused already follow its agent.
+        for (prop, value, answers) in [
+            ("memory.backend", "none", true),
+            ("agents.test-agent.memory.backend", "markdown", false),
+            ("memory.backend", "sqlite", false),
+            ("memory.backend", "none", false),
+        ] {
+            dispatcher
+                .handle_config_set(&json!({"prop":prop,"value":value}))
+                .await
+                .unwrap();
+            let result = answer(&dispatcher, &sid).await;
+            assert_eq!(result.is_ok(), answers, "{prop} {value}: {result:?}");
+        }
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+    }
+
+    /// Memory that was turned off stays off in the session, whatever else was
+    /// edited. A knowledge tool turned on in the same save still has to wait.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pauses_after_another_edit() {
+        for (prop, value) in [
+            ("gateway.port", json!(42_700)),
+            ("web_search.enabled", json!(false)),
+            ("memory.auto_save", json!(false)),
+            ("memory.response_cache_enabled", json!(true)),
+            (
+                "risk_profiles.test-profile.excluded_tools",
+                json!(["memory_store"]),
+            ),
+        ] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = live_store_fixture(&tmp, &server.uri());
+            config.web_search.enabled = true;
+            config.tools.optional = vec!["knowledge".into()];
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            let store = agent.lock().await.retained_store_for_test();
+            dispatcher
+                .handle_config_set(&json!({"prop":prop,"value":value}))
+                .await
+                .unwrap();
+            dispatcher
+                .handle_config_set_many(&json!({"sets":[
+                    {"prop":"memory.backend","value":"none"},
+                    {"prop":"knowledge.enabled","value":true}
+                ]}))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let result = answer(&dispatcher, &sid).await;
+                assert!(result.is_ok(), "{prop}: {result:?}");
+            }
+            {
+                let agent = agent.lock().await;
+                assert_eq!(agent.retained_store_for_test().name(), "none", "{prop}");
+                assert!(!agent.tool_names().contains(&"knowledge"), "{prop}");
+                agent.store_through_tool_for_test("paused_tool").await;
+            }
+            for key in ["user_msg", "paused_tool"] {
+                assert!(store.get(key).await.unwrap().is_none(), "{prop}: {key}");
+            }
+            assert!(!tmp.path().join("graph.db").exists(), "{prop}");
+            assert_eq!(
+                live_store_receipt(&dispatcher, &sid).await["outcome"],
+                "applied_live",
+                "{prop}"
+            );
+            assert_eq!(
+                registry_state(&dispatcher, &sid).await["outcome"],
+                "queued_for_reload",
+                "{prop}"
+            );
+        }
+    }
+
+    /// Another edit may be the one that takes this memory away, so a paused
+    /// store does not come back after one. The session stops instead, because
+    /// without its memory it would forget what it is told next.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_never_resumes_after_another_edit() {
+        type Edit = fn(&mut Config);
+        let edits: [(&str, Edit); 4] = [
+            ("excluded", |config| {
+                let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                risk.excluded_tools.push("memory_recall".into());
+            }),
+            ("not saved", |config| config.memory.auto_save = false),
+            ("another profile", |config| {
+                let mut strict = config.risk_profiles["test-profile"].clone();
+                strict.allowed_tools = vec!["file_read".into()];
+                config.risk_profiles.insert("strict".into(), strict);
+                config.agents.get_mut("test-agent").unwrap().risk_profile = "strict".into();
+            }),
+            ("unrelated", |config| config.gateway.port += 1),
+        ];
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = live_store_fixture(&tmp, &server.uri());
+        let mut off = config.clone();
+        off.memory.backend = "none".into();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        let switch = async |backend: &str| {
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                .await
+                .unwrap();
+        };
+        switch("none").await;
+        answer(&dispatcher, &sid).await.unwrap();
+        for (name, edit) in edits {
+            dispatcher
+                .ctx
+                .config_authority
+                .publish_for_test(off.clone());
+            edit_after_opening(&dispatcher, edit);
+            switch("sqlite").await;
+            for _ in 0..2 {
+                let refused = answer(&dispatcher, &sid).await.unwrap_err();
+                assert_eq!(refused.code, INVALID_PARAMS, "{name}");
+            }
+            assert_eq!(
+                agent.lock().await.retained_store_for_test().name(),
+                "none",
+                "{name}"
+            );
+            assert_eq!(
+                live_store_receipt(&dispatcher, &sid).await["outcome"],
+                "queued_for_reload",
+                "{name}"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Off again it answers, and with the other edit undone it resumes.
+        switch("none").await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(store.get("user_msg").await.unwrap().is_none());
+        dispatcher.ctx.config_authority.publish_for_test(off);
+        switch("sqlite").await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &agent.lock().await.retained_store_for_test(),
+            &store
+        ));
+        assert!(store.get("user_msg").await.unwrap().is_some());
+    }
+
+    /// A session that lost tools while it was paused gets neither those tools
+    /// nor its store back.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_never_returns_to_a_session_that_lost_tools() {
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = live_store_fixture(&tmp, &server.uri());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        for backend in ["none", "sqlite"] {
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                .await
+                .unwrap();
+            if backend == "none" {
+                answer(&dispatcher, &sid).await.unwrap();
+                agent
+                    .lock()
+                    .await
+                    .narrow_to_principal_tools(Some(&["file_read".into()]));
+            }
+        }
+        for _ in 0..2 {
+            let refused = answer(&dispatcher, &sid).await.unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS);
+            let agent = agent.lock().await;
+            assert_eq!(agent.tool_names(), ["file_read"]);
+            assert_eq!(agent.retained_store_for_test().name(), "none");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Pausing memory builds a kept knowledge tool again, which opens its
+    /// database. Once the settings name another file, the old path must stay
+    /// as the operator left it.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pause_leaves_a_moved_knowledge_database_alone() {
+        for moved in [false, true] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = live_store_fixture(&tmp, &server.uri());
+            config.tools.optional = vec!["knowledge".into()];
+            config.knowledge.enabled = true;
+            let (old, new) = (tmp.path().join("graph.db"), tmp.path().join("moved.db"));
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            if moved {
+                std::fs::rename(&old, &new).unwrap();
+                edit_after_opening(&dispatcher, |config| {
+                    config.knowledge.db_path = new.display().to_string();
+                });
+                answer(&dispatcher, &sid).await.unwrap();
+                let agent = agent.lock().await;
+                assert!(agent.tool_names().contains(&"knowledge"), "waits so far");
+            }
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+                .await
+                .unwrap();
+            answer(&dispatcher, &sid).await.unwrap();
+            let agent = agent.lock().await;
+            assert_eq!(agent.retained_store_for_test().name(), "none");
+            assert_eq!(agent.tool_names().contains(&"knowledge"), !moved);
+            assert_eq!(old.exists(), !moved);
+        }
+    }
+
+    /// A pause saved in the web dashboard needs the same session outcome as one
+    /// saved over RPC. The agent may not use `knowledge`, so its earlier edit
+    /// must not turn up as this session's work.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_records_only_the_pause_saved_outside_rpc() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices":[{"message":{"content":"done"}}]})),
+            )
+            .mount(&server)
+            .await;
+        let (dispatcher, _rx, _sessions) =
+            make_dispatcher_with_capture(live_store_fixture(&tmp, &server.uri()));
+        set_knowledge(&dispatcher, true).await;
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        for backend in ["none", "sqlite"] {
+            let revision =
+                save_outside_rpc(&dispatcher, |config| config.memory.backend = backend.into())
+                    .await;
+            dispatcher
+                .handle_session_prompt(&json!({"session_id":sid,"prompt":"question"}))
+                .await
+                .unwrap();
+            let receipt = live_store_receipt(&dispatcher, &sid).await;
+            assert_eq!(receipt["outcome"], "applied_live");
+            assert_eq!(receipt["revision"], revision);
+        }
+        let status = dispatcher.handle_config_status().await.unwrap();
+        let paths: Vec<_> = status["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["target"]["id"] == sid)
+            .map(|record| record["path"].clone())
+            .collect();
+        assert_eq!(paths, [json!(["memory", "backend"])]);
     }
 
     #[tokio::test]
@@ -49930,17 +51086,8 @@ mod tests {
         let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
         let handle = sessions.get_agent(&sid).await.unwrap();
         for enabled in [true, false] {
-            let commit = dispatcher
-                .ctx
-                .config_authority
-                .begin_config_commit()
-                .await
-                .unwrap();
-            let revision = commit.next_revision().unwrap();
-            let mut edited = commit.current_config();
-            edited.knowledge.enabled = enabled;
-            commit.publish(revision, edited).unwrap();
-            drop(commit);
+            let revision =
+                save_outside_rpc(&dispatcher, |config| config.knowledge.enabled = enabled).await;
             knowledge_prompt(&dispatcher, &sid).await;
             assert_eq!(
                 handle.lock().await.tool_names().contains(&"knowledge"),
@@ -49948,12 +51095,7 @@ mod tests {
             );
             let record = registry_state(&dispatcher, &sid).await;
             assert_eq!(record["outcome"], "applied_live");
-            assert_eq!(
-                record["revision"],
-                json!(crate::config_application::PublishedConfigRevision::from(
-                    revision
-                ))
-            );
+            assert_eq!(record["revision"], revision);
         }
     }
 
@@ -50670,6 +51812,19 @@ target = "knowledge"
             assert!(result.is_ok(), "{name}: {result:?}");
             assert!(!handle.lock().await.tool_names().contains(&"knowledge"));
             assert_eq!(held_rights(&handle, &url).await, before, "{name}");
+
+            #[cfg(unix)]
+            {
+                dispatcher
+                    .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+                    .await
+                    .unwrap();
+                let result = answer(&dispatcher, &sid).await;
+                assert!(result.is_ok(), "{name}, paused: {result:?}");
+                let memory = handle.lock().await.retained_store_for_test();
+                assert_eq!(memory.name(), "none", "{name}");
+                assert_eq!(held_rights(&handle, &url).await, before, "{name}, paused");
+            }
         }
     }
 
@@ -50772,7 +51927,7 @@ target = "knowledge"
             .await
             .unwrap();
         assert!(!tmp.path().join("graph.db").exists());
-        assert!(!agent.install_registry_refresh(prepared, revision));
+        assert!(!agent.install_registry_refresh(prepared, &dispatcher.ctx.config.read()));
         assert!(!agent.tool_names().contains(&"knowledge"));
     }
 
