@@ -3027,42 +3027,60 @@ fn package_tool_subcommand<'a>(
     Some(("", &[]))
 }
 
-/// Whether an npm option names a program to run, code to load into one, or a
-/// settings file that can do either.
+/// Whether an npm option names a program to run, code to load into one, a
+/// settings file that can do either, or a server that could get the registry
+/// token.
+///
+/// A proxy can read the token when the registry address is `http`, or when npm
+/// trusts the proxy's certificate. npm 8 and older also send credentials that
+/// are not tied to a registry to the one that `--registry` names.
 ///
 /// npm accepts any unique prefix of a name. It also ignores `no-` in front of
 /// one but still takes the value, so `--no-script-shell ./a` sets the shell.
 /// An option it does not know, such as `--script_shell`, reaches the scripts it
 /// runs as `npm_config_<name>`. An npm command in a script reads that name in
 /// any case and with `_` as `-`.
-fn npm_option_names_program(arg: &str) -> bool {
+fn npm_option_is_refused(arg: &str) -> bool {
     if !arg.starts_with('-') {
         return false;
     }
     let name = arg.split_once('=').map_or(arg, |(name, _)| name);
     let name = name.to_ascii_lowercase().replace('_', "-");
     let mut name = name.trim_start_matches('-');
+    // One letter is a shorthand.
+    if name.len() < 2 {
+        return false;
+    }
     while let Some(rest) = name.strip_prefix("no-") {
         name = rest;
     }
-    // One letter is a shorthand, and so is `gl` (`-g -l`).
-    name.len() > 1
-        && !matches!(name, "gl" | "global")
+    // `--@scope:registry` names the registry for one scope.
+    if name.ends_with(":registry") {
+        return true;
+    }
+    // `gl` is `-g -l`, and `global` is an option of its own.
+    !matches!(name, "gl" | "global")
         && [
             "browser",
+            "ca",
+            "cafile",
             "editor",
             "git",
             "globalconfig",
+            "https-proxy",
             "init-module",
             "init.module",
             // npm 6 has `node-gyp` and `onload-script`.
             "node-gyp",
             "node-options",
             "onload-script",
+            "proxy",
             // node-gyp runs it when a script builds a native addon.
             "python",
+            "registry",
             "script-shell",
             "shell",
+            "strict-ssl",
             "userconfig",
             "viewer",
         ]
@@ -3087,7 +3105,7 @@ fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
         if arg == "--" && !may_take_value {
             break;
         }
-        if npm_option_names_program(arg) {
+        if npm_option_is_refused(arg) {
             return None;
         }
         may_take_value = arg.starts_with('-') && !arg.contains('=');
@@ -12732,6 +12750,17 @@ mod tests {
             "npm test --no-script-shell=./a",
             "npm test --No-no-scr=./a",
             "npm test --no-node-options=--require=./a.js",
+            // A server that the caller names could get the registry token.
+            "npm whoami --https-proxy=http://example.com --strict-ssl=false",
+            "npm whoami --https_proxy=http://example.com",
+            "npm view some-package --proxy http://example.com",
+            "npm whoami --no-strict-ssl",
+            "npm whoami --cafile=./a",
+            "npm view some-package --registry=https://example.com",
+            "npm view some-package --reg https://example.com",
+            "npm view @a/b --@a:registry=https://example.com",
+            // npm 6 reads this as `--no-registry`.
+            "npm whoami --no-r=https://example.com",
             // `--no-otp` takes `--` as its value, so the options go on.
             "npm test --no-otp -- --script-shell=./a",
             // Unknown to npm itself, but read by an npm command in the script.
