@@ -1,6 +1,7 @@
 mod aimlapi;
 mod autom;
 mod contextdev;
+mod duckduckgo_lite;
 mod exa;
 mod parallel;
 mod perplexity;
@@ -257,7 +258,7 @@ impl SerplyConfigParseFailure {
 }
 
 /// Web search tool for searching the internet.
-/// Supports multiple model_providers: DuckDuckGo (free), Brave (requires API key),
+/// Supports multiple model_providers: DuckDuckGo HTML and Lite (free), Brave (requires API key),
 /// Tavily (requires API key), SearXNG (self-hosted, requires instance URL),
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
@@ -292,6 +293,8 @@ impl SerplyConfigParseFailure {
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
+    #[cfg(test)]
+    duckduckgo_test_origin: Option<String>,
     codex_budget: Option<Arc<SecurityPolicy>>,
     codex_config: Option<CodexConfig>,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
@@ -462,6 +465,8 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            #[cfg(test)]
+            duckduckgo_test_origin: None,
             codex_budget: None,
             codex_config: None,
             boot_brave_api_key: brave_api_key,
@@ -564,6 +569,8 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            #[cfg(test)]
+            duckduckgo_test_origin: None,
             codex_budget: None,
             codex_config: None,
             boot_brave_api_key: brave_api_key,
@@ -890,15 +897,25 @@ impl WebSearchTool {
         }
     }
 
-    async fn search_duckduckgo(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_duckduckgo(
+        &self,
+        route: WebSearchProviderRoute,
+        query: &str,
+    ) -> anyhow::Result<String> {
         // Throttling lives here rather than in `search_duckduckgo_at` so the
         // wiremock-backed request tests that target the inner method do not
         // each pay — and serialize on — a multi-second scrape gap.
         DUCKDUCKGO_THROTTLE
             .acquire(duckduckgo_gap(scrape_entropy()))
             .await;
-        self.search_duckduckgo_at("https://html.duckduckgo.com/html/", query)
-            .await
+        let endpoint = duckduckgo_endpoint(route);
+        #[cfg(test)]
+        if let Some(origin) = &self.duckduckgo_test_origin {
+            let page = reqwest::Url::parse(endpoint)?;
+            let local = format!("{origin}{}", page.path());
+            return self.search_duckduckgo_at(route, &local, query).await;
+        }
+        self.search_duckduckgo_at(route, endpoint, query).await
     }
 
     /// Inner DuckDuckGo request implementation, parameterized on the endpoint URL
@@ -906,9 +923,12 @@ impl WebSearchTool {
     /// always go through [`Self::search_duckduckgo`].
     async fn search_duckduckgo_at(
         &self,
+        route: WebSearchProviderRoute,
         endpoint_url: &str,
         query: &str,
     ) -> anyhow::Result<String> {
+        let provider = route.canonical_name();
+        let lite = route == WebSearchProviderRoute::DuckDuckGoLite;
         let encoded_query = urlencoding::encode(query);
         let search_url = format!("{}?q={}", endpoint_url, encoded_query);
 
@@ -917,9 +937,19 @@ impl WebSearchTool {
         let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .user_agent(headers.user_agent);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search");
-        let client = builder.build()?;
+        let builder = if lite {
+            // Do not forward a query to a redirect target or bypass a bad proxy.
+            zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(
+                builder.redirect(reqwest::redirect::Policy::none()),
+                "tool.web_search",
+            )
+            .map_err(|error| anyhow::Error::msg(format!("{provider}: {error}")))?
+        } else {
+            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search")
+        };
+        let client = builder
+            .build()
+            .map_err(|error| transport_search_failure(provider, "request", &error))?;
 
         let response = client
             .get(&search_url)
@@ -928,20 +958,26 @@ impl WebSearchTool {
             .header("DNT", "1")
             .send()
             .await
-            .map_err(|error| transport_search_failure("duckduckgo", "request", &error))?;
+            .map_err(|error| transport_search_failure(provider, "request", &error))?;
         let status = response.status();
         let final_url_is_block =
             contains_ascii_case_insensitive(response.url().as_str(), "/wr.do?");
 
+        if lite && duckduckgo_lite::is_challenge(&response) {
+            anyhow::bail!(DUCKDUCKGO_BLOCK_MESSAGE.as_str());
+        }
         if !status.is_success() {
             if let Some(message) = duckduckgo_block_message(status, final_url_is_block, false) {
                 anyhow::bail!(message);
             }
-            return Err(http_search_failure("duckduckgo", status));
+            return Err(http_search_failure(provider, status));
         }
 
-        let body = read_success_body("duckduckgo", response).await?;
+        let body = read_success_body(provider, response).await?;
         let html = String::from_utf8_lossy(&body);
+        if lite {
+            return duckduckgo_lite::parse(&html, query, self.max_results);
+        }
         let html_contains_block = contains_ascii_case_insensitive(&html, "/wr.do?")
             || contains_ascii_case_insensitive(&html, "anomaly-modal");
         if let Some(message) =
@@ -3046,6 +3082,14 @@ impl ScrapeThrottle {
 /// to hold across every agent and tool instance in the process, not per tool.
 static DUCKDUCKGO_THROTTLE: LazyLock<ScrapeThrottle> = LazyLock::new(ScrapeThrottle::default);
 
+fn duckduckgo_endpoint(route: WebSearchProviderRoute) -> &'static str {
+    if route == WebSearchProviderRoute::DuckDuckGoLite {
+        duckduckgo_lite::URL
+    } else {
+        "https://html.duckduckgo.com/html/"
+    }
+}
+
 fn decode_ddg_redirect_url(raw_url: &str) -> String {
     if let Some((_, encoded)) = raw_url.split_once("uddg=") {
         let encoded = encoded.split('&').next().unwrap_or(encoded);
@@ -3445,7 +3489,9 @@ impl WebSearchTool {
         }
 
         let result = match resolution.route {
-            WebSearchProviderRoute::DuckDuckGo => self.search_duckduckgo(query).await?,
+            WebSearchProviderRoute::DuckDuckGo | WebSearchProviderRoute::DuckDuckGoLite => {
+                self.search_duckduckgo(resolution.route, query).await?
+            }
             WebSearchProviderRoute::Codex => {
                 return self.search_codex(query).await.inspect_err(|_| {
                     // Record the failure once without exposing the query, profile, or upstream body.
@@ -3593,6 +3639,7 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use WebSearchProviderRoute::DuckDuckGo;
 
     #[tokio::test]
     async fn codex_search_records_exact_sources_only_in_the_current_conversation() {
@@ -4387,7 +4434,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("403 should be reported as a DuckDuckGo block");
 
@@ -4410,7 +4457,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("500 should be reported as a non-block HTTP failure");
 
@@ -4448,7 +4495,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("verification redirects should be reported as a DuckDuckGo block");
 
@@ -4473,7 +4520,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("verification HTML should be reported as a DuckDuckGo block");
 
@@ -4502,7 +4549,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("anomaly-modal page should be reported as a DuckDuckGo block");
 
@@ -4527,7 +4574,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let result = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect("normal empty result HTML should still parse");
 
@@ -4941,7 +4988,11 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let message = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "private query")
+            .search_duckduckgo_at(
+                DuckDuckGo,
+                &format!("{}/html/", server.uri()),
+                "private query",
+            )
             .await
             .expect_err("a page past the limit should be refused")
             .to_string();
@@ -8361,7 +8412,7 @@ mod tests {
             .await;
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
-        tool.search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+        tool.search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect("mock should answer");
 
