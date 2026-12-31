@@ -34054,6 +34054,7 @@ mod tests {
                     "delegate",
                     "sessions_list",
                     "sessions_history",
+                    "sessions_search",
                     "sessions_current",
                     "sessions_send",
                 ]

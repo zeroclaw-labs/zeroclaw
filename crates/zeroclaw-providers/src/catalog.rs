@@ -113,6 +113,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // DropRouter also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "droprouter" => (None, None),
+        // Guts Verse also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "gutsverse" => (None, None),
         // Synap serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "synap402" => (None, None),
@@ -132,7 +135,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "gmicloud" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "aiapi_network" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -345,6 +348,13 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         let url = format!(
             "{}/models",
             zeroclaw_config::schema::DropRouterEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+    if family == "gutsverse" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::GutsverseEndpoint::DEFAULT_URI
         );
         return list_public_openai_models(&url).await;
     }
@@ -763,6 +773,13 @@ mod tests {
     }
 
     #[test]
+    fn gutsverse_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("gutsverse").expect("gutsverse is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
     fn inference_net_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("inference_net").expect("inference_net is canonical");
         assert_eq!(md, None);
@@ -894,6 +911,13 @@ model = "openai/gpt-5.6-luna"
     #[test]
     fn gmicloud_family_has_no_keyless_catalog_source() {
         let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn aiapi_network_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("aiapi_network").expect("aiapi_network is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }

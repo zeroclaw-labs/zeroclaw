@@ -236,6 +236,7 @@ mod session_tool_marker_guard {
         let cross_session: Vec<Box<dyn Tool>> = vec![
             Box::new(crate::sessions::SessionsListTool::new()),
             Box::new(crate::sessions::SessionsHistoryTool::new(security.clone())),
+            Box::new(crate::sessions::SessionsSearchTool::new()),
             Box::new(crate::sessions::SessionsSendTool::new(security.clone())),
             Box::new(crate::sessions::SessionResetTool::new(security.clone())),
             Box::new(crate::sessions::SessionDeleteTool::new(security)),

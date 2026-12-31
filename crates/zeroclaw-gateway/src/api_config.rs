@@ -5527,6 +5527,8 @@ mod tests {
         let state = test_state(temp_config(&install));
         let revision_before = state.config.revision();
 
+        // `Config` grows with every provider slot. Boxing the handler future
+        // keeps it off the default test-thread stack in unoptimized builds.
         let (status, body) = response_json(
             Box::pin(handle_migrate(State(state.clone()), None))
                 .await

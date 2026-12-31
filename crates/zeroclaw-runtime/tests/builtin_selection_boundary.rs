@@ -338,6 +338,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "sessions_history",
         "sessions_list",
         "sessions_reset",
+        "sessions_search",
         "sessions_send",
         "shell",
         "spawn_subagent",

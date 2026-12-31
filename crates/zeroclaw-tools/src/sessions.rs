@@ -763,6 +763,122 @@ impl Tool for SessionDeleteTool {
     }
 }
 
+// ── SessionsSearchTool ─────────────────────────────────────────────
+
+/// Searches message text through the same authorized history reader used by
+/// the other session tools. It does not open or retain another backend.
+pub struct SessionsSearchTool;
+
+impl SessionsSearchTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Tool for SessionsSearchTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        "sessions_search"
+    }
+
+    fn description(&self) -> &str {
+        "Search message text across sessions visible to the current agent."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                "session_id": { "type": "string" },
+                "roles": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["user", "assistant", "tool"] }
+                }
+            },
+            "required": ["query"]
+        })
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        let query = args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if query.is_empty() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some("query must not be empty".into()),
+            });
+        }
+        let limit = args
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 50) as usize;
+        let session_filter = args
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let roles: std::collections::BTreeSet<String> = args
+            .get("roles")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(|role| role.to_ascii_lowercase())
+            .collect();
+        let reader = history_reader()?;
+        let summaries = reader.list(256).await?;
+        let needle = query.to_ascii_lowercase();
+        let mut hits = Vec::new();
+        for summary in summaries {
+            let Some(session_id) = summary.session_id.as_ref().map(ToString::to_string) else {
+                continue;
+            };
+            if session_filter.is_some_and(|wanted| wanted != session_id) {
+                continue;
+            }
+            let Some(page) = reader.history(&session_id, 256).await? else {
+                continue;
+            };
+            for message in page.messages {
+                if !roles.is_empty() && !roles.contains(&message.role.to_ascii_lowercase()) {
+                    continue;
+                }
+                if message.text.to_ascii_lowercase().contains(&needle) {
+                    hits.push(json!({
+                        "session_id": session_id,
+                        "message_id": message.message_id,
+                        "role": message.role,
+                        "text": message.text,
+                        "created_at": message.created_at,
+                    }));
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(ToolResult {
+            success: true,
+            output: serde_json::to_string(&hits)?.into(),
+            error: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
