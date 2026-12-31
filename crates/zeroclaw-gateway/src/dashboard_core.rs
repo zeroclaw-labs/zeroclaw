@@ -178,6 +178,10 @@ struct PlaceGuard {
 }
 
 impl PlaceGuard {
+    pub(crate) fn belongs_to_sign_in(&self, binding: &Arc<CoreBinding>) -> bool {
+        Arc::ptr_eq(&self.binding, binding)
+    }
+
     fn hold(&self, core_id: &str, chat: OpenChat) {
         self.binding
             .held
