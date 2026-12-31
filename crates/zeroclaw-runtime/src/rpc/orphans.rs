@@ -184,13 +184,19 @@ async fn transcript_is_stored(ctx: &RpcContext, session: &OwnedSession) -> bool 
         // Normalize equivalent typed variants on both sides. Generated system
         // prompts are rebuilt on resume and do not require durable retention.
         let canonical = |messages: &[zeroclaw_api::model_provider::ConversationMessage]| {
-            zeroclaw_api::session_events::canonical_json(
-                &messages
-                    .iter()
-                    .flat_map(zeroclaw_api::model_provider::ConversationMessage::chat_messages)
-                    .filter(|message| message.role != "system")
-                    .collect::<Vec<_>>(),
-            )
+            messages
+                .iter()
+                .flat_map(zeroclaw_api::model_provider::ConversationMessage::chat_messages)
+                .filter(|message| message.role != "system")
+                .map(|message| {
+                    let mut message = message.clone();
+                    // Timestamps are runtime observations and can be rebuilt
+                    // during restore; they do not make an otherwise identical
+                    // durable transcript different.
+                    message.timestamp = None;
+                    serde_json::to_value(message)
+                })
+                .collect::<Result<Vec<_>, _>>()
         };
         let live = match canonical(agent.history()) {
             Ok(live) => live,
@@ -207,8 +213,17 @@ async fn transcript_is_stored(ctx: &RpcContext, session: &OwnedSession) -> bool 
                 let Some(stored) = repository.load_session(&session_id)? else {
                     return Ok(false);
                 };
+                let stored_messages = canonical(&stored.messages)?;
                 Ok(stored.trim_breadcrumb == trim_breadcrumb
-                    && canonical(&stored.messages)? == live)
+                    // A turn can be in memory while its final event commit is
+                    // still being published. Retire only after the durable
+                    // transcript contains the complete live prefix; durable
+                    // trailing observations are safe and may be newer.
+                    && stored_messages.len() >= live.len()
+                    && stored_messages
+                        .iter()
+                        .zip(live.iter())
+                        .all(|(stored, live)| stored == live))
             })
             .await,
             Ok(Ok(true))

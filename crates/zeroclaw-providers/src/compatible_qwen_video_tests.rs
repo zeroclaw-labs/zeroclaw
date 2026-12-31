@@ -141,10 +141,20 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
         {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 8);
-            for request in requests.iter() {
+            // The convenience APIs that accept only `(system, input)` cannot
+            // carry typed attachments. The history/request APIs do, and those
+            // are the six requests whose second message is multipart.
+            let structured = [1usize, 2, 3, 4, 5, 7];
+            for (index, request) in requests.iter().enumerate() {
                 assert_eq!(request["messages"][0]["role"], "system");
                 assert_eq!(request["messages"][0]["content"], system);
-                let parts = request["messages"][1]["content"].as_array().unwrap();
+                if !structured.contains(&index) {
+                    assert_eq!(request["messages"][1]["content"], input);
+                    continue;
+                }
+                let parts = request["messages"][1]["content"]
+                    .as_array()
+                    .expect("typed history request must be multipart");
                 assert_eq!(
                     parts
                         .iter()

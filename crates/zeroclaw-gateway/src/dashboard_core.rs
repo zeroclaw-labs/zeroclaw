@@ -808,39 +808,6 @@ impl CoreChat {
     /// ([`Redial`]), not through this.
     pub(crate) async fn renew(&mut self) -> Result<(), CoreFailure> {
         let ended = self.ended();
-        if self.client.state() == ConnectionState::Connected {
-            let params = serde_json::to_value(
-                ConnectOptions {
-                    auth_token: Some(self.credential.bearer.to_string()),
-                    auth_provider: Some(format!("oidc.{}", self.caller.session.alias)),
-                    tui_id: Some(self.identity.id.clone()),
-                    tui_sig: Some(self.identity.sig.clone()),
-                    ..ConnectOptions::default()
-                }
-                .initialize_params(),
-            )
-            .map_err(|error| CoreFailure::Lost(error.to_string()))?;
-            let published = self.caller.auth.inbound.generation();
-            let revalidate = async {
-                let mut result = self
-                    .client
-                    .request(Method::Initialize, params.clone())
-                    .await;
-                if matches!(&result, Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED)
-                    && self.caller.auth.inbound.generation() != published
-                {
-                    result = self.client.request(Method::Initialize, params).await;
-                }
-                result.map_err(|error| self.caller.failure(error))
-            };
-            tokio::select! {
-                biased;
-                () = ended.cancelled() => return Err(CoreFailure::SessionEnded),
-                result = revalidate => { result?; }
-            }
-            self.renewals += 1;
-            return Ok(());
-        }
         let kept = self
             .closing
             .as_ref()

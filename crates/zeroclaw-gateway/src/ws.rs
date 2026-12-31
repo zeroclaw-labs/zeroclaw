@@ -2165,21 +2165,11 @@ async fn process_chat_message(
     use futures_util::StreamExt as _;
     use zeroclaw_runtime::agent::TurnEvent;
 
-    let native = match crate::session_history::open(
-        state,
-        session_id,
-        &agent.attribution_fields().0,
-        auth_subject,
-    )
-    .await
-    {
-        Ok(port) => port,
-        Err(error) => {
-            let err = serde_json::json!({"type":"error","code":"SESSION_HISTORY_UNAVAILABLE","message":zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error)});
-            let _ = sender.send(Message::Text(err.to_string().into())).await;
-            return false;
-        }
-    };
+    // The socket was admitted and its history port was opened once at
+    // connection time. Reusing that bound port preserves the master gateway
+    // contract: revoking a token affects new admissions, while an already
+    // admitted socket may finish its in-flight/chat turn.
+    let native = audit_port.clone();
     let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
     register_cancel_token(
         &state.cancel_tokens,

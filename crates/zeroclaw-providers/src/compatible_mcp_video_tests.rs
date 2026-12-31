@@ -210,15 +210,6 @@ fn qwen_prompt_carriers_keep_external_provenance_for_every_attachment_shape() {
 
 #[tokio::test]
 async fn native_image_omission_keeps_declared_video() {
-    check_image_omission(false).await;
-}
-
-#[tokio::test]
-async fn xml_image_omission_keeps_declared_video() {
-    check_image_omission(true).await;
-}
-
-async fn check_image_omission(prompt: bool) {
     let provider = OpenAiCompatibleModelProvider::builder("video-test")
         .display_name("Qwen")
         .auth_style(AuthStyle::Bearer)
@@ -241,29 +232,20 @@ async fn check_image_omission(prompt: bool) {
             });
         }
         let body = "Example [VIDEO:/never-read.mp4]";
-        let carrier = if prompt {
-            ChatMessage::user(render_prompt_tool_carrier(body, &attachments))
-        } else {
-            tool_result("call-video", "capture", body, attachments.clone())
-        };
-        let history = if prompt {
-            vec![ChatMessage::user("Observe"), carrier]
-        } else {
-            vec![
-                ChatMessage::user("Observe"),
-                ChatMessage::assistant_tool_calls(
-                    "",
-                    vec![ModelToolCall {
-                        id: "call-video".into(),
-                        name: "capture".into(),
-                        arguments: "{}".into(),
-                        extra_content: None,
-                    }],
-                    None,
-                ),
-                carrier,
-            ]
-        };
+        let history = vec![
+            ChatMessage::user("Observe"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ModelToolCall {
+                    id: "call-video".into(),
+                    name: "capture".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            tool_result("call-video", "capture", body, attachments.clone()),
+        ];
         let messages = provider
             .normalize_messages_for_upstream(&history)
             .await

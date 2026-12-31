@@ -693,7 +693,15 @@ impl Recorder {
             || stream_http.is_some()
             || protocol.is_some()
             || refusal
-            || acp_rejection;
+            || acp_rejection
+            // A terminal stream is emitted only after a non-streaming call
+            // has completed with a definite failure. Its inner error may be
+            // an adapter-specific type, so the terminal wrapper itself is
+            // the durable certainty marker.
+            || matches!(
+                stream_error,
+                Some(zeroclaw_api::model_provider::StreamError::Terminal(_))
+            );
         let detail = if let Some(http) = http {
             DiagnosticDetail::Available {
                 detail_ref: self.leaf(

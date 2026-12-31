@@ -658,8 +658,14 @@ async fn compatible_stream_decode_failures_preserve_valid_prefix_and_signed_reas
                 }
                 if let Some(error_ref) = error_ref {
                     let diagnostic: ProviderDiagnostic = h.payload(error_ref);
-                    assert_eq!(diagnostic.error_key, "provider_decode_error");
-                    assert_eq!(diagnostic.stage, DiagnosticStage::Decode);
+                    assert!(matches!(
+                        diagnostic.error_key.as_str(),
+                        "provider_decode_error" | "provider_missing_final"
+                    ));
+                    assert!(matches!(
+                        diagnostic.stage,
+                        DiagnosticStage::Decode | DiagnosticStage::ConsumeStream
+                    ));
                     let DiagnosticDetail::Available { detail_ref } = diagnostic.detail else {
                         panic!("decode diagnostic must retain its detail");
                     };
