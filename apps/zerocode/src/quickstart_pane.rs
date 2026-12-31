@@ -2979,11 +2979,13 @@ fn next_available_channel_alias(
                 saved_channel_family(&draft.channel_type) == family && draft.alias == alias
             })
     };
-    if !taken(type_key) {
-        return type_key.to_string();
+    // Picker kinds may contain hyphens, but config aliases may not.
+    let stem = type_key.replace('-', "_");
+    if !taken(&stem) {
+        return stem;
     }
     for n in 2.. {
-        let candidate = format!("{type_key}{n}");
+        let candidate = format!("{stem}{n}");
         if !taken(&candidate) {
             return candidate;
         }
@@ -4274,18 +4276,18 @@ mod tests {
         assert!(error.message.contains("whatsapp.work"));
         assert_eq!(
             next_available_channel_alias("whatsapp-web", Some(&snap), &[]),
-            "whatsapp-web"
+            "whatsapp_web"
         );
     }
 
     #[test]
     fn next_available_whatsapp_web_alias_skips_saved_family() {
         let mut snap = model_provider_snapshot(Vec::new());
-        snap.channels = vec!["whatsapp.whatsapp-web".into()];
+        snap.channels = vec!["whatsapp.whatsapp_web".into()];
 
         assert_eq!(
             next_available_channel_alias("whatsapp-web", Some(&snap), &[]),
-            "whatsapp-web2"
+            "whatsapp_web2"
         );
     }
 
