@@ -184,7 +184,10 @@ impl OllamaModelProvider {
             .ok()
             .and_then(|url| url.host_str().map(|host| host.to_string()))
             .is_some_and(|host| {
-                matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+                matches!(
+                    host.as_str(),
+                    "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0"
+                )
             })
     }
 
@@ -1171,6 +1174,26 @@ mod tests {
             .build();
         let (_model, should_auth) = p.resolve_request_details("llama3").unwrap();
         assert!(!should_auth);
+    }
+
+    #[test]
+    fn ipv6_loopback_endpoint_is_local() {
+        // `Url::host_str` keeps the brackets on IPv6 hosts, so the loopback
+        // check has to compare against "[::1]".
+        let p = OllamaModelProvider::builder("test")
+            .base_url(Some("http://[::1]:11434"))
+            .api_key(Some("ollama-key"))
+            .build();
+        let (_model, should_auth) = p.resolve_request_details("llama3").unwrap();
+        assert!(!should_auth);
+        let error = p
+            .resolve_request_details("qwen3:cloud")
+            .expect_err("cloud suffix should fail on an IPv6 loopback endpoint");
+        assert!(
+            error
+                .to_string()
+                .contains("requested cloud routing, but Ollama endpoint is local")
+        );
     }
 
     #[tokio::test]
