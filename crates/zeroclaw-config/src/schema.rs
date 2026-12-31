@@ -28679,6 +28679,7 @@ impl Config {
         self.collect_dns_pinned_proxy_warnings(&mut warnings);
         self.collect_peer_groups_warnings(&mut warnings);
         self.collect_context_compression_ignored_warnings(&mut warnings);
+        self.collect_history_pruning_ignored_warnings(&mut warnings);
         self.collect_knowledge_bundles_ignored_warnings(&mut warnings);
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
@@ -29124,6 +29125,32 @@ impl Config {
                     ),
                     format!("runtime_profiles.{alias}.context_compression.{field}"),
                 ));
+            }
+        }
+    }
+
+    fn collect_history_pruning_ignored_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        let defaults = crate::scattered_types::HistoryPrunerConfig::default();
+        for (alias, profile) in &self.runtime_profiles {
+            let pruning = &profile.history_pruning;
+            let mut warn = |field: &str, alternative: &str| {
+                let path = format!("runtime_profiles.{alias}.history_pruning.{field}");
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "history_pruning_unsupported",
+                    format!(
+                        "{path} has no effect. Use runtime_profiles.{alias}.{alternative} instead."
+                    ),
+                    path,
+                ));
+            };
+            if pruning.keep_recent != defaults.keep_recent {
+                warn("keep_recent", "max_history_messages");
+            }
+            if pruning.collapse_tool_results != defaults.collapse_tool_results {
+                warn("collapse_tool_results", "keep_tool_context_turns");
             }
         }
     }
@@ -67549,6 +67576,73 @@ allowed_users = []
                 .iter()
                 .any(|w| w.code == "context_compression_unsupported"),
             "explicit default values must not flag context_compression_unsupported: {warnings:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_flags_only_non_default_ignored_history_pruning_fields() {
+        let config: Config = toml::from_str(
+            r#"
+            [runtime_profiles.worker.history_pruning]
+            keep_recent = 0
+            collapse_tool_results = false
+
+            [runtime_profiles.chat.history_pruning]
+            enabled = true
+            keep_recent = 8
+
+            [runtime_profiles.tools.history_pruning]
+            collapse_tool_results = false
+            "#,
+        )
+        .unwrap();
+        let mut events = capture_log_events();
+        config.validate().expect("ignored settings remain valid");
+        let logs = drain_captured(&mut events);
+        let warnings = warnings_with_code(&config, "history_pruning_unsupported");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for (alias, field, alternative) in [
+            ("worker", "keep_recent", "max_history_messages"),
+            ("worker", "collapse_tool_results", "keep_tool_context_turns"),
+            ("chat", "keep_recent", "max_history_messages"),
+            ("tools", "collapse_tool_results", "keep_tool_context_turns"),
+        ] {
+            let path = format!("runtime_profiles.{alias}.history_pruning.{field}");
+            let warning = warnings
+                .iter()
+                .find(|w| w.path == path)
+                .unwrap_or_else(|| panic!("missing {path} in {warnings:?}"));
+            assert!(warning.message.contains("has no effect"));
+            let replacement = format!("runtime_profiles.{alias}.{alternative}");
+            assert!(warning.message.contains(&replacement), "{warning:?}");
+            assert!(logs.contains(&warning.message), "missing log for {path}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_silent_for_history_pruning_defaults_and_active_limits() {
+        let config: Config = toml::from_str(
+            r#"
+            [runtime_profiles.plain]
+
+            [runtime_profiles.tuned]
+            max_context_tokens = 16384
+            keep_tool_context_turns = 3
+
+            [runtime_profiles.tuned.history_pruning]
+            enabled = true
+            max_tokens = 4096
+            keep_recent = 4
+            collapse_tool_results = true
+            "#,
+        )
+        .unwrap();
+        let warnings = config.collect_warnings();
+        assert!(
+            warnings
+                .iter()
+                .all(|w| !w.path.starts_with("runtime_profiles.")),
+            "{warnings:?}"
         );
     }
 
