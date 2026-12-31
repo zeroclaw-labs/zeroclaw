@@ -145,6 +145,8 @@ async fn assemble_case(
         runtime,
         caller_allowed,
         connect_mcp: false,
+        // Namespace probes are test surfaces: unattended.
+        interactive: false,
         connect_peripherals: false,
         exclude_memory: false,
         acp_delivery: false,
@@ -450,12 +452,12 @@ fn late_inputs() -> (Vec<u8>, Vec<u8>, LateValue) {
             include_bytes!("mod.rs").as_slice(),
         ),
         (
-            "crates/zeroclaw-runtime/src/skills/tools/skill_tool.rs",
-            include_bytes!("../skills/tools/skill_tool.rs").as_slice(),
+            "crates/zeroclaw-skills/src/tools/skill_tool.rs",
+            zeroclaw_skills::tools::skill_tool::SKILL_TOOL_SOURCE_FOR_TEST,
         ),
         (
-            "crates/zeroclaw-runtime/src/skills/mod.rs",
-            include_bytes!("../skills/mod.rs").as_slice(),
+            "crates/zeroclaw-skills/src/lib.rs",
+            zeroclaw_skills::SKILLS_LIB_SOURCE_FOR_TEST,
         ),
         (
             "crates/zeroclaw-runtime/src/tools/r5_namespace_tests.rs",
@@ -934,6 +936,8 @@ async fn late_assemble(
         runtime: case.runtime.clone(),
         caller_allowed: caller,
         connect_mcp: connect,
+        // Namespace probes are test surfaces: unattended.
+        interactive: false,
         connect_peripherals: false,
         exclude_memory,
         acp_delivery: false,
