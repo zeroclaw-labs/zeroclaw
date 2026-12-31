@@ -1519,6 +1519,14 @@ impl SessionWatch {
         self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
     }
 
+    /// Snapshot the live operator check for callbacks that outlive this
+    /// borrowed watch, such as ACP response metadata stamping.
+    pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let require_admin = self.require_admin;
+        let session = Arc::clone(&self.session);
+        move || require_admin && session.is_admin() && session.ended_now().is_none()
+    }
+
     pub(crate) fn new(
         auth: Arc<DashboardAuth>,
         session: Arc<SessionAuth>,

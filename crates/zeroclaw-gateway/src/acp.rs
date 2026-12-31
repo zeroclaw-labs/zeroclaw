@@ -75,7 +75,15 @@ pub async fn handle_ws_acp(
     // keep its operator grant with the socket. A later policy change is
     // handled by the dashboard session watch, while the request-time grant is
     // what determines the metadata contract for this connection.
-    let dashboard_operator = session.as_ref().is_some_and(|session| session.is_admin());
+    let session_watch = match (
+        dashboard.as_ref().map(|Extension(auth)| Arc::clone(auth)),
+        session.clone(),
+    ) {
+        (Some(auth), Some(session)) => Some(crate::dashboard_session::SessionWatch::new(
+            auth, session, true, &state,
+        )),
+        _ => None,
+    };
     if state.pairing.require_pairing() {
         let token = extract_ws_token(&headers, params.token.as_deref()).unwrap_or("");
         if !state.pairing.is_authenticated(token) && dashboard_subject.is_none() {
@@ -109,7 +117,7 @@ pub async fn handle_ws_acp(
             params.agent,
             subject,
             pairing_subject,
-            dashboard_operator,
+            session_watch,
         )
     })
     .into_response()
@@ -121,7 +129,7 @@ async fn handle_socket(
     default_agent: Option<String>,
     subject: Option<String>,
     pairing_subject: Option<String>,
-    dashboard_operator: bool,
+    mut session_watch: Option<crate::dashboard_session::SessionWatch>,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (input_tx, input_rx) = mpsc::channel::<String>(256);
@@ -149,14 +157,19 @@ async fn handle_socket(
             })
             .ok();
     let canvas_store = state.canvas_store.clone();
+    let operator_check = session_watch
+        .as_ref()
+        .map(crate::dashboard_session::SessionWatch::operator_check)
+        .map(Arc::new);
     let operator_route_probe: Option<OperatorRouteProbe> =
-        (dashboard_operator || pairing_subject.is_some()).then(|| {
+        (operator_check.is_some() || pairing_subject.is_some()).then(|| {
             let pairing = Arc::clone(&state.pairing);
+            let operator_check = operator_check.clone();
             Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
                 crate::api_codex_usage::operator(
                     &pairing,
                     pairing_subject.as_deref(),
-                    dashboard_operator,
+                    operator_check.as_ref().is_some_and(|check| check()),
                 )
                 .then(|| {
                     let route = crate::codex_usage_route::active_route_installed_for_session(agent);
@@ -229,7 +242,22 @@ async fn handle_socket(
         }
     });
 
-    while let Some(message) = receiver.next().await {
+    loop {
+        let message = tokio::select! {
+            biased;
+            code = crate::dashboard_session::session_lost(&mut session_watch, &state) => {
+                crate::ws::close_with(
+                    &mut sender,
+                    &mut receiver,
+                    code,
+                    "dashboard session ended",
+                )
+                .await;
+                break;
+            }
+            message = receiver.next() => message,
+        };
+        let Some(message) = message else { break };
         match message {
             Ok(Message::Text(text)) => {
                 if input_tx.send(text.to_string()).await.is_err() {
