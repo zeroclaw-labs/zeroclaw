@@ -912,6 +912,26 @@ mod tests {
         assert!(!shell_is_absent(OsStr::new("sh"), &entries));
     }
 
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn shell_absence_ignores_relative_entries_that_hold_the_name() {
+        // Cargo runs unit tests from the package root, so these files exist
+        // relative to the working directory. Only existence is probed.
+        for (relative, name) in [("", "Cargo.toml"), (".", "Cargo.toml"), ("src", "lib.rs")] {
+            let relative = Path::new(relative);
+            let name = OsStr::new(name);
+            assert!(relative.join(name).is_file(), "missing decoy {name:?}");
+
+            assert!(
+                shell_is_absent(name, [relative]),
+                "entry {relative:?} must be ignored"
+            );
+            // Positive control: the same directory as an absolute entry counts.
+            let absolute = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+            assert!(!shell_is_absent(name, [absolute]));
+        }
+    }
+
     #[test]
     fn native_has_shell_access() {
         assert!(NativeRuntime::new().has_shell_access());

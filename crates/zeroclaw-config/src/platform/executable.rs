@@ -255,17 +255,74 @@ mod tests {
     }
 
     #[test]
-    fn rejects_relative_path_and_ignores_relative_path_entries() {
+    fn rejects_relative_program_path() {
         let dir = tempfile::tempdir().unwrap();
         let _ = executable(dir.path(), "tool", 0o755);
 
         assert!(resolve_executable_with_path(OsStr::new("./tool"), [dir.path()]).is_err());
+    }
+
+    #[test]
+    fn ignores_relative_path_entries_that_hold_the_program() {
+        const CHILD_ENV: &str = "ZEROCLAW_TEST_RELATIVE_PATH_ENTRIES";
+        let program = OsStr::new("tool");
+        if let Some(trusted) = std::env::var_os(CHILD_ENV) {
+            let trusted = PathBuf::from(trusted);
+            let expected = trusted.join(program).canonicalize().unwrap();
+            for relative in ["", ".", "bin"] {
+                let relative = PathBuf::from(relative);
+                // Without a usable decoy the lookups below would pass even if
+                // relative entries were searched.
+                let decoy = relative.join(program).canonicalize().unwrap();
+                assert_ne!(decoy, expected);
+                assert_eq!(
+                    resolve_executable_with_path(decoy.as_os_str(), std::iter::empty::<&Path>())
+                        .unwrap(),
+                    decoy
+                );
+
+                assert_eq!(
+                    resolve_executable_with_path(program, [&relative, &trusted]).unwrap(),
+                    expected,
+                    "entry {relative:?} must not shadow the absolute one"
+                );
+                assert_eq!(
+                    resolve_executable_with_path(program, [&relative])
+                        .expect_err("a relative entry must not resolve")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+            }
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let workspace_bin = workspace.join("bin");
+        let trusted = temp.path().join("trusted");
+        std::fs::create_dir_all(&workspace_bin).unwrap();
+        std::fs::create_dir(&trusted).unwrap();
+        for dir in [&workspace, &workspace_bin, &trusted] {
+            executable(dir, "tool", 0o755);
+        }
+
+        // The working directory is process-wide, so run the lookups in a child
+        // instead of changing it under the other tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::executable::tests::ignores_relative_path_entries_that_hold_the_program",
+                "--nocapture",
+            ])
+            .current_dir(&workspace)
+            .env(CHILD_ENV, &trusted)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            resolve_executable_with_path(
-                OsStr::new("tool"),
-                [PathBuf::new(), PathBuf::from("."), dir.path().to_path_buf()]
-            )
-            .is_ok()
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated lookup failed: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
