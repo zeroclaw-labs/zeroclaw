@@ -1672,6 +1672,29 @@ fn agent_job_error_message(error: &anyhow::Error) -> String {
         .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
 }
 
+fn cron_job_error_attributes(
+    job_id: &str,
+    agent_alias: &str,
+    error: &anyhow::Error,
+) -> serde_json::Value {
+    let mut error_attributes = ::serde_json::json!({
+        "job_id": job_id,
+        "agent_alias": agent_alias,
+    });
+    if let Some(exceeded) = crate::agent::context_window_exceeded_from_error(error) {
+        error_attributes["error_kind"] = "context_window_exceeded".into();
+        error_attributes["estimated_tokens"] = exceeded.estimated_tokens.into();
+        error_attributes["model_context_window"] = exceeded.model_context_window.into();
+        error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
+        error_attributes["system_tokens"] = exceeded.system_tokens.into();
+        error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
+    } else {
+        error_attributes["error_kind"] = "agent_error".into();
+        error_attributes["error_bytes"] = error.to_string().len().into();
+    }
+    error_attributes
+}
+
 async fn prepare_cron_history_input(
     config: &Config,
     agent_alias: &str,
@@ -3624,6 +3647,30 @@ mod tests {
         .await;
         assert!(!success);
         assert!(output.contains("always_missing_for_retry_test"));
+    }
+
+    #[test]
+    fn cron_job_error_attributes_classify_refusals_without_inferring_prior_attempts() {
+        let context = anyhow::Error::new(crate::agent::ContextWindowExceeded {
+            estimated_tokens: 65_537,
+            model_context_window: 65_536,
+            raw_estimated_tokens: 65_537,
+            system_tokens: 0,
+            tool_schema_tokens: 0,
+            window_is_compatibility_fallback: false,
+        });
+        let unknown = anyhow::Error::msg("provider exploded");
+
+        let attrs = cron_job_error_attributes("job-1", "test-agent", &context);
+        assert_eq!(attrs["error_kind"], "context_window_exceeded");
+        assert_eq!(attrs["estimated_tokens"], 65_537);
+        assert!(attrs.get("provider_attempted").is_none());
+        assert_eq!(attrs["job_id"], "job-1");
+        assert_eq!(attrs["agent_alias"], "test-agent");
+
+        let attrs = cron_job_error_attributes("job-1", "test-agent", &unknown);
+        assert_eq!(attrs["error_kind"], "agent_error");
+        assert!(attrs.get("provider_attempted").is_none());
     }
 
     #[test]

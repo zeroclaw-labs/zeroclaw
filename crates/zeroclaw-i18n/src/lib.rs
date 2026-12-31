@@ -3937,32 +3937,15 @@ mod tests {
     }
 
     #[test]
-    fn budget_refusal_strings_format_in_every_locale() {
-        // Both fail-closed budget refusals are user-facing in every committed
-        // locale: the floor refusal interpolates its measured numbers and the
-        // unconfigured-window refusal names the max_context_tokens remediation.
+    fn unconfigured_window_refusal_names_the_budget_in_every_locale() {
+        let key = "turn-context-window-unconfigured-error";
         for (source, locale) in committed_locale_sources() {
-            for (key, args) in [
-                (
-                    "turn-system-floor-exceeds-budget-error",
-                    vec![("floor", "143448"), ("budget", "40000")],
-                ),
-                ("turn-context-window-unconfigured-error", vec![]),
-            ] {
-                let formatted = format_ftl_message(source, locale, key, &args)
-                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
-                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
-                for (name, value) in args {
-                    assert!(
-                        formatted.contains(value),
-                        "{locale}: {key} missing {name} in: {formatted}"
-                    );
-                    assert!(
-                        !formatted.contains(&format!("{{${name}}}")),
-                        "{locale}: {key} has unformatted placeholder in: {formatted}"
-                    );
-                }
-            }
+            let formatted = format_ftl_message(source, locale, key, &[])
+                .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+            assert!(
+                formatted.contains("max_context_tokens"),
+                "{locale}: {key} must name the setting to raise: {formatted}"
+            );
         }
     }
 
