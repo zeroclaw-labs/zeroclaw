@@ -55,6 +55,8 @@ requests_log="$work_dir/requests.jsonl"
 python3 "$repo_root/scripts/ci/mock_chat_server.py" "$mock_port" "$requests_log" "$reply_text" &
 mock_pid=$!
 for _attempt in $(seq 1 30); do
+  kill -0 "$mock_pid" 2>/dev/null \
+    || fail "the stand-in provider exited before it answered on port $mock_port"
   if curl --fail --silent --max-time 2 "http://127.0.0.1:${mock_port}/api/tags" >/dev/null 2>&1; then
     break
   fi
