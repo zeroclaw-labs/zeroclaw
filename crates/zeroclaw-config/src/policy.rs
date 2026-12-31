@@ -3006,7 +3006,20 @@ fn package_tool_subcommand<'a>(
             .split_once('=')
             .map_or((arg.as_str(), false), |(name, _)| (name, true));
         args = match (package_tool_option_takes_value(tool, name)?, has_value) {
-            (true, false) => rest.get(1..).unwrap_or_default(),
+            (true, false) => match rest.split_first() {
+                // npm reads `--` itself here. Older versions, such as npm 6,
+                // have no workspaces and run the word after `-w`, so that word
+                // has to be a path or a scoped name.
+                Some((value, _))
+                    if value.starts_with('-')
+                        || (matches!(name, "-w" | "--workspace")
+                            && !value.contains(['/', '\\'])) =>
+                {
+                    return None;
+                }
+                Some((_, rest)) => rest,
+                None => rest,
+            },
             (true, true) | (false, false) => rest,
             (false, true) => return None,
         };
@@ -3016,14 +3029,23 @@ fn package_tool_subcommand<'a>(
 
 /// Whether an npm option names a program to run, code to load into one, or a
 /// settings file that can do either.
+///
+/// npm accepts any unique prefix of a name. It also ignores `no-` in front of
+/// one but still takes the value, so `--no-script-shell ./a` sets the shell.
+/// An option it does not know, such as `--script_shell`, reaches the scripts it
+/// runs as `npm_config_<name>`. An npm command in a script reads that name in
+/// any case and with `_` as `-`.
 fn npm_option_names_program(arg: &str) -> bool {
-    let Some(name) = arg.strip_prefix('-') else {
+    if !arg.starts_with('-') {
         return false;
-    };
-    let name = name.trim_start_matches('-');
-    let name = name.split_once('=').map_or(name, |(name, _)| name);
-    // npm accepts any unique prefix of an option name. One letter is a
-    // shorthand, and so is `gl` (`-g -l`).
+    }
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    let name = name.to_ascii_lowercase().replace('_', "-");
+    let mut name = name.trim_start_matches('-');
+    while let Some(rest) = name.strip_prefix("no-") {
+        name = rest;
+    }
+    // One letter is a shorthand, and so is `gl` (`-g -l`).
     name.len() > 1
         && !matches!(name, "gl" | "global")
         && [
@@ -3033,7 +3055,12 @@ fn npm_option_names_program(arg: &str) -> bool {
             "globalconfig",
             "init-module",
             "init.module",
+            // npm 6 has `node-gyp` and `onload-script`.
+            "node-gyp",
             "node-options",
+            "onload-script",
+            // node-gyp runs it when a script builds a native addon.
+            "python",
             "script-shell",
             "shell",
             "userconfig",
@@ -3053,15 +3080,23 @@ fn npm_option_names_program(arg: &str) -> bool {
 /// itself (`init -y`, `pack`).
 fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
     let (subcommand, rest) = package_tool_subcommand("npm", args)?;
-    if rest
-        .iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| npm_option_names_program(arg))
-    {
-        return None;
+    let mut may_take_value = false;
+    for arg in rest {
+        // `--` ends npm's options, unless the option in front takes it as its
+        // value, as `--no-otp` does.
+        if arg == "--" && !may_take_value {
+            break;
+        }
+        if npm_option_names_program(arg) {
+            return None;
+        }
+        may_take_value = arg.starts_with('-') && !arg.contains('=');
     }
     let first = rest.first().map(String::as_str);
-    let only_options = rest.iter().all(|arg| arg.starts_with('-') && arg != "--");
+    // Dashes alone end the options, and `-` is a package name.
+    let only_options = rest
+        .iter()
+        .all(|arg| arg.starts_with('-') && !arg.trim_start_matches('-').is_empty());
     let reviewed = match subcommand {
         "update" | "up" | "upgrade" | "udpate" | "uninstall" | "remove" | "rm" | "r" | "un"
         | "unlink" | "publish" => return Some(CommandRiskLevel::Medium),
@@ -12635,6 +12670,8 @@ mod tests {
             "npm init -y -- some-package",
             "npm init --workspace=a",
             "npm pack git+https://example.com/a.git",
+            "npm pack --- -a@git+https://example.com/a.git",
+            "npm -C -- pack -a@git+https://example.com/a.git",
             "npm cache add git+https://example.com/a.git",
             // Commands that open a browser.
             "npm docs some-package",
@@ -12651,6 +12688,9 @@ mod tests {
             "npm --unknown test x -c id",
             "npm --unknown=1 test",
             "npm '' x -c id",
+            // npm 6 has no workspaces: this installs `run` and `some-package`.
+            "npm -w i run some-package",
+            "npm --workspace add run some-package",
         ] {
             assert!(!p.is_command_allowed(command), "{command:?}");
         }
@@ -12662,6 +12702,8 @@ mod tests {
             "npm --prefix=web --silent run build",
             "npm run build --prefix web",
             "npm -w packages/a test",
+            "npm --workspace=api test",
+            "npm test -w api",
             "npm start",
             "npm ls --global",
             "npm view react version",
@@ -12685,6 +12727,20 @@ mod tests {
             "npm test --script-shell ./a",
             "npm test --script-shell=./a",
             "npm test -script-shell=./a",
+            // npm drops `no-` and still takes the value.
+            "npm test --no-script-shell ./a",
+            "npm test --no-script-shell=./a",
+            "npm test --No-no-scr=./a",
+            "npm test --no-node-options=--require=./a.js",
+            // `--no-otp` takes `--` as its value, so the options go on.
+            "npm test --no-otp -- --script-shell=./a",
+            // Unknown to npm itself, but read by an npm command in the script.
+            "npm test --script_shell=./a",
+            "npm test --SCRIPT-SHELL ./a",
+            "npm test --node_options=--require=./a.js",
+            "npm run build --python=./a",
+            "npm run build --node-gyp=./a",
+            "npm test --onload-script=./a.js",
             "npm test --node-options=--import=data:text/javascript,1",
             // npm accepts any unique prefix.
             "npm test --node-o=--import=data:text/javascript,1",
