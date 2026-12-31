@@ -4624,7 +4624,7 @@ async fn ask_user_should_end_the_current_batch() {
         .await
         .expect("streamed turn should succeed");
     let mut saw_no = false;
-    while let Ok(event) = rx.try_recv() {
+    while let Some(event) = rx.recv().await {
         if matches!(event, TurnEvent::ToolResult { ref id, ref output, .. } if id == "q" && output == "No")
         {
             saw_no = true;

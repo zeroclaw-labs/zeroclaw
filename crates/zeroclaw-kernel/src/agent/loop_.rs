@@ -18805,16 +18805,12 @@ This is an example, not an invocation."#;
 
         let history_assistant = history
             .iter()
-            .find(|message| message.role == "assistant" && message.content.contains("tool_calls"))
+            .find(|message| message.role == "assistant" && !message.tool_calls.is_empty())
             .expect("loop history must keep the assistant tool-call row");
-        let history_json: serde_json::Value =
-            serde_json::from_str(&history_assistant.content).expect("assistant history JSON");
         assert_eq!(
-            history_json
-                .get("reasoning_content")
-                .and_then(|v| v.as_str()),
+            history_assistant.reasoning_content.as_deref(),
             Some("Need to inspect the workspace."),
-            "loop history must keep streamed reasoning_content; history={history_json}"
+            "loop history must keep streamed reasoning_content; history={history_assistant:?}"
         );
     }
 
