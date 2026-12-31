@@ -58,34 +58,6 @@ pub(crate) async fn send_discord_message_payload(
     extract_message_id(resp).await
 }
 
-pub(crate) async fn send_discord_outgoing(
-    client: &reqwest::Client,
-    bot_token: &str,
-    recipient: &str,
-    outgoing: &DiscordOutgoing,
-) -> anyhow::Result<String> {
-    let url = format!("https://discord.com/api/v10/channels/{recipient}/messages");
-    let body = outgoing.to_rest_json();
-
-    let resp = client
-        .post(&url)
-        .header("Authorization", format!("Bot {bot_token}"))
-        .json(&body)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp
-            .text()
-            .await
-            .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
-        anyhow::bail!("Discord send message failed ({status}): {err}");
-    }
-
-    extract_message_id(resp).await
-}
-
 /// POST a full message envelope with file attachments via multipart,
 /// returning the new message's ID. Callers that don't need the ID can discard it.
 pub(crate) async fn send_discord_message_payload_with_files(
@@ -260,21 +232,54 @@ pub(crate) async fn delete_discord_message(
 }
 
 pub(crate) fn encode_emoji_for_discord(emoji: &str) -> String {
-    if emoji.contains(':') {
-        return emoji.to_string();
+    let trimmed = emoji.trim();
+    let unwrapped = trimmed
+        .strip_prefix("<a:")
+        .or_else(|| trimmed.strip_prefix("<:"))
+        .and_then(|s| s.strip_suffix('>'))
+        .or_else(|| trimmed.strip_prefix("a:"))
+        .filter(|s| s.contains(':'))
+        .unwrap_or(trimmed);
+
+    if let Some((name, id)) = unwrapped.split_once(':')
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && is_discord_snowflake(id)
+    {
+        return format!("{name}:{id}");
     }
 
     let mut encoded = String::new();
-    for byte in emoji.as_bytes() {
+    for byte in trimmed.as_bytes() {
         let _ = write!(encoded, "%{byte:02X}");
     }
     encoded
 }
 
-pub(crate) fn discord_reaction_url(channel_id: &str, message_id: &str, emoji: &str) -> String {
+fn is_discord_snowflake(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Builds the reaction endpoint URL. Channel and message ids must be Discord
+/// snowflakes (ASCII digits) and the emoji must not be empty or a dot segment,
+/// so tool-supplied values cannot escape the `reactions/{emoji}/@me` route.
+pub(crate) fn discord_reaction_url(
+    channel_id: &str,
+    message_id: &str,
+    emoji: &str,
+) -> anyhow::Result<String> {
     let raw_id = message_id.strip_prefix("discord_").unwrap_or(message_id);
+    if !is_discord_snowflake(channel_id) {
+        anyhow::bail!("invalid Discord channel id for reaction: {channel_id:?}");
+    }
+    if !is_discord_snowflake(raw_id) {
+        anyhow::bail!("invalid Discord message id for reaction: {message_id:?}");
+    }
+    if matches!(emoji.trim(), "" | "." | "..") {
+        anyhow::bail!("invalid Discord reaction emoji: {emoji:?}");
+    }
     let encoded_emoji = encode_emoji_for_discord(emoji);
-    format!(
+    Ok(format!(
         "https://discord.com/api/v10/channels/{channel_id}/messages/{raw_id}/reactions/{encoded_emoji}/@me"
-    )
+    ))
 }

@@ -10,6 +10,7 @@ pub mod conversation_binding;
 pub mod decision;
 pub mod elicitation;
 pub mod embedding;
+pub mod goal;
 pub mod grants;
 pub mod hook;
 pub mod ingress;
@@ -22,6 +23,7 @@ pub mod memory_traits;
 pub mod model_provider;
 pub mod observability_traits;
 pub mod peripherals_traits;
+pub mod permission;
 pub mod plan;
 pub mod platform;
 pub mod plugin;
@@ -109,6 +111,34 @@ tokio::task_local! {
     /// check their target against it. See [`link_provenance`].
     pub static TOOL_LOOP_LINK_PROVENANCE:
         Option<std::sync::Arc<crate::link_provenance::LinkProvenance>>;
+
+    /// Reasoning effort (`minimal` through `xhigh`) for the current turn,
+    /// derived from its thinking level and scoped beside
+    /// `NATIVE_THINKING_OVERRIDE`. OpenAI-style providers send it in place of
+    /// their configured `reasoning_effort`, under the same model eligibility
+    /// rules.
+    pub static REASONING_EFFORT_OVERRIDE: Option<&'static str>;
+
+    /// Ingress envelope of the turn currently executing. Nested derived work
+    /// reads this to preserve or attenuate parent provenance instead of
+    /// stamping a trusted internal placeholder. Task-locals do not cross
+    /// `spawn!`; capture [`current_turn_ingress`] before spawning.
+    pub static TOOL_LOOP_INGRESS: Option<crate::ingress::IngressContext>;
+}
+
+/// Parent ingress scoped to this turn, or `None` outside a turn.
+#[must_use]
+pub fn current_turn_ingress() -> Option<crate::ingress::IngressContext> {
+    TOOL_LOOP_INGRESS.try_with(Clone::clone).ok().flatten()
+}
+
+/// The current turn's [`REASONING_EFFORT_OVERRIDE`]; `None` outside a scope.
+/// Read it before spawning: task-locals do not cross `spawn!`.
+pub fn reasoning_effort_override() -> Option<&'static str> {
+    REASONING_EFFORT_OVERRIDE
+        .try_with(|effort| *effort)
+        .ok()
+        .flatten()
 }
 
 /// Read the native level bound to this turn, or `None` outside a turn scope.

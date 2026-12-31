@@ -65,14 +65,14 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ inputs.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.os != 'Windows'
         with:
           prefix-key: ${{ inputs.os }}-${{ inputs.target }}
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.web_id || 'missing' }}
           merge-multiple: true
@@ -175,7 +175,7 @@ jobs:
             echo "- SHA-256: $sha256"
           } >> "$GITHUB_STEP_SUMMARY"
           printf 'RELEASE_ARCHIVE_FEATURES=%s\n' "$FEATURES" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: binary
         with:
           name: zeroclaw-manual-${{ inputs.distribution }}-${{ inputs.target }}${{ env.RETRY_SUFFIX }}
@@ -186,7 +186,7 @@ jobs:
         if: inputs.target != 'aarch64-linux-android'
         shell: bash
         run: $BUILD_CMD --release --locked -p zerocode --target "$TARGET"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.target != 'aarch64-linux-android'
         with:
           name: zerocode-manual-${{ inputs.target }}${{ env.RETRY_SUFFIX }}
@@ -197,7 +197,7 @@ jobs:
         if: inputs.target != 'aarch64-linux-android'
         shell: bash
         run: $BUILD_CMD --release --locked -p zerorelay --target "$TARGET"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.target != 'aarch64-linux-android'
         with:
           name: zerorelay-manual-${{ inputs.target }}${{ env.RETRY_SUFFIX }}
@@ -249,7 +249,7 @@ jobs:
             --expected-run "$GITHUB_RUN_ID" --expected-attempt "$GITHUB_RUN_ATTEMPT" \
             --evidence archive-evidence/validation.json
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.distribution == 'dist'
         id: packaged
         with:
@@ -285,14 +285,14 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.distribution != 'dist'
         with:
           artifact-ids: ${{ needs.build.outputs.binary_id || 'missing' }}
           merge-multiple: true
           digest-mismatch: error
           path: binary
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.distribution == 'dist'
         with:
           artifact-ids: ${{ needs.build.outputs.archive_id || 'missing' }}
@@ -300,7 +300,7 @@ jobs:
           digest-mismatch: error
           skip-decompress: true
           path: ${{ runner.temp }}/qualification-download
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.fixtures_id || 'missing' }}
           merge-multiple: true
@@ -373,7 +373,7 @@ jobs:
             --label "$SMOKE_LABEL" \
             ${archive_args[@]+"${archive_args[@]}"} \
             --evidence "$SMOKE_EVIDENCE"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: plugin-smoke-${{ inputs.distribution }}-${{ inputs.target }}${{ env.RETRY_SUFFIX }}

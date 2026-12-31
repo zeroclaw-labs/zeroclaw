@@ -2,7 +2,10 @@
 
 use anyhow::Result;
 use chrono::Local;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +16,15 @@ use crate::sqlite::SqliteMemory;
 /// Defined in `zeroclaw-config` because the agent-bundle exporter has to
 /// recognize the same name to keep memory out of a bundle.
 pub const SNAPSHOT_FILENAME: &str = zeroclaw_config::paths::MEMORY_SNAPSHOT_FILE;
+
+const CLEARED_SNAPSHOT: &str = "cleared_snapshot_sha256";
+
+/// Marks a snapshot whose body lines use the escaped-line encoding below.
+///
+/// The marker sits before the first entry so recovery only unescapes it in
+/// snapshots exported by this writer. Older snapshots without the marker are
+/// parsed exactly as before.
+const ESCAPED_HEADINGS_MARKER: &str = "<!-- zeroclaw:escaped-headings -->";
 
 /// Header written at the top of every snapshot file.
 const SNAPSHOT_HEADER: &str = "# 🧠 ZeroClaw Memory Snapshot\n\n\
@@ -71,6 +83,8 @@ pub fn export_snapshot(workspace_dir: &Path) -> Result<usize> {
 
     let mut output = String::with_capacity(rows.len() * 200);
     output.push_str(SNAPSHOT_HEADER);
+    output.push_str(ESCAPED_HEADINGS_MARKER);
+    output.push_str("\n\n");
 
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     output.push_str(&format!("**Last exported:** {now}\n\n"));
@@ -81,7 +95,7 @@ pub fn export_snapshot(workspace_dir: &Path) -> Result<usize> {
 
     for (key, content, created_at, updated_at) in &rows {
         output.push_str(&format!("### 🔑 `{key}`\n\n"));
-        output.push_str(content);
+        output.push_str(&escape_snapshot_body(content));
         output.push_str("\n\n");
         output.push_str(&format!(
             "*Created: {created_at} | Updated: {updated_at}*\n\n---\n\n"
@@ -123,9 +137,7 @@ pub fn hydrate_from_snapshot(workspace_dir: &Path) -> Result<usize> {
     let db_path = workspace_dir.join("memory").join("brain.db");
     let mut conn = SqliteMemory::open_and_initialize(&db_path, None)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing_count: i64 =
-        tx.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
-    if existing_count != 0 {
+    if !can_hydrate(&tx, || snapshot_digest(content.as_bytes()))? {
         return Ok(0);
     }
     let default_agent_id = zeroclaw_config::schema::v2::sqlite_ensure_default_agent_uuid(&tx)?;
@@ -181,32 +193,61 @@ pub fn should_hydrate(workspace_dir: &Path) -> bool {
         }
     };
 
-    let has_memories: rusqlite::Result<bool> = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'
-         )",
-        [],
-        |row| row.get(0),
-    );
-    let has_memories = match has_memories {
-        Ok(has_memories) => has_memories,
-        Err(_) => {
-            log_hydration_admission_failure();
-            return false;
-        }
-    };
-    if !has_memories {
-        return true;
-    }
-
-    match conn.query_row("SELECT COUNT(*) FROM memories", [], |row| {
-        row.get::<_, i64>(0)
-    }) {
-        Ok(count) => count == 0,
+    match can_hydrate(&conn, || snapshot_digest(fs::File::open(snapshot)?)) {
+        Ok(eligible) => eligible,
         Err(_) => {
             log_hydration_admission_failure();
             false
         }
+    }
+}
+
+fn snapshot_digest(mut source: impl std::io::Read) -> std::io::Result<String> {
+    let mut digest = Sha256::new();
+    std::io::copy(&mut source, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn has_memories(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM memories)", [], |row| {
+        row.get(0)
+    })
+}
+
+// Commit the deletion and its intent together. A replacement backup or a
+// replacement database must still be eligible for recovery.
+pub(crate) fn record_clear_if_empty(tx: &Transaction<'_>, snapshot: &Path) -> Result<()> {
+    if has_memories(tx)? || !snapshot.is_file() {
+        return Ok(());
+    }
+    let digest = snapshot_digest(fs::File::open(snapshot)?)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?1, ?2)",
+        params![CLEARED_SNAPSHOT, digest],
+    )?;
+    Ok(())
+}
+
+fn can_hydrate(
+    conn: &Connection,
+    digest: impl FnOnce() -> std::io::Result<String>,
+) -> Result<bool> {
+    if conn.table_exists(None, "memories")? && has_memories(conn)? {
+        return Ok(false);
+    }
+    if !conn.table_exists(None, "memory_meta")? {
+        return Ok(true);
+    }
+    let cleared: Option<String> = conn
+        .query_row(
+            "SELECT value FROM memory_meta WHERE key = ?1",
+            [CLEARED_SNAPSHOT],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match cleared {
+        Some(previous) => Ok(previous != digest()?),
+        None => Ok(true),
     }
 }
 
@@ -220,26 +261,35 @@ fn log_hydration_admission_failure() {
 }
 
 /// Path to the snapshot file.
-fn snapshot_path(workspace_dir: &Path) -> PathBuf {
+pub(crate) fn snapshot_path(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(SNAPSHOT_FILENAME)
 }
 
 /// Parse the structured markdown snapshot back into (key, content) pairs.
 fn parse_snapshot(input: &str) -> Vec<(String, String)> {
+    let unescape_lines = has_escaped_headings_marker(input);
     let mut entries = Vec::new();
     let mut current_key: Option<String> = None;
     let mut current_content = String::new();
 
     for line in input.lines() {
-        let trimmed = line.trim();
+        let (line, escaped) = if unescape_lines {
+            match line.strip_prefix('\\') {
+                Some(rest) => (rest, true),
+                None => (line, false),
+            }
+        } else {
+            (line, false)
+        };
 
         // Match: ### 🔑 `key_name`
-        if trimmed.starts_with("### 🔑 `") && trimmed.ends_with('`') {
+        if !escaped && is_snapshot_heading(line) {
             push_snapshot_entry(&mut entries, current_key.take(), &current_content);
             current_content.clear();
 
             // Extract new key
-            let key = trimmed
+            let key = line
+                .trim()
                 .strip_prefix("### 🔑 `")
                 .and_then(|s| s.strip_suffix('`'))
                 .unwrap_or("")
@@ -256,6 +306,38 @@ fn parse_snapshot(input: &str) -> Vec<(String, String)> {
 
     push_snapshot_entry(&mut entries, current_key, &current_content);
     entries
+}
+
+fn is_snapshot_heading(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("### 🔑 `") && trimmed.ends_with('`')
+}
+
+fn has_escaped_headings_marker(input: &str) -> bool {
+    input
+        .lines()
+        .take_while(|line| !is_snapshot_heading(line))
+        .any(|line| line.trim() == ESCAPED_HEADINGS_MARKER)
+}
+
+/// Escape body lines that would otherwise be read as snapshot structure.
+///
+/// A line matching the key-heading grammar could start a new entry, and a
+/// leading backslash would be ambiguous under the marker's unescape rule.
+/// Prefixing both with one backslash makes recovery reversible for arbitrary
+/// body text.
+fn escape_snapshot_body(content: &str) -> String {
+    let mut escaped = String::with_capacity(content.len());
+    for (index, line) in content.split('\n').enumerate() {
+        if index > 0 {
+            escaped.push('\n');
+        }
+        if line.starts_with('\\') || is_snapshot_heading(line) {
+            escaped.push('\\');
+        }
+        escaped.push_str(line);
+    }
+    escaped
 }
 
 fn push_snapshot_entry(entries: &mut Vec<(String, String)>, key: Option<String>, content: &str) {
@@ -574,6 +656,158 @@ Rule 3: Protect the user.
             .query_row("SELECT COUNT(*) FROM memories_fts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(fts_count, 0);
+        conn.execute_batch("DROP TRIGGER reject_second_snapshot_entry")
+            .unwrap();
+        assert!(should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace).unwrap(), 2);
+    }
+
+    fn snapshot_config(tmp: &TempDir) -> zeroclaw_config::schema::Config {
+        use zeroclaw_config::schema::{Config, MemoryConfig};
+
+        Config {
+            data_dir: tmp.path().join("data"),
+            memory: MemoryConfig {
+                backend: "sqlite".into(),
+                hygiene_enabled: false,
+                snapshot_enabled: true,
+                snapshot_on_hygiene: true,
+                auto_hydrate: true,
+                ..MemoryConfig::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn reindex_respects_explicit_clear_without_destroying_the_backup() -> Result<()> {
+        use crate::{
+            Memory, MemoryCategory, create_memory_for_migration, create_memory_from_config,
+        };
+
+        let tmp = TempDir::new()?;
+        let config = snapshot_config(&tmp);
+        let workspace = &config.data_dir;
+
+        let memory = SqliteMemory::new("sqlite", workspace)?;
+        memory
+            .store("plan", "backup", MemoryCategory::Core, None)
+            .await?;
+        assert_eq!(export_snapshot(workspace)?, 1);
+        let backup = fs::read(snapshot_path(workspace))?;
+        drop(memory);
+
+        let operator = create_memory_for_migration(&config)?;
+        assert!(operator.forget("plan").await?);
+        assert_eq!(operator.count().await?, 0);
+        drop(operator);
+
+        let runtime = create_memory_from_config(&config, None)?;
+        runtime.reindex().await?;
+        assert_eq!(runtime.count().await?, 0);
+        drop(runtime);
+        assert!(!should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace)?, 0);
+        assert_eq!(fs::read(snapshot_path(workspace))?, backup);
+
+        fs::rename(workspace.join("memory"), workspace.join("lost-memory"))?;
+        assert!(should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace)?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reindex_respects_agent_scoped_forget_of_the_last_row() -> Result<()> {
+        use crate::{AgentScopedMemory, Memory, MemoryCategory, create_memory_from_config};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new()?;
+        let config = snapshot_config(&tmp);
+        let memory = SqliteMemory::new("sqlite", &config.data_dir)?;
+        let agent_id = memory.ensure_agent_uuid("alpha").await?;
+        let agent = AgentScopedMemory::new(Arc::new(memory), agent_id, []);
+        agent
+            .store("plan", "backup", MemoryCategory::Core, None)
+            .await?;
+        assert_eq!(export_snapshot(&config.data_dir)?, 1);
+        assert!(agent.forget("plan").await?);
+        drop(agent);
+
+        let runtime = create_memory_from_config(&config, None)?;
+        runtime.reindex().await?;
+        assert_eq!(runtime.count().await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn purge_records_the_clear_only_when_the_whole_store_is_empty() -> Result<()> {
+        use crate::{Memory, MemoryCategory};
+        use zeroclaw_api::memory_traits::PrincipalScope;
+
+        let tmp = TempDir::new()?;
+        let workspace = tmp.path();
+        let memory = SqliteMemory::new("sqlite", workspace)?;
+        let owner = PrincipalScope::new("user:alice");
+        memory
+            .store("plan", "shared", MemoryCategory::Core, Some("s1"))
+            .await?;
+        memory
+            .store_for_principal(&owner, "note", "private", MemoryCategory::Core, Some("s1"))
+            .await?;
+        assert_eq!(export_snapshot(workspace)?, 1);
+
+        assert_eq!(memory.purge_session("s1").await?, 1);
+        assert_eq!(memory.count_for_principal(&owner).await?, 1);
+        let conn = Connection::open(workspace.join("memory/brain.db"))?;
+        let marked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_meta WHERE key = ?1)",
+            [CLEARED_SNAPSHOT],
+            |row| row.get(0),
+        )?;
+        assert!(!marked);
+
+        assert_eq!(memory.purge_session_for_principal(&owner, "s1").await?, 1);
+        assert!(!should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace)?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_suppresses_only_the_snapshot_present_at_the_last_deletion() -> Result<()> {
+        use crate::{Memory, MemoryCategory};
+
+        let tmp = TempDir::new()?;
+        let workspace = tmp.path();
+        let memory = SqliteMemory::new("sqlite", workspace)?;
+        let snapshot = snapshot_path(workspace);
+        memory
+            .store("probe", "temporary", MemoryCategory::Core, None)
+            .await?;
+        assert!(memory.forget("probe").await?);
+        fs::write(
+            &snapshot,
+            "### 🔑 `first`\n\nold\n\n### 🔑 `second`\n\nkept\n",
+        )?;
+        assert!(!memory.forget("missing").await?);
+        assert!(should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace)?, 2);
+
+        let conn = Connection::open(workspace.join("memory/brain.db"))?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_clear_marker BEFORE INSERT ON memory_meta
+             BEGIN SELECT RAISE(ABORT, 'injected marker failure'); END;",
+        )?;
+        assert!(memory.forget("first").await?);
+        assert!(memory.forget("second").await.is_err());
+        assert_eq!(memory.get("second").await?.unwrap().content, "kept");
+        conn.execute_batch("DROP TRIGGER reject_clear_marker")?;
+        assert!(memory.forget("second").await?);
+        assert!(!should_hydrate(workspace));
+        fs::write(&snapshot, "### 🔑 `third`\n\nreplacement\n")?;
+        assert!(should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace)?, 1);
+        assert_eq!(memory.get("third").await?.unwrap().content, "replacement");
+        Ok(())
     }
 
     #[test]

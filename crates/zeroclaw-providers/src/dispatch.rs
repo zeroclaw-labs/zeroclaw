@@ -16,6 +16,18 @@ pub(crate) mod accounting;
 
 tokio::task_local! {
     static PROFILE_EFFORT_ENABLED: bool;
+    static CRON_TURN: Option<String>;
+}
+
+/// Scope only a provider call (including stream consumption), never tool
+/// execution. A cron invocation can be nested in a manual caller's session;
+/// cache affinity must not borrow that session or grant access to it.
+pub fn scope_cron_turn<F: Future>(turn: Option<&str>, call: F) -> impl Future<Output = F::Output> {
+    CRON_TURN.scope(turn.map(str::to_owned), call)
+}
+
+pub(crate) fn cron_turn() -> Option<String> {
+    CRON_TURN.try_with(Clone::clone).ok().flatten()
 }
 
 /// Allow a logical provider call to use the request's opted-in level as
@@ -727,6 +739,38 @@ where
         .await
     }
 
+    pub async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        accounted_chat_call(&*self.inner, model, true, async move {
+            let result = zeroclaw_log::scope!(
+                model: model,
+                => self
+                    .inner
+                    .call_target()
+                    .chat_with_attempt_budget(request, model, temperature, policy, budget)
+            )
+            .await;
+            if let Err(error) = &result
+                && error.chain().any(|source| {
+                    source.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>()
+                })
+            {
+                accounting::suppress_current_attempt();
+            }
+            result
+        })
+        .instrument(span)
+        .await
+    }
+
     /// Like [`Self::chat`], while retaining rejected Reliable-attempt usage in
     /// a separate accounting sidecar.
     pub async fn chat_accounted(
@@ -1309,6 +1353,7 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 "complete",
             ),
@@ -1318,6 +1363,7 @@ mod tests {
                     output_tokens: Some(0),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 "zero",
             ),
@@ -1327,6 +1373,7 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 "invalid",
             ),
@@ -1897,6 +1944,7 @@ mod tests {
             output_tokens: Some(2),
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
+            ..Default::default()
         }
     }
 

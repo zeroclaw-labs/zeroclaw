@@ -253,6 +253,24 @@ struct ResponseMessage {
     tool_calls: Option<Vec<NativeToolCall>>,
 }
 
+/// Copilot splits one assistant turn across several choices for some models
+/// (for example Claude): the text arrives in one choice and the tool calls in
+/// another. Keep the first non-empty text and the tool calls of every choice.
+fn merge_choices(choices: Vec<Choice>) -> Option<ResponseMessage> {
+    let mut choices = choices.into_iter();
+    let mut merged = choices.next()?.message;
+    for choice in choices {
+        let message = choice.message;
+        if merged.content.as_deref().is_none_or(str::is_empty) && message.content.is_some() {
+            merged.content = message.content;
+        }
+        if let Some(calls) = message.tool_calls {
+            merged.tool_calls.get_or_insert_with(Vec::new).extend(calls);
+        }
+    }
+    Some(merged)
+}
+
 // ── ModelProvider ─────────────────────────────────────────────────────
 
 pub struct CopilotModelProvider {
@@ -467,6 +485,7 @@ impl CopilotModelProvider {
         tools: Option<&[ToolSpec]>,
         model: &str,
         temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ProviderChatResponse> {
         let (token, endpoint) = self.get_api_key().await?;
         let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
@@ -485,8 +504,11 @@ impl CopilotModelProvider {
             tools: native_tools,
         };
 
-        let mut req = self
-            .http_client()
+        let client = match budget {
+            Some(_) => crate::bounded::timeout_client("model_provider.copilot", self.timeout_secs)?,
+            None => self.http_client(),
+        };
+        let mut req = client
             .post(&url)
             .header("Authorization", format!("Bearer {token}"))
             .json(&request);
@@ -495,7 +517,7 @@ impl CopilotModelProvider {
             req = req.header(*header, *value);
         }
 
-        let response = req.send().await?;
+        let response = crate::bounded::send(req, budget, None).await?;
 
         if !response.status().is_success() {
             return Err(super::api_error("GitHub Copilot", response).await);
@@ -507,8 +529,9 @@ impl CopilotModelProvider {
             output_tokens: u.completion_tokens,
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
+            ..Default::default()
         });
-        let choice = api_response.choices.into_iter().next().ok_or_else(|| {
+        let message = merge_choices(api_response.choices).ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -518,8 +541,7 @@ impl CopilotModelProvider {
             anyhow::Error::msg("No response from GitHub Copilot")
         })?;
 
-        let tool_calls = choice
-            .message
+        let tool_calls = message
             .tool_calls
             .unwrap_or_default()
             .into_iter()
@@ -534,7 +556,7 @@ impl CopilotModelProvider {
             .collect();
 
         Ok(ProviderChatResponse {
-            text: choice.message.content,
+            text: message.content,
             tool_calls,
             usage,
             reasoning_content: None,
@@ -925,6 +947,28 @@ async fn remove_cache_file(dir: &Arc<Dir>, name: &'static str) -> bool {
         .is_ok_and(|result| result.is_ok())
 }
 
+impl CopilotModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        self.send_chat_request(
+            Self::convert_messages(request.messages),
+            request.tools,
+            model,
+            temperature,
+            budget,
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl ModelProvider for CopilotModelProvider {
     // ── ModelProvider-family defaults ──
@@ -956,7 +1000,7 @@ impl ModelProvider for CopilotModelProvider {
         });
 
         let response = self
-            .send_chat_request(messages, None, model, temperature)
+            .send_chat_request(messages, None, model, temperature, None)
             .await?;
         Ok(response.text.unwrap_or_default())
     }
@@ -968,7 +1012,13 @@ impl ModelProvider for CopilotModelProvider {
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
         let response = self
-            .send_chat_request(Self::convert_messages(messages), None, model, temperature)
+            .send_chat_request(
+                Self::convert_messages(messages),
+                None,
+                model,
+                temperature,
+                None,
+            )
             .await?;
         Ok(response.text.unwrap_or_default())
     }
@@ -979,13 +1029,19 @@ impl ModelProvider for CopilotModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        self.send_chat_request(
-            Self::convert_messages(request.messages),
-            request.tools,
-            model,
-            temperature,
-        )
-        .await
+        self.chat_inner(request, model, temperature, None).await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -1203,6 +1259,71 @@ pub(super) mod tests {
         let json = r#"{"choices": [{"message": {"content": "Hello"}}]}"#;
         let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
         assert!(resp.usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_chat_request_reads_tool_calls_from_every_choice() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Copilot splits one turn across choices for some models: the text
+        // arrives in one choice and the tool calls in others.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [
+                    {"message": {"content": "Let me check the weather."}},
+                    {"message": {"tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]}},
+                    {"message": {"tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "time", "arguments": "{\"zone\":\"CET\"}"}
+                    }]}}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_path = temp.path().join("copilot");
+        let cache = admit_cache_dir(&cache_path).unwrap();
+        let key = ApiKeyInfo {
+            token: "test-copilot-token".into(),
+            expires_at: i64::MAX,
+            endpoints: Some(ApiEndpoints {
+                api: Some(server.uri()),
+            }),
+        };
+        write_file_secure(
+            &cache,
+            "api-key.json",
+            &serde_json::to_string(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider =
+            CACHE_DIR.sync_scope(cache_path, || CopilotModelProvider::builder("test").build());
+
+        let messages = CopilotModelProvider::convert_messages(&[ChatMessage::user("weather?")]);
+        let response = provider
+            .send_chat_request(messages, None, "test-model", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.text.as_deref(), Some("Let me check the weather."));
+        let ids: Vec<&str> = response.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["call_1", "call_2"]);
+        assert_eq!(response.tool_calls[0].name, "weather");
+        assert_eq!(response.tool_calls[0].arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(response.tool_calls[1].name, "time");
+        assert_eq!(response.tool_calls[1].arguments, "{\"zone\":\"CET\"}");
     }
 
     #[test]
@@ -1634,5 +1755,33 @@ pub(super) mod tests {
             cache_dir.read_to_string(foreign_name).unwrap(),
             "foreign-content"
         );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn copilot_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = CopilotModelProvider {
+            max_tokens: None,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
+            alias: "fixture".into(),
+            github_token: None,
+            token_dir: None,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(Some(CachedApiKey {
+                token: "fixture-key".into(),
+                api_endpoint: server.url.clone(),
+                expires_at: i64::MAX,
+            }))),
+        };
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }

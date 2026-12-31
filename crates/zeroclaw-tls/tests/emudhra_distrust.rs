@@ -56,13 +56,13 @@ fn accepts_an_unaffected_ca_at_the_same_verification_time() {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-    let ca = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).expect("self-sign CA");
     let leaf_key = rcgen::KeyPair::generate().expect("generate leaf key");
     let mut leaf_params =
         rcgen::CertificateParams::new(vec!["host.invalid".into()]).expect("leaf params");
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let leaf = leaf_params
-        .signed_by(&leaf_key, &ca, &ca_key)
+        .signed_by(&leaf_key, &ca)
         .expect("sign unaffected leaf");
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).expect("add unaffected CA");

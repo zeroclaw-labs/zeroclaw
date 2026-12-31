@@ -1805,7 +1805,7 @@ fn warn_on_legacy_carrier_markers(messages: &[ChatMessage]) {
 /// that produced them; they are stripped once the next user message
 /// arrives, so a tool image is never replayed on every later request
 /// forever.
-fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
+pub(crate) fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
     let current_turn_start = messages.iter().rposition(|message| {
         message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
     });
@@ -2776,6 +2776,17 @@ fn shows_image_outcome(content: &str) -> bool {
         || content
             .strip_suffix('.')
             .is_some_and(|rest| rest.ends_with(SKIPPED_IMAGE_NOTE_TAIL))
+}
+
+/// Whether `message` is a user message that an earlier pass left showing what
+/// became of its images, and that a later pass, which each provider runs, knows
+/// by its end. Text added to it has to go in front. A rejected marker's note is
+/// found anywhere, so it does not count.
+pub fn ends_with_image_outcome(message: &ChatMessage) -> bool {
+    message.role == "user"
+        && !is_tool_result_carrier(&message.role, &message.content)
+        && !message.content.contains(REJECTED_IMAGE_MARKER_NOTE)
+        && shows_image_outcome(&message.content)
 }
 
 /// Earlier user images are re-sent on every turn (their path markers stay in

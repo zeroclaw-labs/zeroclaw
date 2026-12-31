@@ -61,6 +61,11 @@ impl Sandbox for TaskSshSandbox {
     fn check_initialization(&self) -> std::io::Result<()> {
         self.sandbox.check_initialization()
     }
+    fn allows_unwrapped_runtime_cleanup(&self) -> bool {
+        // Retain both this wrapper's host-broker admission and the wrapped
+        // backend's own authority for independently spawned cleanup.
+        self.check_task().is_ok() && self.sandbox.allows_unwrapped_runtime_cleanup()
+    }
     fn is_available(&self) -> bool {
         self.sandbox.is_available()
     }
@@ -82,11 +87,15 @@ mod tests {
     struct Witness {
         wraps: Arc<AtomicUsize>,
         backend: &'static str,
+        allows_cleanup: bool,
     }
     impl Sandbox for Witness {
         fn wrap_command(&self, _: &mut Command) -> std::io::Result<()> {
             self.wraps.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        fn allows_unwrapped_runtime_cleanup(&self) -> bool {
+            self.allows_cleanup
         }
         fn is_available(&self) -> bool {
             true
@@ -99,12 +108,60 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn runtime_cleanup_requires_both_wrapped_authority_and_host_broker_admission() {
+        let noop = TaskSshSandbox {
+            sandbox: Arc::new(crate::security::NoopSandbox),
+            broker_configured: || true,
+        };
+        assert!(noop.allows_unwrapped_runtime_cleanup());
+
+        let misleading_none = TaskSshSandbox {
+            sandbox: Arc::new(Witness {
+                wraps: Arc::new(AtomicUsize::new(0)),
+                backend: "none",
+                allows_cleanup: false,
+            }),
+            broker_configured: || false,
+        };
+        assert!(!misleading_none.allows_unwrapped_runtime_cleanup());
+
+        let affirmative = Arc::new(Witness {
+            wraps: Arc::new(AtomicUsize::new(0)),
+            backend: "firejail",
+            allows_cleanup: true,
+        });
+        let configured = TaskSshSandbox {
+            sandbox: affirmative.clone(),
+            broker_configured: || true,
+        };
+        assert!(!configured.allows_unwrapped_runtime_cleanup());
+
+        let idle = TaskSshSandbox {
+            sandbox: affirmative,
+            broker_configured: || false,
+        };
+        assert!(idle.allows_unwrapped_runtime_cleanup());
+        zeroclaw_tools::task_ssh::scope_inherited(
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "synthetic-task".into(),
+                state_dir: "synthetic-state".into(),
+            }),
+            async {
+                assert!(!idle.allows_unwrapped_runtime_cleanup());
+            },
+        )
+        .await;
+        assert!(idle.allows_unwrapped_runtime_cleanup());
+    }
+
+    #[tokio::test]
     async fn ssh_task_blocks_all_sandboxed_subprocess_wrappers_before_launch() {
         let wraps = Arc::new(AtomicUsize::new(0));
         let sandbox = TaskSshSandbox {
             sandbox: Arc::new(Witness {
                 wraps: wraps.clone(),
                 backend: "firejail",
+                allows_cleanup: false,
             }),
             broker_configured: || false,
         };
@@ -132,6 +189,7 @@ mod tests {
                     sandbox: Arc::new(Witness {
                         wraps: wraps.clone(),
                         backend: "none",
+                        allows_cleanup: false,
                     }),
                     broker_configured: || true,
                 };
@@ -150,6 +208,7 @@ mod tests {
             sandbox: Arc::new(Witness {
                 wraps: wraps.clone(),
                 backend: "firejail",
+                allows_cleanup: false,
             }),
             broker_configured: || true,
         });

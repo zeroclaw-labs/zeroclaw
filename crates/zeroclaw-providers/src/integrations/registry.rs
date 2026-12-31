@@ -289,6 +289,7 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         let entries = all_integrations(&config);
@@ -339,11 +340,15 @@ mod tests {
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 homeserver: "https://m.org".into(),
                 access_token: Some("tok".into()),
                 user_id: None,
                 device_id: None,
+                owner_user_id: None,
                 allowed_rooms: vec!["!r:m".into()],
                 interrupt_on_new_message: false,
                 stream_mode: MatrixStreamMode::default(),
