@@ -706,6 +706,7 @@ impl MariadbMemory {
         session_id: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        prompt_only: bool,
     ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -782,6 +783,15 @@ impl MariadbMemory {
                     .join(", ");
                 sql.push_str(&format!(" AND m.agent_id IN ({placeholders})"));
             }
+            // Prompt recall drops raw user autosaves before ORDER BY/LIMIT so
+            // they cannot take every slot; archival recall keeps them.
+            if prompt_only {
+                sql.push_str(PROMPT_KEY_FILTER);
+                values.insert(
+                    b"autosave_key".to_vec(),
+                    Value::from(autosave_key_pattern()),
+                );
+            }
 
             #[expect(
                 clippy::cast_possible_wrap,
@@ -798,6 +808,30 @@ impl MariadbMemory {
         })
         .await?
     }
+}
+
+/// Prompt-only predicate; binds `autosave_key` to [`autosave_key_pattern`].
+const PROMPT_KEY_FILTER: &str = " AND m.`key` NOT REGEXP :autosave_key";
+
+/// Unicode `White_Space`, the set Rust's `str::trim` strips.
+const TRIM_WHITESPACE: &[u32] = &[
+    0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+    0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+];
+
+/// Regex matching keys that `is_user_autosave_key` treats as raw user
+/// autosaves, so the predicate runs before SQL LIMIT. `TRIM` strips only one
+/// string, so surrounding whitespace is matched explicitly. Case folding is
+/// ASCII-only via explicit classes, and `(?-i)` keeps a case-insensitive
+/// collation from widening `[Ss]` to non-ASCII folds. `\x{..}` escapes are
+/// understood by both MariaDB (PCRE2) and MySQL (ICU); the pattern is bound,
+/// never spliced into SQL, so `NO_BACKSLASH_ESCAPES` does not matter.
+fn autosave_key_pattern() -> String {
+    let ws: String = TRIM_WHITESPACE
+        .iter()
+        .map(|code| format!("\\x{{{code:x}}}"))
+        .collect();
+    format!("(?-i)^[{ws}]*[Uu][Ss][Ee][Rr]_[Mm][Ss][Gg](_|[{ws}]*$)")
 }
 
 fn normalize_schema(schema: &str) -> Option<String> {
@@ -876,7 +910,30 @@ impl Memory for MariadbMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        self.recall_inner(None, query, limit, session_id, since, until)
+        self.recall_inner(None, query, limit, session_id, since, until, false)
+            .await
+    }
+
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        self.recall_inner(None, query, limit, session_id, None, None, true)
+            .await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        // Same empty-allowlist meaning as `recall_for_agents`.
+        let allowed = (!allowed_agent_ids.is_empty()).then_some(allowed_agent_ids);
+        self.recall_inner(allowed, query, limit, session_id, None, None, true)
             .await
     }
 
@@ -1243,7 +1300,7 @@ impl Memory for MariadbMemory {
         // Empty allowlist means "no agent filter"; the live runtime always
         // includes the bound agent's UUID.
         let allowed = (!allowed_agent_ids.is_empty()).then_some(allowed_agent_ids);
-        self.recall_inner(allowed, query, limit, session_id, since, until)
+        self.recall_inner(allowed, query, limit, session_id, since, until, false)
             .await
     }
 
@@ -2525,6 +2582,285 @@ mod tests {
                 .await
                 .expect_err("an invalid since bound must fail");
             assert!(error.to_string().contains("invalid `since` timestamp"));
+        });
+
+        drop(runtime);
+
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
+    }
+
+    const PROMPT_KEYS: &[&str] = &[
+        "user_msg",
+        "user_msg_",
+        "USER_MSG_abc",
+        "\tuser_msg_abc\n",
+        "\u{2003}USER_MSG_abc\u{a0}",
+        " user_msg \u{3000}",
+        "user_msg\u{85}",
+        "userXmsg_abc",
+        "user%msg_abc",
+        "user_message",
+        "user_msgs",
+        "fact",
+        "assistant_resp_abc",
+        "üser_msg_abc",
+        "uſer_msg_abc",
+        "x user_msg_abc",
+    ];
+
+    #[test]
+    fn autosave_whitespace_set_matches_rust_trim() {
+        let expected: Vec<u32> = (0..=0x10_FFFF_u32)
+            .filter(|code| char::from_u32(*code).is_some_and(char::is_whitespace))
+            .collect();
+        assert_eq!(TRIM_WHITESPACE, expected.as_slice());
+    }
+
+    #[test]
+    fn autosave_key_pattern_matches_rust_predicate() {
+        let pattern = regex::Regex::new(&autosave_key_pattern()).unwrap();
+        for key in PROMPT_KEYS {
+            assert_eq!(
+                pattern.is_match(key),
+                crate::is_user_autosave_key(key),
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_prompt_key_filter_matches_rust_predicate() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let opts = Opts::from_url(&db_url).expect("test URL should parse");
+        let pool = Pool::new(OptsBuilder::from_opts(opts)).expect("create pool");
+        let mut conn = pool.get_conn().expect("connect to test MariaDB");
+        // Same collation as the real `key` column.
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM \
+               (SELECT CONVERT(:key USING utf8mb4) COLLATE utf8mb4_0900_bin AS `key`) m \
+             WHERE TRUE{PROMPT_KEY_FILTER})"
+        );
+        for key in PROMPT_KEYS {
+            let included: i64 = conn
+                .exec_first(
+                    &sql,
+                    params! {
+                        "key" => *key,
+                        "autosave_key" => autosave_key_pattern(),
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(included == 1, !crate::is_user_autosave_key(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_prompt_recall_excludes_autosaves_before_limit() {
+        const FACT: &str = "orchid prefers shade";
+        const RAW: &str = "orchid orchid orchid";
+        const SESSION: Option<&str> = Some("prompt-session");
+
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_prompt_{}", Uuid::new_v4().simple());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+            let own = memory.ensure_agent_uuid("own").await.unwrap();
+            let other = memory.ensure_agent_uuid("other").await.unwrap();
+            let mem = &memory;
+            let store = move |key: String,
+                              content: &'static str,
+                              category: MemoryCategory,
+                              session: Option<&'static str>,
+                              agent: String| {
+                async move {
+                    mem.store_with_agent(
+                        &key,
+                        content,
+                        category,
+                        session,
+                        None,
+                        None,
+                        Some(&agent),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+
+            // The fact is oldest, so every autosave outranks it on the
+            // updated_at tie-break and fills an archival page.
+            store(
+                "plant_fact".into(),
+                FACT,
+                MemoryCategory::Core,
+                SESSION,
+                own.clone(),
+            )
+            .await;
+            store(
+                "other_agent_fact".into(),
+                RAW,
+                MemoryCategory::Core,
+                SESSION,
+                other.clone(),
+            )
+            .await;
+            store(
+                "other_session_fact".into(),
+                RAW,
+                MemoryCategory::Core,
+                Some("other-session"),
+                own.clone(),
+            )
+            .await;
+            for _ in 0..48 {
+                store(
+                    format!("user_msg_{}", Uuid::new_v4()),
+                    RAW,
+                    MemoryCategory::Conversation,
+                    SESSION,
+                    own.clone(),
+                )
+                .await;
+            }
+
+            // Archival recall still returns autosaves and is crowded by them.
+            let crowded = memory
+                .recall("orchid", 5, SESSION, None, None)
+                .await
+                .unwrap();
+            assert_eq!(crowded.len(), 5);
+            assert!(crowded.iter().all(|e| crate::is_user_autosave_key(&e.key)));
+            let archive = memory
+                .recall_for_agents(&[&own], "orchid", 5, SESSION, None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                archive.iter().map(|e| &e.key).collect::<Vec<_>>(),
+                crowded.iter().map(|e| &e.key).collect::<Vec<_>>()
+            );
+            let all = memory
+                .recall_for_agents(&[&own], "orchid", 64, SESSION, None, None)
+                .await
+                .unwrap();
+            assert_eq!(all.len(), 49);
+
+            // Prompt recall filters before LIMIT, keeping session and agent scope.
+            for query in ["orchid", "", "*", "   "] {
+                for limit in [1, 5] {
+                    let prompt = memory
+                        .recall_for_prompt_for_agents(&[&own], query, limit, SESSION)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        prompt.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+                        ["plant_fact"],
+                        "query {query:?} limit {limit}"
+                    );
+                }
+            }
+            let peer = memory
+                .recall_for_prompt_for_agents(&[&other], "orchid", 5, SESSION)
+                .await
+                .unwrap();
+            assert_eq!(
+                peer.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+                ["other_agent_fact"]
+            );
+            for unscoped in [
+                memory
+                    .recall_for_prompt("orchid", 5, SESSION)
+                    .await
+                    .unwrap(),
+                memory
+                    .recall_for_prompt_for_agents(&[], "orchid", 5, SESSION)
+                    .await
+                    .unwrap(),
+            ] {
+                let mut keys: Vec<_> = unscoped.iter().map(|e| e.key.as_str()).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, ["other_agent_fact", "plant_fact"]);
+            }
+            assert!(
+                memory
+                    .recall_for_prompt("orchid", 0, SESSION)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Legacy key spellings normalize like `is_user_autosave_key`.
+            for key in [
+                "user_msg",
+                "user_msg_",
+                " USER_MSG_legacy ",
+                "\tuser_msg_tab\n",
+                "\u{2003}USER_MSG_unicode\u{a0}",
+            ] {
+                store(
+                    key.into(),
+                    RAW,
+                    MemoryCategory::Conversation,
+                    SESSION,
+                    own.clone(),
+                )
+                .await;
+            }
+            for key in ["userXmsg_keep", "user_message", "assistant_resp_keep"] {
+                store(key.into(), FACT, MemoryCategory::Core, SESSION, own.clone()).await;
+            }
+            for query in ["orchid", "*"] {
+                let entries = memory
+                    .recall_for_prompt_for_agents(&[&own], query, 64, SESSION)
+                    .await
+                    .unwrap();
+                let mut keys: Vec<_> = entries.iter().map(|e| e.key.as_str()).collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    [
+                        "assistant_resp_keep",
+                        "plant_fact",
+                        "userXmsg_keep",
+                        "user_message"
+                    ],
+                    "query {query:?}"
+                );
+            }
+            let archive = memory
+                .recall_for_agents(&[&own], "orchid", 128, SESSION, None, None)
+                .await
+                .unwrap();
+            assert_eq!(archive.len(), 57);
+            assert_eq!(
+                archive
+                    .iter()
+                    .filter(|e| crate::is_user_autosave_key(&e.key))
+                    .count(),
+                53
+            );
         });
 
         drop(runtime);
