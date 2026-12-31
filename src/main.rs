@@ -2081,7 +2081,8 @@ async fn run_quickstart_cli(
     // ── Load config + canonical registries ──────────────────────
     let _dirs = crate::config::schema::resolve_runtime_dirs().await?;
     let mut cfg = Box::pin(crate::config::schema::Config::load_or_init()).await?;
-    let state = snapshot_state(&cfg);
+    let available = zeroclaw_channels::listing::is_channel_type_compiled;
+    let state = snapshot_state(&cfg, available);
     let providers: &[QuickstartTypeOption] = &state.model_provider_types;
     let channel_types: &[QuickstartTypeOption] = &state.channel_types;
     if providers.is_empty() {
@@ -3185,7 +3186,14 @@ async fn run_quickstart_cli(
         },
     };
 
-    match Box::pin(apply_with_surface(submission, &mut cfg, Surface::Cli)).await {
+    match Box::pin(apply_with_surface(
+        submission,
+        &mut cfg,
+        Surface::Cli,
+        available,
+    ))
+    .await
+    {
         Ok(zeroclaw_runtime::quickstart::QuickstartApplyOutcome::Applied(applied)) => {
             println!();
             println!(
@@ -9513,6 +9521,15 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 cmd
             })
         });
+        let cmd = cmd.mut_subcommand("service", |cmd| {
+            cmd.mut_subcommand("install", |cmd| {
+                cmd.mut_arg("pass_env", |arg| {
+                    arg.help(crate::i18n::get_required_cli_string(
+                        "cli-service-install-pass-env-help",
+                    ))
+                })
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -9703,6 +9720,105 @@ fn install_daemon_sigbus_reset() -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("installing the SIGBUS reset action");
     }
     Ok(())
+}
+
+/// One-shot report commands whose output operators and agents routinely pipe
+/// into `head`, `grep -m`, or a pager that exits early. Rust ignores `SIGPIPE`
+/// at startup, so once the reader is gone every `println!` fails with `EPIPE`
+/// and panics; the release profile's `panic = "abort"` then turns that panic
+/// into a `SIGABRT` core. `zeroclaw cron list | head` dumped core on every run
+/// this way while printing output that looked complete.
+///
+/// For these commands the conventional Unix behaviour, terminating quietly on
+/// `SIGPIPE`, is the right one. Commands that mutate configuration, stay
+/// resident, or drive the agent runtime (daemon, gateway, ACP, an interactive
+/// agent, eval) keep the ignored disposition on purpose: they write to child
+/// processes and stdio protocols, where a vanished peer must surface as an
+/// error they already handle rather than as a fatal signal. This is an
+/// allow-list so that a command left out keeps today's behaviour instead of
+/// gaining a new way to die.
+#[cfg(unix)]
+fn restores_default_sigpipe(command: &Commands) -> bool {
+    match command {
+        Commands::Status { .. }
+        | Commands::Browse { .. }
+        | Commands::Integrations { .. }
+        | Commands::Completions { .. }
+        | Commands::MarkdownHelp
+        | Commands::MarkdownSchema => true,
+        Commands::Doctor { doctor_command } => matches!(
+            doctor_command,
+            None | Some(DoctorCommands::Models { .. } | DoctorCommands::Traces { .. })
+        ),
+        Commands::Cron { cron_command } => matches!(cron_command, CronCommands::List),
+        Commands::Channel { channel_command } => {
+            matches!(channel_command, ChannelCommands::List)
+        }
+        Commands::Channels { channels_command } => {
+            matches!(channels_command, ChannelsCommands::List { .. })
+        }
+        Commands::Agents { agents_command } => {
+            matches!(agents_command, AgentsCommands::List)
+        }
+        Commands::Providers { providers_command } => {
+            matches!(
+                providers_command,
+                None | Some(ProvidersCommands::List { .. })
+            )
+        }
+        Commands::Models { model_command } => matches!(
+            model_command,
+            ModelCommands::List { .. } | ModelCommands::Status
+        ),
+        Commands::Skills { skill_command } => matches!(skill_command, SkillCommands::List { .. }),
+        Commands::Sop { sop_command } => matches!(
+            sop_command,
+            SopCommands::List
+                | SopCommands::Show { .. }
+                | SopCommands::Pending
+                | SopCommands::Logs { .. }
+                | SopCommands::Graph { .. }
+        ),
+        Commands::Memory { memory_command } => matches!(
+            memory_command,
+            MemoryCommands::List { .. } | MemoryCommands::Get { .. } | MemoryCommands::Stats
+        ),
+        Commands::Config { config_command } => matches!(
+            config_command,
+            ConfigCommands::Schema { .. }
+                | ConfigCommands::List { .. }
+                | ConfigCommands::Get { .. }
+                | ConfigCommands::Docs
+        ),
+        Commands::Auth { auth_command } => {
+            matches!(auth_command, AuthCommands::List | AuthCommands::Status)
+        }
+        #[cfg(feature = "agent-runtime")]
+        Commands::Security { security_command } => matches!(
+            security_command,
+            SecurityCommands::Status { .. } | SecurityCommands::ListClientCerts { .. }
+        ),
+        #[cfg(feature = "plugins-wasm")]
+        Commands::Plugin { plugin_command } => matches!(
+            plugin_command,
+            PluginCommands::List { .. }
+                | PluginCommands::Search { .. }
+                | PluginCommands::Info { .. }
+        ),
+        _ => false,
+    }
+}
+
+/// Restore the default `SIGPIPE` disposition so a closed stdout terminates the
+/// process quietly instead of aborting it. See [`restores_default_sigpipe`].
+#[cfg(unix)]
+fn restore_default_sigpipe() {
+    // SAFETY: `signal` with `SIG_DFL` only changes the process-wide disposition
+    // of `SIGPIPE`; it installs no handler that could run on any thread, and it
+    // is called once before the selected command writes anything.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
 }
 
 fn main() -> Result<()> {
@@ -10412,6 +10528,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     }
 
     let cli = Cli::from_arg_matches(&cmd.get_matches()).map_err(|e| e.exit())?;
+
+    #[cfg(unix)]
+    if restores_default_sigpipe(&cli.command) {
+        restore_default_sigpipe();
+    }
 
     if let Some(config_dir) = &cli.config_dir
         && config_dir.trim().is_empty()
@@ -11456,8 +11577,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                 }
             }
-            let port = port.unwrap_or(config.gateway.port);
-            let host = host.unwrap_or_else(|| config.gateway.host.clone());
+            let (port_override, host_override) = (port, host);
+            let (port, host) = resolve_gateway_addr(&config, port_override, host_override.clone());
             if port == 0 {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -11586,11 +11707,17 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
                 #[cfg(feature = "agent-runtime")]
+                registry.register_channel_availability(
+                    zeroclaw_channels::listing::is_channel_type_compiled,
+                );
+                #[cfg(feature = "agent-runtime")]
                 registry.register_channel_registry_clearer(std::sync::Arc::new(|| {
                     zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
                 }));
 
                 let mut iteration_config = current_config.clone();
+                let (port, host) =
+                    resolve_gateway_addr(&iteration_config, port_override, host_override.clone());
                 iteration_config.gateway.host = host.clone();
                 if port != 0 {
                     iteration_config.gateway.port = port;
@@ -11774,6 +11901,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 authority,
                                 sop_driver_handles,
                             )
+                            .with_pinned_port(port_override.is_some())
                             .with_session_coordination(gateway_sessions);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
@@ -18688,6 +18816,51 @@ mod tests {
         assert_eq!(device_poll_wait(60, Duration::ZERO), Duration::ZERO);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn report_commands_restore_default_sigpipe() {
+        for args in [
+            &["zeroclaw", "cron", "list"][..],
+            &["zeroclaw", "status"],
+            &["zeroclaw", "doctor"],
+            &["zeroclaw", "doctor", "models"],
+            &["zeroclaw", "doctor", "traces"],
+            &["zeroclaw", "channel", "list"],
+            &["zeroclaw", "agents", "list"],
+            &["zeroclaw", "providers"],
+            &["zeroclaw", "memory", "stats"],
+            &["zeroclaw", "config", "get", "gateway.port"],
+            &["zeroclaw", "markdown-help"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                restores_default_sigpipe(&cli.command),
+                "{args:?} should exit quietly when its reader closes early"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resident_runtime_and_mutating_commands_keep_sigpipe_ignored() {
+        for args in [
+            &["zeroclaw", "daemon"][..],
+            &["zeroclaw", "gateway"],
+            &["zeroclaw", "agent", "--agent", "fable", "--message", "hi"],
+            &["zeroclaw", "channel", "start"],
+            &["zeroclaw", "cron", "pause", "job-1"],
+            &["zeroclaw", "doctor", "update-context-windows"],
+            &["zeroclaw", "doctor", "update-context-windows", "--dry-run"],
+            &["zeroclaw", "memory", "clear"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                !restores_default_sigpipe(&cli.command),
+                "{args:?} must keep SIGPIPE ignored so a vanished peer is an error, not a signal"
+            );
+        }
+    }
+
     #[cfg(feature = "agent-runtime")]
     struct SelectorTestTerminal {
         size: Option<(u16, u16)>,
@@ -19826,13 +19999,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_honours_precedence_masking_and_executability() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, id: &str, exec: &Path) {
             let apps = dir.join("applications");
@@ -19877,17 +20045,12 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_skips_lookalike_ordered_before_real_app() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
         std::fs::create_dir_all(&apps).unwrap();
 
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
 
         // A lexically earlier entry (`000...`) with a ZeroClaw Name but a
@@ -19922,13 +20085,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_higher_precedence_hidden_masks_lower_valid() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, body: &str) {
             let apps = dir.join("applications");
@@ -19998,7 +20156,6 @@ mod tests {
     fn discover_desktop_app_skips_special_symlink_and_oversized_entries() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
@@ -20021,10 +20178,7 @@ mod tests {
         assert_eq!(read_desktop_entry(&oversized), None);
 
         let real = dir.path().join("zeroclaw-desktop");
-        std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = std::fs::metadata(&real).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&real, permissions).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &real).unwrap();
         std::fs::write(
             apps.join("zzz-real.desktop"),
             format!(
@@ -20104,13 +20258,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_masks_nested_desktop_file_ids() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_nested_entry(dir: &Path, rel_id: &str, exec: &Path) {
             let full = dir.join("applications").join(rel_id);
@@ -20274,6 +20423,36 @@ mod tests {
                 json: false,
                 standard: true,
             } if version == "0.9.0"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn service_install_cli_parses_comma_delimited_pass_env() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "service",
+            "install",
+            "--pass-env",
+            "PATH,HOME,ZEROCLAW_CUSTOM",
+        ])
+        .expect("service install --pass-env should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Service {
+                service_command: ServiceCommands::Install { pass_env },
+                ..
+            } if pass_env == vec!["PATH", "HOME", "ZEROCLAW_CUSTOM"]
+        ));
+
+        let cli = Cli::try_parse_from(["zeroclaw", "service", "install"])
+            .expect("service install without --pass-env should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Service {
+                service_command: ServiceCommands::Install { pass_env },
+                ..
+            } if pass_env.is_empty()
         ));
     }
 

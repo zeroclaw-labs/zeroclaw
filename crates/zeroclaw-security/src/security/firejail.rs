@@ -277,7 +277,7 @@ impl FirejailSandbox {
             "--nosound",      // No audio
             "--no3d",         // No 3D acceleration
             "--novideo",      // No video devices
-            "--nowheel",      // No input devices
+            "--noinput",      // No input devices
             "--notv",         // No TV devices
             "--noprofile",    // Skip profile loading
             "--quiet",        // Suppress warnings
@@ -428,12 +428,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn firejail_wrap_uses_the_resolved_launcher_identity() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("firejail");
-        std::fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copy an existing binary from a child so this process never writes a
+        // fresh executable, and `--version` still succeeds.
+        let copied = Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+            .arg("/usr/bin/true")
+            .arg(&launcher)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy firejail launcher fixture");
         let launcher = launcher.canonicalize().unwrap();
         let sandbox = FirejailSandbox::for_test();
         assert!(
@@ -477,7 +482,7 @@ mod tests {
             "--nosound",
             "--no3d",
             "--novideo",
-            "--nowheel",
+            "--noinput",
             "--notv",
             "--noprofile",
             "--quiet",
@@ -489,6 +494,10 @@ mod tests {
                 "must include security flag: {flag}"
             );
         }
+        assert!(
+            !args.contains(&"--nowheel".to_string()),
+            "--nowheel is not a Firejail option; input devices are disabled with --noinput"
+        );
     }
 
     #[test]

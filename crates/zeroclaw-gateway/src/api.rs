@@ -472,7 +472,10 @@ pub async fn handle_api_status(
         temperature,
         uptime_seconds: health.uptime_seconds,
         daemon_started_at: zeroclaw_runtime::health::daemon_started_at(),
-        gateway_port: config.gateway.port,
+        gateway_port: state
+            .config_authority
+            .bound_gateway_port()
+            .unwrap_or(config.gateway.port),
         locale,
         memory_backend,
         paired: state.pairing.is_paired(),
@@ -1477,7 +1480,7 @@ pub async fn handle_api_cost(
             keys.push(id);
         }
         let stats = match &state.cost_tracker {
-            Some(tracker) => match tracker.get_conversation_stats(&keys) {
+            Some(tracker) => match tracker.get_conversation_usage(&keys) {
                 Ok(stats) => stats,
                 Err(e) => return summary_failed(e),
             },
@@ -3743,6 +3746,9 @@ pub(crate) mod tests {
         assert_eq!(with["conversation"]["request_count"], 2);
         assert_eq!(with["conversation"]["input_tokens"], 2000);
         assert_eq!(with["conversation"]["cached_input_tokens"], 400);
+        assert_eq!(with["conversation"]["cache_reported_input_tokens"], 2000);
+        assert_eq!(with["conversation"]["reasoning_request_count"], 0);
+        assert!(with["conversation"].get("reasoning_tokens").is_none());
 
         let (status, prefixed) = conversation_cost_response(state.clone(), "gw_chat-1").await;
         assert_eq!(status, StatusCode::OK);
@@ -3757,6 +3763,40 @@ pub(crate) mod tests {
             let (status, _) = conversation_cost_response(state.clone(), invalid).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn api_cost_reports_partial_cache_and_reasoning_without_repricing() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.cost.enabled = true;
+        let tracker =
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+        for (reported, reasoning) in [(true, Some(0)), (false, None)] {
+            let mut usage =
+                zeroclaw_config::cost::TokenUsage::new("test/model", 100, 25, 0, 0., 0., 0.);
+            usage.reasoning_tokens = reasoning;
+            tracker
+                .record_provider_usage_attributed(
+                    usage,
+                    None,
+                    None,
+                    Some("gw_chat-1".into()),
+                    reported,
+                )
+                .unwrap();
+        }
+        let mut state = test_state(config);
+        state.cost_tracker = Some(Arc::new(tracker));
+        let (status, body) = conversation_cost_response(state, "chat-1").await;
+        assert_eq!(status, StatusCode::OK);
+        let c = &body["conversation"];
+        assert_eq!(c["cache_reported_input_tokens"], 100);
+        assert_eq!(c["input_tokens"], 200);
+        assert_eq!(c["reasoning_request_count"], 1);
+        assert_eq!(c["reasoning_tokens"], 0);
+        assert_eq!(c["total_tokens"], 250);
+        assert_eq!(c["cost_usd"], 0.0);
     }
 
     #[tokio::test]

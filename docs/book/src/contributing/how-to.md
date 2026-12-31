@@ -123,7 +123,7 @@ A PR carrying either `risk:high` or `domain:security` needs deep review, a rollb
 
 ## After the PR
 
-**Merge strategy:** squash-merge with the full commit history preserved in the body. See `.claude/skills/squash-merge/SKILL.md` for the exact format: TL;DR: PR title + `(#number)` as the subject, bullet list of original commits as the body.
+**Merge strategy:** squash-merge with the full commit history preserved in the body. See `.agents/skills/squash-merge/SKILL.md` for the exact format: TL;DR: PR title + `(#number)` as the subject, bullet list of original commits as the body.
 
 **Release:** changes land on `master`; `master` does not auto-release. A maintainer bumps the version and tags `vX.Y.Z` when a release ships. You'll see your PR in the CHANGELOG.
 

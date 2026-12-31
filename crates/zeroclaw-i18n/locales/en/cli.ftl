@@ -63,6 +63,7 @@ cli-config-init-about = Initialize unconfigured sections with defaults (enabled=
 cli-config-migrate-about = Migrate config.toml to the current schema version on disk (preserves comments)
 
 cli-service-install-about = Install daemon service unit for auto-start and restart
+cli-service-install-pass-env-help = Comma-separated environment variable names to copy from the current shell into the service file (systemd/launchd only); values are stored in plaintext
 cli-service-start-about = Start daemon service
 cli-service-stop-about = Stop daemon service
 cli-service-restart-about = Restart daemon service to apply latest config
@@ -73,6 +74,7 @@ cli-service-logs-about = Tail daemon service logs
 cli-channel-list-about = List all configured channels
 cli-channel-start-about = Start all configured channels
 cli-channel-doctor-about = Run health checks for configured channels
+channel-doctor-wecom-configuration-only = healthy = configuration check only (the webhook API has no message-free probe); delivery is validated on real sends
 cli-channel-add-about = Add a new channel configuration
 cli-channel-remove-about = Remove a channel configuration
 cli-channel-send-about = Send a one-off message to a configured channel
@@ -617,8 +619,13 @@ cli-self-test-web-dist-dir-pass-literal = {$path} (literal path)
 cli-self-test-web-dist-dir-fail-expansion = WARNING: {$path} — {$reason}; gateway.web_dist_dir is read verbatim, so expand the value yourself (e.g. an absolute path)
 cli-self-test-gateway-not-in-build = not included in this build (CLI-only)
 
-# Service lifecycle warnings.
+# Service lifecycle warnings and environment capture errors.
 cli-service-systemd-linger-disabled-warning = systemd user lingering is disabled. ZeroClaw's user service may stop after logout. Enable it with: loginctl enable-linger {$user}
+cli-service-pass-env-invalid-name = Invalid environment variable name '{$name}'; expected a letter or underscore followed by letters, digits, or underscores
+cli-service-pass-env-missing = Environment variable '{$name}' is not set in the current shell
+cli-service-pass-env-not-unicode = Environment variable '{$name}' does not contain valid Unicode
+cli-service-pass-env-invalid-launchd-value = Environment variable '{$name}' contains a control character that launchd plist XML cannot represent
+cli-service-pass-env-unsupported = --pass-env is only supported for systemd and launchd service installation
 cli-config-lifecycle-dir-not-directory =
     Config lifecycle path {$path} is not a directory. ZeroClaw creates it as a directory, so something else replaced it. Check what it is, remove it, then retry:
     {$command}
@@ -903,6 +910,7 @@ cli-quickstart-error-no-profile = no `{$alias}` profile configured
 cli-quickstart-error-unknown-risk-preset = unknown risk preset `{$preset}`
 cli-quickstart-error-unknown-runtime-preset = unknown runtime preset `{$preset}`
 cli-quickstart-error-channel-bound = channel `{$reference}` is already bound to agent `{$owner}`
+cli-quickstart-error-channel-not-compiled = channel type `{$kind}` is not compiled into this binary
 cli-quickstart-error-channel-required = channel type and alias are required
 cli-quickstart-error-channel-field-not-advertised = channel field `{$field}` is not available in Quickstart
 cli-quickstart-error-channel-token-required = Telegram bot token is required
@@ -1847,6 +1855,11 @@ cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
 cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
 cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
 
+# ── gateway port change in a running daemon ──
+# Returned over RPC and HTTP when a config edit asks the gateway to move to a
+# port it cannot take. The daemon log has the cause, in English.
+gateway-port-unavailable = The gateway could not move to port {$port}, so nothing was saved. The daemon log has the cause.
+
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.
 cli-relay-claim-ok = Daemon claimed as node-id {$node_id} on relay {$relay}. Wrote [relay] to your config; start (or restart) the daemon to register against the relay.
@@ -1904,6 +1917,8 @@ cli-agent-error-provider-connection-local = The local model server at {$endpoint
 cli-agent-error-provider-connection-remote = Cannot reach the model provider at {$endpoint}. Check network access or choose another provider.
 cli-agent-error-provider-connection = Cannot reach the selected model provider. Check network access or choose another provider.
 cli-agent-error-provider-timeout = The selected model provider timed out. Try again or choose another provider.
+cli-agent-error-provider-stream-idle-timeout = The selected model provider sent no data for {$seconds} s (stream idle timeout). Raise timeout_secs above {$seconds} to wait longer, try again, or choose another provider.
+cli-agent-error-provider-stream-idle-timeout-unspecified = The selected model provider sent no data before the stream idle timeout. Try again or choose another provider.
 cli-agent-error-provider-generic = The selected model provider failed. Review provider configuration or choose another provider.
 cli-agent-error-provider-refusal = The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.
 cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.
