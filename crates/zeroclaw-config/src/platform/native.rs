@@ -928,7 +928,11 @@ mod tests {
             );
             // Positive control: the same directory as an absolute entry counts.
             let absolute = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-            assert!(!shell_is_absent(name, [absolute]));
+            assert!(!shell_is_absent(name, [&absolute]));
+            assert!(
+                !shell_is_absent(name, [relative, absolute.as_path()]),
+                "entry {relative:?} must not hide the absolute one"
+            );
         }
     }
 
