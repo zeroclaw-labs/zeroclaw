@@ -47854,8 +47854,8 @@ api_key = "other-key"
                 serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}})
             }
             async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-                assert_eq!(
-                    args["approved"], false,
+                assert!(
+                    args.get("approved").is_none(),
                     "unsupported must not grant approval"
                 );
                 tokio::time::timeout(Duration::from_secs(1), async {

@@ -861,7 +861,7 @@ command = "rm independent-delegate-marker"
         tool_messages.iter().any(|message| {
             message.contains("Command requires explicit approval from an operator")
         }),
-        "built-in shell must still receive approved=false and enforce command policy: {tool_messages:?}"
+        "built-in shell must still enforce command policy without a runtime approval: {tool_messages:?}"
     );
 }
 

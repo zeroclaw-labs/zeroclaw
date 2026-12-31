@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+use super::turn::call_prep::ShellApproval;
 use crate::approval::{ApprovalManager, ApprovalRequirement};
 use crate::observability::{Observer, ObserverEvent};
 use crate::tools::{ActivatedToolSet, Tool};
@@ -433,9 +434,61 @@ pub(crate) async fn execute_one_tool(
         receipt_generator,
         event_tx,
         0,
+        None,
     )
     .await
     .map(|completed| completed.outcome)
+}
+
+tokio::task_local! {
+    // Only the exact reference forwarded through transparent native wrappers
+    // can redeem the decision. ToolExecutionContext::current() returns a clone.
+    static SHELL_INVOCATION: (Arc<ToolExecutionContext>, std::cell::Cell<Option<ShellApproval>>);
+}
+
+pub(crate) fn take_shell_approval(
+    context: &ToolExecutionContext,
+    args: &serde_json::Value,
+) -> Result<bool> {
+    SHELL_INVOCATION
+        .try_with(|(owner, slot)| {
+            if !std::ptr::eq(owner.as_ref(), context) {
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                slot.take().is_some_and(|grant| grant.matches_command(args)),
+                crate::i18n::get_required_cli_string("tool-shell-approval-mismatch")
+            );
+            Ok(true)
+        })
+        .unwrap_or(Ok(false))
+}
+
+async fn invoke_tool(
+    tool: &dyn Tool,
+    args: serde_json::Value,
+    call_id: Option<&str>,
+    context: ToolExecutionContext,
+    approval: Option<ShellApproval>,
+) -> Result<crate::tools::ToolResult> {
+    let Some(grant) = approval.filter(|_| {
+        tool.name() == "shell"
+            && tool.tool_provenance() == ToolProvenance::Native
+            && tool.wrapped_tool_name().is_none()
+    }) else {
+        return context.run(tool.execute_with_context(args, &context)).await;
+    };
+    anyhow::ensure!(
+        grant.matches(call_id, &args),
+        crate::i18n::get_required_cli_string("tool-shell-approval-mismatch")
+    );
+    let owner = Arc::new(context);
+    SHELL_INVOCATION
+        .scope(
+            (owner.clone(), std::cell::Cell::new(Some(grant))),
+            owner.run(tool.execute_with_context(args, &owner)),
+        )
+        .await
 }
 
 async fn execute_one_tool_with_provenance(
@@ -449,6 +502,7 @@ async fn execute_one_tool_with_provenance(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
     max_tool_result_chars: usize,
+    shell_approval: Option<ShellApproval>,
 ) -> Result<CompletedToolExecution> {
     let full_args = call_arguments.to_string();
     let sensitive_session_prompt = is_sensitive_session_prompt_tool(call_name);
@@ -578,7 +632,13 @@ async fn execute_one_tool_with_provenance(
     let execute = scope_parent_turn_events(
         parent_events,
         Box::pin(crate::agent::turn::without_tool_protocol_prompts(
-            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+            invoke_tool(
+                tool,
+                call_arguments.clone(),
+                tool_call_id,
+                context,
+                shell_approval,
+            ),
         )),
     )
     .instrument(tool_span.clone());
@@ -995,6 +1055,7 @@ pub(crate) async fn execute_tools_parallel(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
     max_tool_result_chars: usize,
+    mut approvals: impl Iterator<Item = Option<ShellApproval>>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let futures: Vec<_> = tool_calls
         .iter()
@@ -1010,6 +1071,7 @@ pub(crate) async fn execute_tools_parallel(
                 receipt_generator,
                 event_tx,
                 max_tool_result_chars,
+                approvals.next().flatten(),
             )
         })
         .collect();
@@ -1045,10 +1107,12 @@ pub(crate) async fn execute_tools_sequential(
     event_tx: Option<&Sender<TurnEvent>>,
     max_tool_result_chars: usize,
     mut loop_guard: Option<&mut SequentialLoopGuard>,
+    mut approvals: impl Iterator<Item = Option<ShellApproval>>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
 
     for call in tool_calls {
+        let approval = approvals.next().flatten();
         if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
@@ -1109,6 +1173,7 @@ pub(crate) async fn execute_tools_sequential(
             receipt_generator,
             event_tx,
             max_tool_result_chars,
+            approval,
         )
         .await
         {
@@ -1747,6 +1812,7 @@ mod tests {
             None,
             0,
             Some(&mut guard),
+            std::iter::empty(),
         )
         .await
         .unwrap();
@@ -1813,6 +1879,7 @@ mod tests {
                 None,
                 0,
                 None,
+                std::iter::empty(),
             )
             .await
         })
