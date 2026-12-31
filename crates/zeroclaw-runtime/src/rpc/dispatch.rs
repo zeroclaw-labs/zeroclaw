@@ -8535,7 +8535,7 @@ impl RpcDispatcher {
             Ok(guard)
         };
         let turn = crate::rpc::turn::execute_turn_prepared(
-            agent,
+            (agent, chat_mode.clone()),
             prompt.clone(),
             cancel.clone(),
             TurnAttribution {
@@ -8695,12 +8695,7 @@ impl RpcDispatcher {
             let live_turn_messages = acp_checkpoint_live_messages(&outcome);
             let retained_context = {
                 let agent = live_agent.lock().await;
-                let mut snapshot = agent.retained_context_snapshot();
-                if matches!(outcome, Ok(TurnOutcome::Cancelled { .. })) {
-                    crate::agent::Agent::strip_interruption_marker_from(
-                        &mut snapshot.retained_messages,
-                    );
-                }
+                let snapshot = agent.retained_context_snapshot();
                 (snapshot.retained_messages, snapshot.breadcrumb)
             };
             let checkpoint_result = if let Some(error) = checkpoint_write_error.clone() {
@@ -16301,16 +16296,30 @@ fn conversation_message_entries_with_times(
     for (message_index, message) in messages.iter().enumerate() {
         let created_at = times.get(message_index).cloned().flatten();
         match message {
-            ConversationMessage::Chat(chat) => entries.push(MessageEntry {
-                role: chat.role.clone(),
-                content: chat.content.clone(),
-                kind: MessageEntryKind::Message,
-                tool_call_id: None,
-                tool_name: None,
-                tool_input: None,
-                tool_output: None,
-                created_at: created_at.clone(),
-            }),
+            ConversationMessage::Chat(chat) => {
+                use zeroclaw_infra::acp_session_store::AcpTurnBoundary;
+                let (role, content) = match AcpTurnBoundary::from_message(message) {
+                    Some(AcpTurnBoundary::Failed) => (
+                        "system".into(),
+                        crate::i18n::get_required_cli_string("turn-failed"),
+                    ),
+                    Some(AcpTurnBoundary::Cancelled) => (
+                        "system".into(),
+                        crate::i18n::get_required_cli_string("turn-cancelled-client-rpc"),
+                    ),
+                    None => (chat.role.clone(), chat.content.clone()),
+                };
+                entries.push(MessageEntry {
+                    role,
+                    content,
+                    kind: MessageEntryKind::Message,
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_input: None,
+                    tool_output: None,
+                    created_at: created_at.clone(),
+                });
+            }
             ConversationMessage::AssistantToolCalls {
                 text, tool_calls, ..
             } => {
@@ -17080,33 +17089,11 @@ fn acp_checkpoint_live_messages(
 fn project_acp_transcript_messages(
     mut messages: Vec<ConversationMessage>,
 ) -> Vec<ConversationMessage> {
-    // The Agent appends one terminal synthetic marker on cancellation. Remove
-    // exactly that suffix, preserving any preceding provider text (including a
-    // model-authored copy of the same marker), then record neutral provenance.
-    let interruption = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-    let terminal_suffix = format!("\n\n{interruption}");
-    let partial = match messages.last() {
-        Some(ConversationMessage::Chat(chat)) if chat.role == "assistant" => {
-            if chat.content == interruption {
-                Some(String::new())
-            } else {
-                chat.content
-                    .strip_suffix(&terminal_suffix)
-                    .map(ToOwned::to_owned)
-            }
-        }
-        _ => None,
-    };
-    if let Some(partial) = partial {
-        if partial.is_empty() {
-            messages.pop();
-        } else if let Some(ConversationMessage::Chat(chat)) = messages.last_mut() {
-            chat.content = partial;
-        }
-        messages.push(ConversationMessage::Chat(ChatMessage::system(
-            crate::i18n::get_required_cli_string("turn-stream-interrupted"),
-        )));
-    }
+    // Only a cooperative cancellation with a terminal delta reaches here.
+    // The kernel has already preserved the exact model partial for ACP.
+    messages.push(ConversationMessage::Chat(ChatMessage::system(
+        crate::i18n::get_required_cli_string("turn-stream-interrupted"),
+    )));
     messages
 }
 
@@ -42036,14 +42023,12 @@ mod tests {
     fn acp_cancel_projection_neutralizes_only_the_terminal_synthetic_marker() {
         let marker = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
         let neutral = crate::i18n::get_required_cli_string("turn-stream-interrupted");
-        let authored = format!("model-authored {marker}");
+        let authored = format!("model-authored\n\n{marker}");
         let outcome = Ok(TurnOutcome::Cancelled {
-            partial_text: format!("{authored}\n\n{marker}"),
+            partial_text: authored.clone(),
             messages: vec![
                 ConversationMessage::Chat(ChatMessage::user("question")),
-                ConversationMessage::Chat(ChatMessage::assistant(format!(
-                    "{authored}\n\n{marker}"
-                ))),
+                ConversationMessage::Chat(ChatMessage::assistant(&authored)),
             ],
         });
 
@@ -42066,19 +42051,18 @@ mod tests {
             ConversationMessage::Chat(chat) if chat.content == neutral
         )));
 
-        let model_authored = vec![
-            ConversationMessage::Chat(ChatMessage::assistant(authored.clone())),
-            ConversationMessage::Chat(ChatMessage::assistant("following text")),
-        ];
-        let preserved = project_acp_transcript_messages(model_authored);
-        assert!(matches!(
-            preserved.as_slice(),
-            [
-                ConversationMessage::Chat(authored_message),
-                ConversationMessage::Chat(following_message)
-            ] if authored_message.content == authored
-                && following_message.content == "following text"
-        ));
+        let completed = Ok(TurnOutcome::Completed {
+            text: authored.clone(),
+            safeguard_fallback: None,
+            final_context_limits: None,
+            messages: vec![ConversationMessage::Chat(ChatMessage::assistant(&authored))],
+        });
+        assert_eq!(
+            acp_checkpoint_transcript_messages(&completed)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -45663,6 +45647,43 @@ mod tests {
                 .recover_turn_checkpoint(sid, "must not recover twice")
                 .unwrap()
         );
+
+        // Native ACP may continue the same transcript. The legacy lookalike
+        // remains an answer alongside real typed events and the RPC notice.
+        use zeroclaw_infra::acp_session_store::AcpTurnBoundary;
+        let literal = zeroclaw_infra::acp_session_store::FAILURE_TURN_SENTINEL;
+        acp_store
+            .append_turn(
+                sid,
+                &[
+                    ConversationMessage::Chat(ChatMessage::assistant(literal)),
+                    AcpTurnBoundary::Failed.message(),
+                    AcpTurnBoundary::Cancelled.message(),
+                ],
+            )
+            .unwrap();
+        let page = dispatcher
+            .handle_session_messages_for_test(&json!({
+                "session_id": sid, "cursor": null, "limit": 5,
+            }))
+            .await
+            .unwrap();
+        let full = dispatcher
+            .handle_session_messages_for_test(&json!({"session_id": sid}))
+            .await
+            .unwrap();
+        assert_eq!(page["messages"], full["messages"]);
+        let rows = full["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[2]["role"], "assistant");
+        assert_eq!(rows[2]["content"], literal);
+        for (row, key) in [
+            (&rows[3], "turn-failed"),
+            (&rows[4], "turn-cancelled-client-rpc"),
+        ] {
+            assert_eq!(row["role"], "system");
+            assert_eq!(row["content"], crate::i18n::get_required_cli_string(key));
+        }
     }
 
     #[tokio::test]
@@ -46538,18 +46559,22 @@ mod tests {
 
         let neutral = crate::i18n::get_required_cli_string("turn-stream-interrupted");
         let synthetic = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
+        let authored = format!("partial model answer\n\n{synthetic}");
+        assert_eq!(first_result["content"], authored);
         let durable = acp_store.load_session(sid).unwrap().unwrap();
         let retained = durable
             .retained_context
             .as_ref()
             .expect("cancel finalization saves provider context");
-        assert!(
-            !serde_json::to_string(retained)
+        assert_eq!(
+            serde_json::to_string(retained)
                 .unwrap()
-                .contains(&synthetic)
+                .matches(&synthetic)
+                .count(),
+            1
         );
         assert!(retained.iter().any(|message| matches!(message,
-            ConversationMessage::Chat(chat) if chat.content == "partial model answer")));
+            ConversationMessage::Chat(chat) if chat.content == authored)));
         let reopened = zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap();
         assert_eq!(
             serde_json::to_value(
@@ -46569,7 +46594,7 @@ mod tests {
         )));
         assert!(!durable.messages.iter().any(|message| matches!(
             message,
-            ConversationMessage::Chat(chat) if chat.content.contains(&synthetic)
+            ConversationMessage::Chat(chat) if (chat.content.contains(&synthetic) && chat.content != authored)
         )));
 
         let follow_up_handle = dispatcher.spawn_handle();
@@ -46601,11 +46626,11 @@ mod tests {
             )));
             assert!(follow_up_request.iter().any(|message| matches!(
                 message,
-                chat if chat.content == "partial model answer"
+                chat if chat.content == authored
             )));
             assert!(!follow_up_request.iter().any(|message| matches!(
                 message,
-                chat if chat.content.contains(&synthetic) || chat.content.contains(&neutral)
+                chat if (chat.content.contains(&synthetic) && chat.content != authored) || chat.content.contains(&neutral)
             )));
         }
         assert!(
@@ -46671,11 +46696,11 @@ mod tests {
         )));
         assert!(rehydrated_seen[0].iter().any(|message| matches!(
             message,
-            chat if chat.content == "partial model answer"
+            chat if chat.content == authored
         )));
         assert!(!rehydrated_seen[0].iter().any(|message| matches!(
             message,
-            chat if chat.content.contains(&synthetic) || chat.content.contains(&neutral)
+            chat if (chat.content.contains(&synthetic) && chat.content != authored) || chat.content.contains(&neutral)
         )));
     }
 
@@ -55984,7 +56009,10 @@ mod tests {
                 let first = futures_util::stream::once(async move {
                     let _ = chunk_seen.send(());
                     Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
-                        zeroclaw_providers::traits::StreamChunk::delta("partial model answer"),
+                        zeroclaw_providers::traits::StreamChunk::delta(format!(
+                            "partial model answer\n\n{}",
+                            crate::i18n::get_required_cli_string("turn-interrupted-by-user")
+                        )),
                     ))
                 });
                 return first.chain(futures_util::stream::pending()).boxed();

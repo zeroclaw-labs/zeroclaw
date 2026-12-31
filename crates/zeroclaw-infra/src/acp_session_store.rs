@@ -13,10 +13,47 @@ use zeroclaw_log::{Action, EventOutcome};
 
 const MAX_PERSISTED_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// Reserved assistant row marking a failed ACP turn. Keeping it independent
-/// of locale lets ACP restore recognize failures and omit rejected attachments
-/// from the next provider request. WebChat displays the error separately.
+/// Legacy v1 marker. New assistant messages can contain this text verbatim.
 pub const FAILURE_TURN_SENTINEL: &str = "zeroclaw.acp.turn-failed.v1";
+
+/// Only the ACP terminal writer creates these roles. Neither assistant text
+/// nor provider-issued tool IDs participate in classification after upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpTurnBoundary {
+    Failed,
+    Cancelled,
+}
+
+impl AcpTurnBoundary {
+    const FAILED: &str = "__zeroclaw_acp_failed__";
+    const CANCELLED: &str = "__zeroclaw_acp_cancelled__";
+
+    pub fn message(self) -> ConversationMessage {
+        ConversationMessage::Chat(ChatMessage {
+            role: match self {
+                Self::Failed => Self::FAILED,
+                Self::Cancelled => Self::CANCELLED,
+            }
+            .into(),
+            content: String::new(),
+        })
+    }
+
+    pub fn from_message(message: &ConversationMessage) -> Option<Self> {
+        let ConversationMessage::Chat(chat) = message else {
+            return None;
+        };
+        Self::from_role(&chat.role)
+    }
+
+    fn from_role(role: &str) -> Option<Self> {
+        match role {
+            Self::FAILED => Some(Self::Failed),
+            Self::CANCELLED => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
 
 /// The requested ACP session ID is already in use or reserved for import.
 #[derive(Debug)]
@@ -507,9 +544,40 @@ impl AcpSessionStore {
         Self::ensure_turn_checkpoint_started_at_column(&conn)
             .context("Failed to migrate ACP turn checkpoint start time")?;
 
+        Self::migrate_terminal_roles(&mut conn).context("Failed to migrate ACP terminal roles")?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// v1 used ordinary assistant rows and a single synthetic tool call.
+    /// Exact historical collisions are indistinguishable. Interpret them once,
+    /// under the same write lock as the version change. Preserve row IDs,
+    /// timestamps, counts and the original payload (including the tool child).
+    fn migrate_terminal_roles(conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            tx.execute(
+                "UPDATE acp_messages SET role = ?1
+                 WHERE role = 'assistant' AND content = ?2 AND reasoning_content IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM acp_tool_calls WHERE message_id = acp_messages.id)",
+                params![AcpTurnBoundary::FAILED, FAILURE_TURN_SENTINEL],
+            )?;
+            tx.execute(
+                "UPDATE acp_messages SET role = ?1
+                 WHERE role = 'assistant' AND content = '' AND reasoning_content IS NULL
+                   AND id IN (SELECT message_id FROM acp_tool_calls
+                              WHERE event_kind = 'in' AND tool_name = 'turn-cancelled'
+                                AND tool_call_id = 'zeroclaw.acp.turn-cancelled.v1' AND payload = '{}')
+                   AND (SELECT COUNT(*) FROM acp_tool_calls WHERE message_id = acp_messages.id) = 1",
+                [AcpTurnBoundary::CANCELLED],
+            )?;
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn ensure_legacy_import_pending_column(conn: &mut Connection) -> Result<()> {
@@ -1790,10 +1858,10 @@ impl AcpSessionStore {
              FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
              WHERE s.session_uuid = ?1 AND s.principal_id IS NULL AND s.killed_at IS NULL
                AND s.interaction_surface = 'webchat'
-               AND (m.role = 'user' OR (m.role = 'assistant' AND m.content NOT IN ('', ?2)))
+               AND (m.role = 'user' OR (m.role = 'assistant' AND m.content != ''))
              ORDER BY m.id",
         )?;
-        let rows = query.query_map(params![id, FAILURE_TURN_SENTINEL], |row| {
+        let rows = query.query_map([id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2094,6 +2162,14 @@ impl AcpSessionStore {
         let mut out = Vec::with_capacity(msg_rows.len());
         let mut times = Vec::with_capacity(msg_rows.len());
         for (msg_id, role, content, reasoning_content, row_created_at) in msg_rows {
+            if AcpTurnBoundary::from_role(&role).is_some() {
+                out.push(ConversationMessage::Chat(ChatMessage {
+                    role,
+                    content: String::new(),
+                }));
+                times.push(row_created_at);
+                continue;
+            }
             // Split this message's tool_calls into ins and outs preserving order.
             let mut ins: Vec<ToolCall> = Vec::new();
             let mut outs: Vec<ToolResultMessage> = Vec::new();
@@ -2419,17 +2495,19 @@ impl AcpSessionStore {
                             "SELECT tc.event_kind
                                FROM acp_tool_calls tc
                                JOIN acp_messages m ON m.id = tc.message_id
-                              WHERE m.session_id = ?1 AND tc.tool_call_id = ?2
+                              WHERE m.session_id = ?1 AND m.role = 'assistant' AND tc.tool_call_id = ?2
                               ORDER BY tc.id",
                         )
                         .context("Failed to prepare tool call history query")?;
                     for result in results {
                         let tool_name: String = tx
                             .query_row(
-                                "SELECT tool_name FROM acp_tool_calls
-                                 WHERE tool_call_id = ?1 AND event_kind = 'in'
-                                 ORDER BY id DESC LIMIT 1",
-                                params![result.tool_call_id],
+                                "SELECT tc.tool_name FROM acp_tool_calls tc
+                                 JOIN acp_messages m ON m.id = tc.message_id
+                                 WHERE tc.tool_call_id = ?1 AND tc.event_kind = 'in'
+                                   AND m.session_id = ?2 AND m.role = 'assistant'
+                                 ORDER BY tc.id DESC LIMIT 1",
+                                params![result.tool_call_id, session_id],
                                 |row| row.get(0),
                             )
                             .unwrap_or_else(|_| String::from("unknown"));
@@ -2646,7 +2724,9 @@ impl AcpSessionStore {
         session_uuid: &str,
         messages: &[ConversationMessage],
     ) -> Result<()> {
-        self.replace_messages_inner(session_uuid, messages, None)
+        self.replace_messages_inner(session_uuid, None, |_, _, _| {
+            Ok(std::borrow::Cow::Borrowed(messages))
+        })
     }
 
     pub fn replace_messages_and_breadcrumb(
@@ -2655,7 +2735,37 @@ impl AcpSessionStore {
         messages: &[ConversationMessage],
         breadcrumb_present: bool,
     ) -> Result<()> {
-        self.replace_messages_inner(session_uuid, messages, Some(breadcrumb_present))
+        self.replace_messages_inner(session_uuid, Some(breadcrumb_present), |_, _, _| {
+            Ok(std::borrow::Cow::Borrowed(messages))
+        })
+    }
+
+    /// Derive a trimmed client transcript from the stored rows while holding
+    /// the replacement write lock. A failed projection leaves the rows intact.
+    pub fn replace_trimmed_transcript(
+        &self,
+        session_uuid: &str,
+        breadcrumb_present: bool,
+        project: impl FnOnce(Vec<ConversationMessage>) -> Result<Vec<ConversationMessage>>,
+    ) -> Result<()> {
+        self.replace_messages_inner(session_uuid, Some(breadcrumb_present), |tx, id, entries| {
+            // Timestamp alignment already read every chat row and its child
+            // metadata. Only tool transcripts need full payload decoding.
+            let messages = if entries.iter().all(|entry| entry.children.is_empty()) {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        ConversationMessage::Chat(ChatMessage {
+                            role: entry.role.clone(),
+                            content: entry.content.clone(),
+                        })
+                    })
+                    .collect()
+            } else {
+                Self::load_messages(tx, id)?
+            };
+            project(messages).map(std::borrow::Cow::Owned)
+        })
     }
 
     /// Read a session's visible rows as [`StoredEntry`] values, in transcript
@@ -2686,8 +2796,14 @@ impl AcpSessionStore {
             })
             .context("Failed to read stored message rows")?;
         for row in msg_rows {
-            let entry = row.context("Failed to read stored message row")?;
-            index_of.insert(entry.message_id, entries.len());
+            let mut entry = row.context("Failed to read stored message row")?;
+            // Normalize v1 payloads exactly as a full read does. They are
+            // neither visible text nor children of a real assistant call.
+            if AcpTurnBoundary::from_role(&entry.role).is_some() {
+                entry.content.clear();
+            } else {
+                index_of.insert(entry.message_id, entries.len());
+            }
             entries.push(entry);
         }
         let mut child_stmt = conn
@@ -2818,11 +2934,15 @@ impl AcpSessionStore {
         Ok(())
     }
 
-    fn replace_messages_inner(
+    fn replace_messages_inner<'a>(
         &self,
         session_uuid: &str,
-        messages: &[ConversationMessage],
         breadcrumb_present: Option<bool>,
+        project: impl FnOnce(
+            &Transaction<'_>,
+            i64,
+            &[StoredEntry],
+        ) -> Result<std::borrow::Cow<'a, [ConversationMessage]>>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock();
@@ -2836,6 +2956,7 @@ impl AcpSessionStore {
         // Read what is about to be deleted: a row the new transcript carries
         // forward keeps the time it was first persisted.
         let old_entries = Self::load_stored_entries(&tx, session_id)?;
+        let messages = project(&tx, session_id, &old_entries)?;
         let old_has_breadcrumb = if old_entries.is_empty() {
             false
         } else {
@@ -2868,7 +2989,7 @@ impl AcpSessionStore {
         // inside insert_messages starts from an empty open-call balance and
         // its return value is the projected entry count of the new
         // transcript as a whole: the counter is set to it, not incremented.
-        let projected_count = Self::insert_messages(&tx, session_id, messages, &now, None)?;
+        let projected_count = Self::insert_messages(&tx, session_id, &messages, &now, None)?;
         if !old_entries.is_empty() {
             // Both sides are read back from the rows, so they have the same
             // persisted shape whatever the input did (omitted system rows,
@@ -3658,7 +3779,9 @@ impl AcpSessionStore {
         while index < messages.len() {
             match &messages[index] {
                 ConversationMessage::Chat(chat)
-                    if chat.role == "system" || chat.role == SYNTHETIC_INTERRUPTION_ROLE =>
+                    if chat.role == "system"
+                        || chat.role == SYNTHETIC_INTERRUPTION_ROLE
+                        || AcpTurnBoundary::from_message(&messages[index]).is_some() =>
                 {
                     index += 1;
                 }
@@ -4342,7 +4465,7 @@ impl ProjectedGroup {
                 "SELECT tc.tool_call_id
                  FROM acp_tool_calls tc
                  JOIN acp_messages m ON m.id = tc.message_id
-                 WHERE m.session_id = ? AND m.id <= ? AND m.id != ?
+                 WHERE m.session_id = ? AND m.id <= ? AND m.id != ? AND m.role = 'assistant'
                    AND tc.tool_call_id IN ({placeholders})
                  LIMIT 1"
             );
@@ -4381,13 +4504,15 @@ fn load_projected_group(
         params![message_id],
         |row| row.get(0),
     )?;
-    if !has_tool_events {
+    // A migrated cancellation retains its old tool child for compatibility.
+    let terminal = AcpTurnBoundary::from_role(&role).is_some();
+    if !has_tool_events || terminal {
         return Ok(ProjectedGroup {
             message_id,
             role,
-            content,
+            content: if terminal { String::new() } else { content },
             reasoning_content,
-            has_tool_events,
+            has_tool_events: false,
             input_count: 0,
             unmatched_output_count: 0,
         });
@@ -5379,22 +5504,25 @@ mod tests {
                 .append_operator_webchat_message("operator", "reply")
                 .unwrap()
         );
-        // Assistant failure sentinels stay hidden from dashboard history, while
-        // identical literal text typed by the user remains visible.
+        // Only genuine boundaries stay hidden from dashboard history.
         store
             .append_turn(
                 "operator",
                 &[
                     ConversationMessage::Chat(ChatMessage::assistant(FAILURE_TURN_SENTINEL)),
                     ConversationMessage::Chat(ChatMessage::user(FAILURE_TURN_SENTINEL)),
+                    AcpTurnBoundary::Failed.message(),
+                    AcpTurnBoundary::Cancelled.message(),
                 ],
             )
             .unwrap();
         let rows = store.operator_webchat_history("operator").unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].message.content, "reply");
-        assert_eq!(rows[1].message.role, "user");
+        assert_eq!(rows[1].message.role, "assistant");
         assert_eq!(rows[1].message.content, FAILURE_TURN_SENTINEL);
+        assert_eq!(rows[2].message.role, "user");
+        assert_eq!(rows[2].message.content, FAILURE_TURN_SENTINEL);
         let sessions = store.operator_webchats().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].0.session_uuid, "operator");
@@ -5607,6 +5735,76 @@ mod tests {
     fn set_plan_errors_for_unknown_session() {
         let (_tmp, store) = open_store();
         assert!(store.set_plan("nope", &[]).is_err());
+    }
+
+    #[test]
+    fn terminal_roles_upgrade_once_and_survive_rewrites_and_cursor_reads() {
+        let (tmp, store) = open_store();
+        let sid = "terminal-roles";
+        store.create_session(sid, "default", "/tmp", None).unwrap();
+        let legacy = [
+            ConversationMessage::Chat(ChatMessage::assistant(FAILURE_TURN_SENTINEL)),
+            ConversationMessage::AssistantToolCalls {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "zeroclaw.acp.turn-cancelled.v1".into(),
+                    name: "turn-cancelled".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                reasoning_content: None,
+            },
+        ];
+        // Reproduce the unversioned database and both exact v1 encodings.
+        store.append_turn(sid, &legacy).unwrap();
+        store
+            .conn
+            .lock()
+            .pragma_update(None, "user_version", 0)
+            .unwrap();
+        drop(store);
+        let store = AcpSessionStore::new(tmp.path()).unwrap();
+        let upgraded = store.load_session(sid).unwrap().unwrap();
+        assert_eq!(
+            AcpTurnBoundary::from_message(&upgraded.messages[0]),
+            Some(AcpTurnBoundary::Failed)
+        );
+        assert_eq!(
+            AcpTurnBoundary::from_message(&upgraded.messages[1]),
+            Some(AcpTurnBoundary::Cancelled)
+        );
+        let page = store.load_message_page(sid, 2, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(&page.messages).unwrap(),
+            serde_json::to_value(&upgraded.messages).unwrap()
+        );
+        assert_eq!(page.message_created_at, upgraded.message_created_at);
+        assert!(AcpSessionStore::provider_safe_history(&page.messages).is_empty());
+
+        // The very same payloads from a current assistant are ordinary
+        // messages, even after authoritative replacement and another reopen.
+        store.append_turn(sid, &legacy).unwrap();
+        let mut messages = upgraded.messages;
+        messages.extend(legacy);
+        let before = store.load_message_page(sid, 4, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(before.messages).unwrap(),
+            serde_json::to_value(&messages).unwrap()
+        );
+        store.replace_messages(sid, &messages).unwrap();
+        drop(store);
+        let store = AcpSessionStore::new(tmp.path()).unwrap();
+        let restored = store.load_session(sid).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.messages).unwrap(),
+            serde_json::to_value(&messages).unwrap()
+        );
+        assert_eq!(restored.message_created_at, before.message_created_at);
+        assert_eq!(store.projected_message_count(sid).unwrap(), Some(4));
+        assert_eq!(
+            serde_json::to_value(store.load_message_page(sid, 4, None).unwrap().messages).unwrap(),
+            serde_json::to_value(&messages).unwrap()
+        );
     }
 
     #[test]

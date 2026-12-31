@@ -125,7 +125,7 @@ where
     Fut: std::future::Future<Output = ()> + Send,
 {
     execute_turn_prepared(
-        agent,
+        (agent, crate::rpc::types::ChatMode::Chat),
         prompt,
         cancel,
         attribution,
@@ -140,7 +140,7 @@ where
 }
 
 pub async fn execute_turn_prepared<F, Fut, P, Prep>(
-    agent: Arc<Mutex<Agent>>,
+    (agent, chat_mode): (Arc<Mutex<Agent>>, crate::rpc::types::ChatMode),
     prompt: String,
     cancel: CancellationToken,
     attribution: TurnAttribution,
@@ -234,14 +234,32 @@ where
                         local_file_diffs,
                         TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                             cost_context,
-                            guard
-                                .turn_streamed_for_bridge(
-                                    &prompt,
-                                    event_tx,
-                                    Some(cancel_clone),
-                                    steering_rx.as_mut(),
-                                )
-                                .instrument(span),
+                            async {
+                                match chat_mode {
+                                    crate::rpc::types::ChatMode::Acp => {
+                                        guard
+                                            .turn_streamed_for_acp(
+                                                &prompt,
+                                                event_tx,
+                                                Some(cancel_clone),
+                                                steering_rx.as_mut(),
+                                                true,
+                                            )
+                                            .await
+                                    }
+                                    crate::rpc::types::ChatMode::Chat => {
+                                        guard
+                                            .turn_streamed_for_bridge(
+                                                &prompt,
+                                                event_tx,
+                                                Some(cancel_clone),
+                                                steering_rx.as_mut(),
+                                            )
+                                            .await
+                                    }
+                                }
+                            }
+                            .instrument(span),
                         ),
                     )
                     .await
