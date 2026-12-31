@@ -512,18 +512,6 @@ fn leading_version_number(s: &str) -> Option<(u32, &str)> {
     Some((number.parse().ok()?, rest))
 }
 
-/// Characters legal between `data:` and `;base64,` in a data URI header: the
-/// media type plus any parameters. Whitespace, commas and brackets are excluded
-/// so a stray `data:` in prose cannot claim a `;base64,` further down the string.
-fn is_data_uri_header_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '+' | '-' | '.' | '_' | ';' | '=')
-}
-
-/// The standard base64 alphabet plus its padding character.
-fn is_base64_payload_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=')
-}
-
 #[derive(Debug, Serialize)]
 struct NativeMessage {
     role: String,

@@ -694,18 +694,6 @@ fn trim_string_in_place(mut value: String) -> String {
     value
 }
 
-/// True when `content` holds an image marker, terminated or not.
-///
-/// This is how a provider adapter tells *residue of this crate's own marker
-/// normalization* from a data URI the author wrote deliberately. An
-/// Bounded unterminated markers are copied through by
-/// [`parse_image_markers`] verbatim, prefix included, so the prefix is present
-/// in both the input and cleaned output whenever residue is possible. An
-/// over-ceiling unterminated marker is replaced by a fixed note instead.
-pub(crate) fn carries_image_marker(content: &str) -> bool {
-    content.contains(IMAGE_MARKER_PREFIX)
-}
-
 #[derive(Default)]
 struct ParsedImageMarkers {
     cleaned: String,
