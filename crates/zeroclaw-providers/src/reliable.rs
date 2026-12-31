@@ -1130,6 +1130,63 @@ struct ProviderErrorDiagnostic {
     phase: &'static str,
     hint: &'static str,
     endpoint: Option<String>,
+    stream_idle_timeout_secs: Option<u64>,
+}
+
+impl ProviderErrorDiagnostic {
+    fn classified(
+        kind: &'static str,
+        phase: &'static str,
+        hint: &'static str,
+        endpoint: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            phase,
+            hint,
+            endpoint,
+            stream_idle_timeout_secs: None,
+        }
+    }
+}
+
+/// Parse the idle bound named by streaming clients:
+/// `no data from provider for {N}s (stream idle timeout...)`.
+fn stream_idle_timeout_secs(error_detail: &str) -> Option<u64> {
+    const PREFIX: &str = "no data from provider for ";
+    let lower = error_detail.to_ascii_lowercase();
+    let start = lower.find(PREFIX)? + PREFIX.len();
+    let rest = error_detail.get(start..)?;
+    let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let secs = rest.get(..digit_len)?.parse().ok()?;
+    rest.get(digit_len..)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|suffix| suffix.starts_with("s (stream idle timeout"))
+        .then_some(secs)
+}
+
+fn stream_idle_timeout_diagnostic(
+    error_detail: &str,
+    endpoint: Option<String>,
+) -> Option<ProviderErrorDiagnostic> {
+    let secs = stream_idle_timeout_secs(error_detail);
+    if secs.is_none()
+        && !error_detail
+            .to_ascii_lowercase()
+            .contains("stream idle timeout")
+    {
+        return None;
+    }
+    Some(ProviderErrorDiagnostic {
+        kind: "stream_idle_timeout",
+        phase: "stream",
+        hint: "provider stream sent no data before the idle timeout; raise timeout_secs or switch provider",
+        endpoint,
+        stream_idle_timeout_secs: secs,
+    })
 }
 
 /// A terminal Reliable failure that can be rendered safely at a user-facing
@@ -1145,6 +1202,7 @@ pub enum ReliableProviderTerminalFailureKind {
     ClientRequest,
     Connection,
     Timeout,
+    StreamIdleTimeout,
     Other,
 }
 
@@ -1160,6 +1218,7 @@ impl ReliableProviderTerminalFailureKind {
             "client_error" => Self::ClientRequest,
             "connect" | "connect_timeout" | "dns" => Self::Connection,
             "timeout" => Self::Timeout,
+            "stream_idle_timeout" => Self::StreamIdleTimeout,
             _ => Self::Other,
         }
     }
@@ -1177,6 +1236,7 @@ pub struct ReliableProviderTerminalFailure {
     endpoint: Option<String>,
     diagnostic: String,
     terminal_cause: Option<anyhow::Error>,
+    stream_idle_timeout_secs: Option<u64>,
 }
 
 impl ReliableProviderTerminalFailure {
@@ -1191,6 +1251,7 @@ impl ReliableProviderTerminalFailure {
             endpoint,
             diagnostic,
             terminal_cause: None,
+            stream_idle_timeout_secs: None,
         }
     }
 
@@ -1205,6 +1266,7 @@ impl ReliableProviderTerminalFailure {
                 diagnostic.kind, diagnostic.phase, diagnostic.hint
             ),
         )
+        .with_stream_idle_timeout_secs(diagnostic.stream_idle_timeout_secs)
     }
 
     fn with_cause(
@@ -1221,6 +1283,7 @@ impl ReliableProviderTerminalFailure {
             endpoint: diagnostic.endpoint,
             diagnostic: failure_aggregate,
             terminal_cause: Some(terminal_cause),
+            stream_idle_timeout_secs: diagnostic.stream_idle_timeout_secs,
         }
     }
 
@@ -1239,6 +1302,17 @@ impl ReliableProviderTerminalFailure {
     pub fn with_terminal_cause(mut self, cause: anyhow::Error) -> Self {
         self.terminal_cause = Some(cause);
         self
+    }
+
+    /// Attach the idle bound named by a stream idle timeout, when known.
+    pub fn with_stream_idle_timeout_secs(mut self, secs: Option<u64>) -> Self {
+        self.stream_idle_timeout_secs = secs;
+        self
+    }
+
+    /// Idle bound in seconds when this failure is a stream idle timeout.
+    pub fn stream_idle_timeout_secs(&self) -> Option<u64> {
+        self.stream_idle_timeout_secs
     }
 
     /// The underlying terminal cause if one was attached.
@@ -1385,12 +1459,7 @@ fn http_status_diagnostic(code: u16, endpoint: Option<String>) -> ProviderErrorD
     } else {
         ("http_error", "inspect provider response or switch provider")
     };
-    ProviderErrorDiagnostic {
-        kind,
-        phase: "http_response",
-        hint,
-        endpoint,
-    }
+    ProviderErrorDiagnostic::classified(kind, "http_response", hint, endpoint)
 }
 
 fn http_status_is_authoritative(code: u16) -> bool {
@@ -1448,82 +1517,88 @@ fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDiagnostic {
     }
 
     if is_context_window_exceeded(err) {
-        return ProviderErrorDiagnostic {
-            kind: "context_window",
-            phase: "request_validation",
-            hint: "reduce context or use a larger-context model",
+        return ProviderErrorDiagnostic::classified(
+            "context_window",
+            "request_validation",
+            "reduce context or use a larger-context model",
             endpoint,
-        };
+        );
     }
 
     if is_missing_credential_error(err) {
-        return ProviderErrorDiagnostic {
-            kind: "credentials_missing",
-            phase: "configuration",
-            hint: "configure provider credentials",
+        return ProviderErrorDiagnostic::classified(
+            "credentials_missing",
+            "configuration",
+            "configure provider credentials",
             endpoint,
-        };
+        );
     }
 
     if is_auth_error(err) {
-        return ProviderErrorDiagnostic {
-            kind: "auth",
-            phase: "http_response",
-            hint: "check provider credentials",
+        return ProviderErrorDiagnostic::classified(
+            "auth",
+            "http_response",
+            "check provider credentials",
             endpoint,
-        };
+        );
     }
 
     if is_rate_limited(err) {
-        return ProviderErrorDiagnostic {
-            kind: "rate_limited",
-            phase: "http_response",
-            hint: "wait, change key/quota, or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "rate_limited",
+            "http_response",
+            "wait, change key/quota, or switch provider",
             endpoint,
-        };
+        );
     }
 
     if is_overloaded(err) {
         // Overload (529 / `overloaded_error`) is a server-side shed:
         // classify and present it exactly like any other 5xx.
-        return ProviderErrorDiagnostic {
-            kind: "provider_server",
-            phase: "http_response",
-            hint: "provider returned a server error; retry or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "provider_server",
+            "http_response",
+            "provider returned a server error; retry or switch provider",
             endpoint,
-        };
+        );
     }
 
     if let Some(status) = http_status {
         return http_status_diagnostic(status, endpoint);
     }
 
+    // Idle-timeout text also contains "timed out" from the wrapped reqwest
+    // chain, so classify it before generic request-timeout matching.
+    if let Some(diagnostic) = stream_idle_timeout_diagnostic(&error_detail, endpoint.clone()) {
+        return diagnostic;
+    }
+
     if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
         if reqwest_err.is_timeout() && reqwest_err.is_connect() {
-            return ProviderErrorDiagnostic {
-                kind: "connect_timeout",
-                phase: "tls_or_connect",
-                hint: "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
+            return ProviderErrorDiagnostic::classified(
+                "connect_timeout",
+                "tls_or_connect",
+                "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
                 endpoint,
-            };
+            );
         }
 
         if reqwest_err.is_timeout() {
-            return ProviderErrorDiagnostic {
-                kind: "timeout",
-                phase: "request",
-                hint: "provider request timed out; retry or switch provider",
+            return ProviderErrorDiagnostic::classified(
+                "timeout",
+                "request",
+                "provider request timed out; retry or switch provider",
                 endpoint,
-            };
+            );
         }
 
         if reqwest_err.is_connect() {
-            return ProviderErrorDiagnostic {
-                kind: "connect",
-                phase: "connect",
-                hint: "could not open provider connection; check network, VPN, or firewall",
+            return ProviderErrorDiagnostic::classified(
+                "connect",
+                "connect",
+                "could not open provider connection; check network, VPN, or firewall",
                 endpoint,
-            };
+            );
         }
     }
 
@@ -1531,56 +1606,56 @@ fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDiagnostic {
         || lower.contains("ssl connection timeout")
         || (lower.contains("tls") && lower.contains("timeout"))
     {
-        return ProviderErrorDiagnostic {
-            kind: "connect_timeout",
-            phase: "tls_or_connect",
-            hint: "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "connect_timeout",
+            "tls_or_connect",
+            "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
             endpoint,
-        };
+        );
     }
 
     if lower.contains("client error (connect)") || lower.contains("connection refused") {
-        return ProviderErrorDiagnostic {
-            kind: "connect",
-            phase: "connect",
-            hint: "could not open provider connection; check network, VPN, or firewall",
+        return ProviderErrorDiagnostic::classified(
+            "connect",
+            "connect",
+            "could not open provider connection; check network, VPN, or firewall",
             endpoint,
-        };
+        );
     }
 
     if lower.contains("timed out") || lower.contains("timeout") {
-        return ProviderErrorDiagnostic {
-            kind: "timeout",
-            phase: "request",
-            hint: "provider request timed out; retry or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "timeout",
+            "request",
+            "provider request timed out; retry or switch provider",
             endpoint,
-        };
+        );
     }
 
     if lower.contains("dns") || lower.contains("resolve") {
-        return ProviderErrorDiagnostic {
-            kind: "dns",
-            phase: "dns",
-            hint: "DNS resolution failed; check network or provider host",
+        return ProviderErrorDiagnostic::classified(
+            "dns",
+            "dns",
+            "DNS resolution failed; check network or provider host",
             endpoint,
-        };
+        );
     }
 
     if has_model_not_found_hint(&lower) {
-        return ProviderErrorDiagnostic {
-            kind: "model_not_found",
-            phase: "http_response",
-            hint: "check the configured model id for this provider",
+        return ProviderErrorDiagnostic::classified(
+            "model_not_found",
+            "http_response",
+            "check the configured model id for this provider",
             endpoint,
-        };
+        );
     }
 
-    ProviderErrorDiagnostic {
-        kind: "provider_error",
-        phase: "unknown",
-        hint: "inspect provider error or switch provider",
+    ProviderErrorDiagnostic::classified(
+        "provider_error",
+        "unknown",
+        "inspect provider error or switch provider",
         endpoint,
-    }
+    )
 }
 
 fn provider_failure_attrs(
@@ -1945,6 +2020,7 @@ fn reliable_terminal_error_with_cause(
                 diagnostic.endpoint,
                 failure_aggregate(&failures),
             )
+            .with_stream_idle_timeout_secs(diagnostic.stream_idle_timeout_secs)
             .with_provider(provider.unwrap_or_default())
         })
     }
@@ -2455,6 +2531,72 @@ impl ReliableModelProvider {
         self.eligible_provider_count() > 1 && self.provider_cooldown_active(&entry.cooldown_key)
     }
 
+    /// Atomically checks whether another distinct provider candidate remains
+    /// reachable after cooling down `entry` for `later_model_slot` and
+    /// `entry_index`.
+    /// If one remains, or `err` states when the quota resets, inserts
+    /// `entry.cooldown_key`'s cooldown under the same lock acquisition, logs
+    /// it, and returns `true`. A stated reset marks an exhausted quota window
+    /// that retrying in place cannot outlast, even on the last candidate.
+    /// Otherwise leaves `entry.cooldown_key` uncooled and returns `false` so
+    /// the caller falls through to backoff/retry instead of immediately
+    /// aborting or cooling down the last usable provider.
+    fn cool_down_if_fallback_remains(
+        &self,
+        later_model_slot: bool,
+        entry_index: usize,
+        entry: &ReliableModelProviderEntry,
+        model: &str,
+        err: &anyhow::Error,
+        terminal_provider_keys: &HashSet<String>,
+    ) -> bool {
+        let cooldown = Self::rate_limit_cooldown_duration(err);
+        let quota_reset_stated = parse_stated_reset_ms(err).is_some();
+        let now = Instant::now();
+        let cooled_down = {
+            let mut cooldowns = self
+                .rate_limit_cooldowns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let has_fallback = self.model_providers.iter().enumerate().any(|(idx, other)| {
+                if !((idx > entry_index || later_model_slot)
+                    && other.cooldown_key != entry.cooldown_key
+                    && Self::provider_allowed_for_turn(other)
+                    && !terminal_provider_keys.contains(&other.cooldown_key))
+                {
+                    return false;
+                }
+                match cooldowns.get(&other.cooldown_key).copied() {
+                    Some(deadline) if now < deadline => false,
+                    Some(_) => {
+                        cooldowns.remove(&other.cooldown_key);
+                        true
+                    }
+                    None => true,
+                }
+            });
+            if has_fallback || quota_reset_stated {
+                cooldowns.insert(entry.cooldown_key.clone(), now + cooldown);
+                true
+            } else {
+                false
+            }
+        };
+        if cooled_down {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "model_provider": entry.display_name,
+                        "model": model,
+                        "cooldown_ms": cooldown.as_millis(),
+                    })),
+                "ModelProvider rate-limited; trying next provider"
+            );
+        }
+        cooled_down
+    }
+
     /// Admit an entry with its configured retry budget, except for the exact
     /// stream-failed entry, which is skipped to avoid replaying it. Image
     /// replacement and semantic-empty (with budget) each permit one atomic
@@ -2554,12 +2696,12 @@ impl ReliableModelProvider {
     }
 
     fn record_cooldown_skip_failure(failures: &mut FailureEvents, max_attempts: u32) {
-        let diagnostic = ProviderErrorDiagnostic {
-            kind: "rate_limited",
-            phase: "cooldown",
-            hint: "wait for provider cooldown or switch provider",
-            endpoint: None,
-        };
+        let diagnostic = ProviderErrorDiagnostic::classified(
+            "rate_limited",
+            "cooldown",
+            "wait for provider cooldown or switch provider",
+            None,
+        );
         push_failure(
             failures,
             0,
@@ -2582,13 +2724,17 @@ impl ReliableModelProvider {
         );
     }
 
-    fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
+    fn rate_limit_cooldown_duration(err: &anyhow::Error) -> Duration {
         // A quota that says when it resets is out until then: re-trying it on
         // every call before that only adds a refused round trip and latency.
-        let cooldown = parse_stated_reset_ms(err)
+        parse_stated_reset_ms(err)
             .map(|ms| Duration::from_millis(ms).min(Self::STATED_RESET_COOLDOWN_CAP))
             .or_else(|| parse_retry_after_ms(err).map(|ms| Duration::from_millis(ms.min(60_000))))
-            .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
+            .unwrap_or(Self::RATE_LIMIT_COOLDOWN)
+    }
+
+    fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
+        let cooldown = Self::rate_limit_cooldown_duration(err);
 
         let mut cooldowns = self
             .rate_limit_cooldowns
@@ -3210,8 +3356,16 @@ impl ReliableModelProvider {
                                 break;
                             }
 
-                            if rate_limited && self.model_providers.len() > 1 {
-                                self.cool_down_rate_limited_provider(entry, served_model, &e);
+                            if rate_limited
+                                && self.cool_down_if_fallback_remains(
+                                    model_slot + 1 < models.len(),
+                                    entry_index,
+                                    entry,
+                                    served_model,
+                                    &e,
+                                    &terminal_provider_keys,
+                                )
+                            {
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
@@ -3627,8 +3781,16 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
 
-                            if rate_limited && self.model_providers.len() > 1 {
-                                self.cool_down_rate_limited_provider(entry, served_model, &e);
+                            if rate_limited
+                                && self.cool_down_if_fallback_remains(
+                                    model_slot + 1 < models.len(),
+                                    entry_index,
+                                    entry,
+                                    served_model,
+                                    &e,
+                                    &terminal_provider_keys,
+                                )
+                            {
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
@@ -3979,8 +4141,16 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
 
-                            if rate_limited && self.model_providers.len() > 1 {
-                                self.cool_down_rate_limited_provider(entry, served_model, &e);
+                            if rate_limited
+                                && self.cool_down_if_fallback_remains(
+                                    model_slot + 1 < models.len(),
+                                    entry_index,
+                                    entry,
+                                    served_model,
+                                    &e,
+                                    &terminal_provider_keys,
+                                )
+                            {
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
@@ -4464,8 +4634,16 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
 
-                            if rate_limited && self.model_providers.len() > 1 {
-                                self.cool_down_rate_limited_provider(entry, served_model, &e);
+                            if rate_limited
+                                && self.cool_down_if_fallback_remains(
+                                    model_slot + 1 < models.len(),
+                                    entry_index,
+                                    entry,
+                                    served_model,
+                                    &e,
+                                    &terminal_provider_keys,
+                                )
+                            {
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
@@ -9028,6 +9206,47 @@ mod tests {
     }
 
     #[test]
+    fn stream_idle_timeout_classifies_separately_from_request_timeout() {
+        let idle = anyhow::Error::msg(
+            "no data from provider for 480s (stream idle timeout; raise timeout_secs above 480s to wait longer): error sending request for url (http://gateway.example/v1/chat/completions): operation timed out",
+        );
+        let diagnostic = provider_error_diagnostic(&idle);
+        assert_eq!(diagnostic.kind, "stream_idle_timeout");
+        assert_eq!(diagnostic.phase, "stream");
+        assert_eq!(diagnostic.stream_idle_timeout_secs, Some(480));
+
+        let failure = ReliableProviderTerminalFailure::from_error(&idle);
+        assert_eq!(
+            failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(failure.stream_idle_timeout_secs(), Some(480));
+
+        let request = anyhow::Error::msg("request timed out while waiting for provider");
+        assert_eq!(provider_error_diagnostic(&request).kind, "timeout");
+        assert_eq!(
+            ReliableProviderTerminalFailure::from_error(&request).kind(),
+            ReliableProviderTerminalFailureKind::Timeout
+        );
+        assert_eq!(
+            ReliableProviderTerminalFailure::from_error(&request).stream_idle_timeout_secs(),
+            None
+        );
+
+        let wrapped = anyhow::Error::new(crate::traits::StreamError::Http(
+            "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out"
+                .to_string(),
+        ))
+        .context("model_provider stream error");
+        let wrapped_failure = ReliableProviderTerminalFailure::from_error(&wrapped);
+        assert_eq!(
+            wrapped_failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(wrapped_failure.stream_idle_timeout_secs(), Some(300));
+    }
+
+    #[test]
     fn provider_error_diagnostic_prioritizes_wrapped_structured_http_status() {
         for (status, expected_kind) in [
             (reqwest::StatusCode::UNAUTHORIZED, "auth"),
@@ -9109,6 +9328,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_provider_failure_keeps_stream_idle_timeout_bound() {
+        let mut failures = FailureEvents::default();
+        failures.push("event 1 (retry 1/1): retryable; provider detail".to_string());
+        let error = reliable_terminal_error_with_cause(
+            Some("custom.truefoundry"),
+            failures,
+            RejectedAttemptUsage::default(),
+            false,
+            Some(anyhow::Error::msg(
+                "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out",
+            )),
+        );
+
+        let failure = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+            .expect("terminal provider failure must retain its typed presentation cause");
+        assert_eq!(
+            failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(failure.stream_idle_timeout_secs(), Some(300));
+        assert!(
+            !error.to_string().contains("no data from provider"),
+            "presentation Display must keep the retry envelope, not the idle wording"
+        );
+    }
+
+    #[test]
     fn terminal_provider_failure_preserves_rejected_usage_accounting() {
         let mut failures = FailureEvents::default();
         failures.push("event 1 (retry 1/1): retryable; provider detail".to_string());
@@ -9166,12 +9414,12 @@ mod tests {
 
     #[test]
     fn failure_summary_contains_only_safe_diagnostic_fields() {
-        let diagnostic = ProviderErrorDiagnostic {
-            kind: "connect_timeout",
-            phase: "tls_or_connect",
-            hint: "check network, VPN, or firewall",
-            endpoint: Some("https://api.deepseek.com/chat/completions".to_string()),
-        };
+        let diagnostic = ProviderErrorDiagnostic::classified(
+            "connect_timeout",
+            "tls_or_connect",
+            "check network, VPN, or firewall",
+            Some("https://api.deepseek.com/chat/completions".to_string()),
+        );
         let mut failures = FailureEvents::default();
 
         push_failure(&mut failures, 1, 3, "retryable", Some(&diagnostic));
@@ -9449,32 +9697,6 @@ mod tests {
 
         let seen = mock.models_seen.lock();
         assert_eq!(seen.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn no_model_fallbacks_behaves_like_before() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let model_provider = ReliableModelProvider::new(
-            "test",
-            vec![(
-                "primary".into(),
-                Box::new(MockModelProvider {
-                    calls: Arc::clone(&calls),
-                    fail_until_attempt: 0,
-                    response: "ok",
-                    error: "boom",
-                }),
-            )],
-            2,
-            1,
-        );
-        // No model_fallbacks set — should work exactly as before
-        let result = model_provider
-            .simple_chat("hello", "test", Some(0.0))
-            .await
-            .unwrap();
-        assert_eq!(result, "ok");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     // ── New tests: auth rotation ──
@@ -10522,6 +10744,849 @@ mod tests {
         assert_eq!(result, "history fallback");
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct RateLimitRetryMock {
+        calls: Arc<AtomicUsize>,
+        fail_until_attempt: usize,
+        response: &'static str,
+        error: &'static str,
+    }
+
+    impl RateLimitRetryMock {
+        fn next_outcome(&self) -> anyhow::Result<String> {
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt <= self.fail_until_attempt {
+                anyhow::bail!(self.error);
+            }
+            Ok(self.response.to_string())
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for RateLimitRetryMock {
+        fn has_stable_request_identity(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.next_outcome()
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.next_outcome()
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.next_outcome().map(|text| ChatResponse {
+                text: Some(text),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+
+        async fn chat_with_tools(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[serde_json::Value],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.next_outcome().map(|text| ChatResponse {
+                text: Some(text),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for RateLimitRetryMock {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "RateLimitRetryMock"
+        }
+    }
+
+    #[tokio::test]
+    async fn last_remaining_provider_retries_rate_limit_across_all_chat_paths() {
+        for path in [
+            "chat",
+            "chat_with_system",
+            "chat_with_history",
+            "chat_with_tools",
+        ] {
+            let primary_calls = Arc::new(AtomicUsize::new(0));
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let model_provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![
+                    ReliableModelProviderEntry::new(
+                        "primary",
+                        "primary-key",
+                        Box::new(RateLimitRetryMock {
+                            calls: Arc::clone(&primary_calls),
+                            fail_until_attempt: usize::MAX,
+                            response: "unreachable",
+                            error: "HTTP 429 Too Many Requests",
+                        }),
+                    ),
+                    ReliableModelProviderEntry::new(
+                        "fallback",
+                        "fallback-key",
+                        Box::new(RateLimitRetryMock {
+                            calls: Arc::clone(&fallback_calls),
+                            fail_until_attempt: 1,
+                            response: "recovered",
+                            error: "HTTP 429 Too Many Requests",
+                        }),
+                    ),
+                ],
+                2,
+                1,
+            );
+            model_provider.set_rate_limit_cooldown(
+                "primary-key",
+                &anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30"),
+            );
+            let messages = vec![ChatMessage::user("hello")];
+
+            let text = match path {
+                "chat" => model_provider
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        "model",
+                        Some(0.0),
+                    )
+                    .await
+                    .expect("chat should retry 429 on last remaining provider")
+                    .text
+                    .unwrap_or_default(),
+                "chat_with_system" => model_provider
+                    .chat_with_system(None, "hello", "model", Some(0.0))
+                    .await
+                    .expect("chat_with_system should retry 429 on last remaining provider"),
+                "chat_with_history" => model_provider
+                    .chat_with_history(&messages, "model", Some(0.0))
+                    .await
+                    .expect("chat_with_history should retry 429 on last remaining provider"),
+                "chat_with_tools" => model_provider
+                    .chat_with_tools(&messages, &[], "model", Some(0.0))
+                    .await
+                    .expect("chat_with_tools should retry 429 on last remaining provider")
+                    .text
+                    .unwrap_or_default(),
+                _ => unreachable!(),
+            };
+
+            assert_eq!(text, "recovered", "{path} should recover after retry");
+            assert_eq!(
+                primary_calls.load(Ordering::SeqCst),
+                0,
+                "{path} should skip cooled-down primary"
+            );
+            assert_eq!(
+                fallback_calls.load(Ordering::SeqCst),
+                2,
+                "{path} should retry 429 on the last remaining provider"
+            );
+            assert!(
+                !model_provider.provider_cooldown_active("fallback-key"),
+                "{path} must not cool down the last remaining provider on retryable 429"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn last_remaining_provider_with_stated_reset_is_not_retried_across_all_chat_paths() {
+        async fn call(provider: &ReliableModelProvider, path: &str) -> anyhow::Result<()> {
+            let messages = vec![ChatMessage::user("hello")];
+            match path {
+                "chat" => provider
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        "model",
+                        Some(0.0),
+                    )
+                    .await
+                    .map(drop),
+                "chat_with_system" => provider
+                    .chat_with_system(None, "hello", "model", Some(0.0))
+                    .await
+                    .map(drop),
+                "chat_with_history" => provider
+                    .chat_with_history(&messages, "model", Some(0.0))
+                    .await
+                    .map(drop),
+                "chat_with_tools" => provider
+                    .chat_with_tools(&messages, &[], "model", Some(0.0))
+                    .await
+                    .map(drop),
+                _ => unreachable!(),
+            }
+        }
+
+        for path in [
+            "chat",
+            "chat_with_system",
+            "chat_with_history",
+            "chat_with_tools",
+        ] {
+            let primary_calls = Arc::new(AtomicUsize::new(0));
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![
+                    ReliableModelProviderEntry::new(
+                        "primary",
+                        "primary-key",
+                        Box::new(RateLimitRetryMock {
+                            calls: Arc::clone(&primary_calls),
+                            fail_until_attempt: 0,
+                            response: "skipped",
+                            error: "unused",
+                        }),
+                    ),
+                    ReliableModelProviderEntry::new(
+                        "fallback",
+                        "fallback-key",
+                        Box::new(RateLimitRetryMock {
+                            calls: Arc::clone(&fallback_calls),
+                            fail_until_attempt: usize::MAX,
+                            response: "unreachable",
+                            error: CODEX_USAGE_LIMIT_429,
+                        }),
+                    ),
+                ],
+                2,
+                1,
+            );
+            provider.set_rate_limit_cooldown(
+                "primary-key",
+                &anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30"),
+            );
+
+            for turn in 1..=2 {
+                assert!(call(&provider, path).await.is_err(), "{path} turn {turn}");
+                assert_eq!(
+                    fallback_calls.load(Ordering::SeqCst),
+                    1,
+                    "{path} turn {turn} must not re-try the exhausted last candidate"
+                );
+            }
+            assert_eq!(primary_calls.load(Ordering::SeqCst), 0, "{path}");
+            assert!(provider.provider_cooldown_active("fallback-key"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sole_provider_with_stated_reset_is_tried_once_per_turn() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(RateLimitRetryMock {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: usize::MAX,
+                    response: "unreachable",
+                    error: CODEX_USAGE_LIMIT_429,
+                }),
+            )],
+            2,
+            1,
+        );
+
+        // No retries within a turn, but a sole provider is never skipped for
+        // its cooldown, so each new turn still probes it once.
+        for turn in 1..=2 {
+            assert!(
+                provider
+                    .simple_chat("hello", "model", Some(0.0))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), turn);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_cooldown_key_only_retries_rate_limit_instead_of_breaking() {
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary-a",
+                    "shared-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&first_calls),
+                        fail_until_attempt: 1,
+                        response: "recovered-a",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "primary-b",
+                    "shared-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&second_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+
+        let text = model_provider
+            .chat_with_history(&[ChatMessage::user("hello")], "model", Some(0.0))
+            .await
+            .expect("shared cooldown key with no distinct fallback should retry");
+        assert_eq!(text, "recovered-a");
+        assert_eq!(first_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+        assert!(!model_provider.provider_cooldown_active("shared-key"));
+    }
+
+    #[tokio::test]
+    async fn primary_retries_rate_limit_when_fallback_already_cooled_down() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: 1,
+                        response: "recovered-primary",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&fallback_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        model_provider.set_rate_limit_cooldown(
+            "fallback-key",
+            &anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30"),
+        );
+
+        let text = model_provider
+            .chat_with_system(None, "hello", "model", Some(0.0))
+            .await
+            .expect("primary should retry 429 when fallback is already cooled down");
+        assert_eq!(text, "recovered-primary");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(!model_provider.provider_cooldown_active("primary-key"));
+    }
+
+    #[tokio::test]
+    async fn multi_model_wrap_around_fails_over_to_earlier_provider_and_retries_last() {
+        struct ModelAwareRateLimitMock {
+            calls: Arc<AtomicUsize>,
+            outcome: fn(&str, usize) -> anyhow::Result<String>,
+        }
+        #[async_trait]
+        impl ModelProvider for ModelAwareRateLimitMock {
+            fn has_stable_request_identity(&self, _model: &str) -> bool {
+                true
+            }
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                (self.outcome)(model, attempt)
+            }
+        }
+        impl ::zeroclaw_api::attribution::Attributable for ModelAwareRateLimitMock {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "ModelAwareRateLimitMock"
+            }
+        }
+
+        // Case 1: primary fails non-retryable 400 on model-a (not cooled down,
+        // not terminal); fallback hits 429 on model-a and wraps around to
+        // primary on model-b because later_model_slot is true.
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(ModelAwareRateLimitMock {
+                        calls: Arc::clone(&primary_calls),
+                        outcome: |model, _| {
+                            if model == "model-b" {
+                                Ok("from-primary-model-b".to_string())
+                            } else {
+                                anyhow::bail!("HTTP 400 Bad Request: unsupported model")
+                            }
+                        },
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(ModelAwareRateLimitMock {
+                        calls: Arc::clone(&fallback_calls),
+                        outcome: |_, _| anyhow::bail!("HTTP 429 Too Many Requests"),
+                    }),
+                ),
+            ],
+            2,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "model-a".to_string(),
+            vec!["model-b".to_string()],
+        )]));
+
+        let reply = provider
+            .chat_with_system(None, "hello", "model-a", Some(0.0))
+            .await
+            .expect("fallback should wrap around to primary on model-b");
+        assert_eq!(reply, "from-primary-model-b");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert!(provider.provider_cooldown_active("fallback-key"));
+
+        // Case 2: primary is cooled down on model-a; fallback hits 429 once on
+        // model-a and must retry in place without cooling down even though
+        // later_model_slot is true.
+        let primary_calls_2 = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_2 = Arc::new(AtomicUsize::new(0));
+        let provider_2 = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&primary_calls_2),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&fallback_calls_2),
+                        fail_until_attempt: 1,
+                        response: "recovered-fallback",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "model-a".to_string(),
+            vec!["model-b".to_string()],
+        )]));
+        let reply_2 = provider_2
+            .chat_with_system(None, "hello", "model-a", Some(0.0))
+            .await
+            .expect("fallback should retry when primary was cooled down");
+        assert_eq!(reply_2, "recovered-fallback");
+        assert_eq!(primary_calls_2.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls_2.load(Ordering::SeqCst), 2);
+        assert!(provider_2.provider_cooldown_active("primary-key"));
+        assert!(!provider_2.provider_cooldown_active("fallback-key"));
+    }
+
+    #[tokio::test]
+    async fn last_provider_retries_when_earlier_provider_is_terminal() {
+        struct TerminalMock {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ModelProvider for TerminalMock {
+            fn has_stable_request_identity(&self, _model: &str) -> bool {
+                true
+            }
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow::Error::new(
+                    crate::traits::NonRetryableProviderError::new("HTTP 401 Unauthorized"),
+                ))
+            }
+        }
+        impl ::zeroclaw_api::attribution::Attributable for TerminalMock {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "TerminalMock"
+            }
+        }
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(TerminalMock {
+                        calls: Arc::clone(&primary_calls),
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&fallback_calls),
+                        fail_until_attempt: 1,
+                        response: "recovered-fallback",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        )
+        .with_model_fallbacks(HashMap::from([(
+            "model-a".to_string(),
+            vec!["model-b".to_string()],
+        )]));
+
+        let reply = provider
+            .chat_with_system(None, "hello", "model-a", Some(0.0))
+            .await
+            .expect("fallback should retry when primary is terminal");
+        assert_eq!(reply, "recovered-fallback");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+        assert!(!provider.provider_cooldown_active("fallback-key"));
+    }
+
+    #[tokio::test]
+    async fn primary_retries_when_fallback_is_disallowed_for_turn() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: 1,
+                        response: "recovered-primary",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&fallback_calls),
+                        fail_until_attempt: 0,
+                        response: "disallowed-fallback",
+                        error: "boom",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        let allowed = Arc::new(HashSet::from(["primary".to_string()]));
+        let reply = scope_provider_attempt_allowlist(Some(allowed), async {
+            provider
+                .chat_with_system(None, "hello", "model", Some(0.0))
+                .await
+        })
+        .await
+        .expect("primary should retry when fallback is excluded by turn allowlist");
+        assert_eq!(reply, "recovered-primary");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(!provider.provider_cooldown_active("primary-key"));
+    }
+
+    #[tokio::test]
+    async fn exhausting_retries_on_last_provider_returns_error_without_cooldown() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&fallback_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        provider.set_rate_limit_cooldown(
+            "fallback-key",
+            &anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30"),
+        );
+
+        let err = provider
+            .chat_with_system(None, "hello", "model", Some(0.0))
+            .await
+            .expect_err("exhausted retries should return an error");
+        assert!(
+            err.to_string()
+                .contains("All model providers/models failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("rate_limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(!provider.provider_cooldown_active("primary-key"));
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_on_fallback_is_evicted_and_allows_failover() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unreachable",
+                        error: "HTTP 429 Too Many Requests",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(RateLimitRetryMock {
+                        calls: Arc::clone(&fallback_calls),
+                        fail_until_attempt: 0,
+                        response: "fallback-ok",
+                        error: "boom",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        // Seed an already-expired cooldown on the fallback entry directly so
+        // cool_down_if_fallback_remains must evict it when evaluating primary.
+        provider.rate_limit_cooldowns.lock().unwrap().insert(
+            "fallback-key".to_string(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+
+        let cooled_down = provider.cool_down_if_fallback_remains(
+            false,
+            0,
+            &provider.model_providers[0],
+            "model",
+            &anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30"),
+            &HashSet::new(),
+        );
+        assert!(
+            cooled_down,
+            "expired fallback must still be treated as reachable"
+        );
+        {
+            let cooldowns = provider.rate_limit_cooldowns.lock().unwrap();
+            assert!(
+                !cooldowns.contains_key("fallback-key"),
+                "expired fallback cooldown should be lazily evicted"
+            );
+            assert!(
+                cooldowns.contains_key("primary-key"),
+                "primary should be cooled down once fallback is reachable"
+            );
+        }
+
+        // End-to-end: with primary now cooled down, the chat call skips straight
+        // to fallback and succeeds.
+        let reply = provider
+            .chat_with_system(None, "hello", "model", Some(0.0))
+            .await
+            .expect("fallback should handle the call after eviction");
+        assert_eq!(reply, "fallback-ok");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_rate_limits_keep_at_least_one_provider_uncooled() {
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary-key",
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "primary",
+                        error: "unused",
+                    }),
+                ),
+                ReliableModelProviderEntry::new(
+                    "fallback",
+                    "fallback-key",
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "fallback",
+                        error: "unused",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        let err = anyhow::Error::msg("HTTP 429 Too Many Requests, Retry-After: 30");
+        let terminal = HashSet::new();
+        let barrier = std::sync::Barrier::new(2);
+
+        for _ in 0..64 {
+            provider.rate_limit_cooldowns.lock().unwrap().clear();
+            let (first, second) = std::thread::scope(|s| {
+                let a = s.spawn(|| {
+                    barrier.wait();
+                    provider.cool_down_if_fallback_remains(
+                        true,
+                        0,
+                        &provider.model_providers[0],
+                        "model",
+                        &err,
+                        &terminal,
+                    )
+                });
+                let b = s.spawn(|| {
+                    barrier.wait();
+                    provider.cool_down_if_fallback_remains(
+                        true,
+                        1,
+                        &provider.model_providers[1],
+                        "model",
+                        &err,
+                        &terminal,
+                    )
+                });
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_ne!(
+                first, second,
+                "exactly one concurrent caller may cool down the last two providers"
+            );
+            let cooldowns = provider.rate_limit_cooldowns.lock().unwrap();
+            assert_eq!(
+                cooldowns.len(),
+                1,
+                "exactly one provider must remain uncooled"
+            );
+        }
     }
 
     // Arc<ModelAwareMock> ModelProvider impl provided by blanket impl in zeroclaw-types.

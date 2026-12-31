@@ -281,7 +281,7 @@ impl Tool for CronAddTool {
                         "channel": {
                             "type": "string",
                             "pattern": cron::cron_delivery_channel_pattern(),
-                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
+                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email, nostr. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
                         },
                         "to": {
                             "type": "string",
@@ -401,7 +401,7 @@ impl Tool for CronAddTool {
             .get("approved")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let delivery = match args.get("delivery") {
+        let delivery = match args.get("delivery").filter(|v| !v.is_null()) {
             Some(v) => match serde_json::from_value::<DeliveryConfig>(v.clone()) {
                 Ok(cfg) => Some(cfg),
                 Err(e) => {
@@ -475,7 +475,7 @@ impl Tool for CronAddTool {
                     }
                 };
 
-                let session_target = match args.get("session_target") {
+                let session_target = match args.get("session_target").filter(|v| !v.is_null()) {
                     Some(v) => match serde_json::from_value::<SessionTarget>(v.clone()) {
                         Ok(target) => target,
                         Err(e) => {
@@ -493,7 +493,7 @@ impl Tool for CronAddTool {
                     .get("model")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
-                let allowed_tools = match args.get("allowed_tools") {
+                let allowed_tools = match args.get("allowed_tools").filter(|v| !v.is_null()) {
                     Some(v) => match serde_json::from_value::<Vec<String>>(v.clone()) {
                         Ok(v) => {
                             if v.is_empty() {
@@ -1302,6 +1302,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn null_optional_fields_are_treated_as_omitted() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let shell = tool
+            .execute(json!({
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+                "command": "echo ok",
+                "delivery": null,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            shell.success,
+            "shell job with null delivery: {:?}",
+            shell.error
+        );
+
+        let agent = tool
+            .execute(json!({
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+                "job_type": "agent",
+                "prompt": "check status",
+                "delivery": null,
+                "session_target": null,
+                "allowed_tools": null,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            agent.success,
+            "agent job with null optionals: {:?}",
+            agent.error
+        );
+
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs.len(), 2);
+        let agent_job = jobs
+            .iter()
+            .find(|job| job.prompt.as_deref() == Some("check status"))
+            .expect("agent job stored");
+        assert_eq!(agent_job.session_target, SessionTarget::Isolated);
+        assert_eq!(agent_job.allowed_tools, None);
+    }
+
+    #[tokio::test]
     async fn agent_job_persists_allowed_tools() {
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
@@ -1517,6 +1564,8 @@ mod tests {
         assert!(channel.is_match("wechat"));
         assert!(channel.is_match("signal"));
         assert!(channel.is_match("email"));
+        assert!(channel.is_match("nostr"));
+        assert!(channel.is_match("nostr.home"));
         assert!(channel.is_match("xmpp"));
         assert!(channel.is_match("xmpp.work"));
         assert!(channel.is_match("zulip"));

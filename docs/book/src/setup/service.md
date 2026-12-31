@@ -19,6 +19,16 @@ zeroclaw service uninstall   # remove it
 
 The platform-specific backends are implemented in `crates/zeroclaw-service/src/`. You don't have to think about them, but knowing what they produce helps when debugging.
 
+## Passing shell environment variables
+
+On systemd and launchd, pass a comma-separated list of environment variable names to copy their current shell values into the generated service file:
+
+```sh
+zeroclaw service install --pass-env PATH,HOME
+```
+
+Each named variable must be set and contain valid Unicode; launchd also rejects control characters that its XML plist format cannot represent. Names must start with a letter or underscore and contain only letters, digits, and underscores. Values are captured at install time and stored in plaintext in the service file, so don't use this option for secrets unless you have protected that file appropriately. Re-run `service install` and restart the service to capture updated values. OpenRC and Windows Task Scheduler installations reject `--pass-env`.
+
 ## Linux: systemd
 
 `zeroclaw service install` writes a user-scoped unit at `~/.config/systemd/user/zeroclaw.service`.
