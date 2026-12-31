@@ -1002,7 +1002,10 @@ impl CostTracker {
                 .conversation_id
                 .as_deref()
                 .is_some_and(|id| conversation_ids.contains(&id))
-                || conversation_ids.contains(&row.session_id.as_str());
+                || row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| conversation_ids.contains(&id));
             if !belongs {
                 return;
             }
@@ -2053,12 +2056,13 @@ mod tests {
     #[test]
     fn conversation_coverage_distinguishes_zero_missing_and_legacy_after_recovery() {
         let tmp = TempDir::new().unwrap();
-        let path = resolve_storage_path(tmp.path()).unwrap();
+        let path = storage_path(tmp.path());
         let row = |chat: &str, input, cached, reported: Option<bool>, reasoning| {
             let mut usage = TokenUsage::new("fixture", input, 10, cached, 0., 0., 0.);
             usage.reasoning_tokens = reasoning;
-            let record = CostRecord::new("fixture", usage).with_conversation_id(Some(chat.into()));
+            let record = CostRecord::new("fixture", usage);
             let mut value = serde_json::to_value(record).unwrap();
+            value["conversation_id"] = chat.into();
             if let Some(flag) = reported {
                 value["cached_input_tokens_reported"] = flag.into();
             }
@@ -2073,7 +2077,7 @@ mod tests {
             row("b", 500, 300, Some(true), Some(100)),
             row("c", 1, 0, None, None)
         );
-        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path(), "jsonl").unwrap();
         std::fs::write(&path, &content).unwrap();
         let report = tracker.get_conversation_usage(&["gw_a", "a"]).unwrap();
         assert_eq!(report.stats.request_count, 4);
@@ -2095,11 +2099,12 @@ mod tests {
     fn conversation_report_keeps_valid_prefix_and_ignores_non_boolean_markers() {
         let tmp = TempDir::new().unwrap();
         let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
-        let path = resolve_storage_path(tmp.path()).unwrap();
+        let path = storage_path(tmp.path());
         let mut usage = TokenUsage::new("fixture", 10, 3, 0, 0., 0., 0.);
         usage.reasoning_tokens = Some(2);
-        let record = CostRecord::new("fixture", usage).with_conversation_id(Some("a".into()));
+        let record = CostRecord::new("fixture", usage);
         let mut row = serde_json::to_value(record).unwrap();
+        row["conversation_id"] = "a".into();
         let mut content = String::new();
         for marker in serde_json::json!(["true", 1, {}, null, true])
             .as_array()
