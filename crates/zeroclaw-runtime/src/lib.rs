@@ -52,6 +52,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod enroll;
 pub use zeroclaw_infra::health;
+pub use zeroclaw_kernel::goal_accounting;
 pub mod heartbeat;
 pub use zeroclaw_kernel::hooks;
 pub use zeroclaw_kernel::peers;

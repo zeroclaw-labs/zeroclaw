@@ -14960,10 +14960,14 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tokio",
  "uuid",
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
 ]
 
 [[package]]
@@ -15081,6 +15085,7 @@ dependencies = [
  "windows 0.61.3",
  "wiremock",
  "zeroclaw-api",
+ "zeroclaw-commands",
  "zeroclaw-config",
  "zeroclaw-goal",
  "zeroclaw-i18n",
