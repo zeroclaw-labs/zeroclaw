@@ -43,8 +43,6 @@ pub(crate) fn endpoint_url(path: &str) -> String {
     format!("{BASE_URL}/{}", path.trim_start_matches('/'))
 }
 const OPENROUTER_CONNECT_TIMEOUT_SECS: u64 = 10;
-/// Maximum silence between body reads for OpenRouter SSE streams.
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Serialize)]
 struct ChatRequest {
@@ -789,11 +787,20 @@ impl OpenRouterModelProvider {
         )
     }
 
+    /// Read-idle bound for this provider's streaming requests:
+    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
+    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
+        crate::stream_idle_timeout(self.timeout_secs)
+    }
+
     /// HTTP client for streaming SSE connections. Streaming responses can
     /// legitimately outlive the normal request timeout while still making
     /// progress, so bound only connection setup and idle body reads here.
+    /// The idle bound is derived as `max(STREAM_IDLE_TIMEOUT, timeout_secs)`:
+    /// the 300 s floor applies when `timeout_secs` is unset or lower, and a
+    /// higher `timeout_secs` raises the bound to match.
     fn streaming_http_client(&self) -> Client {
-        self.streaming_http_client_with_idle_timeout(STREAM_IDLE_TIMEOUT)
+        self.streaming_http_client_with_idle_timeout(self.stream_idle_bound().duration())
     }
 
     fn streaming_http_client_with_idle_timeout(&self, idle_timeout: Duration) -> Client {
@@ -1204,6 +1211,7 @@ impl ModelProvider for OpenRouterModelProvider {
         let client = self.streaming_http_client();
         let endpoint_url = self.chat_completions_url();
         let count_tokens = options.count_tokens;
+        let idle_timeout = self.stream_idle_bound();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
@@ -1223,9 +1231,12 @@ impl ModelProvider for OpenRouterModelProvider {
                 Err(e) => {
                     let _ = tx
                         .send(Err(if e.is_connect() {
-                            StreamError::ConnectFailed(super::format_error_chain(&e))
+                            StreamError::ConnectFailed(super::stream_idle_error_message(
+                                &e,
+                                idle_timeout,
+                            ))
                         } else {
-                            StreamError::Http(super::format_error_chain(&e))
+                            StreamError::Http(super::stream_idle_error_message(&e, idle_timeout))
                         }))
                         .await;
                     return;
@@ -1234,19 +1245,20 @@ impl ModelProvider for OpenRouterModelProvider {
 
             if !response.status().is_success() {
                 let status = response.status();
-                let error = response
+                let body = response
                     .text()
                     .await
                     .unwrap_or_else(|_| format!("HTTP error: {status}"));
+                let sanitized = super::sanitize_api_error(&body);
                 let _ = tx
                     .send(Err(StreamError::ModelProvider(format!(
-                        "{status}: {error}"
+                        "OpenRouter API error ({status}): {sanitized}"
                     ))))
                     .await;
                 return;
             }
 
-            let mut event_stream = sse_bytes_to_events(response, count_tokens);
+            let mut event_stream = sse_bytes_to_events(response, count_tokens, idle_timeout);
             while let Some(event) = event_stream.next().await {
                 if tx.send(event).await.is_err() {
                     break;
@@ -1617,6 +1629,80 @@ data: [DONE]
     }
 
     #[tokio::test]
+    async fn stream_chat_http_error_body_is_sanitized_like_non_streaming() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use futures_util::StreamExt as _;
+        use tokio::net::TcpListener;
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let secret = "sk-or-v1-0123456789abcdef0123456789abcdef";
+        let body = format!(
+            "<html><body>upstream said: invalid key {secret}</body>{}</html>",
+            "x".repeat(4000)
+        );
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let body = body.clone();
+                async move { (StatusCode::BAD_GATEWAY, body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind OpenRouter error test server");
+        let addr = listener
+            .local_addr()
+            .expect("OpenRouter error test address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve OpenRouter error test");
+        });
+
+        let provider = OpenRouterModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .test_base_url(&format!("http://{addr}"))
+            .build();
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+        }];
+        let request = crate::traits::ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        let mut stream = provider.stream_chat(
+            request,
+            "anthropic/claude-haiku-4-5",
+            Some(0.0),
+            crate::traits::StreamOptions::new(true),
+        );
+
+        let error = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream should yield the HTTP error")
+            .expect("stream should yield at least one event")
+            .expect_err("a 502 response must surface as a stream error");
+        let StreamError::ModelProvider(message) = error else {
+            panic!("expected a ModelProvider error, got {error:?}");
+        };
+        assert!(
+            message.starts_with("OpenRouter API error (502 Bad Gateway): "),
+            "unexpected error prefix: {message}"
+        );
+        assert!(!message.contains(secret), "secret leaked: {message}");
+        assert!(
+            message.chars().count() < 600,
+            "error body was not truncated ({} chars)",
+            message.chars().count()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn streaming_client_times_out_when_response_body_is_silent() {
         use futures_util::StreamExt as _;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1682,6 +1768,84 @@ data: [DONE]
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_event_stream_names_idle_bound_when_body_goes_silent() {
+        use axum::{Router, response::IntoResponse, routing::get};
+        use futures_util::StreamExt as _;
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let app = Router::new().route(
+            "/stream",
+            get(|| async {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                    ))
+                });
+                let open = futures_util::stream::pending::<
+                    Result<axum::body::Bytes, std::convert::Infallible>,
+                >();
+                axum::body::Body::from_stream(first.chain(open)).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind OpenRouter idle-message test server");
+        let addr = listener
+            .local_addr()
+            .expect("OpenRouter idle-message test address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve OpenRouter idle-message test");
+        });
+
+        let provider = OpenRouterModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .timeout_secs(3600)
+            .build();
+        // A 1 s read-idle bound keeps the stall short; the diagnostic bound
+        // still names the configured 3600 s wait and the timeout_secs knob.
+        let response = provider
+            .streaming_http_client_with_idle_timeout(Duration::from_secs(1))
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .await
+            .expect("silent streaming request should receive headers");
+        let mut stream = sse_bytes_to_events(response, false, provider.stream_idle_bound());
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("first event must arrive before the stall")
+            .expect("event stream must yield an event")
+            .expect("first event must be valid");
+        match first {
+            StreamEvent::TextDelta(chunk) => assert_eq!(chunk.delta, "hi"),
+            event => panic!("expected first text delta, got {event:?}"),
+        }
+        let item = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("stall must hit the read-idle bound")
+            .expect("stalled event stream must yield an item");
+        server.abort();
+        let message = match item {
+            Err(StreamError::Http(message)) => message,
+            Err(other) => panic!("expected an HTTP stream error, got {other:?}"),
+            Ok(_) => panic!("expected an error after the stalled body"),
+        };
+        assert!(
+            message.contains("no data from provider for 3600s"),
+            "idle message must name the configured bound: {message}"
+        );
+        assert!(
+            message.contains("stream idle timeout"),
+            "idle message must name the idle timeout: {message}"
+        );
+        assert!(
+            message.contains("raise timeout_secs above 3600s"),
+            "idle message must name the knob that raises the bound: {message}"
+        );
     }
 
     #[test]
@@ -2650,6 +2814,32 @@ data: [DONE]
             .timeout_secs(300)
             .build();
         assert_eq!(model_provider.timeout_secs, 300);
+    }
+
+    #[test]
+    fn stream_idle_bound_follows_configured_timeout_secs() {
+        let bound_for = |timeout_secs| {
+            OpenRouterModelProvider::builder("test")
+                .credential(Some("key"))
+                .timeout_secs(timeout_secs)
+                .build()
+                .stream_idle_bound()
+        };
+        let secs = Duration::from_secs;
+
+        assert_eq!(bound_for(3600), crate::StreamIdleBound(secs(3600)));
+        // Unset or below the floor keeps the 300 s default.
+        assert_eq!(
+            OpenRouterModelProvider::builder("test")
+                .credential(Some("key"))
+                .build()
+                .stream_idle_bound(),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            bound_for(120),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT)
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════════════
