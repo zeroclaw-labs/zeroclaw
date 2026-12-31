@@ -3058,6 +3058,22 @@ fn npm_option_is_refused(arg: &str) -> bool {
     if name.ends_with(":registry") {
         return true;
     }
+    // node-gyp reads these when a script builds a native addon. Each one names
+    // a program, or a place to take build files from, and those can run
+    // commands.
+    if matches!(
+        name,
+        "devdir"
+            | "directory"
+            | "dist-url"
+            | "disturl"
+            | "make"
+            | "nodedir"
+            | "solution"
+            | "tarball"
+    ) {
+        return true;
+    }
     // `gl` is `-g -l`, and `global` is an option of its own.
     !matches!(name, "gl" | "global")
         && [
@@ -3088,6 +3104,21 @@ fn npm_option_is_refused(arg: &str) -> bool {
         .any(|option| option.starts_with(name))
 }
 
+/// Whether npm could read a word as a git repository, such as `<user>/<repo>`,
+/// `github:<user>/<repo>` or a URL. `npm view` and `npm publish` run the
+/// scripts in that repository when the address names a commit.
+fn npm_word_may_name_repository(word: &str) -> bool {
+    // `./name` is a folder, and `@scope/name` is a package in the registry.
+    let is_folder = ["./", "../", "/", "~/"]
+        .iter()
+        .any(|start| word.starts_with(start));
+    let name = match word.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/').map_or(scoped, |(_, name)| name),
+        None => word,
+    };
+    word.contains(':') || (!is_folder && name.contains('/'))
+}
+
 /// The risk of an npm command line, or `None` for one this policy has not
 /// reviewed.
 ///
@@ -3115,7 +3146,16 @@ fn npm_command_risk(args: &[String]) -> Option<CommandRiskLevel> {
     let only_options = rest
         .iter()
         .all(|arg| arg.starts_with('-') && !arg.trim_start_matches('-').is_empty());
+    let may_name_repository = rest.iter().any(|arg| {
+        if arg.starts_with('-') {
+            // The words after `--` can start with a dash too.
+            arg.trim_start_matches('-').is_empty()
+        } else {
+            npm_word_may_name_repository(arg)
+        }
+    });
     let reviewed = match subcommand {
+        "view" | "info" | "show" | "v" | "publish" if may_name_repository => false,
         "update" | "up" | "upgrade" | "udpate" | "uninstall" | "remove" | "rm" | "r" | "un"
         | "unlink" | "publish" => return Some(CommandRiskLevel::Medium),
         // `version <new>` changes the package, commits and tags, and runs
@@ -12691,6 +12731,14 @@ mod tests {
             "npm pack --- -a@git+https://example.com/a.git",
             "npm -C -- pack -a@git+https://example.com/a.git",
             "npm cache add git+https://example.com/a.git",
+            "npm view some-user/some-repo",
+            "npm view --json github:some-user/some-repo",
+            "npm info some-package@some-user/some-repo version",
+            "npm show .@some-user/some-repo",
+            "npm v -- -a@some-user/some-repo",
+            "npm view git@example.com:a.git",
+            "npm publish some-user/some-repo",
+            "npm publish --access public https://example.com/a.git",
             // Commands that open a browser.
             "npm docs some-package",
             "npm fund some-package",
@@ -12725,6 +12773,10 @@ mod tests {
             "npm start",
             "npm ls --global",
             "npm view react version",
+            "npm view '@a/b@^1.0' dist-tags.latest --json",
+            "npm publish",
+            "npm publish ./dist --access public",
+            "npm publish --workspace=packages/a",
             "npm outdated",
             "npm audit --omit=dev",
             "npm pkg get version",
@@ -12769,6 +12821,9 @@ mod tests {
             "npm test --node_options=--require=./a.js",
             "npm run build --python=./a",
             "npm run build --node-gyp=./a",
+            "npm run build --make=./a",
+            "npm run build --nodedir ./a",
+            "npm run build --dist_url=https://example.com",
             "npm test --onload-script=./a.js",
             "npm test --node-options=--import=data:text/javascript,1",
             // npm accepts any unique prefix.
