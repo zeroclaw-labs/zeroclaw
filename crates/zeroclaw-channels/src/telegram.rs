@@ -8359,11 +8359,21 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 "[Voice message]".to_string()
             }
         } else if reply.get("photo").is_some() {
-            "[Photo]".to_string()
-        } else if reply.get("document").is_some() {
-            "[Document]".to_string()
-        } else if reply.get("video").is_some() {
-            "[Video]".to_string()
+            Self::reply_media_label("Photo", None, reply)
+        } else if let Some(document) = reply.get("document") {
+            let file_name = document
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            Self::reply_media_label("Document", file_name, reply)
+        } else if let Some(video) = reply.get("video") {
+            let file_name = video
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            Self::reply_media_label("Video", file_name, reply)
         } else if reply.get("sticker").is_some() {
             "[Sticker]".to_string()
         } else {
@@ -8377,7 +8387,37 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .collect::<Vec<_>>()
             .join("\n");
 
-        Some(format!("> @{reply_sender}:\n{quoted_lines}"))
+        // The quoted message id tells apart replies to several captionless files
+        // sent in one turn. Text and voice replies already quote their content.
+        let is_file_media = ["document", "photo", "video", "sticker"]
+            .iter()
+            .any(|key| reply.get(key).is_some());
+        let header = match reply_mid {
+            Some(mid) if is_file_media => format!("> @{reply_sender} (message {mid}):"),
+            _ => format!("> @{reply_sender}:"),
+        };
+        Some(format!("{header}\n{quoted_lines}"))
+    }
+
+    /// Render a replied-to media message so the quote identifies *which*
+    /// attachment was meant: `[Document: name.pdf]` plus its caption, when
+    /// present. A bare `[Document]` is ambiguous whenever the bot sent more
+    /// than one file in a turn, and the agent then acts on the wrong one.
+    fn reply_media_label(kind: &str, file_name: Option<&str>, reply: &serde_json::Value) -> String {
+        let mut label = match file_name {
+            Some(name) => format!("[{kind}: {name}]"),
+            None => format!("[{kind}]"),
+        };
+        if let Some(caption) = reply
+            .get("caption")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|caption| !caption.is_empty())
+        {
+            label.push('\n');
+            label.push_str(caption);
+        }
+        label
     }
 
     /// Forum-topic thread id, if this message belongs to a genuine forum
@@ -26771,6 +26811,66 @@ mod tests {
         });
         let ctx = ch.extract_reply_context(&msg).unwrap();
         assert_eq!(ctx, "> @bob:\n> [Voice message]");
+    }
+
+    #[test]
+    fn extract_reply_context_document_names_the_file_and_message() {
+        let ch = TelegramChannel::new(
+            "t".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        );
+        let msg = serde_json::json!({
+            "chat": { "id": 42 },
+            "reply_to_message": {
+                "message_id": 501,
+                "from": { "username": "zcbot" },
+                "document": { "file_id": "x", "file_name": "report-a.pdf" },
+                "caption": "First draft"
+            }
+        });
+        let ctx = ch.extract_reply_context(&msg).unwrap();
+        assert_eq!(
+            ctx,
+            "> @zcbot (message 501):\n> [Document: report-a.pdf]\n> First draft"
+        );
+    }
+
+    #[test]
+    fn extract_reply_context_unnamed_media_keeps_marker_caption_and_message() {
+        let ch = TelegramChannel::new(
+            "t".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        );
+        let photo = serde_json::json!({
+            "chat": { "id": 42 },
+            "reply_to_message": {
+                "message_id": 502,
+                "from": { "username": "zcbot" },
+                "photo": [{ "file_id": "x" }],
+                "caption": "Chart\nby month"
+            }
+        });
+        assert_eq!(
+            ch.extract_reply_context(&photo).unwrap(),
+            "> @zcbot (message 502):\n> [Photo]\n> Chart\n> by month"
+        );
+
+        let video = serde_json::json!({
+            "chat": { "id": 42 },
+            "reply_to_message": {
+                "message_id": 503,
+                "from": { "username": "zcbot" },
+                "video": { "file_id": "x" }
+            }
+        });
+        assert_eq!(
+            ch.extract_reply_context(&video).unwrap(),
+            "> @zcbot (message 503):\n> [Video]"
+        );
     }
 
     #[test]

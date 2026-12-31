@@ -19,7 +19,7 @@
 use std::io::{self, Write};
 
 use futures_util::StreamExt;
-use reqwest::header::CONTENT_ENCODING;
+use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE};
 
 use crate::helpers::response_body::{BoundedBody, into_text};
 
@@ -451,6 +451,7 @@ pub(crate) async fn read_decoded_text(
     let input_budget = limit.map(|value| value.saturating_add(COMPRESSED_INPUT_SLACK));
 
     let codings = parse_content_codings(response.headers())?;
+    let charset = declared_charset(response.headers());
     let mut decode = BoundedDecode::new(&codings, decoded_cap, input_budget).ok_or_else(|| {
         anyhow::Error::msg(format!(
             "unsupported Content-Encoding: {}",
@@ -470,7 +471,56 @@ pub(crate) async fn read_decoded_text(
     if let Some(value) = limit {
         bytes.truncate(value);
     }
+    if let Some(encoding) = charset {
+        return Ok((
+            decode_with_charset(encoding, &bytes, overflowed),
+            overflowed,
+        ));
+    }
     Ok(into_text(BoundedBody { bytes, overflowed }))
+}
+
+/// The encoding a `Content-Type` `charset` parameter names, when it is a
+/// label other than UTF-8 that the Encoding Standard knows. A missing,
+/// UTF-8, or unknown label keeps the UTF-8 reading.
+fn declared_charset(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<&'static encoding_rs::Encoding> {
+    let content_type = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    let label = content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"'))
+    })?;
+    let encoding = encoding_rs::Encoding::for_label(label.as_bytes())?;
+    (encoding != encoding_rs::UTF_8).then_some(encoding)
+}
+
+/// Decode a body served in a non-UTF-8 charset. A body the cap cut short is
+/// decoded as unfinished, so a character split by the cap is dropped rather
+/// than ending in U+FFFD, the same rule `into_text` applies to UTF-8.
+fn decode_with_charset(
+    encoding: &'static encoding_rs::Encoding,
+    bytes: &[u8],
+    truncated: bool,
+) -> String {
+    let mut decoder = encoding.new_decoder();
+    let mut text = String::new();
+    let mut input = bytes;
+    loop {
+        text.reserve(
+            decoder
+                .max_utf8_buffer_length(input.len())
+                .unwrap_or(input.len())
+                .max(4),
+        );
+        let (result, read, _) = decoder.decode_to_string(input, &mut text, !truncated);
+        input = &input[read..];
+        if matches!(result, encoding_rs::CoderResult::InputEmpty) {
+            return text;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -547,6 +597,93 @@ mod tests {
                     "{encoding}, {limit:?}"
                 );
             }
+        }
+    }
+
+    /// A body served under a non-UTF-8 `charset` (a GBK or Shift_JIS page, a
+    /// Latin-1 API) reads as that text, not as U+FFFD replacement characters,
+    /// and a cap inside a multi-byte character drops the cut character.
+    #[tokio::test]
+    async fn declared_charset_decodes_non_utf8_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn typed_response(content_type: &str, body: &[u8]) -> reqwest::Response {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let server = zeroclaw_spawn::spawn!(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut buffer = [0_u8; 1024];
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "client closed before completing request headers");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap()
+                .get(format!("http://{address}"))
+                .send()
+                .await
+                .unwrap();
+            server.await.unwrap();
+            response
+        }
+
+        // "你好" in GBK, "日本" in Shift_JIS, "café" in ISO-8859-1.
+        let gbk: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3];
+        let shift_jis: &[u8] = &[0x93, 0xFA, 0x96, 0x7B];
+        for (content_type, body, limit, expected, overflowed) in [
+            ("text/html; charset=gbk", gbk, None, "你好", false),
+            ("text/html;charset=GB2312", gbk, None, "你好", false),
+            ("text/html; charset=gbk", gbk, Some(3), "你", true),
+            (
+                "text/plain; charset=\"Shift_JIS\"",
+                shift_jis,
+                None,
+                "日本",
+                false,
+            ),
+            (
+                "text/plain; charset=ISO-8859-1",
+                b"caf\xE9",
+                None,
+                "café",
+                false,
+            ),
+            (
+                "application/json; charset=utf-8",
+                "{\"a\":\"中\"}".as_bytes(),
+                None,
+                "{\"a\":\"中\"}",
+                false,
+            ),
+            (
+                "text/plain; charset=unknown-label",
+                b"plain",
+                None,
+                "plain",
+                false,
+            ),
+        ] {
+            let response = typed_response(content_type, body).await;
+            let actual = read_decoded_text(response, limit, None).await.unwrap();
+            assert_eq!(
+                actual,
+                (expected.into(), overflowed),
+                "{content_type}, {limit:?}"
+            );
         }
     }
 

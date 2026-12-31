@@ -498,9 +498,19 @@ impl DingTalkChannel {
     /// Text of a robot callback. Plain messages carry it in `text.content`;
     /// text sent together with an inline picture arrives as msgtype
     /// `richText`, whose `content.richText` list holds the text segments
-    /// alongside the picture items.
+    /// alongside the picture items. A voice message arrives as msgtype
+    /// `audio` with DingTalk's speech-to-text result in `content.recognition`.
     fn extract_text(data: &serde_json::Value) -> String {
-        if data.get("msgtype").and_then(|t| t.as_str()) == Some("richText") {
+        let msgtype = data.get("msgtype").and_then(|t| t.as_str());
+        if msgtype == Some("audio") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("recognition"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        if msgtype == Some("richText") {
             return data
                 .get("content")
                 .and_then(|c| c.get("richText"))
@@ -1487,6 +1497,26 @@ client_secret = "secret"
         assert_eq!(
             parsed.get("text").and_then(|v| v.get("content")),
             Some(&serde_json::json!("hello"))
+        );
+    }
+
+    #[test]
+    fn extract_text_reads_speech_recognition_of_an_audio_message() {
+        // Shape from DingTalk's robot message callback: a voice message
+        // arrives as msgtype `audio` with DingTalk's transcript in
+        // `content.recognition`.
+        let data = serde_json::json!({
+            "msgtype": "audio",
+            "content": {
+                "duration": 4000,
+                "downloadCode": "dl-1",
+                "recognition": "what is the weather today"
+            },
+            "senderStaffId": "staff-1",
+        });
+        assert_eq!(
+            DingTalkChannel::extract_text(&data),
+            "what is the weather today"
         );
     }
 
