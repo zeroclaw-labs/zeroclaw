@@ -1176,12 +1176,27 @@ fn parse_sgr_mouse_button(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
     Some((kind, modifiers))
 }
 
+fn open_confirmation(
+    open: &mut bool,
+    chat: &mut chat::Chat,
+    code: &mut acp::Acp,
+    logs: &mut logs::Logs,
+    sop: &mut sop_pane::SopPane,
+) {
+    // The modal consumes the release, so finish any gesture before it takes over.
+    chat.finish_mouse_drag();
+    code.finish_mouse_drag();
+    logs.finish_text_drag();
+    sop.finish_pan();
+    *open = true;
+}
+
 /// Returns whether an application-level confirmation modal owns an input event.
 ///
-/// Confirmation dialogs sit above every pane and intentionally consume paste
-/// events so text or file paths cannot mutate a hidden composer.
+/// Block clicks on underlying controls and pastes into the composer. Keys
+/// continue to the quit and reload handlers, including configured shortcuts.
 fn confirmation_modal_owns_event(event: &Event, reload_confirm: bool, quit_confirm: bool) -> bool {
-    matches!(event, Event::Paste(_)) && (reload_confirm || quit_confirm)
+    (reload_confirm || quit_confirm) && matches!(event, Event::Mouse(_) | Event::Paste(_))
 }
 
 fn relogin_reason(state: &ConnectionState) -> Option<&str> {
@@ -2679,8 +2694,6 @@ pub async fn run(
         }
 
         if confirmation_modal_owns_event(&input_event, reload_confirm, quit_confirm) {
-            // The visible confirmation modal is the authoritative input
-            // owner; discard paste instead of forwarding it underneath.
             continue;
         }
 
@@ -2789,7 +2802,13 @@ pub async fn run(
                     reload_confirm = false;
                     reload_status = None;
                     sidebar.close_picker();
-                    quit_confirm = true;
+                    open_confirmation(
+                        &mut quit_confirm,
+                        &mut chat_pane,
+                        &mut acp_pane,
+                        &mut logs_pane,
+                        &mut sop_pane,
+                    );
                     continue;
                 }
 
@@ -2826,7 +2845,13 @@ pub async fn run(
                 }
 
                 if global == Some(GlobalAction::ReloadDaemon) && !in_text_input {
-                    reload_confirm = true;
+                    open_confirmation(
+                        &mut reload_confirm,
+                        &mut chat_pane,
+                        &mut acp_pane,
+                        &mut logs_pane,
+                        &mut sop_pane,
+                    );
                     continue;
                 }
 
@@ -5078,6 +5103,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn confirmation_modal_finishes_drags_and_keeps_selected_text() {
+        let (tx, _rx) = mpsc::channel::<String>(1);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut chat = chat::Chat::new(client.clone(), chat::PaneKind::Chat);
+        let mut code = acp::Acp::new(client.clone());
+        let mut logs = logs::Logs::new(client.clone());
+        let mut sop = sop_pane::SopPane::new(client);
+        chat.activate_session_for_test("chat-session");
+        code.activate_session_for_test("code-session");
+
+        for moved in [false, true] {
+            chat.begin_transcript_drag_for_test(moved);
+            code.begin_transcript_drag_for_test(moved);
+            let mut open = false;
+            open_confirmation(&mut open, &mut chat, &mut code, &mut logs, &mut sop);
+            assert!(open);
+            // Holding the button through dismissal must not restart the old selection.
+            let Event::Mouse(drag) = mouse_event(MouseEventKind::Drag(MouseButton::Left), 1, 0)
+            else {
+                unreachable!()
+            };
+            let area = Rect::new(0, 0, 5, 1);
+            chat.handle_mouse(drag, area).await;
+            code.handle_mouse(drag, area).await;
+            let expected = moved.then_some("hello");
+            assert_eq!(
+                chat.transcript_selected_text_for_test().as_deref(),
+                expected
+            );
+            assert_eq!(
+                code.transcript_selected_text_for_test().as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sidebar_mouse_up_finishes_chat_and_code_transcript_drags() {
         let (tx, _rx) = mpsc::channel::<String>(1);
         let client = Arc::new(RpcClient::with_rpc(Arc::new(
@@ -5713,6 +5777,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn confirmation_modals_block_mouse_input_but_leave_keys_to_modal_handlers() {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+        ] {
+            let event = mouse_event(kind, 27, 1);
+            assert!(!confirmation_modal_owns_event(&event, false, false));
+            assert!(confirmation_modal_owns_event(&event, true, false));
+            assert!(confirmation_modal_owns_event(&event, false, true));
+        }
+
+        for event in [
+            key_event(KeyCode::Enter),
+            key_event(KeyCode::Esc),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        ] {
+            assert!(!confirmation_modal_owns_event(&event, true, false));
+            assert!(!confirmation_modal_owns_event(&event, false, true));
+        }
+    }
+
+    #[test]
     fn confirmation_modals_consume_text_and_path_paste_before_pane_dispatch() {
         let paste_payloads = ["hidden composer text", "/tmp/hidden-attachment.txt"];
         let modal_states = [(true, false), (false, true), (true, true)];
@@ -5733,11 +5821,6 @@ pub(crate) mod tests {
         assert!(!confirmation_modal_owns_event(
             &Event::Paste("visible composer text".to_owned()),
             false,
-            false
-        ));
-        assert!(!confirmation_modal_owns_event(
-            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            true,
             false
         ));
     }

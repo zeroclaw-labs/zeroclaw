@@ -404,11 +404,9 @@ pub(crate) fn resolve_paths(paths: &[String], workspace: &Path) -> Vec<PathBuf> 
 /// genuinely different files and the comparison stays exact. The guardrail
 /// boundary must not be looser than the filesystem beneath it.
 pub(crate) fn guardrail_entry_matches(entry: &str, resolved: &Path, workspace: &Path) -> bool {
-    let is_directory_entry = entry.ends_with('/');
-    let expanded = shellexpand::tilde(entry);
-    let anchored = expanded.starts_with('/') || expanded.starts_with('~');
+    let is_directory_entry = entry.ends_with(std::path::is_separator);
 
-    if anchored {
+    if guardrail_entry_is_anchored(entry) {
         let resolved_entry = resolve_path(entry, workspace);
         // Compare both sides in the same namespace: the production caller
         // passes a symlink-resolved target, while the entry spelling may
@@ -424,9 +422,9 @@ pub(crate) fn guardrail_entry_matches(entry: &str, resolved: &Path, workspace: &
     }
 
     let entry_components: Vec<String> = entry
-        .split('/')
+        .split(std::path::is_separator)
         .filter(|c| !c.is_empty() && *c != ".")
-        .map(|c| c.trim_end_matches('/').to_string())
+        .map(str::to_string)
         .collect();
     if entry_components.is_empty() {
         return false;
@@ -459,6 +457,16 @@ pub(crate) fn guardrail_entry_matches(entry: &str, resolved: &Path, workspace: &
             .zip(&entry_components)
             .all(|(t, e)| fs_name_eq(t, e))
     })
+}
+
+/// Whether a guardrail entry names one location (`~/...` or absolute) rather
+/// than a name matched at any depth. On Windows an expanded `~` starts with a
+/// drive letter, so a leading `/` alone does not identify an absolute path.
+pub(crate) fn guardrail_entry_is_anchored(entry: &str) -> bool {
+    let expanded = shellexpand::tilde(entry);
+    expanded.starts_with('/')
+        || expanded.starts_with('~')
+        || Path::new(expanded.as_ref()).is_absolute()
 }
 
 /// Filesystem name equivalence for a single path component. See
@@ -844,6 +852,33 @@ mod tests {
             !guardrail_entry_matches("~/.bashrc", &ws().join(".bashrc"), ws()),
             "the anchored home entry does not cover the workspace copy"
         );
+    }
+
+    #[test]
+    fn guardrail_entry_is_anchored_by_home_or_absolute_path() {
+        for entry in ["~/.bashrc", "~", "/srv/app/.env"] {
+            assert!(guardrail_entry_is_anchored(entry), "{entry}");
+        }
+        for entry in [".bashrc", ".git/hooks/", "shared/skills/"] {
+            assert!(!guardrail_entry_is_anchored(entry), "{entry}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guardrail_entries_accept_windows_spellings() {
+        let target = Path::new(r"C:\zeroclaw-guardrail-test\repo\.git\hooks\pre-commit");
+        for entry in [
+            r"C:\zeroclaw-guardrail-test\repo",
+            "C:/zeroclaw-guardrail-test/repo/",
+            r".git\hooks\",
+            ".git/hooks/",
+        ] {
+            assert!(guardrail_entry_matches(entry, target, ws()), "{entry}");
+        }
+        for entry in [r"C:\zeroclaw-guardrail-test\other", r"hooks\.git\"] {
+            assert!(!guardrail_entry_matches(entry, target, ws()), "{entry}");
+        }
     }
 
     #[test]

@@ -3328,6 +3328,9 @@ impl GitOperationsTool {
                     })?;
                 self.sanitize_git_args(raw_path)?;
                 let worktree_path = self.ensure_worktree_add_target_allowed(raw_path)?;
+                // Only Git's arguments and messages use this spelling. Policy
+                // checks need `worktree_path`: on Windows the approved roots
+                // are canonical `\\?\C:\...` paths, which this one is not under.
                 let git_worktree_path = Self::git_worktree_path(&worktree_path);
                 let git_worktree_path = git_worktree_path.to_str().ok_or_else(|| {
                     anyhow::Error::msg("Worktree path must be valid UTF-8 for git execution")
@@ -3507,7 +3510,7 @@ impl GitOperationsTool {
                                 .as_ref()
                                 .map(|r| r.commit.as_str())
                                 .unwrap_or_default(),
-                            Path::new(git_worktree_path),
+                            &worktree_path,
                         )
                         .await
                 {
@@ -3527,11 +3530,7 @@ impl GitOperationsTool {
                     });
                 }
                 if let Err(e) = self
-                    .verify_checkout_result(
-                        &resolved,
-                        expected_branch.as_deref(),
-                        Path::new(git_worktree_path),
-                    )
+                    .verify_checkout_result(&resolved, expected_branch.as_deref(), &worktree_path)
                     .await
                 {
                     ::zeroclaw_log::record!(
@@ -8219,7 +8218,7 @@ mod tests {
                 "worktree",
                 "add",
                 "--",
-                root.join("wt-a").to_str().unwrap(),
+                clean_verbatim_path(&root.join("wt-a")).to_str().unwrap(),
                 "topic",
             ],
         );
@@ -8286,7 +8285,7 @@ mod tests {
                 "worktree",
                 "add",
                 "--",
-                root.join("wt-a").to_str().unwrap(),
+                clean_verbatim_path(&root.join("wt-a")).to_str().unwrap(),
                 "topic",
             ],
         );
@@ -9167,6 +9166,8 @@ mod tests {
     // authorizes a DIFFERENT pathname than Git acts on. These pin the exact
     // identity rule across every preflight surface.
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stash_push_rejected_when_a_newline_named_denied_file_would_revert() {
         // A file literally named "a\nb.txt" sits under deny_write. The old
@@ -9201,6 +9202,8 @@ mod tests {
         );
     }
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn checkout_rejected_when_a_newline_named_denied_file_would_overwrite() {
         let newline_name = "a\nb.txt";
@@ -9248,6 +9251,8 @@ mod tests {
         );
     }
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn quoted_and_non_ascii_names_round_trip_exactly_through_the_diff_preflight() {
         // Characters Git C-quotes in line output (quote, backslash) plus
@@ -9363,6 +9368,8 @@ mod tests {
         );
     }
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stash_pop_rejected_when_a_newline_named_untracked_file_is_denied() {
         // Stash-pop identity: the entry's untracked half carries a
@@ -9804,11 +9811,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         std::fs::write(wt.join("protected.txt"), "keep me").unwrap();
 
         let security = Arc::new(SecurityPolicy {
@@ -9845,11 +9858,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
 
         let security = Arc::new(SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
@@ -10857,11 +10876,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         // Remove the worktree directory by hand (not via `worktree remove`)
         // so Git considers its admin entry stale and prunable.
         std::fs::remove_dir_all(&wt).unwrap();
@@ -10907,11 +10932,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         std::fs::remove_dir_all(&wt).unwrap();
         let admin_dir = root.join(".git").join("worktrees").join("wt");
 
