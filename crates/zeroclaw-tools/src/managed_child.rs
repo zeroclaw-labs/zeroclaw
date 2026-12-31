@@ -43,7 +43,7 @@ impl ManagedChild {
         {
             match exited_without_reaping(pid) {
                 Ok(false) => return Ok(None),
-                Ok(true) => self.kill_group()?,
+                Ok(true) => self.kill_group_with(true)?,
                 Err(error) => {
                     // If the child is no longer ours (ECHILD), its numeric
                     // group ID is no longer safe to signal, even on drop.
@@ -76,6 +76,11 @@ impl ManagedChild {
 
     #[cfg(unix)]
     fn kill_group(&mut self) -> io::Result<()> {
+        self.kill_group_with(false)
+    }
+
+    #[cfg(unix)]
+    fn kill_group_with(&mut self, leader_known_exited: bool) -> io::Result<()> {
         if !self.group_owned {
             return Ok(());
         }
@@ -90,7 +95,8 @@ impl ManagedChild {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
+        let leader_exited = leader_known_exited || exited_without_reaping(pid).unwrap_or(false);
+        if is_ignorable_group_kill_error(&error, leader_exited) {
             Ok(())
         } else {
             Err(error)
@@ -131,5 +137,49 @@ fn exited_without_reaping(pid: u32) -> io::Result<bool> {
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
+    }
+}
+
+/// Whether a `kill(-pgid, SIGKILL)` failure means there is no live signalable
+/// process left in the owned group.
+///
+/// - `ESRCH`: the process group is already empty on every Unix.
+/// - `EPERM` when the group leader has already exited: on macOS/BSD (XNU
+///   `killpg1`), signalling a process group whose only remaining member is an
+///   unreaped zombie leader returns `EPERM` instead of `ESRCH` or `0`.
+#[cfg(unix)]
+fn is_ignorable_group_kill_error(error: &io::Error, leader_exited: bool) -> bool {
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => true,
+        Some(libc::EPERM) if leader_exited => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_kill_ignores_esrch_and_zombie_leader_eperm_only() {
+        let esrch = io::Error::from_raw_os_error(libc::ESRCH);
+        assert!(is_ignorable_group_kill_error(&esrch, false));
+        assert!(is_ignorable_group_kill_error(&esrch, true));
+
+        let eperm = io::Error::from_raw_os_error(libc::EPERM);
+        assert!(!is_ignorable_group_kill_error(&eperm, false));
+        assert!(is_ignorable_group_kill_error(&eperm, true));
+
+        let einval = io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(!is_ignorable_group_kill_error(&einval, true));
+    }
+
+    #[tokio::test]
+    async fn wait_succeeds_after_normal_exit_without_descendants() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut child = ManagedChild::spawn(&mut cmd).expect("spawn child");
+        let status = child.wait().await.expect("reap normally exited child");
+        assert!(status.success(), "expected exit status 0, got {status}");
     }
 }
