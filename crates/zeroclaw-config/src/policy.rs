@@ -12689,8 +12689,8 @@ mod tests {
             "npm --unknown=1 test",
             "npm '' x -c id",
             // npm 6 has no workspaces: this installs `run` and `some-package`.
-            "npm -w i run some-package",
-            "npm --workspace add run some-package",
+            "npm -w isntall run some-package",
+            "npm --workspace in run some-package",
         ] {
             assert!(!p.is_command_allowed(command), "{command:?}");
         }
