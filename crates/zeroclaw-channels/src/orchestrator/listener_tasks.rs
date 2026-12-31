@@ -145,7 +145,9 @@ impl ListenerTasks {
         let mut listener = self.running.swap_remove(index);
         listener.cancel.cancel();
         let stopped = (&mut listener.task).await.is_ok();
-        (&mut listener.forwarder).await.is_ok() && stopped
+        let drained = (&mut listener.forwarder).await.is_ok();
+        zeroclaw_runtime::health::forget_stopped_listener(key);
+        drained && stopped
     }
 
     pub(super) async fn shutdown(mut self) {
@@ -213,12 +215,14 @@ mod tests {
                 .unwrap();
         }
         drop(tx);
-        let mut first = listeners.running.remove(0);
-        first.cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(3), &mut first.task)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), listeners.retire("probe.one"))
+                .await
+                .unwrap()
+        );
+        let health = zeroclaw_runtime::health::snapshot();
+        assert!(!health.components.contains_key("channel:probe.one"));
+        assert!(health.components.contains_key("channel:probe.two"));
         assert!(!root.is_cancelled());
         assert!(!listeners.running[0].cancel.is_cancelled());
         assert!(!listeners.running[0].task.is_finished());

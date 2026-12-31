@@ -204,6 +204,30 @@ async fn one_bot_is_switched_beside_another_on_an_open_connection() {
     assert_no_token_written(&fixture);
 }
 
+/// The daemon starts with every channel off.
+#[tokio::test]
+async fn the_first_and_the_last_bot_are_switched_on_an_open_connection() {
+    let telegram = bot_api().await;
+    let fixture = fixture(&telegram, &[("news", OLD)]);
+    let on = "enabled = true\nbot_token";
+    let config = fixture.config_text();
+    assert_eq!(config.matches(on).count(), 1);
+    fixture.write_config_text(&config.replace(on, "enabled = false\nbot_token"));
+    let daemon = Daemon::start(&fixture);
+    let mut held = daemon.probe();
+    let before = held.call("config/status", json!({})).expect("status");
+
+    switch(&daemon, "news", true).await;
+    assert_eq!(starts(&telegram, OLD).await, 1);
+    switch(&daemon, "news", false).await;
+    switch(&daemon, "news", true).await;
+    assert_eq!(starts(&telegram, OLD).await, 2);
+
+    let after = held.call("config/status", json!({})).expect("status");
+    assert_eq!(epoch(&after), epoch(&before));
+    assert_no_token_written(&fixture);
+}
+
 #[tokio::test]
 async fn a_bot_token_rotation_keeps_open_connections_and_writes_no_token() {
     const PROP: &str = "channels.telegram.news.bot_token";

@@ -1942,6 +1942,17 @@ impl ConfigCommit {
         let Ok(paths) = Config::semantic_changed_paths(current, next) else {
             return Ok(None);
         };
+        // RPC prepares retirement by requested key before coercing its value.
+        // Repeating the installed setting must neither drain other agents nor
+        // overwrite an earlier receipt with a new attempt.
+        if paths.is_empty()
+            && registration
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some()
+        {
+            return Ok(Some(Box::new(|| {})));
+        }
         let [path] = paths.as_slice() else {
             return Ok(None);
         };
