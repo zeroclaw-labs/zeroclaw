@@ -29814,12 +29814,7 @@ BTC is currently around $65,000 based on latest tool output."#
             let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new_pinned_for_test(
                 "custom.primary",
                 vec![
-                    (
-                        "custom.primary",
-                        "primary",
-                        "model-a",
-                        primary_provider,
-                    ),
+                    ("custom.primary", "primary", "model-a", primary_provider),
                     (
                         "anthropic.api",
                         "api",
