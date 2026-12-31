@@ -920,7 +920,7 @@ impl DiscordChannel {
             .action_row(row);
         let outgoing = DiscordOutgoing::with_v2_components(vec![card]);
         let client = self.http_client();
-        send_discord_outgoing(&client, &self.bot_token, channel_id, &outgoing)
+        send_discord_message_payload(&client, &self.bot_token, channel_id, &outgoing)
             .await
             .map(|_id| ())
     }
@@ -4383,7 +4383,7 @@ impl Channel for DiscordChannel {
             components: vec![components::action_row(buttons)],
             ..Default::default()
         };
-        let message_id = rest::send_discord_outgoing(
+        let message_id = rest::send_discord_message_payload(
             &self.http_client(),
             &self.bot_token,
             channel_id,
