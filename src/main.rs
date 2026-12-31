@@ -10809,7 +10809,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, output| {
+            |config, channel, target, thread_id, _unfurl, output, _addressing| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
                         &config, &channel, &target, thread_id, &output,

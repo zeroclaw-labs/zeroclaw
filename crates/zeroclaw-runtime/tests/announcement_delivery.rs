@@ -19,8 +19,8 @@ async fn scheduler_and_peer_paths_share_one_delivery_handler() {
     .expect("missing handlers remain a successful no-op");
 
     let (tx, rx) = std::sync::mpsc::channel();
-    let handler: scheduler::DeliveryFn =
-        Box::new(move |_, channel, target, thread, _unfurl, output| {
+    let handler: scheduler::DeliveryFn = Box::new(
+        move |_, channel, target, thread, _unfurl, output, _addressing| {
             let tx = tx.clone();
             Box::pin(async move {
                 let fail = thread.is_some();
@@ -28,7 +28,8 @@ async fn scheduler_and_peer_paths_share_one_delivery_handler() {
                 anyhow::ensure!(!fail, "delivery failed");
                 Ok(())
             })
-        });
+        },
+    );
     scheduler::register_delivery_fn(handler);
     announcement::register_delivery_fn(Box::new(|_, _, _, _, _, _, _| {
         panic!("a second registration must not replace the first")
