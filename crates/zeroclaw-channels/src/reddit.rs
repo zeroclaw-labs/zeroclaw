@@ -230,7 +230,6 @@ impl RedditChannel {
         Ok(())
     }
 
-    /// Parse a Reddit inbox item into a ChannelMessage.
     /// Split one unread inbox listing into the messages to dispatch and the
     /// fullnames to mark read. Reddit lists the inbox newest first; the
     /// messages come back oldest first, so a follow-up never reaches the
@@ -248,6 +247,7 @@ impl RedditChannel {
         (messages, read_ids)
     }
 
+    /// Parse a Reddit inbox item into a ChannelMessage.
     fn parse_item(&self, item: &RedditItemData) -> Option<ChannelMessage> {
         let author = item.author.as_deref().unwrap_or("");
         let body = item.body.as_deref().unwrap_or("");
