@@ -723,8 +723,9 @@ impl SessionCoordinator {
                     // omit turn_id while still carrying the canonical branch;
                     // keep recovery branch-scoped so those attempts are
                     // settled without importing work from another branch.
-                    let belongs_to_command_branch =
-                        event.branch_id.as_ref() == Some(&command.branch_id);
+                    let belongs_to_command = event.turn_id.as_ref() == Some(&command.turn_id)
+                        || (event.turn_id.is_none()
+                            && event.branch_id.as_ref() == Some(&command.branch_id));
                     match &event.body.data {
                         EventData::ElicitationRequested { request_id, .. }
                             if event.turn_id.as_ref() == Some(&command.turn_id) => {
@@ -738,12 +739,12 @@ impl SessionCoordinator {
                     if event.turn_id.as_ref() == Some(&command.turn_id) {
                         approvals.observe(event, owner.store.as_ref())?;
                     }
-                    if event.turn_id.as_ref() == Some(&command.turn_id)
+                    if belongs_to_command
                         && matches!(event.body.data, EventData::ProviderAttemptCompleted {..})
                     {
                         last_provider_result = Some(event.clone());
                     }
-                    if belongs_to_command_branch
+                    if belongs_to_command
                         && let Some(invocation_id) = &event.invocation_id
                     {
                         match event.body.kind() {
