@@ -302,6 +302,13 @@ tool-sessions-message-error-target-unsupported = RPC Chat session '{ $session_id
 tool-sessions-message-error-unsupported = This session backend cannot store session messages yet.
 tool-sessions-message-error-store = Failed to store the message: { $error }
 tool-sessions-current-channel = Channel: { $channel }
+tool-sessions-search = Search the calling agent's past session messages by keyword. Returns a JSON array of hits, newest first, with session key, message id, role, creation time, and a short content snippet.
+tool-sessions-search-param-query = Search terms to match against message content
+tool-sessions-search-param-limit = Max hits to return, from { $min } to { $max } (default: { $default })
+tool-sessions-search-param-session-key = Restrict the search to one session key
+tool-sessions-search-param-roles = Restrict hits to these message roles
+tool-sessions-search-error-empty-query = query must not be empty
+tool-sessions-search-error-search = Session search failed: { $err }
 
 tool-screenshot = Capture a screenshot of the current screen. Returns the saved file path.
 tool-browser-screenshot-error-path-not-allowed = Screenshot path '{ $path }' is not in the workspace allowlist

@@ -86,7 +86,8 @@ use crate::send_via::SendViaTool;
 use crate::sessions::SessionsMessageTool;
 use crate::sessions::{
     SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool, SessionPromptSetTool,
-    SessionResetTool, SessionsCurrentTool, SessionsHistoryTool, SessionsListTool, SessionsSendTool,
+    SessionResetTool, SessionsCurrentTool, SessionsHistoryTool, SessionsListTool,
+    SessionsSearchTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 use crate::text_browser::TextBrowserTool;
@@ -183,6 +184,7 @@ tool_attribution!(SessionsHistoryTool, ToolKind::Plugin);
 tool_attribution!(SessionsListTool, ToolKind::Plugin);
 #[cfg(feature = "session-messages")]
 tool_attribution!(SessionsMessageTool, ToolKind::Plugin);
+tool_attribution!(SessionsSearchTool, ToolKind::Plugin);
 tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);
