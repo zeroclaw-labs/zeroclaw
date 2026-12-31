@@ -14,7 +14,7 @@ pub(crate) const REQUEST: &str = "check_codex_usage";
 
 /// The socket uses the native lookup; authorization tests can inject a fake.
 #[async_trait]
-pub(crate) trait CodexUsageLookup: Send + Sync {
+pub trait CodexUsageLookup: Send + Sync {
     async fn lookup(&self, config: &Config, route: &str) -> Result<CodexUsage, CodexUsageError>;
 }
 
