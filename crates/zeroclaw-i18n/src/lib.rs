@@ -1959,6 +1959,111 @@ mod tests {
     }
 
     #[test]
+    fn delegate_knowledge_init_failure_is_translated_in_every_locale() {
+        // Returned to the delegating model when a bounded delegate's target
+        // knowledge store cannot be opened; both placeables must survive.
+        const KEY: &str = "delegate-knowledge-init-failed";
+        let args = [("agent", "target"), ("error", "database is locked")];
+        let english = format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", KEY, &args)
+            .unwrap_or_else(|| panic!("{KEY} should format in en"));
+        for (source, locale) in [
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, KEY, &args)
+                .unwrap_or_else(|| panic!("{KEY} should format in {locale}"));
+            for needle in ["target", "database is locked"] {
+                assert!(value.contains(needle), "{KEY} in {locale}: {value:?}");
+            }
+            assert_ne!(
+                value, english,
+                "{KEY} in {locale} is the English string verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn committed_rename_recovery_warning_is_translated_in_every_locale() {
+        const KEY: &str = "cli-alias-rename-recovery-unsupported";
+        let english_source = include_str!("../locales/en/cli.ftl");
+        assert!(FluentResource::try_new(english_source.to_string()).is_ok());
+        let english = format_ftl_message(english_source, "en", KEY, &[])
+            .expect("committed rename recovery warning should format in en");
+        assert!(!english.trim().is_empty());
+
+        for locale in available_locales()
+            .iter()
+            .filter(|locale| locale.code != "en")
+        {
+            let source = builtin_cli_ftl_source(&locale.code)
+                .unwrap_or_else(|| panic!("missing embedded CLI catalogue for {}", locale.code));
+            assert!(
+                FluentResource::try_new(source.to_string()).is_ok(),
+                "invalid Fluent CLI catalogue for {}",
+                locale.code
+            );
+            let value = format_ftl_message(source, &locale.code, KEY, &[])
+                .unwrap_or_else(|| panic!("{KEY} should format in {}", locale.code));
+            assert!(!value.trim().is_empty());
+            assert_ne!(
+                value, english,
+                "{KEY} should be translated in {}",
+                locale.code
+            );
+            // An incomplete disk catalogue must retain the embedded translation.
+            let loaded = load_cli_strings_from_sources(
+                &locale.code,
+                Some(source),
+                Some("cli-alias-warn = stale disk catalogue"),
+            );
+            assert_eq!(loaded.get(KEY), Some(&value));
+        }
+        let fallback = load_cli_strings_from_sources("de", None, None);
+        assert_eq!(fallback.get(KEY), Some(&english));
+    }
+
+    #[test]
+    fn retired_knowledge_alias_refusals_are_translated_in_every_locale() {
+        // These refusals tell an operator why an agent alias cannot be
+        // recreated yet. A missing key would print the raw `{key}` marker, and
+        // a dropped placeable would hide which alias or failure is meant.
+        let args = [("alias", "retired"), ("reason", "database is locked")];
+        let cases = [
+            ("cli-alias-create-knowledge-retained", &["retired"][..]),
+            (
+                "cli-alias-create-knowledge-uninspectable",
+                &["retired", "database is locked"][..],
+            ),
+        ];
+        for (key, needles) in cases {
+            let english =
+                format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", key, &args)
+                    .unwrap_or_else(|| panic!("{key} should format in en"));
+            for needle in needles {
+                assert!(english.contains(needle), "{key} in en: {english:?}");
+            }
+            for (source, locale) in [
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, &args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for needle in needles {
+                    assert!(value.contains(needle), "{key} in {locale}: {value:?}");
+                }
+                assert_ne!(
+                    value, english,
+                    "{key} in {locale} is the English string verbatim"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn zulip_channel_strings_keep_commands_and_emoji_in_all_locales() {
         // The commands and emoji names are what the Zulip channel matches on
         // replies and reactions, so a translation must carry them verbatim.

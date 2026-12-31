@@ -168,6 +168,12 @@ The schema validator at config load enforces:
 3. `read_memory_from` does not point at the agent itself.
 4. Each source agent appears at most once in `read_memory_from`; combine all
    categories into that one grant.
+5. `read_knowledge_from` names only configured siblings and never the agent itself.
+
+If an existing knowledge database predates per-agent attribution, a single enabled
+agent inherits it automatically. With multiple enabled agents, set
+`knowledge.legacy_owner_agent` to the enabled agent that should own those rows;
+until then the `knowledge` tool fails closed and is not registered.
 
 ## Inspect the install
 
@@ -185,9 +191,9 @@ Use the rename control for the agent under **Config > Agents** in the gateway da
 zeroclaw agents rename researcher analyst
 ```
 
-Both surfaces rewrite references to the alias, persist the config, move the default per-alias workspace, and re-point owned memory, cron, ACP, and session state. Custom workspace paths do not move because they are not derived from the alias. The reserved `default` alias cannot be renamed from or to.
+Both surfaces rewrite references to the alias, persist the config, move the default per-alias workspace, and re-point owned memory, knowledge graph, cron, ACP, and session state. Custom workspace paths do not move because they are not derived from the alias. The reserved `default` alias cannot be renamed from or to.
 
-Read any warnings in the response. The config rename commits before workspace and owned-state migration, so warnings identify a side effect that still needs attention. The same gateway API rename request can be reissued to retry residue left under the old alias.
+Read any warnings in the response. The config rename commits before workspace and owned-state migration, so warnings identify a side effect that still needs attention. Once the old alias is removed, the gateway, RPC and CLI cannot retry the rename: old state and an existing destination cannot prove where a rename committed. Preserve the remaining state and investigate the warnings before recreating the old alias or removing the destination. Automated recovery of an incomplete committed rename is not supported. [Issue #10373](https://github.com/zeroclaw-labs/zeroclaw/issues/10373) tracks a shared recovery contract for all three surfaces.
 
 ## Delete an agent
 
@@ -206,8 +212,8 @@ zeroclaw agents delete researcher --yes
 The owned-state cascade attempts to:
 
 - move the configured workspace into the deletion archive;
-- write exported memory, cron, and ACP data under `cascade/`;
-- purge the agent's memory rows and cron jobs;
+- write exported memory, knowledge graph, cron, and ACP data under `cascade/`;
+- purge the agent's memory and knowledge rows and cron jobs;
 - remove its non-live ACP sessions;
 - clear agent attribution from retained conversation sessions; and
 - write `manifest.json` with counts and surfaced warnings.

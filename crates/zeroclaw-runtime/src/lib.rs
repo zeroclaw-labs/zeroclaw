@@ -20,6 +20,7 @@ pub use zeroclaw_kernel::live_config_authority;
 // churn on move days.
 pub use zeroclaw_kernel::agent;
 pub mod agent_lifecycle;
+pub mod agent_owned_state;
 pub use zeroclaw_kernel::announcement;
 // Re-export approval and security from zeroclaw-security crate.
 // The `approval` and `security` modules now live in `crates/zeroclaw-security`;

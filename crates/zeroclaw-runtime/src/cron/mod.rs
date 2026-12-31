@@ -21,8 +21,8 @@ pub use schedule::{
     next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
 pub(crate) use store::{
-    JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
-    list_job_snapshots_by_agent,
+    JobSnapshot, add_agent_job_bound, cron_db_path, has_owned_state, job_conversation_binding,
+    job_snapshot_for_agent, list_job_snapshots_by_agent,
 };
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
