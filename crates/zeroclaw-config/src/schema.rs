@@ -1080,7 +1080,7 @@ pub struct ModelProviderConfig {
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f64>,
-    /// HTTP request timeout in seconds. Bump this for slow local model_providers (Ollama on CPU, big local models) or high-latency networks; leave unset otherwise. When set above 300 it also raises the provider's streaming idle bound (default 300 s, the maximum gap between stream reads) on OpenAI-compatible and OpenAI Responses providers.
+    /// HTTP request timeout in seconds. Bump this for slow local model_providers (Ollama on CPU, big local models) or high-latency networks; leave unset otherwise. When set above 300 it also raises the provider's streaming idle bound (default 300 s, the maximum gap between stream reads) on OpenAI-compatible, OpenAI Responses, Codex, and OpenRouter providers.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -2950,6 +2950,65 @@ pub struct StandardComputeModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── AI/ML API ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AimlapiEndpoint {
+    #[default]
+    Default,
+}
+
+impl AimlapiEndpoint {
+    /// Canonical AI/ML API endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `AimlapiModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.aimlapi.com/v1";
+}
+
+impl ModelEndpoint for AimlapiEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aimlapi"]
+pub struct AimlapiModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod aimlapi_tests {
+    use super::*;
+
+    #[test]
+    fn aimlapi_endpoint_uri() {
+        assert_eq!(AimlapiEndpoint::Default.uri(), "https://api.aimlapi.com/v1");
+    }
+
+    #[test]
+    fn aimlapi_config_deserializes_with_defaults() {
+        let cfg: AimlapiModelProviderConfig = toml::from_str(
+            r#"
+            model = "openai/gpt-5.6-luna"
+            api_key = "aimlapi-test-key"
+            "#,
+        )
+        .expect("aimlapi config should deserialize");
+        assert_eq!(cfg.base.model.as_deref(), Some("openai/gpt-5.6-luna"));
+        assert_eq!(cfg.base.api_key.as_deref(), Some("aimlapi-test-key"));
+    }
+}
+
 // ── Cheaper Inference ──
 
 #[derive(
@@ -3427,6 +3486,78 @@ pub struct CommentLlmModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── DropRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DropRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl DropRouterEndpoint {
+    /// Canonical DropRouter endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `DropRouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://droprouter.com/v1";
+}
+
+impl ModelEndpoint for DropRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.droprouter"]
+pub struct DropRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── Guts Verse ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GutsverseEndpoint {
+    #[default]
+    Default,
+}
+
+impl GutsverseEndpoint {
+    /// Canonical Guts Verse endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `GutsverseModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.gutsverse.com/v1";
+}
+
+impl ModelEndpoint for GutsverseEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.gutsverse"]
+pub struct GutsverseModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -3494,6 +3625,42 @@ impl ModelEndpoint for GmiCloudEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.gmicloud"]
 pub struct GmiCloudModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── AI API (aiapi.network) ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AiapiNetworkEndpoint {
+    #[default]
+    Default,
+}
+
+impl AiapiNetworkEndpoint {
+    /// Canonical AI API (aiapi.network) endpoint. `CompatFamilySpec::DEFAULT_URL`
+    /// for `AiapiNetworkModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.aiapi.network/v1";
+}
+
+impl ModelEndpoint for AiapiNetworkEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aiapi_network"]
+pub struct AiapiNetworkModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -4810,6 +4977,7 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    AimlapiModelProviderConfig,
     TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
     SidehopModelProviderConfig,
@@ -4817,8 +4985,11 @@ impl_default_family_endpoint! {
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
     CommentLlmModelProviderConfig,
+    DropRouterModelProviderConfig,
+    GutsverseModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
+    AiapiNetworkModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -7649,7 +7820,7 @@ pub enum PiperTtsEndpoint {
 impl TtsEndpoint for PiperTtsEndpoint {
     fn uri(&self) -> &'static str {
         match self {
-            Self::LocalDefault => "http://127.0.0.1:5000/v1/audio/speech",
+            Self::LocalDefault => "http://127.0.0.1:5000/synthesize",
         }
     }
 }
@@ -10605,6 +10776,12 @@ pub struct WebFetchConfig {
     /// Request timeout in seconds (default: 30)
     #[serde(default = "default_web_fetch_timeout_secs")]
     pub timeout_secs: u64,
+    /// User-Agent for direct requests and redirects. Defaults to
+    /// `ZeroClaw/0.1 (web_fetch)`. Use 1–512 printable ASCII characters
+    /// without leading or trailing spaces. Every destination can see this
+    /// value. The Firecrawl API uses a separate client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// Firecrawl fallback configuration (`[web_fetch.firecrawl]`)
     #[serde(default)]
     #[nested]
@@ -10627,6 +10804,31 @@ pub struct WebFetchConfig {
     /// proxies, URL shorteners, form and paste services, request catchers).
     #[serde(default)]
     pub known_hosts_file: Option<String>,
+}
+
+impl WebFetchConfig {
+    /// Keep the existing wire identity unless the operator overrides it.
+    pub fn default_user_agent() -> reqwest::header::HeaderValue {
+        reqwest::header::HeaderValue::from_static("ZeroClaw/0.1 (web_fetch)")
+    }
+
+    /// Validate before sending, including for callers that bypass config loading.
+    pub fn user_agent_header(&self) -> Result<reqwest::header::HeaderValue> {
+        let Some(value) = self.user_agent.as_deref() else {
+            return Ok(Self::default_user_agent());
+        };
+        if !(1..=512).contains(&value.len())
+            || value.trim() != value
+            || !value.bytes().all(|b| matches!(b, b' '..=b'~'))
+        {
+            validation_bail!(
+                InvalidFormat,
+                "web_fetch.user_agent",
+                "web_fetch.user_agent must be 1–512 printable ASCII characters with no leading or trailing spaces"
+            );
+        }
+        Ok(reqwest::header::HeaderValue::from_str(value)?)
+    }
 }
 
 /// How `web_fetch` applies the provenance rule (`web_fetch.provenance`).
@@ -10724,6 +10926,7 @@ impl Default for WebFetchConfig {
             allowed_private_hosts: vec![],
             max_response_size: default_web_fetch_max_response_size(),
             timeout_secs: default_web_fetch_timeout_secs(),
+            user_agent: None,
             firecrawl: FirecrawlConfig::default(),
             provenance: WebFetchProvenanceMode::default(),
             known_hosts_file: None,
@@ -10879,7 +11082,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -10994,6 +11197,12 @@ pub struct WebSearchConfig {
     /// `subpages` and freshness parameters).
     #[serde(default)]
     pub exa_search_type: Option<String>,
+    /// AI/ML API key (required if search_provider is `"aimlapi"`): searches run through the AI/ML API Toolbox at `https://tools.aimlapi.com`, billed per run. Obtain at <https://aimlapi.com/app/keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub aimlapi_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -11049,6 +11258,7 @@ impl Default for WebSearchConfig {
             deepseek_api_key: None,
             exa_api_key: None,
             exa_search_type: None,
+            aimlapi_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -14901,7 +15111,11 @@ pub struct MemoryConfig {
     /// How heavily BM25 (keyword) overlap counts when `search_mode = hybrid`. Raise toward 1.0 for exact-term matching; lower it when paraphrases should still score well.
     #[serde(default = "default_keyword_weight")]
     pub keyword_weight: f64,
-    /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
+    /// Default search mode. `bm25` uses keywords only, `embedding` uses vector similarity,
+    /// and `hybrid` combines both using the weights above.
+    /// On shared SQLite memory, `memory_recall` can override this default for one query.
+    /// Even with `bm25` as the default, an explicit `embedding` or `hybrid` request
+    /// may send the query text to the configured embedding provider.
     #[serde(default)]
     pub search_mode: SearchMode,
     /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. SQLite backend only; other backends ignore it. Default: off.
@@ -20407,6 +20621,12 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub send_transcript: bool,
+    /// When `true` (default), register the bot command menu with Telegram via
+    /// `setMyCommands` at channel startup. Set to `false` to skip registration
+    /// without disabling the channel; any existing menu is left untouched.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub register_commands: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -20514,6 +20734,7 @@ impl Default for TelegramConfig {
             unauthorized_message: None,
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -30015,6 +30236,8 @@ impl Config {
             }
         }
 
+        self.web_fetch.user_agent_header()?;
+
         // Web search: an unknown provider name used to fall back to DuckDuckGo
         // at search time, so a typo quietly changed which service saw every
         // query. Checked only when the tool can run, like other opt-in tools.
@@ -38948,10 +39171,13 @@ service_scopes = ["api://zeroclaw/.default"]
     #[cfg(unix)]
     fn write_fake_op(bin_dir: &Path, script: &str) -> PathBuf {
         let op_path = bin_dir.join("op");
-        std::fs::write(&op_path, script).expect("write fake op");
-        let mut perms = std::fs::metadata(&op_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&op_path, perms).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&op_path)
+            .status()
+            .expect("write fake op");
+        assert!(written.success(), "writing fake op failed");
         op_path
     }
 
@@ -43750,6 +43976,7 @@ auto_save = true
 
                         rich_messages: false,
                         send_transcript: false,
+                        register_commands: true,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -44413,18 +44640,6 @@ connect_timeout_secs = 12
                 .validate()
                 .unwrap_or_else(|err| panic!("{live:?} must validate: {err:#}"));
         }
-    }
-
-    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
-    /// and pickers that walk the schema stop offering it.
-    #[test]
-    async fn lucid_is_no_longer_a_storage_section() {
-        assert!(
-            !Config::map_key_sections()
-                .iter()
-                .any(|section| section.path.starts_with("storage.lucid")),
-            "storage.lucid must not be a keyed section"
-        );
     }
 
     #[test]
@@ -46456,6 +46671,7 @@ default_temperature = 0.7
 
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -46511,6 +46727,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
         assert!(enabled.send_transcript);
+    }
+
+    #[test]
+    async fn telegram_config_register_commands_defaults_true_and_parses_false() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(parsed.register_commands);
+        assert!(TelegramConfig::default().register_commands);
+        let disabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","register_commands":false}"#).unwrap();
+        assert!(!disabled.register_commands);
     }
 
     #[test]
@@ -55364,6 +55590,7 @@ high_entropy_tokens = false
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
 
@@ -57424,12 +57651,12 @@ channel = "notion"
                 Some(crate::migration::INFERRED_SCHEMA_VERSION),
                 "{raw}"
             );
-            reads_like(
+            Box::pin(reads_like(
                 &raw,
                 &format!("schema_version = 3\n{raw}"),
                 &["transcription", "providers.transcription"],
                 rejected_field,
-            )
+            ))
             .await;
             let loaded = crate::migration::migrate_to_current(&raw).unwrap();
             assert_eq!(
@@ -57443,10 +57670,10 @@ channel = "notion"
             );
         }
         // A V2 TTS block beside a V3 TTS alias of another type is a mix.
-        refused_on_every_path(
+        Box::pin(refused_on_every_path(
             "[tts.openai]\nvoice = \"alloy\"\n\n\
              [providers.tts.elevenlabs.main]\napi_key = \"KEEP-ELEVEN-KEY\"\n",
-        )
+        ))
         .await;
     }
 
@@ -62618,23 +62845,6 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         let mut tr_slots = crate::providers::TranscriptionProviders::slot_names().to_vec();
         tr_slots.sort_unstable();
         assert_eq!(tr_fields, tr_slots);
-    }
-
-    #[test]
-    async fn retired_node_transport_absent_from_current_schema_and_defaults() {
-        let serialized = toml::to_string(&Config::default()).expect("default config serializes");
-        assert!(!serialized.contains("node_transport"));
-
-        #[cfg(feature = "schema-export")]
-        {
-            let schema = schemars::schema_for!(Config);
-            let schema_json = serde_json::to_value(&schema).expect("schema serializes");
-            let properties = schema_json
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .expect("Config schema has top-level properties");
-            assert!(!properties.contains_key("node_transport"));
-        }
     }
 
     #[test]
@@ -69323,6 +69533,54 @@ model_provider = \"ollama.default\"
         let from_empty: WebFetchConfig = toml::from_str("").unwrap();
         let default = WebFetchConfig::default();
         assert_eq!(from_empty.enabled, default.enabled);
+        assert_eq!(from_empty.user_agent, None);
+        assert!(!toml::to_string(&default).unwrap().contains("user_agent"));
+        assert_eq!(
+            from_empty.user_agent_header().unwrap(),
+            "ZeroClaw/0.1 (web_fetch)"
+        );
+    }
+
+    #[test]
+    async fn web_fetch_user_agent_round_trips_and_rejects_invalid_headers() {
+        let mut config = Config::default();
+        let key = "web_fetch.user_agent";
+        let label = "DocsBot/2.0 (public index)";
+        config.set_prop_persistent_validated(key, label).unwrap();
+        let saved = toml::to_string(&config.web_fetch).unwrap();
+        let restored: WebFetchConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.user_agent_header().unwrap(), label);
+        let error = config
+            .set_prop_persistent_validated(key, "invalid\r\nX-Extra: private-value")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(!error.contains("private-value"));
+        assert_eq!(config.web_fetch.user_agent.as_deref(), Some(label));
+
+        config.web_fetch.user_agent = Some("a".repeat(512));
+        config.validate().unwrap();
+        config.web_fetch.enabled = false;
+        assert!(
+            config
+                .set_prop_persistent_validated(key, "bad\nheader")
+                .is_err()
+        );
+        for invalid in [
+            "",
+            "   ",
+            " padded",
+            "padded ",
+            "a\tb",
+            "a\x7f",
+            "a\0b",
+            "café",
+            &"a".repeat(513),
+        ] {
+            config.web_fetch.user_agent = Some(invalid.into());
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[test]

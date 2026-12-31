@@ -13889,6 +13889,7 @@ mod tests {
     }
 
     /// A policy with its sandbox off, so the host program runs.
+    #[cfg(unix)]
     fn unsandboxed_wildcard_policy() -> SecurityPolicy {
         SecurityPolicy {
             allowed_commands: vec!["*".into()],
@@ -14060,6 +14061,7 @@ mod tests {
     }
 
     /// A config with one agent on a sandbox-free risk profile.
+    #[cfg(all(unix, not(target_os = "android")))]
     fn one_agent_config(dir: &Path) -> crate::schema::Config {
         use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 

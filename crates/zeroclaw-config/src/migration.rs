@@ -2744,11 +2744,11 @@ fn sync_directory(path: &Path) -> Result<()> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
-        if let Err(e) = dir.sync_all() {
-            if e.raw_os_error() != Some(5) {
-                return Err(e)
-                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
-            }
+        if let Err(e) = dir.sync_all()
+            && e.raw_os_error() != Some(5)
+        {
+            return Err(e)
+                .with_context(|| format!("failed to fsync directory: {}", path.display()));
         }
     }
     #[cfg(not(any(unix, windows)))]

@@ -186,45 +186,6 @@ pub fn context_window_exceeded_from_error(err: &anyhow::Error) -> Option<&Contex
         .find_map(|source| source.downcast_ref::<ContextWindowExceeded>())
 }
 
-/// The non-droppable request floor meets or exceeds the operator's context
-/// token budget. The floor is the system messages plus the native tool
-/// definitions serialized into the same provider request — no history trim
-/// can remove either share — so the turn is refused before any provider call
-/// instead of dispatching a request the budget already rejects.
-#[derive(Debug)]
-pub struct SystemPromptFloorExceedsBudget {
-    /// The measured floor in tokens: system-prompt messages plus native tool
-    /// schema tokens when the request carries tool definitions.
-    pub system_floor_tokens: usize,
-    pub context_token_budget: usize,
-}
-
-impl std::fmt::Display for SystemPromptFloorExceedsBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&crate::i18n::get_required_cli_string_with_args(
-            "turn-system-floor-exceeds-budget-error",
-            &[
-                ("floor", &self.system_floor_tokens.to_string()),
-                ("budget", &self.context_token_budget.to_string()),
-            ],
-        ))
-    }
-}
-
-impl std::error::Error for SystemPromptFloorExceedsBudget {}
-
-impl SystemPromptFloorExceedsBudget {
-    /// Operator-facing remediation naming the measured floor and the resolved
-    /// budget; the log record and the refusal share this exact wording.
-    #[must_use]
-    pub fn remediation(&self) -> String {
-        crate::agent::history::context_floor_remediation(
-            self.system_floor_tokens,
-            self.context_token_budget,
-        )
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct StreamInterruptedAfterOutput {
     /// Conservative signal for manual follow-up, never permission to replay.
@@ -396,6 +357,21 @@ fn reliable_provider_terminal_failure_message_with_renderer(
         ReliableProviderTerminalFailureKind::Timeout => {
             render("cli-agent-error-provider-timeout", &[])
         }
+        ReliableProviderTerminalFailureKind::StreamIdleTimeout => {
+            match failure.stream_idle_timeout_secs() {
+                Some(seconds) => {
+                    let seconds = seconds.to_string();
+                    render(
+                        "cli-agent-error-provider-stream-idle-timeout",
+                        &[("seconds", &seconds)],
+                    )
+                }
+                None => render(
+                    "cli-agent-error-provider-stream-idle-timeout-unspecified",
+                    &[],
+                ),
+            }
+        }
         ReliableProviderTerminalFailureKind::Other => {
             render("cli-agent-error-provider-generic", &[])
         }
@@ -433,21 +409,6 @@ fn terminal_completion_error_message_with_renderer(
         };
         return Some(render(key, &[]));
     }
-    // The fail-closed budget refusal never reaches a provider, so a cron job
-    // that dies on it must surface the same remediation as an interactive
-    // turn instead of the generic provider-failure projection below.
-    if let Some(floor) = err
-        .chain()
-        .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-    {
-        return Some(render(
-            "turn-system-floor-exceeds-budget-error",
-            &[
-                ("floor", &floor.system_floor_tokens.to_string()),
-                ("budget", &floor.context_token_budget.to_string()),
-            ],
-        ));
-    }
     // A refusal that is still the final cause sits beneath Reliable's
     // envelopes; it needs safety-specific guidance rather than the generic
     // provider-failure projection. A later non-refusal failure replaces it as
@@ -466,7 +427,7 @@ fn terminal_completion_error_message_with_renderer(
         use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
         if matches!(
             interrupted.cause.kind(),
-            Kind::Connection | Kind::Timeout | Kind::ProviderServer
+            Kind::Connection | Kind::Timeout | Kind::StreamIdleTimeout | Kind::ProviderServer
         ) {
             let key =
                 if interrupted.check_tool_effects || interrupted.partial_text.trim().is_empty() {
@@ -666,6 +627,12 @@ mod tests {
                 "turn-interrupted-continue-text",
             ),
             (
+                Kind::StreamIdleTimeout,
+                false,
+                "private",
+                "turn-interrupted-continue-text",
+            ),
+            (
                 Kind::Connection,
                 true,
                 "private",
@@ -744,23 +711,6 @@ mod tests {
         assert!(terminal_completion_error_message(&untyped, None).is_none());
     }
 
-    #[test]
-    fn system_floor_refusal_projects_its_remediation_at_terminal_completion() {
-        let error = anyhow::Error::new(SystemPromptFloorExceedsBudget {
-            system_floor_tokens: 143_448,
-            context_token_budget: 40_000,
-        });
-        let delivered = terminal_completion_error_message(&error, Some("cron-job"))
-            .expect("floor refusal must have a terminal projection");
-        assert_eq!(
-            delivered,
-            crate::i18n::get_required_cli_string_with_args(
-                "turn-system-floor-exceeds-budget-error",
-                &[("floor", "143448"), ("budget", "40000")],
-            ),
-        );
-    }
-
     /// When the refused window is the unconfigured-model compatibility stub,
     /// the refusal must not advise choosing a larger model: the window number
     /// was sized from the operator's budget, so raising `max_context_tokens`
@@ -789,39 +739,6 @@ mod tests {
         assert!(
             delivered.contains("max_context_tokens"),
             "the fallback-window remediation must name max_context_tokens: {delivered:?}"
-        );
-    }
-
-    /// The floor refusal must be a typed, user-communicable error: the turn
-    /// stops before the provider call and the delivered text names the
-    /// remediation instead of a raw diagnostic string.
-    #[test]
-    fn prompt_budget_cap_floor_refusal_is_typed_and_localized() {
-        let error = anyhow::Error::new(SystemPromptFloorExceedsBudget {
-            system_floor_tokens: 143_448,
-            context_token_budget: 40_000,
-        });
-        let typed = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("floor refusal must keep its typed cause");
-        assert_eq!(typed.system_floor_tokens, 143_448);
-        assert_eq!(typed.context_token_budget, 40_000);
-        let delivered = typed.to_string();
-        assert_eq!(
-            delivered,
-            crate::i18n::get_required_cli_string_with_args(
-                "turn-system-floor-exceeds-budget-error",
-                &[("floor", "143448"), ("budget", "40000")],
-            ),
-        );
-        assert!(
-            !delivered.is_empty() && !delivered.contains("Fluent"),
-            "floor refusal must render a real localized message: {delivered:?}"
-        );
-        assert!(
-            delivered.contains("143448") && delivered.contains("40000"),
-            "floor refusal must interpolate the measured floor and budget: {delivered:?}"
         );
     }
 
@@ -1061,6 +978,10 @@ mod tests {
                 "cli-agent-error-provider-timeout",
             ),
             (
+                ReliableProviderTerminalFailureKind::StreamIdleTimeout,
+                "cli-agent-error-provider-stream-idle-timeout-unspecified",
+            ),
+            (
                 ReliableProviderTerminalFailureKind::Other,
                 "cli-agent-error-provider-generic",
             ),
@@ -1079,6 +1000,55 @@ mod tests {
                 "{kind:?} must use its dedicated Fluent message"
             );
         }
+    }
+
+    #[test]
+    fn stream_idle_timeout_uses_idle_specific_fluent_message() {
+        use zeroclaw_providers::ReliableProviderTerminalFailure;
+
+        let idle = anyhow::Error::new(ReliableProviderTerminalFailure::from_error(
+            &anyhow::Error::msg(
+                "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out",
+            ),
+        ));
+        let idle_message = terminal_completion_error_message_in_english(&idle, None)
+            .expect("stream idle timeout must project a user-facing message");
+        assert_eq!(
+            idle_message,
+            crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-stream-idle-timeout",
+                &[("seconds", "300")],
+            )
+        );
+        assert!(idle_message.contains("no data for 300 s"));
+        assert!(idle_message.contains("stream idle timeout"));
+        assert!(!idle_message.contains("The selected model provider timed out."));
+
+        let request = anyhow::Error::new(ReliableProviderTerminalFailure::from_error(
+            &anyhow::Error::msg("request timed out while waiting for provider"),
+        ));
+        assert_eq!(
+            terminal_completion_error_message_in_english(&request, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-timeout",
+                &[],
+            ))
+        );
+
+        let wrapped = anyhow::Error::new(zeroclaw_api::model_provider::StreamError::Http(
+            "no data from provider for 480s (stream idle timeout; raise timeout_secs above 480s to wait longer): operation timed out"
+                .to_string(),
+        ))
+        .context("model_provider stream error");
+        let wrapped_failure =
+            anyhow::Error::new(ReliableProviderTerminalFailure::from_error(&wrapped));
+        assert_eq!(
+            terminal_completion_error_message_in_english(&wrapped_failure, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-stream-idle-timeout",
+                &[("seconds", "480")],
+            ))
+        );
     }
 
     #[test]
