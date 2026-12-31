@@ -17,7 +17,9 @@ use std::time::Duration;
 use zeroclaw_api::model_provider::{ModelProvider, strip_think_tags};
 use zeroclaw_api::tool_carrier::is_tool_result_carrier;
 use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model;
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
+use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::redact::scrub_for_export;
 use zeroclaw_infra::session_backend::SessionBackend;
 use zeroclaw_providers::ProviderDispatch;
@@ -92,15 +94,25 @@ pub(crate) enum TitlePlan {
     Done,
 }
 
+/// Each backend checks the identity of the transcript that supplied the excerpt.
+enum TitleTarget {
+    Legacy {
+        backend: Arc<dyn SessionBackend>,
+        transcript: Option<i64>,
+    },
+    Acp {
+        store: Arc<AcpSessionStore>,
+        row_id: i64,
+    },
+}
+
 /// One title request, ready to run off the WebSocket task.
 pub(crate) struct TitleRequest {
-    backend: Arc<dyn SessionBackend>,
+    target: TitleTarget,
     session_key: String,
     session_id: String,
     route: TitleRoute,
     excerpt: String,
-    /// The transcript the excerpt was read from; a reset replaces it.
-    transcript: Option<i64>,
 }
 
 /// How a title request ended.
@@ -150,13 +162,55 @@ pub(crate) fn plan_title<'a>(
         return TitlePlan::NotYet;
     };
     TitlePlan::Request(TitleRequest {
-        transcript: backend.transcript_token(session_key),
-        backend: Arc::clone(backend),
+        target: TitleTarget::Legacy {
+            transcript: backend.transcript_token(session_key),
+            backend: Arc::clone(backend),
+        },
         session_key: session_key.to_string(),
         session_id: session_id.to_string(),
         route,
         excerpt,
     })
+}
+
+/// Title an operator WebChat from its committed ACP transcript. The live
+/// setting and provider selection are read immediately before dispatch.
+pub(crate) async fn request_acp_title(
+    store: Arc<AcpSessionStore>,
+    session_id: &str,
+    live_config: &LiveConfigHandle,
+    events: &tokio::sync::broadcast::Sender<serde_json::Value>,
+    provider_ref: &str,
+    model: &str,
+) -> anyhow::Result<()> {
+    let reader = Arc::clone(&store);
+    let id = session_id.to_owned();
+    let Some(source) = tokio::task::spawn_blocking(move || {
+        reader.operator_webchat_title_source(&id, SOURCE_USER_MESSAGES)
+    })
+    .await??
+    else {
+        return Ok(());
+    };
+    let Some(excerpt) = title_excerpt(source.user_messages.iter().map(String::as_str)) else {
+        return Ok(());
+    };
+    let config = live_config.read().clone();
+    if !config.gateway.session_titles {
+        return Ok(());
+    }
+    let request = TitleRequest {
+        target: TitleTarget::Acp {
+            store,
+            row_id: source.row_id,
+        },
+        session_key: crate::gateway_session_key(session_id),
+        session_id: session_id.to_owned(),
+        route: TitleRoute::for_turn(&config, &source.agent_alias, provider_ref, model),
+        excerpt,
+    };
+    request.run(&config, events).await;
+    Ok(())
 }
 
 impl TitleRequest {
@@ -197,13 +251,28 @@ impl TitleRequest {
         let Some(title) = clean_title(&answer) else {
             return TitleOutcome::Unusable;
         };
-        match self
-            .backend
-            .set_generated_session_title(&self.session_key, &title, self.transcript)
-        {
+        match self.store_title(&title).await {
             Ok(true) => TitleOutcome::Stored(title),
             Ok(false) => TitleOutcome::Superseded,
             Err(error) => TitleOutcome::StoreFailed(error.to_string()),
+        }
+    }
+
+    async fn store_title(&self, title: &str) -> anyhow::Result<bool> {
+        match &self.target {
+            TitleTarget::Legacy {
+                backend,
+                transcript,
+            } => Ok(backend.set_generated_session_title(&self.session_key, title, *transcript)?),
+            TitleTarget::Acp { store, row_id } => {
+                let store = Arc::clone(store);
+                let row_id = *row_id;
+                let title = title.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    store.set_operator_webchat_title(row_id, &title)
+                })
+                .await?
+            }
         }
     }
 
