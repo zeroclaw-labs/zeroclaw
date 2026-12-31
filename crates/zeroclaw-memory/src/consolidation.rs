@@ -56,6 +56,16 @@ Do not include any text outside the JSON object."#;
 
 const MAX_TYPED_FACTS_PER_TURN: usize = 5;
 
+/// Keys written by one consolidation turn. This is an observation of storage
+/// effects; it does not duplicate the memory rows themselves.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConsolidationReport {
+    pub daily_key: Option<String>,
+    pub core_keys: Vec<String>,
+    pub merged_keys: Vec<String>,
+    pub duplicates_skipped: usize,
+}
+
 fn truncate_with_ellipsis(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
@@ -72,6 +82,31 @@ pub async fn consolidate_turn(
     memory_config: &MemoryConfig,
     user_message: &str,
     assistant_response: &str,
+) -> anyhow::Result<()> {
+    let mut report = ConsolidationReport::default();
+    consolidate_turn_reporting(
+        model_provider,
+        model,
+        temperature,
+        memory,
+        memory_config,
+        user_message,
+        assistant_response,
+        &mut report,
+    )
+    .await
+}
+
+/// Consolidate a turn and record the keys affected by the operation.
+pub async fn consolidate_turn_reporting(
+    model_provider: &dyn ModelProvider,
+    model: &str,
+    temperature: Option<f64>,
+    memory: &dyn Memory,
+    memory_config: &MemoryConfig,
+    user_message: &str,
+    assistant_response: &str,
+    report: &mut ConsolidationReport,
 ) -> anyhow::Result<()> {
     let turn_text = format!("User: {}\nAssistant: {}", user_message, assistant_response,);
 
@@ -121,6 +156,7 @@ pub async fn consolidate_turn(
             )
             .await?;
     }
+    report.daily_key = Some(history_key.clone());
 
     // Phase 2: extract atomic typed facts (gated; default off). Runs before
     // the primary Core update because that path exits early when the update
@@ -133,6 +169,7 @@ pub async fn consolidate_turn(
             memory_config,
             &result,
             result.memory_update.as_deref(),
+            report,
         )
         .await?;
     }
@@ -172,6 +209,7 @@ pub async fn consolidate_turn(
         match dedup::dedup_gate(&candidates, update, memory_config) {
             DedupAction::Insert => {}
             DedupAction::Reject { dup_of } => {
+                report.duplicates_skipped += 1;
                 ::zeroclaw_log::record!(
                     DEBUG,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -192,6 +230,7 @@ pub async fn consolidate_turn(
                             options,
                         )
                         .await?;
+                    report.merged_keys.push(survivor.key.clone());
                     return Ok(());
                 }
             }
@@ -228,6 +267,7 @@ pub async fn consolidate_turn(
         memory
             .store_with_options(&mem_key, update, MemoryCategory::Core, None, options)
             .await?;
+        report.core_keys.push(mem_key.clone());
 
         // A: reversible soft-hide of superseded rows (gated, default-on).
         if memory_config.conflict_supersede_enabled
@@ -317,6 +357,7 @@ async fn store_typed_facts(
     memory_config: &MemoryConfig,
     result: &ConsolidationResult,
     primary_update: Option<&str>,
+    report: &mut ConsolidationReport,
 ) -> anyhow::Result<()> {
     let fact_kind = memory_config
         .types
@@ -359,6 +400,7 @@ async fn store_typed_facts(
         match dedup::dedup_gate(&candidates, fact, memory_config) {
             DedupAction::Insert => {}
             DedupAction::Reject { dup_of } => {
+                report.duplicates_skipped += 1;
                 ::zeroclaw_log::record!(
                     DEBUG,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -379,6 +421,7 @@ async fn store_typed_facts(
                             options,
                         )
                         .await?;
+                    report.merged_keys.push(survivor.key.clone());
                     continue;
                 }
             }
@@ -418,6 +461,7 @@ async fn store_typed_facts(
                 },
             )
             .await?;
+        report.core_keys.push(mem_key.clone());
 
         if memory_config.conflict_supersede_enabled
             && let Err(e) = memory.supersede(&superseded_ids, &mem_key).await
@@ -1382,6 +1426,26 @@ mod consolidate_turn_tests {
             "assistant response",
         )
         .await
+    }
+
+    async fn run_reporting(
+        provider: &ScriptedProvider,
+        memory: &SqliteMemory,
+        cfg: &MemoryConfig,
+    ) -> (ConsolidationReport, anyhow::Result<()>) {
+        let mut report = ConsolidationReport::default();
+        let result = consolidate_turn_reporting(
+            provider,
+            "test-model",
+            None,
+            memory,
+            cfg,
+            "user message",
+            "assistant response",
+            &mut report,
+        )
+        .await;
+        (report, result)
     }
 
     async fn count(memory: &SqliteMemory, category: MemoryCategory) -> u64 {

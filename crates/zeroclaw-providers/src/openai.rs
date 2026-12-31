@@ -697,26 +697,6 @@ impl OpenAiModelProvider {
     }
 }
 
-impl OpenAiModelProvider {
-    async fn warmup(&self) -> anyhow::Result<()> {
-        if let Some(credential) = self.credential.as_ref() {
-            self.http_client()
-                .get(format!("{}/models", self.base_url))
-                .header("Authorization", format!("Bearer {credential}"))
-                .send()
-                .await?
-                .error_for_status()?;
-        }
-        Ok(())
-    }
-
-    async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        // OpenAI's /v1/models requires a credential. models.dev is the no-auth
-        // path onboard uses before the user has entered a key.
-        crate::models_dev::list_models_for("openai").await
-    }
-}
-
 #[async_trait]
 impl ModelProvider for OpenAiModelProvider {
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
