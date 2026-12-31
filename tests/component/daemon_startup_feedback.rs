@@ -310,7 +310,7 @@ fn captured_daemon_stderr_names_where_log_events_are_recorded() {
 
 #[test]
 fn daemon_feedback_follows_foreground_job_control_transitions() {
-    let (_foreground_config, foreground_obstruction, foreground_port, foreground_command) =
+    let (foreground_config, foreground_obstruction, foreground_port, foreground_command) =
         daemon_fixture();
     let (_background_config, background_obstruction, _background_port, background_command) =
         daemon_fixture();
@@ -333,7 +333,7 @@ proc start_shell {{}} {{
     send -- "stty -echo\r"
     expect -re {{[$#] $}}
     # A braced Tcl word preserves backslashes. Send Enter separately.
-    send -- {{trap 'for pid in $(jobs -p); do kill -TERM "$pid"; done; wait' EXIT && set -m && echo JOB_CONTROL_READY}}
+    send -- {{trap 'kill -KILL %1 2>/dev/null || :' EXIT HUP && set -m && echo JOB_CONTROL_READY}}
     send -- "\r"
     expect "JOB_CONTROL_READY"
     expect -re {{[$#] $}}
@@ -343,8 +343,10 @@ start_shell
 send -- "{foreground_command}\r"
 expect "daemon starting"
 send -- "\032"
-expect -re {{Stopped}}
-send -- "bg\r"
+# Shells describe a suspended job differently. Require bg to resume it.
+expect -re {{[$#] $}}
+send -- "bg && echo JOB_RESUMED\r"
+expect "JOB_RESUMED"
 expect -re {{[$#] $}}
 file delete -force {foreground_obstruction}
 send -- {{{foreground_probe}}}
@@ -372,8 +374,9 @@ send -- "exit\r"
 expect eof
 
 start_shell
-send -- "{background_command} &\r"
-expect -re {{\[[0-9]+\] [0-9]+}}
+# Dash does not print Bash's job number and PID when starting a background job.
+send -- "{background_command} & echo JOB_PID=\$!\r"
+expect -re {{JOB_PID=[0-9]+}}
 send -- "fg\r"
 file delete -force {background_obstruction}
 expect "daemon ready"
@@ -387,15 +390,20 @@ expect eof
         background_obstruction = tcl_brace(&background_obstruction),
     );
 
-    let output = Command::new("expect")
+    // A descendant can keep a capture pipe open after Expect times out.
+    // Wait for Expect itself and read its transcript without waiting for EOF.
+    let transcript = foreground_config.path().join("job-control.log");
+    let log = std::fs::File::create(&transcript).unwrap();
+    let status = Command::new("expect")
         .args(["-c", &script])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
         .expect("expect must be installed for the PTY regression test");
     assert!(
-        output.status.success(),
-        "production-binary PTY transitions failed with {:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        status.success(),
+        "production-binary PTY transitions failed with {status}\n{}",
+        String::from_utf8_lossy(&std::fs::read(transcript).unwrap()),
     );
 }
