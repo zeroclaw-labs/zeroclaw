@@ -5792,8 +5792,10 @@ mod tests {
         let state = test_state(temp_config(&install));
         let revision_before = state.config.revision();
 
+        // Boxed because `Config` grows with every provider slot, and holding this
+        // future inline overflows the default test stack in unoptimized builds.
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
