@@ -113,6 +113,25 @@ pub struct ShellTool {
 }
 
 impl ShellTool {
+    /// Preserve all registration-owned resources, including the initialized
+    /// sandbox and this session's forwarded environment, across dispatches.
+    pub(super) fn for_dispatch(&self, security: Arc<SecurityPolicy>) -> anyhow::Result<Self> {
+        // The installed sandbox was prepared at construction. A newly
+        // forbidden path must never be left to command parsing alone.
+        anyhow::ensure!(
+            security.forbidden_paths == self.security.forbidden_paths,
+            zeroclaw_config::policy::dispatch::DispatchPolicyError::BindingChanged
+        );
+        Ok(Self {
+            security,
+            runtime: Arc::clone(&self.runtime),
+            sandbox: Arc::clone(&self.sandbox),
+            timeout_secs: self.timeout_secs,
+            tui_env: self.tui_env.clone(),
+            persistent_writes: self.persistent_writes,
+        })
+    }
+
     pub fn new(security: Arc<SecurityPolicy>, runtime: Arc<dyn RuntimeAdapter>) -> Self {
         let timeout_secs = security.shell_timeout_secs;
         Self {
@@ -1747,6 +1766,26 @@ mod tests {
         })
     }
 
+    #[test]
+    fn dispatch_binding_preserves_sandbox_and_rejects_new_path_requirements() {
+        let original =
+            test_security_with_allowed_commands(AutonomyLevel::Supervised, &["echo", "pwd"]);
+        let installed = ShellTool::new(original.clone(), test_runtime())
+            .with_timeout_secs(17)
+            .with_persistent_writes(false);
+        let mut limited = (*original).clone();
+        limited.allowed_commands = vec!["echo".into()];
+        let next = installed.for_dispatch(Arc::new(limited.clone())).unwrap();
+        assert!(!next.security.is_command_allowed("pwd"));
+        assert!(next.security.is_command_allowed("echo"));
+        assert!(Arc::ptr_eq(&next.sandbox, &installed.sandbox));
+        assert!(Arc::ptr_eq(&next.runtime, &installed.runtime));
+        assert_eq!(next.timeout_secs, 17);
+        assert!(!next.persistent_writes);
+        limited.forbidden_paths.push("restricted".into());
+        assert!(installed.for_dispatch(Arc::new(limited)).is_err());
+    }
+
     fn test_runtime() -> Arc<dyn RuntimeAdapter> {
         #[cfg(windows)]
         let runtime = NativeRuntime::with_shell("cmd.exe".into());
@@ -1931,11 +1970,13 @@ mod tests {
         let powershell_dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let powershell = powershell_dir.path().join("pwsh");
-            std::fs::write(&powershell, "#!/bin/sh\nexit 99\n").unwrap();
-            std::fs::set_permissions(&powershell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Keep the failing shim bytes outside this process's writes so a
+            // concurrent fork cannot make a later exec fail with ETXTBSY.
+            let fixture =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exit-99.sh");
+            std::os::unix::fs::symlink(&fixture, &powershell)
+                .expect("symlink PowerShell stand-in fixture");
             config.runtime.shell = Some(powershell.to_string_lossy().into_owned());
         }
         #[cfg(target_os = "windows")]
@@ -3767,7 +3808,7 @@ mod tests {
         use crate::security::docker::DockerSandbox;
         use crate::security::{AutonomyLevel, NoopSandbox, SecurityPolicy};
         use std::collections::HashMap;
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         use std::path::PathBuf;
         use std::sync::Arc;
         use zeroclaw_api::tool::Tool;
@@ -3776,8 +3817,10 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let host_shell = root.join("host-only-shell");
         let docker = root.join("docker-recorder");
-        std::fs::write(&host_shell, "#!/bin/sh\nexit 99\n").unwrap();
-        std::fs::set_permissions(&host_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Decoy host shell and recorder both point at checked-in executables so
+        // this test never writes a fresh executable inode.
+        let decoy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exit-99.sh");
+        symlink(&decoy, &host_shell).unwrap();
         // Only the recorder is executed; keep its bytes outside runtime writes.
         let recorder =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docker-recorder.sh");
@@ -3802,7 +3845,10 @@ mod tests {
             NoopSandbox
                 .wrap_shell_command(host_command.as_std_mut(), runtime.shell_program())
                 .unwrap();
-            assert_eq!(host_command.as_std().get_program(), host_shell.as_os_str());
+            assert_eq!(
+                std::fs::canonicalize(host_command.as_std().get_program()).unwrap(),
+                host_shell.canonicalize().unwrap()
+            );
 
             let sandbox =
                 DockerSandbox::with_launcher_for_test(docker.clone(), "alpine:latest".into(), None);

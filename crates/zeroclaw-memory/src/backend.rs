@@ -3,6 +3,7 @@ pub enum MemoryBackendKind {
     Sqlite,
     Postgres,
     Mariadb,
+    Mysql,
     Qdrant,
     Markdown,
     None,
@@ -48,7 +49,16 @@ const POSTGRES_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
 
 const MARIADB_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "mariadb",
-    label: "MariaDB/MySQL — remote durable storage (keyword recall, no vector search)",
+    label: "MariaDB — remote durable storage via [storage.mariadb.<alias>] (keyword recall, no vector search)",
+    auto_save_default: true,
+    uses_sqlite_hygiene: false,
+    sqlite_based: false,
+    optional_dependency: true,
+};
+
+const MYSQL_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
+    key: "mysql",
+    label: "MySQL — remote durable storage via [storage.mysql.<alias>] (keyword recall, no vector search)",
     auto_save_default: true,
     uses_sqlite_hygiene: false,
     sqlite_based: false,
@@ -104,7 +114,8 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
     match backend {
         "sqlite" => MemoryBackendKind::Sqlite,
         "postgres" => MemoryBackendKind::Postgres,
-        "mariadb" | "mysql" => MemoryBackendKind::Mariadb,
+        "mariadb" => MemoryBackendKind::Mariadb,
+        "mysql" => MemoryBackendKind::Mysql,
         "qdrant" => MemoryBackendKind::Qdrant,
         "markdown" => MemoryBackendKind::Markdown,
         "none" => MemoryBackendKind::None,
@@ -117,6 +128,7 @@ pub fn memory_backend_profile(backend: &str) -> MemoryBackendProfile {
         MemoryBackendKind::Sqlite => SQLITE_PROFILE,
         MemoryBackendKind::Postgres => POSTGRES_PROFILE,
         MemoryBackendKind::Mariadb => MARIADB_PROFILE,
+        MemoryBackendKind::Mysql => MYSQL_PROFILE,
         MemoryBackendKind::Qdrant => QDRANT_PROFILE,
         MemoryBackendKind::Markdown => MARKDOWN_PROFILE,
         MemoryBackendKind::None => NONE_PROFILE,
@@ -141,8 +153,8 @@ mod tests {
         );
         assert_eq!(
             classify_memory_backend("mysql"),
-            MemoryBackendKind::Mariadb,
-            "mysql is accepted as a MariaDB alias"
+            MemoryBackendKind::Mysql,
+            "mysql is a distinct backend with its own storage map"
         );
         assert_eq!(
             classify_memory_backend("markdown"),
@@ -178,8 +190,10 @@ mod tests {
         assert_eq!(backends[2].key, "markdown");
         assert_eq!(backends[3].key, "none");
         assert!(
-            !backends.iter().any(|backend| backend.key == "mariadb"),
-            "MariaDB is config-driven and must not be a fresh onboarding option"
+            !backends
+                .iter()
+                .any(|backend| backend.key == "mariadb" || backend.key == "mysql"),
+            "MariaDB and MySQL are config-driven and must not be fresh onboarding options"
         );
     }
 
@@ -226,6 +240,26 @@ mod tests {
     }
 
     #[test]
+    fn mysql_profile_is_optional_non_sqlite_backend_without_vectors() {
+        let profile = memory_backend_profile("mysql");
+        assert_eq!(profile.key, "mysql");
+        assert!(!profile.sqlite_based);
+        assert!(profile.optional_dependency);
+        assert!(!profile.uses_sqlite_hygiene);
+        assert!(profile.auto_save_default);
+        assert!(
+            profile.label.contains("[storage.mysql.<alias>]"),
+            "{}",
+            profile.label
+        );
+        assert!(
+            profile.label.contains("no vector search"),
+            "{}",
+            profile.label
+        );
+    }
+
+    #[test]
     fn unknown_profile_preserves_extensibility_defaults() {
         let profile = memory_backend_profile("custom-memory");
         assert_eq!(profile.key, "custom");
@@ -255,7 +289,7 @@ mod tests {
     #[test]
     fn each_known_backend_profile_carries_a_matching_key() {
         for name in [
-            "sqlite", "postgres", "mariadb", "qdrant", "markdown", "none",
+            "sqlite", "postgres", "mariadb", "mysql", "qdrant", "markdown", "none",
         ] {
             assert_eq!(
                 memory_backend_profile(name).key,

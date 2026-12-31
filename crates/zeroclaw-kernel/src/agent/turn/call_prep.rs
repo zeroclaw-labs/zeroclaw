@@ -127,6 +127,54 @@ async fn record_duplicate_tool_call(
     }
 }
 
+/// Record the answer a call gets when an earlier call in the same reply waits
+/// for a user response. Nothing about this call runs: the model must see the
+/// answer first and decide whether the call is still wanted.
+async fn record_skipped_after_question(
+    ctx: &TurnCtx<'_>,
+    tool_name: &str,
+    tool_args: &serde_json::Value,
+    blocking_tool: &str,
+    iteration: usize,
+) -> ToolExecutionOutcome {
+    let skipped = crate::i18n::get_required_cli_string("turn-tool-skipped-after-question");
+    if !is_sensitive_session_prompt_tool(tool_name) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "model": ctx.model,
+                    "iteration": iteration + 1,
+                    "tool": tool_name,
+                    "blocking_tool": blocking_tool,
+                    "arguments": scrub_credentials(&tool_args.to_string()),
+                    "result": skipped,
+                    "trace_id": ctx.turn_id,
+                })),
+            "tool_call_result"
+        );
+    }
+    if let Some(tx) = ctx.on_delta {
+        let _ = tx
+            .send(StreamDelta::Status(format!(
+                "\u{274c} {}: {}\n",
+                tool_name, skipped
+            )))
+            .await;
+    }
+    ToolExecutionOutcome {
+        output: skipped.clone(),
+        attachments: Vec::new(),
+        success: false,
+        error_reason: Some(skipped),
+        duration: Duration::ZERO,
+        receipt: None,
+        output_data: None,
+    }
+}
+
 /// Record, as post-execution would, the answer a call gets when this turn
 /// cannot dispatch its tool, and show it on the draft stream.
 async fn record_undispatchable_tool_call(
@@ -241,7 +289,23 @@ pub(crate) async fn prepare_tool_calls(
     let mut retained_hook_contexts: Vec<(ToolCallHookContext, String)> = Vec::new();
 
     let mut detector_preview = detector.cloned();
+    // Set once a call in this reply waits for a user response. Later calls
+    // from the same reply are answered with a skip result instead of being
+    // approved or executed, so the model cannot act before seeing the answer.
+    let mut reply_barrier: Option<String> = None;
     for (idx, call) in tool_calls.iter().enumerate() {
+        if let Some(blocking_tool) = reply_barrier.as_deref() {
+            let outcome = record_skipped_after_question(
+                ctx,
+                &call.name,
+                &call.arguments,
+                blocking_tool,
+                iteration,
+            )
+            .await;
+            ordered_results[idx] = Some((call.name.clone(), call.tool_call_id.clone(), outcome));
+            continue;
+        }
         // ── Hook: before_tool_call (modifying) ──────────
         let mut tool_name = call.name.clone();
         let mut tool_args = call.arguments.clone();
@@ -325,12 +389,16 @@ pub(crate) async fn prepare_tool_calls(
             &tool_name,
             &mut tool_args,
             ctx.channel_name,
-            ctx.channel
-                .map(zeroclaw_api::attribution::Attributable::alias),
+            ctx.channel_alias,
             ctx.channel_reply_target,
         );
 
         crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
+        if reply_barrier.is_none()
+            && crate::agent::tool_execution::tool_call_waits_for_user_reply(&tool_name, &tool_args)
+        {
+            reply_barrier = Some(tool_name.clone());
+        }
         let sensitive_session_prompt = is_sensitive_session_prompt_tool(&tool_name);
 
         let requires_prompt = ctx
@@ -757,6 +825,7 @@ mod tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         }
     }
@@ -890,6 +959,129 @@ mod tests {
             ],
             "the callable skill boundary, not its native target, controls both stream events"
         );
+    }
+
+    async fn prepare_calls_for_test(
+        tool_names: &[&str],
+        tool_calls: Vec<ParsedToolCall>,
+    ) -> PreparedToolCalls {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let ctx = test_ctx(&observer, &pacing, &tx);
+        let tools = stub_tools(tool_names);
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+        prepare_tool_calls(
+            &ctx,
+            &tools,
+            None,
+            &[],
+            &tool_calls,
+            &mut seen,
+            &mut prompt_seen,
+            0,
+            false,
+            None,
+        )
+        .await
+        .expect("preparation should succeed")
+    }
+
+    #[tokio::test]
+    async fn batch_stops_at_a_waiting_question_and_skips_later_calls() {
+        let prepared = prepare_calls_for_test(
+            &["record", "ask_user"],
+            vec![
+                ParsedToolCall {
+                    name: "record".into(),
+                    arguments: serde_json::json!({"n": 1}),
+                    tool_call_id: Some("before".into()),
+                },
+                ParsedToolCall {
+                    name: "ask_user".into(),
+                    arguments: serde_json::json!({"question": "Record this?"}),
+                    tool_call_id: Some("q".into()),
+                },
+                ParsedToolCall {
+                    name: "record".into(),
+                    arguments: serde_json::json!({"n": 2}),
+                    tool_call_id: Some("after".into()),
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            prepared
+                .executable_calls
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["record", "ask_user"],
+            "calls before the question run, later calls do not"
+        );
+        assert!(prepared.ordered_results[0].is_none());
+        assert!(prepared.ordered_results[1].is_none());
+        let (name, id, outcome) = prepared.ordered_results[2]
+            .as_ref()
+            .expect("the call after the question gets a result");
+        assert_eq!(name, "record");
+        assert_eq!(id.as_deref(), Some("after"));
+        assert!(!outcome.success);
+        assert!(
+            outcome.output.contains("waits for the user's answer"),
+            "unexpected skipped result: {}",
+            outcome.output
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_escalation_stops_the_batch_but_notification_only_does_not() {
+        let waiting = prepare_calls_for_test(
+            &["record", "escalate_to_human"],
+            vec![
+                ParsedToolCall {
+                    name: "escalate_to_human".into(),
+                    arguments: serde_json::json!({"summary": "help", "wait_for_response": true}),
+                    tool_call_id: Some("escalate".into()),
+                },
+                ParsedToolCall {
+                    name: "record".into(),
+                    arguments: serde_json::json!({}),
+                    tool_call_id: Some("after".into()),
+                },
+            ],
+        )
+        .await;
+        assert_eq!(waiting.executable_calls.len(), 1);
+        assert!(
+            waiting.ordered_results[1].is_some(),
+            "the call after a waiting escalation is skipped"
+        );
+
+        let notified = prepare_calls_for_test(
+            &["record", "escalate_to_human"],
+            vec![
+                ParsedToolCall {
+                    name: "escalate_to_human".into(),
+                    arguments: serde_json::json!({"summary": "notify"}),
+                    tool_call_id: Some("escalate".into()),
+                },
+                ParsedToolCall {
+                    name: "record".into(),
+                    arguments: serde_json::json!({}),
+                    tool_call_id: Some("after".into()),
+                },
+            ],
+        )
+        .await;
+        assert_eq!(
+            notified.executable_calls.len(),
+            2,
+            "notification-only escalation must not stop the batch"
+        );
+        assert!(notified.ordered_results[1].is_none());
     }
 
     // ── Tool-call lifecycle abandonment (preparation paths) ──────────────

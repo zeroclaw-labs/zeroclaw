@@ -36,6 +36,7 @@ use crate::schema::{
     AliasedAgentConfig, Config, KnowledgeBundleConfig, McpBundleConfig, McpServerConfig,
     McpTransport, RiskProfileConfig, RuntimeProfileConfig, SkillBundleConfig,
 };
+use crate::toml_read::from_toml_value;
 use crate::traits::{MaskSecrets, is_masked_secret};
 
 /// Bundle format version written to (and expected in) the manifest.
@@ -1622,16 +1623,15 @@ pub fn render_config_toml(plan: &ExportPlan) -> Result<String, ExportError> {
 /// is the relative default and the skill-bundle directory rules resolve
 /// against it the same way they will against the target's own install root.
 fn validate_closure(rendered: &str, alias: &str) -> Result<(), ExportError> {
-    let imported: Config = toml::from_str(rendered).map_err(|err| ExportError::ClosureInvalid {
+    let invalid = |error: String| ExportError::ClosureInvalid {
         alias: alias.to_string(),
-        error: err.to_string(),
-    })?;
+        error,
+    };
+    let document: toml::Value = toml::from_str(rendered).map_err(|err| invalid(err.to_string()))?;
+    let imported: Config = from_toml_value(document).map_err(|err| invalid(err.to_string()))?;
     imported
         .validate()
-        .map_err(|err| ExportError::ClosureInvalid {
-            alias: alias.to_string(),
-            error: format!("{err:#}"),
-        })
+        .map_err(|err| invalid(format!("{err:#}")))
 }
 
 /// Build the bundle manifest table.

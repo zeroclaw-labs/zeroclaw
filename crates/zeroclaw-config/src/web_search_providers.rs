@@ -9,6 +9,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSearchProvider {
     DuckDuckGo,
+    DuckDuckGoLite,
     Brave,
     SearXNG,
     Tavily,
@@ -29,12 +30,14 @@ pub enum WebSearchProvider {
     ContextDev,
     Codex,
     Exa,
+    AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::DuckDuckGo,
+        Self::DuckDuckGoLite,
         Self::Brave,
         Self::Tavily,
         Self::SearXNG,
@@ -55,6 +58,7 @@ impl WebSearchProvider {
         Self::ContextDev,
         Self::Codex,
         Self::Exa,
+        Self::AimlApi,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -64,6 +68,7 @@ impl WebSearchProvider {
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::DuckDuckGo => "duckduckgo",
+            Self::DuckDuckGoLite => "duckduckgo-lite",
             Self::Brave => "brave",
             Self::SearXNG => "searxng",
             Self::Tavily => "tavily",
@@ -84,6 +89,7 @@ impl WebSearchProvider {
             Self::ContextDev => "contextdev",
             Self::Codex => "codex",
             Self::Exa => "exa",
+            Self::AimlApi => "aimlapi",
         }
     }
 
@@ -96,6 +102,7 @@ impl WebSearchProvider {
             "" | "default" | "duckduckgo" | "ddg" | "duck-duck-go" | "duck_duck_go" => {
                 Self::DuckDuckGo
             }
+            "duckduckgo-lite" | "duckduckgo_lite" | "ddg-lite" | "ddg_lite" => Self::DuckDuckGoLite,
             "brave" | "brave-search" | "brave_search" => Self::Brave,
             "searxng" | "searx" | "searx-ng" | "searx_ng" => Self::SearXNG,
             "tavily" | "tavily-search" | "tavily_search" => Self::Tavily,
@@ -120,6 +127,7 @@ impl WebSearchProvider {
             "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
             "codex" => Self::Codex,
             "exa" | "exa-search" | "exa_search" => Self::Exa,
+            "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };
         Some(provider)

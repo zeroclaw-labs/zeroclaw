@@ -399,6 +399,9 @@ impl Tool for SpawnSubagentTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult> {
+        // Capture before later awaits: nested work must keep the parent
+        // envelope, and task-locals do not cross a later spawn.
+        let parent_ingress = zeroclaw_api::current_turn_ingress();
         // Depth-1 cap: a SubAgent may not spawn its own subagents.
         // The caller-side flag is set at registry construction time
         // from `AgentRunOverrides.is_subagent`, so the refusal fires
@@ -646,6 +649,7 @@ impl Tool for SpawnSubagentTool {
         ));
         let scoped_turn =
             zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, subagent_turn);
+        let scoped_turn = zeroclaw_api::TOOL_LOOP_INGRESS.scope(parent_ingress, scoped_turn);
         let run_result =
             run_with_subagent_timeout(scoped_turn, &self.parent_alias, timeout_secs).await;
 
