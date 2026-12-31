@@ -33,13 +33,13 @@ pub(super) fn capabilities_with_observer(
 }
 
 pub(super) fn capabilities(config: &Config) -> RuntimeCapabilities {
-    capabilities_with_observer(Arc::from(crate::observability::create_observer(
+    capabilities_with_observer(Arc::from(zeroclaw_runtime::observability::create_observer(
         &config.observability,
     )))
 }
 
 pub(super) fn unobserved_capabilities() -> RuntimeCapabilities {
-    capabilities_with_observer(Arc::new(crate::observability::NoopObserver))
+    capabilities_with_observer(Arc::new(zeroclaw_runtime::observability::NoopObserver))
 }
 
 /// Builds the routed, resilient provider the turn loop and the agent built,
@@ -191,7 +191,7 @@ impl ToolSource for NoSuppliedTools {
 /// the policy, runtime and memory come from the request unchanged.
 pub fn native_compat_registry(
     inputs: NativeRecipeInputs<'_>,
-) -> anyhow::Result<crate::tools::AllToolsResult> {
+) -> anyhow::Result<zeroclaw_runtime::tools::AllToolsResult> {
     let NativeRecipeInputs {
         request,
         workspace_dir,
@@ -220,7 +220,7 @@ pub fn native_compat_registry(
     let fallback_key = config
         .resolved_model_provider_for_agent(request.agent_alias)
         .and_then(|(_, _, provider)| provider.api_key.as_deref());
-    crate::tools::all_tools_with_runtime_context(
+    zeroclaw_runtime::tools::all_tools_with_runtime_context(
         Arc::clone(request.config),
         request.security,
         risk_profile,
@@ -254,7 +254,7 @@ pub struct NoOutboundChannels;
 impl ChannelSource for NoOutboundChannels {
     fn channel(&self, alias: &str) -> Option<Arc<dyn Channel>> {
         (alias == "cli")
-            .then(|| crate::agent::loop_::CLI_CHANNEL_FN.get())
+            .then(|| zeroclaw_runtime::agent::loop_::CLI_CHANNEL_FN.get())
             .flatten()
             .map(|factory| Arc::from(factory()))
     }
