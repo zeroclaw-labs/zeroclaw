@@ -32,6 +32,7 @@ struct PreparedTool {
     // Its committed action is historical evidence, never live authority.
     live_name: String,
     live_arguments: serde_json::Value,
+    resolved_event_id: Arc<Mutex<Option<EventId>>>,
 }
 impl SessionCoordinator {
     pub fn tool_capture(
@@ -230,7 +231,8 @@ impl ToolAdmissionPort for ToolScope {
                 let prepared = PreparedTool {scope:Arc::clone(&work_scope),invocation,
                     policy_id:policy.event_id.clone(), execution_ref:StoredPayloadRef::from(&action),
                     request_id:format!("approval:{}",policy.event_id),prompt:intent.approval_requirement=="prompt",
-                    route_ref:StoredPayloadRef::from(&route),incarnation:work_scope.owner.execution_incarnation.clone(),live_name:intent.name,live_arguments:intent.arguments};
+                    route_ref:StoredPayloadRef::from(&route),incarnation:work_scope.owner.execution_incarnation.clone(),live_name:intent.name,live_arguments:intent.arguments,
+                    resolved_event_id:Arc::new(Mutex::new(None))};
                 work_scope.append(format!("tool-prepare:{}",policy.event_id),vec![proposal,policy],vec![arguments,action,authority,route])?;
                 Ok(prepared)
             };
@@ -408,8 +410,15 @@ impl PreparedToolPort for PreparedTool {
             },
         )?;
         event.causation_id = reply;
-        self.commit_observation("resolve", event, vec![evidence, resolution])
+        let receipt = self
+            .commit_observation("resolve", event, vec![evidence, resolution])
             .await?;
+        if let Some(event_id) = receipt.event_ids.first().cloned() {
+            *self
+                .resolved_event_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(event_id);
+        }
         Ok(())
     }
     async fn record_approval_reply(
@@ -491,6 +500,11 @@ impl PreparedToolPort for PreparedTool {
         let live_name = self.live_name.clone();
         let live_arguments = self.live_arguments.clone();
         let request_id = self.request_id.clone();
+        let resolved_event_id = self
+            .resolved_event_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let observer = self
             .scope
             .owner
@@ -513,7 +527,9 @@ impl PreparedToolPort for PreparedTool {
                         "tool_policy_denies_execution"
                     );
                     let confirmation = if prompt {
-                        if let Some(receipt) = scope
+                        if let Some(event_id) = resolved_event_id.clone() {
+                            Some(event_id)
+                        } else if let Some(receipt) = scope
                             .owner
                             .store
                             .lookup_receipt(&scope.stream, &format!("tool-resolve:{policy_id}"))?
