@@ -2461,6 +2461,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("gutsverse", "Guts Verse", false),
             ("anubisrouter", "Anubis Router", false),
             ("synap402", "Synap", false),
+            ("oaklm", "OakLM", false),
             ("gmicloud", "GMI Cloud", false),
             ("aiapi_network", "AI API (aiapi.network)", false),
             ("moonshot", "Moonshot", false),
@@ -3263,6 +3264,25 @@ model = "{MODEL}"
                 .await
                 .unwrap(),
             "Summary ready."
+        );
+    }
+
+    #[test]
+    fn oaklm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let oaklm = providers
+            .iter()
+            .find(|provider| provider.name == "oaklm")
+            .expect("OakLM provider should be listed");
+        assert_eq!(oaklm.display_name, "OakLM");
+        assert_eq!(canonicalize_v2_model_provider_name("oaklm"), "oaklm");
+        assert_eq!(
+            default_model_provider_url("oaklm"),
+            Some("https://api.oaklm.com/v1")
+        );
+        assert!(
+            create_model_provider("oaklm", Some("provider-test-credential")).is_ok(),
+            "OakLM should construct through the OpenAI-compatible family factory"
         );
     }
 

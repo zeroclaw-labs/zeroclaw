@@ -965,6 +965,20 @@ model = "deepseek/deepseek-v4-flash"
 api_key = "..."
 ```
 
+**OakLM**: slot `oaklm`. OpenAI-compatible endpoint
+`https://api.oaklm.com/v1` with bearer-token auth. It is a third-party gateway
+for text models, paid from prepaid credit or with a 30-day plan.
+`GET https://api.oaklm.com/v1/models` requires a key and lists model IDs with
+context windows, output limits and prices. Models and prices are also on
+[oaklm.com/models](https://oaklm.com/models). Create a key at
+[oaklm.com](https://oaklm.com/#keys).
+
+```toml
+[providers.models.oaklm.default]
+model = "deepseek-v4.1-flash-1214"
+api_key = "..."
+```
+
 **GMI Cloud**: slot `gmicloud`. GMI Cloud's serverless inference API, with
 open-weight and proprietary models behind one OpenAI-compatible endpoint. The
 endpoint is `https://api.gmi-serving.com/v1` with bearer-token auth. Model IDs

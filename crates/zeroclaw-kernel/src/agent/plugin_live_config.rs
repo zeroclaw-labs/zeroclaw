@@ -319,6 +319,58 @@ async fn live_agent_plugin_tool_observes_config_reload_after_construction() {
     );
 }
 
+/// A plugin tool is registered through the same policy check as the built-in
+/// tools, so a session that outlives its agent cannot keep calling the guest.
+#[tokio::test]
+async fn live_agent_plugin_tool_stops_when_its_agent_is_disabled() {
+    let tmp = TempDir::new().expect("temp dir");
+    let plugins_root = tmp.path().join("plugins");
+    let instance_key = install_fixture_plugin(&plugins_root);
+    let config = live_agent_config(&tmp, &plugins_root, &instance_key);
+
+    let live = zeroclaw_config::live::LiveConfig::new(config);
+    let agent = Agent::from_live_config_with_tui_env(
+        live.handle(),
+        "plugin-agent",
+        None,
+        false,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("build a live-config Agent with the fixture plugin installed");
+    let tool = agent
+        .tools
+        .iter()
+        .find(|tool| tool.name() == "config-echo")
+        .expect("the fixture tool plugin must be registered on the Agent");
+    let args = serde_json::json!({"text": "hello world"});
+    let before = tool
+        .execute(args.clone())
+        .await
+        .expect("the plugin runs while its agent is enabled");
+    assert!(before.success, "first plugin execution failed: {before:?}");
+
+    let mut next = live.snapshot();
+    next.agents
+        .get_mut("plugin-agent")
+        .expect("the agent is seeded by live_agent_config")
+        .enabled = false;
+    let revision = live.next_revision().unwrap();
+    live.publish(revision, next).unwrap();
+
+    let refusal = tool
+        .execute(args)
+        .await
+        .expect_err("a disabled agent's plugin tool must not reach the guest");
+    assert!(
+        refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>(),
+        "{refusal}"
+    );
+}
+
 /// The same contract one level down: a **delegated** target's plugin tools.
 ///
 /// The test above only reaches the parent agent's own registry. An independent
