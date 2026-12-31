@@ -3089,6 +3089,43 @@ async fn send_terminal_ws_frame(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn session_prompt_load_failure_uses_span_attribution() {
+        if crate::ran_capture_test_in_child(
+            "ws::tests::session_prompt_load_failure_uses_span_attribution",
+        ) {
+            return;
+        }
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut receiver = zeroclaw_log::subscribe_or_install();
+        while receiver.try_recv().is_ok() {}
+
+        let key = "gw_load_failure_test";
+        super::record_session_prompt_load_failure(
+            key,
+            &std::io::Error::other("synthetic storage failure"),
+        );
+        let event = loop {
+            match receiver.try_recv() {
+                Ok(value)
+                    if value["message"].as_str()
+                        == Some("Failed to load persistent session prompts") =>
+                {
+                    break value;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("load failure log was not broadcast: {error}"),
+            }
+        };
+        zeroclaw_log::clear_broadcast_hook();
+        assert_eq!(event["zeroclaw"]["session_key"], key);
+        assert_eq!(event["zeroclaw"]["channel_type"], WS_CHANNEL_KEY);
+        assert!(event["attributes"].get("session_key").is_none());
+        assert_eq!(event["attributes"]["error"], "synthetic storage failure");
+    }
+
     use super::*;
     use axum::{
         Json, Router,

@@ -3510,6 +3510,8 @@ mod tests {
 
         const TEN_MINUTES: Duration = Duration::from_millis(10 * 60 * 1000 + 1);
 
+        // Worker startup consults the process-wide registry hook even with MCP disabled.
+        let _mcp_guard = lock_heartbeat_mcp_registry_test_state().await;
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
@@ -4938,8 +4940,10 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+
                 stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
                 trusted_dm_users: vec![],
+                register_commands: true,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -5315,8 +5319,10 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+
                 stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
                 trusted_dm_users: vec![],
+                register_commands: true,
             },
         );
 
@@ -5354,8 +5360,10 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+
                 stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
                 trusted_dm_users: vec![],
+                register_commands: true,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -5417,8 +5425,10 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+
                 stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::default(),
                 trusted_dm_users: vec![],
+                register_commands: true,
             },
         );
         config.peer_groups.insert(

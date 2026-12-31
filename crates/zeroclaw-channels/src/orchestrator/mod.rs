@@ -14479,7 +14479,9 @@ fn build_channel_by_id(
                 .with_workspace_dir(workspace_dir)
                 .with_per_user_session(tg.per_user_session)
                 .with_approval_timeout_secs(tg.approval_timeout_secs)
-                .with_rich_messages(tg.rich_messages),
+                .with_rich_messages(tg.rich_messages)
+                .with_register_commands(tg.register_commands)
+                .with_send_transcript(tg.send_transcript),
             ))
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -16169,7 +16171,9 @@ fn collect_configured_channels_with_authority(
                     .with_tool_command_specs(tool_specs.to_vec())
                     .with_per_user_session(tg.per_user_session)
                     .with_approval_timeout_secs(tg.approval_timeout_secs)
-                    .with_rich_messages(tg.rich_messages),
+                    .with_rich_messages(tg.rich_messages)
+                    .with_register_commands(tg.register_commands)
+                    .with_send_transcript(tg.send_transcript),
                 ),
                 tg,
             ),
@@ -58556,6 +58560,7 @@ This is an example JSON object for profile settings."#;
                 stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 trusted_dm_users: vec![],
                 send_transcript: false,
+                register_commands: true,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -58595,6 +58600,7 @@ This is an example JSON object for profile settings."#;
                 stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 trusted_dm_users: vec![],
                 send_transcript: false,
+                register_commands: true,
             },
         );
         config
