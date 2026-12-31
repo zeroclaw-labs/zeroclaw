@@ -56,6 +56,65 @@ impl std::error::Error for GatewayPortUnavailable {}
 
 type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
 
+/// A running channel could not take over an edit, so the edit was refused
+/// before saving. Every config writer returns this localized text to its
+/// client. The cause goes only to the log.
+#[derive(Debug)]
+pub struct ChannelUpdateRefused {
+    channel: String,
+}
+
+impl ChannelUpdateRefused {
+    /// The cause is fixed text, so a credential or a provider's answer cannot
+    /// reach the log through it.
+    fn log(channel: String, cause: &'static str) -> Self {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "channel": channel,
+                    "error": cause,
+                })),
+            "channel change refused; the saved config and the listener are unchanged"
+        );
+        Self { channel }
+    }
+}
+
+impl std::fmt::Display for ChannelUpdateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::i18n::get_required_cli_string_with_args(
+            "channel-update-refused",
+            &[("channel", &self.channel)],
+        ))
+    }
+}
+
+impl std::error::Error for ChannelUpdateRefused {}
+
+/// An installed listener can check a replacement for the same bot before
+/// the writer touches disk. Raw channel credentials never enter status.
+#[async_trait::async_trait]
+pub trait TelegramRotation: Send + Sync {
+    fn eligible(
+        &self,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> bool;
+    async fn prepare(
+        self: Arc<Self>,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> Option<PreparedTelegramRotation>;
+}
+
+/// Drop on refusal, validation failure, or a failed save. Installation is a
+/// synchronous change to the live adapter after the commit is published.
+pub type PreparedTelegramRotation = Box<dyn FnOnce() + Send + Sync>;
+type TelegramOwners =
+    Arc<parking_lot::Mutex<HashMap<String, std::sync::Weak<dyn TelegramRotation>>>>;
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -77,6 +136,7 @@ pub struct LiveConfigAuthority {
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
     agent_lifecycle: AgentLifecycleCoordinator,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
+    telegram_owners: TelegramOwners,
 }
 
 impl LiveConfigAuthority {
@@ -89,6 +149,7 @@ impl LiveConfigAuthority {
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::default(),
             application_results: Arc::default(),
+            telegram_owners: Arc::default(),
         }
     }
 
@@ -142,6 +203,7 @@ impl LiveConfigAuthority {
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::with_ownership(ownership),
             application_results: Arc::default(),
+            telegram_owners: Arc::default(),
         }
     }
 
@@ -150,6 +212,15 @@ impl LiveConfigAuthority {
     /// one pair and exposes no write path.
     pub fn live_handle(&self) -> LiveConfigHandle {
         self.live.handle()
+    }
+
+    /// The receive loop registers under the writer lock. Its local lease is
+    /// the only lasting strong reference, so stopping a poller retires it
+    /// even if a sender still retains the channel.
+    pub fn register_telegram_rotation(&self, alias: &str, owner: Arc<dyn TelegramRotation>) {
+        self.telegram_owners
+            .lock()
+            .insert(alias.to_owned(), Arc::downgrade(&owner));
     }
 
     /// Clone the currently published config.
@@ -265,6 +336,7 @@ impl LiveConfigAuthority {
             gateway: Arc::clone(&self.gateway),
             application_results: Arc::clone(&self.application_results),
             application_attempts: Vec::new(),
+            telegram_owners: self.telegram_owners.clone(),
         })
     }
 
@@ -1577,6 +1649,7 @@ pub struct ConfigCommit {
     live: LiveConfig,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
     application_attempts: Vec<(ConfigApplicationTarget, Vec<Vec<String>>)>,
+    telegram_owners: TelegramOwners,
 }
 
 impl ConfigCommit {
@@ -1613,6 +1686,91 @@ impl ConfigCommit {
             );
             GatewayPortUnavailable { port }
         })
+    }
+
+    /// Only one changed token on an already enabled alias can qualify.
+    /// Structural and mixed writes retain normal retirement. Never send the
+    /// credential to an adapter under a different alias or configuration.
+    pub async fn prepare_telegram_rotation(
+        &self,
+        current: &Config,
+        next: &Config,
+    ) -> Result<Option<PreparedTelegramRotation>, ChannelUpdateRefused> {
+        if self.telegram_owners.lock().is_empty() {
+            return Ok(None);
+        }
+        let Ok(changed) = Config::semantic_changed_paths(current, next) else {
+            return Ok(None);
+        };
+        let [path] = changed.as_slice() else {
+            return Ok(None);
+        };
+        let [root, family, alias, field] = path.as_slice() else {
+            return Ok(None);
+        };
+        if root != "channels" || family != "telegram" || field != "bot_token" {
+            return Ok(None);
+        }
+        let (Some(old), Some(new)) = (
+            current.channels.telegram.get(alias),
+            next.channels.telegram.get(alias),
+        ) else {
+            return Ok(None);
+        };
+        if !old.enabled || !new.enabled || old.bot_token == new.bot_token {
+            return Ok(None);
+        }
+        let owner = self
+            .telegram_owners
+            .lock()
+            .get(alias)
+            .and_then(std::sync::Weak::upgrade);
+        let Some(owner) = owner else { return Ok(None) };
+        if !owner.eligible(old, new) {
+            return Ok(None);
+        }
+        let refuse = |cause| ChannelUpdateRefused::log(format!("telegram.{alias}"), cause);
+        if current.prop_is_env_overridden(&path.join(".")) || new.validate_bot_token(alias).is_err()
+        {
+            return Err(refuse("Telegram bot credential cannot be updated in place"));
+        }
+        let identity = Arc::downgrade(&owner);
+        let activate =
+            tokio::time::timeout(std::time::Duration::from_secs(3), owner.prepare(old, new))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    refuse("Telegram replacement did not confirm the installed bot identity")
+                })?;
+        if !self
+            .telegram_owners
+            .lock()
+            .get(alias)
+            .is_some_and(|current| current.ptr_eq(&identity) && current.strong_count() > 0)
+        {
+            return Err(refuse(
+                "Telegram listener changed while preparing the update",
+            ));
+        }
+        // New registrations wait for this writer. If the loop exits during
+        // persistence its sender slot still follows the committed token.
+        let revision = self
+            .next_revision()
+            .map_err(|_| refuse("Config revision unavailable"))?;
+        let live = self.live.clone();
+        let results = self.application_results.clone();
+        let path = path.clone();
+        Ok(Some(Box::new(move || {
+            let mut ledger = results.lock();
+            if live.published_revision() != revision {
+                return;
+            }
+            activate();
+            if identity.upgrade().is_some() {
+                ledger.confirm_daemon_handover(revision, path);
+            }
+        })))
     }
 
     #[doc(hidden)]
@@ -1792,11 +1950,81 @@ mod tests {
         assert_eq!(logged["attributes"]["error"], "cannot bind: port is taken");
     }
 
+    #[tokio::test]
+    async fn telegram_token_refusal_keeps_its_cause_in_the_log() {
+        use zeroclaw_config::schema::TelegramConfig;
+        struct Unconfirmed;
+        #[async_trait::async_trait]
+        impl TelegramRotation for Unconfirmed {
+            fn eligible(&self, _: &TelegramConfig, _: &TelegramConfig) -> bool {
+                true
+            }
+            async fn prepare(
+                self: Arc<Self>,
+                _: &TelegramConfig,
+                _: &TelegramConfig,
+            ) -> Option<PreparedTelegramRotation> {
+                None
+            }
+        }
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            "refused_token".into(),
+            TelegramConfig {
+                enabled: true,
+                bot_token: "41:BEFORE-TEST-TOKEN".into(),
+                ..TelegramConfig::default()
+            },
+        );
+        let mut candidate = config.clone();
+        candidate
+            .channels
+            .telegram
+            .get_mut("refused_token")
+            .unwrap()
+            .bot_token = "41:AFTER-TEST-TOKEN".into();
+        let authority = LiveConfigAuthority::for_tests(config.clone());
+        let owner: Arc<dyn TelegramRotation> = Arc::new(Unconfirmed);
+        authority.register_telegram_rotation("refused_token", owner.clone());
+        let commit = authority.begin_config_commit().await.unwrap();
+
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let refusal = commit
+            .prepare_telegram_rotation(&config, &candidate)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+
+        // The writers return this text as it is, so it must not hold the cause.
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args(
+                "channel-update-refused",
+                &[("channel", "telegram.refused_token")],
+            )
+        );
+        assert!(refusal.contains("telegram.refused_token"), "{refusal}");
+        assert!(!refusal.contains("identity"), "{refusal}");
+        let logged = loop {
+            let event = events.try_recv().expect("the refusal must be logged");
+            if event["attributes"]["channel"] == "telegram.refused_token" {
+                break event;
+            }
+        };
+        assert_eq!(
+            logged["attributes"]["error"],
+            "Telegram replacement did not confirm the installed bot identity"
+        );
+        assert!(!logged.to_string().contains("TEST-TOKEN"), "{logged}");
+    }
+
     #[test]
-    fn gateway_port_refusal_follows_the_active_locale() {
-        const CHILD_ENV: &str = "ZEROCLAW_GATEWAY_PORT_LOCALE_TEST_CHILD";
-        const TEST_NAME: &str =
-            "live_config_authority::tests::gateway_port_refusal_follows_the_active_locale";
+    fn refusals_follow_the_active_locale() {
+        const CHILD_ENV: &str = "ZEROCLAW_CONFIG_REFUSAL_LOCALE_TEST_CHILD";
+        const TEST_NAME: &str = "live_config_authority::tests::refusals_follow_the_active_locale";
 
         // The first lookup fixes the locale for the whole process. Choose one
         // in a test subprocess: English can't tell a key from a literal.
@@ -1819,16 +2047,28 @@ mod tests {
         }
 
         crate::i18n::init("fr");
-        let args = [("port", "41001")];
-        let refusal = GatewayPortUnavailable { port: 41001 }.to_string();
-        assert_eq!(
-            refusal,
-            crate::i18n::get_required_cli_string_with_args("gateway-port-unavailable", &args)
-        );
-        assert_ne!(
-            refusal,
-            crate::i18n::get_english_cli_string_with_args("gateway-port-unavailable", &args)
-        );
+        let port = GatewayPortUnavailable { port: 41001 }.to_string();
+        let channel = ChannelUpdateRefused {
+            channel: "telegram.news".into(),
+        }
+        .to_string();
+        for (refusal, key, args) in [
+            (port, "gateway-port-unavailable", [("port", "41001")]),
+            (
+                channel,
+                "channel-update-refused",
+                [("channel", "telegram.news")],
+            ),
+        ] {
+            assert_eq!(
+                refusal,
+                crate::i18n::get_required_cli_string_with_args(key, &args)
+            );
+            assert_ne!(
+                refusal,
+                crate::i18n::get_english_cli_string_with_args(key, &args)
+            );
+        }
     }
 
     #[test]
