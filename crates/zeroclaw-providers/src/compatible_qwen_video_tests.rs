@@ -61,7 +61,7 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
     crate::with_video_read_policy(Some(Arc::new(policy)), async {
         let model = "qwen3.8-flash";
         provider
-            .chat_with_system(Some(system), &input, model, None)
+            .chat_with_system(Some(system), input, model, None)
             .await
             .unwrap();
         provider
@@ -113,7 +113,7 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
         let events = provider
             .stream_chat_with_system(
                 Some(system),
-                &input,
+                input,
                 model,
                 None,
                 StreamOptions {
