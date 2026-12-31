@@ -1138,18 +1138,31 @@ mod interactive {
                 ws_ypixel: 0,
             };
             // SAFETY: openpty initializes both descriptors, each owned once below.
-            assert_eq!(
+            // Linux declares `winp` as `*const winsize`, whereas macOS/BSD declares `*mut winsize`.
+            #[cfg(target_os = "linux")]
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::from_ref(&size),
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let rc = {
+                let mut size = size;
                 unsafe {
                     libc::openpty(
                         &mut master,
                         &mut slave,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        &size,
+                        std::ptr::from_mut(&mut size),
                     )
-                },
-                0
-            );
+                }
+            };
+            assert_eq!(rc, 0);
             let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
             // SAFETY: these descriptors are live. The child inherits only its
             // slave stdio, not a second copy of the master.
