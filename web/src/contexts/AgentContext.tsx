@@ -673,6 +673,9 @@ export function AgentProvider({
     hydrationFailedRef.current = null;
     if (pendingStartedOverRef.current !== sid) pendingStartedOverRef.current = null;
     const watch = new AbortController();
+    // Clearing or switching models cancels the watch, not the initial read
+    // that establishes session persistence. Only cancel that read on cleanup.
+    let failureHistory: AbortController | undefined;
     // Whether the gateway is still running this conversation's turn. Any
     // failure, including the 404 of a gateway without session persistence,
     // reads as no: the page then keeps its single transcript load. So does a
@@ -755,7 +758,10 @@ export function AgentProvider({
         // A running turn means the gateway still has the conversation: a
         // notice deferred before the check answered was about a live turn.
         if (runningBeforeLoad) pendingStartedOverRef.current = null;
-        let res = await sessionRuntime.getMessages(sid);
+        // A failure notice must use a snapshot requested after the error,
+        // never a coalesced GET from a previous visit while the turn ran.
+        if (failedTurnId) failureHistory = new AbortController();
+        let res = await sessionRuntime.getMessages(sid, failureHistory?.signal);
         if (cancelled) return;
         if (res.session_id !== sid) throw new Error('Session transcript mismatch');
         let confirmedFailure = false;
@@ -893,6 +899,7 @@ export function AgentProvider({
 
     return () => {
       cancelled = true;
+      failureHistory?.abort();
       watch.abort();
       // Every path that re-runs this effect mid-watch has already ended the
       // watch; should one not have, its lock must not outlive it.

@@ -161,7 +161,7 @@ globalThis.fetch = async (input, init) => {
 const { AgentProvider, useAgent, DETACHED_TURN_POLL_MS, STATE_CHECK_TIMEOUT_MS } = await import(
   './AgentContext.tsx'
 );
-const { deleteSession, HttpError, ApiError } = await import('../lib/api.ts');
+const { deleteSession, getSessionMessages, getSessionState, HttpError, ApiError } = await import('../lib/api.ts');
 const { DraftContext } = await import('../hooks/useDraft.ts');
 const { AgentChatInner } = await import('../pages/AgentChat.tsx');
 const { MemoryRouter } = await import('react-router-dom');
@@ -3763,3 +3763,54 @@ test('detached failure notice: a watched turn fails while away', async () => {
     assert.deepEqual(runtime.sockets.flatMap(s => s.sent), []);
   } finally { mock.timers.reset(); await unmount(mounted.renderer); }
 });
+
+for (const ending of ['user', 'assistant'] as const) {
+  test(`detached failure notice: reopen with an older GET pending (last row: ${ending})`, async (t) => {
+    // Exercise the real API client's in-flight GET coalescing. Only hold the
+    // response taken while the second turn was still running.
+    const runtime = new FakeSessionRuntime();
+    runtime.getMessages = getSessionMessages;
+    runtime.getState = getSessionState;
+    const fetchFixture = globalThis.fetch;
+    const pending = new Deferred<Response>();
+    const earlier = ending === 'user' ? ['first'] : ['first', 'reply'];
+    const stale = Response.json(answered(...earlier));
+    const current = answered(...earlier);
+    current.messages.push({ role: 'user', content: 'second', created_at: null });
+    let historyReads = 0;
+    let stateReads = 0;
+    t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/sessions/A/state') {
+        return Response.json(sessionState('A', ++stateReads === 1 ? 'running' : 'error', 'two'));
+      }
+      if (input === '/api/sessions/A/messages') {
+        return ++historyReads === 1 ? pending.promise : Response.json(current);
+      }
+      return fetchFixture(input, init);
+    });
+    const first = await mountChat(runtime);
+    try {
+      await flushPromises();
+      assert.equal(historyReads, 1);
+      assert.equal(first.context().hydrated, false);
+    } finally { await unmount(first.renderer); }
+    const reopened = await mountChat(runtime);
+    try {
+      await flushPromises();
+      assert.equal(historyReads, 2, 'the new transcript must not wait for the stale GET');
+      assert.equal(stateReads, 3, 'confirm the same failure after the fresh read');
+      const messages = reopened.context().messages;
+      assert.deepEqual(messages.slice(0, -1).map(m => m.content), [...earlier, 'second']);
+      const notice = messages[messages.length - 1];
+      assert.ok(notice?.notice && notice.ephemeral);
+      assert.match(notice.content, /Check the results/);
+      await act(async () => { pending.resolve(stale); });
+      await flushPromises();
+      assert.deepEqual(reopened.context().messages, messages);
+      assert.deepEqual(runtime.sockets.flatMap(s => s.sent), []);
+    } finally {
+      pending.resolve(stale);
+      await unmount(reopened.renderer);
+    }
+  });
+}
