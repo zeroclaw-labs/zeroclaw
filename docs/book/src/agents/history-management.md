@@ -399,6 +399,6 @@ Config validation reports a separate `history_pruning_unsupported` warning
 for each `keep_recent` value other than `4` and each `collapse_tool_results`
 value other than `true`, even when `history_pruning.enabled` is false.
 Omitting either field or setting it to its default produces no warning.
-Use `max_history_messages` to limit recent turns and `keep_tool_context_turns`
+Use `max_history_messages` to cap retained history and `keep_tool_context_turns`
 to choose how many prior turns retain tool calls and results. Both warning
 types are logged when the config loads and returned to dashboard callers.

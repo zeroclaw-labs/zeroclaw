@@ -163,7 +163,7 @@ pub struct HistoryPrunerConfig {
     pub enabled: bool,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: usize,
-    /// No effect. Use `max_history_messages` to limit recent turns.
+    /// No effect. Use `max_history_messages` to cap retained history.
     ///
     /// Non-default values trigger a `history_pruning_unsupported` warning. To bound
     /// context by size instead, use `max_context_tokens` or
