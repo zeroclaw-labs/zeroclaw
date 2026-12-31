@@ -384,11 +384,7 @@ fn streaming_api_error(status: reqwest::StatusCode, body: &str) -> StreamError {
 }
 
 fn provider_http_error(name: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let error = super::api_error_from_parts(name, status, body);
-    anyhow::Error::new(crate::reliable::ProviderHttpError::new(
-        status,
-        error.to_string(),
-    ))
+    super::api_error_from_parts(name, status, body).into()
 }
 
 /// Upper bound on a `/models` catalog response buffered before parsing. Real
@@ -3460,6 +3456,8 @@ fn sse_bytes_to_events_for_contract(
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut emitted_tool_calls = false;
         let mut saw_completion = false;
+        let mut saw_done = false;
+        let mut frame_open = false;
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -3479,6 +3477,14 @@ fn sse_bytes_to_events_for_contract(
                         let Some(line) = decode_sse_line(&mut partial_line, segment) else {
                             continue;
                         };
+                        if line.trim().is_empty() {
+                            frame_open = false;
+                        } else if !line.starts_with(':') {
+                            frame_open = true;
+                        }
+                        if saw_done {
+                            continue;
+                        }
 
                         // Custom proxy events for pre-executed tool calls
                         // (e.g. claude-max-api-proxy streaming x_tool_start/x_tool_result)
@@ -3496,7 +3502,7 @@ fn sse_bytes_to_events_for_contract(
                                     == Some("[DONE]")
                                 {
                                     saw_completion = true;
-                                    break 'stream;
+                                    saw_done = true;
                                 }
                                 continue;
                             }
@@ -3588,6 +3594,9 @@ fn sse_bytes_to_events_for_contract(
                             }
                         }
                     }
+                    if saw_done && !frame_open && partial_line.is_empty() {
+                        break 'stream;
+                    }
                 }
                 Err(e) => {
                     let _ = tx
@@ -3604,13 +3613,27 @@ fn sse_bytes_to_events_for_contract(
         // Some compatible endpoints close after a complete terminal sentinel
         // without a final newline. Do not infer completion from an unfinished
         // JSON response, partial sentinel, or trailing incomplete UTF-8 bytes.
-        if std::str::from_utf8(&partial_line)
-            .ok()
-            .and_then(|line| line.strip_prefix("data:"))
-            .map(str::trim)
-            == Some("[DONE]")
-        {
-            saw_completion = true;
+        match std::str::from_utf8(&partial_line) {
+            Ok(line) if line.strip_prefix("data:").map(str::trim) == Some("[DONE]") => {
+                saw_completion = true;
+            }
+            Err(_) => {
+                let _ = tx
+                    .send(Err(StreamError::InvalidSse(
+                        "Incomplete or invalid UTF-8 at end of compatible SSE stream".into(),
+                    )))
+                    .await;
+                return;
+            }
+            Ok(_) if frame_open || !partial_line.is_empty() => {
+                let _ = tx
+                    .send(Err(StreamError::InvalidSse(
+                        "Unterminated SSE frame at end of compatible SSE stream".into(),
+                    )))
+                    .await;
+                return;
+            }
+            Ok(_) => {}
         }
 
         if !emitted_tool_calls {
@@ -3962,31 +3985,14 @@ impl OpenAiCompatibleModelProvider {
             .iter()
             .zip(prepared)
             .map(|(message, prepared)| {
-                let prepared_message = ChatMessage {
-                    content: prepared.text,
-                    attachments: prepared.attachments,
-                    ..message.clone()
-                };
-                let content = self.message_content_for_role(&prepared_message, allow);
-                if prepared.videos.is_empty() {
-                    return content;
-                }
-                let mut parts = match content {
-                    MessageContent::Text(text) => vec![MessagePart::Text {
-                        text,
-                        cache_control: None,
-                    }],
-                    MessageContent::Parts(parts) => parts,
-                };
-                parts.extend(
-                    prepared
-                        .videos
-                        .into_iter()
-                        .map(|url| MessagePart::VideoUrl {
-                            video_url: ImageUrlPart { url },
-                        }),
-                );
-                MessageContent::Parts(parts)
+                self.message_content_for_role(
+                    &ChatMessage {
+                        content: prepared.text,
+                        attachments: prepared.attachments,
+                        ..message.clone()
+                    },
+                    allow,
+                )
             })
             .collect()
     }
@@ -4177,7 +4183,13 @@ impl OpenAiCompatibleModelProvider {
         message: &ChatMessage,
         allow_user_image_parts: bool,
     ) -> MessageContent {
-        if message.tool_result.is_some() {
+        if message.tool_result.is_some()
+            || message.role == "user"
+                && message
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment.kind == AttachmentKind::Video)
+        {
             return self.tool_carrier_content(
                 &message.content,
                 &message.attachments,
@@ -11241,10 +11253,9 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(StreamError::MissingFinal(signal)))
-                    if signal == "[DONE] or finish_reason"
+                Some(Err(StreamError::InvalidSse(detail))) if detail.contains("UTF-8")
             ),
-            "expected missing completion signal: {events:?}"
+            "expected a UTF-8 decode failure: {events:?}"
         );
     }
 
@@ -19513,8 +19524,8 @@ mod tests {
 
         assert_eq!(
             error
-                .downcast_ref::<crate::reliable::ProviderHttpError>()
-                .map(crate::reliable::ProviderHttpError::status),
+                .downcast_ref::<crate::dispatch::ProviderHttpFailure>()
+                .map(crate::dispatch::ProviderHttpFailure::status),
             Some(400)
         );
     }

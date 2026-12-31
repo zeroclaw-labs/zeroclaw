@@ -1136,7 +1136,10 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
                     ..
                 } = &events.last().expect("terminal").body.data
                 else {
-                    panic!("complete with model")
+                    panic!(
+                        "{backend}/{adapter}/{mode}: expected completion with served model, got {:?}",
+                        events.last().map(|event| event.body.kind())
+                    )
                 };
                 let served: serde_json::Value = h.payload(served_ref);
                 assert_eq!(served["model"], "fixture-served");
