@@ -44,12 +44,15 @@ If `CHANGELOG-next.md` already exists from a previous aborted release cycle,
 review it for accuracy before reusing it.
 
 The file must carry an `## In brief` section directly after the preamble: two
-short paragraphs, at most 255 characters together, that say what the release
-is. The X and Discord announcement workflows publish that section, followed by
-the commit and contributor counts from the preamble and a link to the website's
-release post (or the GitHub release when no post exists yet). Without it they
-fall back to the first Highlights bullets, and without those to the raw commit
-list. The skill's `SKILL.md` has the style rules and a reference example.
+short paragraphs that say what the release is. The X and Discord announcement
+workflows publish that section, followed by the commit and contributor counts
+from the preamble and a link to the website's release post (or the GitHub
+release when no post exists yet). The assembled X payload, including those
+counts, separators, and the link, must fit 280 weighted characters: emoji and
+CJK count as 2, and every URL counts as 23. Discord keeps its separate
+3500-character embed budget. Without the In brief section they fall back to
+the first Highlights bullets, and without those to the raw commit list. The
+skill's `SKILL.md` has the style rules and a reference example.
 
 Preview the announcement text for any published tag without posting:
 
