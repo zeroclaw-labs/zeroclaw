@@ -1,10 +1,8 @@
 //! RAG pipeline for hardware datasheet retrieval.
 //!
 //! **Deprecated**: Use [`crate::document_rag::DocumentRag`] instead.
-//! `DocumentRag` provides the same functionality with hybrid search
-//! (BM25 + vector embeddings), reranking, and persistence via the
-//! memory system's SQLite backend. This module is retained for
-//! backward compatibility.
+//! `DocumentRag` uses a disposable local full-text index. This module
+//! retains the previous keyword matcher for backward compatibility.
 
 use crate::chunker;
 use std::collections::HashMap;
@@ -192,29 +190,7 @@ impl HardwareRag {
     /// Build pin-alias context for query. When user says "red led", inject "red_led: 13" for matching boards.
     #[deprecated(since = "0.9.1", note = "use DocumentRag::pin_alias_context instead")]
     pub fn pin_alias_context(&self, query: &str, boards: &[String]) -> String {
-        let query_lower = query.to_lowercase();
-        let query_words: Vec<&str> = query_lower
-            .split_whitespace()
-            .filter(|w| w.len() > 1)
-            .collect();
-
-        let mut lines = Vec::new();
-        for board in boards {
-            if let Some(aliases) = self.pin_aliases.get(board) {
-                for (alias, pin) in aliases {
-                    let alias_words: Vec<&str> = alias.split('_').collect();
-                    let matches = query_words.iter().any(|qw| alias_words.contains(qw))
-                        || query_lower.contains(&alias.replace('_', " "));
-                    if matches {
-                        lines.push(format!("{board}: {alias} = pin {pin}"));
-                    }
-                }
-            }
-        }
-        if lines.is_empty() {
-            return String::new();
-        }
-        format!("[Pin aliases for query]\n{}\n\n", lines.join("\n"))
+        pin_alias_context(&self.pin_aliases, query, boards)
     }
 
     /// Retrieve chunks relevant to the query and boards.
@@ -269,6 +245,36 @@ impl HardwareRag {
     }
 }
 
+pub(crate) fn pin_alias_context(
+    pin_aliases: &HashMap<String, PinAliases>,
+    query: &str,
+    boards: &[String],
+) -> String {
+    let query_lower = query.to_lowercase();
+    let query_words: Vec<&str> = query_lower
+        .split_whitespace()
+        .filter(|w| w.len() > 1)
+        .collect();
+
+    let mut lines = Vec::new();
+    for board in boards {
+        if let Some(aliases) = pin_aliases.get(board) {
+            for (alias, pin) in aliases {
+                let alias_words: Vec<&str> = alias.split('_').collect();
+                let matches = query_words.iter().any(|qw| alias_words.contains(qw))
+                    || query_lower.contains(&alias.replace('_', " "));
+                if matches {
+                    lines.push(format!("{board}: {alias} = pin {pin}"));
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("[Pin aliases for query]\n{}\n\n", lines.join("\n"))
+}
+
 /// Infer board tag from file path. `nucleo-f401re.md` → Some("nucleo-f401re").
 pub fn infer_board_from_path(path: &Path, base: &Path) -> Option<String> {
     let rel = path.strip_prefix(base).ok()?;
@@ -277,7 +283,10 @@ pub fn infer_board_from_path(path: &Path, base: &Path) -> Option<String> {
     if stem == "generic" || stem.starts_with("generic_") {
         return None;
     }
-    if rel.parent().and_then(|p| p.to_str()) == Some("_generic") {
+    if rel
+        .parent()
+        .is_some_and(|parent| parent.iter().any(|component| component == "_generic"))
+    {
         return None;
     }
 

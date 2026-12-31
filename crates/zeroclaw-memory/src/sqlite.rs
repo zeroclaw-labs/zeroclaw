@@ -32,6 +32,25 @@ fn acquire_sqlite_startup_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Quote user terms for FTS5, preserving an explicit trailing prefix wildcard.
+pub(crate) fn fts5_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|term| {
+            if let Some(prefix) = term.strip_suffix('*')
+                && !prefix.is_empty()
+            {
+                let escaped = prefix.replace('"', "\"\"");
+                format!("\"{escaped}\"*")
+            } else {
+                let escaped = term.replace('"', "\"\"");
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 #[derive(Clone)]
 pub struct SqliteMemory {
     alias: String,
@@ -892,12 +911,7 @@ impl SqliteMemory {
         session_id: Option<&str>,
         allowed_agent_ids: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, f32)>> {
-        // Escape FTS5 special chars and build query
-        let fts_query: String = query
-            .split_whitespace()
-            .map(Self::fts5_term_query)
-            .collect::<Vec<_>>()
-            .join(" OR ");
+        let fts_query = fts5_query(query);
 
         if fts_query.is_empty() {
             return Ok(Vec::new());
@@ -961,18 +975,6 @@ impl SqliteMemory {
             results.push(row?);
         }
         Ok(results)
-    }
-
-    fn fts5_term_query(term: &str) -> String {
-        if let Some(prefix) = term.strip_suffix('*')
-            && !prefix.is_empty()
-        {
-            let escaped = prefix.replace('"', "\"\"");
-            format!("\"{escaped}\"*")
-        } else {
-            let escaped = term.replace('"', "\"\"");
-            format!("\"{escaped}\"")
-        }
     }
 
     fn like_search_pattern(term: &str) -> String {

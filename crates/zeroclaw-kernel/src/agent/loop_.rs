@@ -1089,41 +1089,66 @@ fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
 
-/// Build hardware datasheet context from RAG when peripherals are enabled.
-/// Includes pin-alias lookup (e.g. "red_led" → 13) when query matches, plus retrieved chunks.
+/// Build hardware prompt context only for the native peripheral tool path.
 async fn build_hardware_context(
-    rag: &crate::document_rag::DocumentRag,
+    config: &Config,
+    construction: crate::composition::RegistryConstruction,
     observer: &dyn Observer,
     user_msg: &str,
-    boards: &[String],
     chunk_limit: usize,
     turn: TurnMeta<'_>,
 ) -> String {
-    if rag.is_empty() || boards.is_empty() {
+    if construction != crate::composition::RegistryConstruction::NativeCompat
+        || config.peripherals.boards.is_empty()
+    {
         return String::new();
     }
+    let Some(dir) = config
+        .peripherals
+        .datasheet_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    else {
+        return String::new();
+    };
 
-    let mut context = String::new();
-
-    // Pin aliases: when user says "red led", inject "red_led: 13" for matching boards
-    let pin_ctx = rag.pin_alias_context(user_msg, boards);
-    if !pin_ctx.is_empty() {
-        context.push_str(&pin_ctx);
-    }
-
-    let start = std::time::Instant::now();
-    let chunks = rag.retrieve(user_msg, boards, chunk_limit).await;
-    let duration = start.elapsed();
-    let chunks = match chunks {
-        Ok(c) => c,
+    let docs_path = config.data_dir.join(dir);
+    let boards: Vec<_> = config
+        .peripherals
+        .boards
+        .iter()
+        .map(|b| b.board.clone())
+        .collect();
+    let num_boards = boards.len();
+    let query = user_msg.to_owned();
+    // Keep filesystem and SQLite work off the async executor. Each turn reads
+    // the current files; no durable index or agent memory handle is involved.
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut rag = crate::document_rag::DocumentRag::new();
+        if rag.load_documents(&docs_path)? == 0 {
+            return Ok(None);
+        }
+        let context = rag.pin_alias_context(&query, &boards);
+        let start = std::time::Instant::now();
+        let chunks = rag.retrieve(&query, &boards, chunk_limit);
+        Ok(Some((context, chunks, start.elapsed())))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    let (mut context, chunks, duration) = match result {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return String::new(),
         Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                "document RAG retrieve failed"
-            );
+            log_hardware_rag_failure("datasheet index load failed", &e);
+            return String::new();
+        }
+    };
+    let chunks = match chunks {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            log_hardware_rag_failure("datasheet retrieval failed", &e);
             Vec::new()
         }
     };
@@ -1131,29 +1156,59 @@ async fn build_hardware_context(
         query_summary: make_query_summary(user_msg),
         duration,
         num_chunks: chunks.len(),
-        num_boards: boards.len(),
+        num_boards,
         channel: Some(turn.channel_name.to_string()),
         agent_alias: turn.agent_alias.map(str::to_string),
         turn_id: Some(turn.turn_id.to_string()),
     });
 
-    if chunks.is_empty() && pin_ctx.is_empty() {
-        return String::new();
-    }
-
     if !chunks.is_empty() {
         context.push_str("[Hardware documentation]\n");
+        for chunk in chunks {
+            let board = chunk.board.as_deref().unwrap_or("generic");
+            let _ = writeln!(
+                context,
+                "--- {} ({board}) ---\n{}\n",
+                chunk.key, chunk.content
+            );
+        }
     }
-    for chunk in chunks {
-        let board_tag = chunk.namespace.as_str();
-        let _ = writeln!(
-            context,
-            "--- {} ({}) ---\n{}\n",
-            chunk.key, board_tag, chunk.content
-        );
+    if !context.is_empty() {
+        context.push('\n');
     }
-    context.push('\n');
     context
+}
+
+fn strip_hardware_context_from_history(
+    history: &mut [ChatMessage],
+    context: &str,
+    memory_preamble: Option<&super::turn::MemoryPreamble>,
+) {
+    if context.is_empty() {
+        return;
+    }
+    // Retention can shift message indices but keeps the newest user turn.
+    let Some(message) = history.iter_mut().rfind(|m| m.role == "user") else {
+        return;
+    };
+    let memory = memory_preamble.map_or("", |memory| memory.preamble.as_str());
+    if let Some(original) = message
+        .content
+        .strip_prefix(memory)
+        .and_then(|content| content.strip_prefix(context))
+    {
+        message.content = format!("{memory}{original}");
+    }
+}
+
+fn log_hardware_rag_failure(message: &str, error: &anyhow::Error) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+        message
+    );
 }
 
 // Tool execution moved to `super::tool_execution`.
@@ -2348,68 +2403,6 @@ async fn run_inner(
             Some(turn_id.clone()),
         );
 
-        // ── Document RAG (datasheet retrieval when peripherals + datasheet_dir) ──
-        // Datasheet context describes native peripheral tools, so a
-        // supplied-only registry does not get it.
-        // Uses the agent's own memory backend for storage and retrieval.
-        // Backends without vector search (e.g. None, Markdown) fall back to
-        // keyword-only search via NoopEmbedding.
-        let hardware_rag: Option<(crate::document_rag::DocumentRag, String)> = config
-            .peripherals
-            .datasheet_dir
-            .as_ref()
-            .filter(|_| construction == crate::composition::RegistryConstruction::NativeCompat)
-            .filter(|d| !d.trim().is_empty())
-            .map(|dir| {
-                let rag = crate::document_rag::DocumentRag::new(mem.clone());
-                (rag, dir.trim().to_string())
-            });
-        // Load documents if we have a datasheet dir
-        let hardware_rag = if let Some((mut rag, dir)) = hardware_rag {
-            let docs_path = config.data_dir.join(&dir);
-            if docs_path.exists() && docs_path.is_dir() {
-                match rag.load_documents(&docs_path).await {
-                    Ok(_) => {
-                        ::zeroclaw_log::record!(
-                            INFO,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Load
-                            )
-                            .with_category(::zeroclaw_log::EventCategory::Agent)
-                            .with_attrs(::serde_json::json!({"chunks": rag.len()})),
-                            "Document RAG loaded"
-                        );
-                        Some(rag)
-                    }
-                    Err(e) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                            "Document RAG load failed"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let board_names: Vec<String> = config
-            .peripherals
-            .boards
-            .iter()
-            .map(|b| b.board.clone())
-            .collect();
-
         // ── Initialize locale-aware tool descriptions ──────────────────
         let _i18n_locale = config
             .locale
@@ -2751,25 +2744,20 @@ async fn run_inner(
             // it, preserving the legacy mem -> hw -> [now] msg order.
             let rag_limit =
                 crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
-            let hw_context = if let Some(r) = hardware_rag.as_ref() {
-                build_hardware_context(
-                    r,
-                    &*observer,
-                    &effective_msg,
-                    &board_names,
-                    rag_limit,
-                    TurnMeta {
-                        parent_agent_alias: None,
-                        agent_alias: Some(agent_alias),
-                        turn_id: &turn_id,
-                        channel_name,
-                    },
-                )
-                .await
-            } else {
-                String::new()
-            };
-            let context = hw_context;
+            let context = build_hardware_context(
+                &config,
+                construction,
+                &*observer,
+                &effective_msg,
+                rag_limit,
+                TurnMeta {
+                    parent_agent_alias: None,
+                    agent_alias: Some(agent_alias),
+                    turn_id: &turn_id,
+                    channel_name,
+                },
+            )
+            .await;
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
             let enriched = if context.is_empty() {
                 format!("[{now}] {effective_msg}")
@@ -3324,32 +3312,23 @@ async fn run_inner(
                 // above it.
                 let rag_limit =
                     crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
-                let hw_context = if let Some(r) = hardware_rag.as_ref() {
-                    build_hardware_context(
-                        r,
-                        &*observer,
-                        &effective_input,
-                        &board_names,
-                        rag_limit,
-                        TurnMeta {
-                            parent_agent_alias: None,
-                            agent_alias: Some(agent_alias),
-                            turn_id: &turn_id,
-                            channel_name,
-                        },
-                    )
-                    .await
-                } else {
-                    String::new()
-                };
-                let context = hw_context;
+                let context = build_hardware_context(
+                    &config,
+                    construction,
+                    &*observer,
+                    &effective_input,
+                    rag_limit,
+                    TurnMeta {
+                        parent_agent_alias: None,
+                        agent_alias: Some(agent_alias),
+                        turn_id: &turn_id,
+                        channel_name,
+                    },
+                )
+                .await;
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
-                let enriched = if context.is_empty() {
-                    format!("[{now}] {effective_input}")
-                } else {
-                    format!("{context}[{now}] {effective_input}")
-                };
-
+                let enriched = format!("{context}[{now}] {effective_input}");
+                let mut injected_memory_preamble = None;
                 history.push(ChatMessage::user(&enriched));
                 let execution_tree_budget = ExecutionTreeBudget::current()
                     .map(|budget| budget.child())
@@ -3501,7 +3480,7 @@ async fn run_inner(
                                     history: &mut history,
                                     history_has_trim_breadcrumb:
                                         &mut history_has_trim_breadcrumb,
-                                    injected_memory_preamble: &mut None,
+                                    injected_memory_preamble: &mut injected_memory_preamble,
                                     channel_name,
                                     channel_reply_target: None,
                                     cancellation_token: Some(cancel_token.clone()),
@@ -3724,6 +3703,14 @@ async fn run_inner(
 
                 Ok::<String, anyhow::Error>(response)
                 })).await?;
+
+                // Carry the user turn forward, not the retrieved pin instructions.
+                // A later turn must not see stale datasheets replayed in history.
+                strip_hardware_context_from_history(
+                    &mut history,
+                    &context,
+                    injected_memory_preamble.as_ref(),
+                );
 
                 // Clean up: stop the Ctrl+C listener and flush streaming events.
                 ctrlc_handle.abort();
@@ -4436,40 +4423,6 @@ async fn process_message_inner(
                 principal: principal.as_ref(),
             })?;
 
-        // Datasheet context describes native peripheral tools, so a
-        // supplied-only registry does not get it.
-        // Uses the agent's own memory backend for storage and retrieval.
-        let hardware_rag: Option<(crate::document_rag::DocumentRag, String)> = config
-            .peripherals
-            .datasheet_dir
-            .as_ref()
-            .filter(|_| construction == crate::composition::RegistryConstruction::NativeCompat)
-            .filter(|d| !d.trim().is_empty())
-            .map(|dir| {
-                let rag = crate::document_rag::DocumentRag::new(mem.clone());
-                (rag, dir.trim().to_string())
-            });
-        // Load documents if we have a datasheet dir
-        let hardware_rag = if let Some((mut rag, dir)) = hardware_rag {
-            let docs_path = config.data_dir.join(&dir);
-            if docs_path.exists() && docs_path.is_dir() {
-                match rag.load_documents(&docs_path).await {
-                    Ok(_) => Some(rag),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let board_names: Vec<String> = config
-            .peripherals
-            .boards
-            .iter()
-            .map(|b| b.board.clone())
-            .collect();
-
         // ── Initialize locale-aware tool descriptions ──────────────────
         let _i18n_locale = config
             .locale
@@ -4710,25 +4663,20 @@ async fn process_message_inner(
         // zeroclaw.turn_id attribute; nesting it is a tracked follow-up.
         let turn_id = uuid::Uuid::new_v4().to_string();
         let rag_limit = crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
-        let hw_context = if let Some(r) = hardware_rag.as_ref() {
-            build_hardware_context(
-                r,
-                &*observer,
-                effective_msg_ref,
-                &board_names,
-                rag_limit,
-                TurnMeta {
-                    parent_agent_alias: None,
-                    agent_alias: Some(agent_alias),
-                    turn_id: &turn_id,
-                    channel_name: "daemon",
-                },
-            )
-            .await
-        } else {
-            String::new()
-        };
-        let context = hw_context;
+        let context = build_hardware_context(
+            &config,
+            construction,
+            &*observer,
+            effective_msg_ref,
+            rag_limit,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: Some(agent_alias),
+                turn_id: &turn_id,
+                channel_name: "daemon",
+            },
+        )
+        .await;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
         let enriched = if context.is_empty() {
             format!("[{now}] {effective_message}")
@@ -25030,6 +24978,59 @@ This is an example, not an invocation."#;
         );
     }
 
+    #[tokio::test]
+    async fn build_hardware_context_respects_board_config_and_unset_directory() {
+        use crate::composition::RegistryConstruction::{NativeCompat, SuppliedOnly};
+        use zeroclaw_config::schema::PeripheralBoardConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("datasheets");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("board.md"), "Debug wiring at pin 13").unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+        config.peripherals.datasheet_dir = Some("datasheets".into());
+        let observer = CapturingObserver::default();
+        let turn = || TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "reload",
+            channel_name: "daemon",
+        };
+        assert!(
+            build_hardware_context(&config, NativeCompat, &observer, "wiring", 1, turn())
+                .await
+                .is_empty()
+        );
+        config.peripherals.boards.push(PeripheralBoardConfig {
+            board: "board".into(),
+            ..Default::default()
+        });
+        assert!(
+            build_hardware_context(&config, SuppliedOnly, &observer, "wiring", 1, turn())
+                .await
+                .is_empty()
+        );
+        assert!(
+            build_hardware_context(&config, NativeCompat, &observer, "wiring", 1, turn())
+                .await
+                .contains("pin 13")
+        );
+        std::fs::write(dir.join("board.md"), "Debug wiring at pin 12").unwrap();
+        let reloaded =
+            build_hardware_context(&config, NativeCompat, &observer, "wiring", 1, turn()).await;
+        assert!(reloaded.contains("pin 12"));
+        assert!(!reloaded.contains("pin 13"));
+        config.peripherals.datasheet_dir = None;
+        assert!(
+            build_hardware_context(&config, NativeCompat, &observer, "wiring", 1, turn())
+                .await
+                .is_empty()
+        );
+    }
+
     /// `build_hardware_context` must forward the caller's TurnMeta onto the
     /// RagRetrieve event it emits. Prior review flagged that RagRetrieve
     /// correlation had no executing assertion anywhere.
@@ -25046,20 +25047,26 @@ Pin 13: LED
 "#;
         std::fs::write(base.join("test-board.md"), content).unwrap();
 
-        let rag_tmp =
-            std::env::temp_dir().join(format!("zeroclaw-doc-rag-test-{}", uuid::Uuid::new_v4()));
-        let memory = zeroclaw_memory::sqlite::SqliteMemory::new("doc-rag", &rag_tmp).unwrap();
-        let mut rag = crate::document_rag::DocumentRag::new(std::sync::Arc::new(memory));
-        rag.load_documents(&base).await.unwrap();
-
-        let boards = vec!["test-board".to_string()];
+        let mut config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+        config.memory.backend = "none".into();
+        config.peripherals.datasheet_dir = Some("datasheets".into());
+        config
+            .peripherals
+            .boards
+            .push(zeroclaw_config::schema::PeripheralBoardConfig {
+                board: "test-board".into(),
+                ..Default::default()
+            });
         let observer = CapturingObserver::default();
 
-        let _ = build_hardware_context(
-            &rag,
+        let context = build_hardware_context(
+            &config,
+            crate::composition::RegistryConstruction::NativeCompat,
             &observer,
-            "led",
-            &boards,
+            "red led",
             5,
             TurnMeta {
                 parent_agent_alias: None,
@@ -25069,6 +25076,11 @@ Pin 13: LED
             },
         )
         .await;
+
+        assert!(context.contains("[Pin aliases for query]"));
+        assert!(context.contains("test-board: red_led = pin 13"));
+        assert!(context.contains("[Hardware documentation]"));
+        assert!(context.contains("Pin 13: LED"));
 
         let events = observer.events.lock();
         match events
@@ -25088,6 +25100,23 @@ Pin 13: LED
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn build_hardware_context_is_not_replayed_from_interactive_history() {
+        let context = "[Hardware documentation]\nOld pin instructions\n\n";
+        let memory = crate::agent::turn::MemoryPreamble {
+            preamble: "[Memory context]\nRemembered fact\n\n".into(),
+            index: 9, // Older turns may already have been trimmed.
+        };
+        let mut history = [
+            ChatMessage::user(context),
+            ChatMessage::user(format!("{}{context}Which pin?", memory.preamble)),
+            ChatMessage::assistant("Answer"),
+        ];
+        super::strip_hardware_context_from_history(&mut history, context, Some(&memory));
+        assert_eq!(history[0].content, context, "leave earlier messages alone");
+        assert_eq!(history[1].content, format!("{}Which pin?", memory.preamble));
     }
 
     /// `read_capped_line` returns a full line and [`CappedLine::Line`]

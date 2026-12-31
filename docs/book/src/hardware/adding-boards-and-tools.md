@@ -38,7 +38,11 @@ Boards are configured under `peripherals` and `peripherals.boards`. See the [Con
 
 Place `.md` or `.txt` files in `docs/datasheets/` (or your `datasheet_dir`). Name files by board: `nucleo-f401re.md`, `arduino-uno.md`. Files are extracted, chunked, and retrieved into the agent's context for board-specific questions. PDF datasheet parsing is no longer supported as of #8519; convert PDFs to `.md` or `.txt` before indexing.
 
-Give each section a descriptive heading. When a long section is split, the index keeps its heading with the text so that a matching heading brings back the relevant lines.
+Files named `generic.md` or `generic_*.md` (and the equivalent `.txt` files), and files under a `_generic/` directory, can match any configured board. Give each section a descriptive heading so that full-text search can find it.
+
+The datasheet files are the source of truth. ZeroClaw rebuilds a local in-memory full-text index for the turn, so changes and deletions take effect on the next turn. Symlinks inside the datasheet directory are ignored. Indexing and search do not use the agent's memory backend or send text to an embedding provider. Selected excerpts and pin aliases still become part of the model prompt; only index trusted files you are comfortable sharing with the configured model provider.
+
+To stop retrieval, unset `peripherals.datasheet_dir`. There is no index file or database migration to clean up or roll back. This does not remove excerpts or answers already recorded in existing transcripts.
 
 ### Pin Aliases (Recommended)
 
