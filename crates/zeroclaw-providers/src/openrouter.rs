@@ -247,10 +247,9 @@ struct NativeChoice {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "RawNativeResponseMessage")]
 struct NativeResponseMessage {
-    #[serde(default)]
     output_blocks: Vec<zeroclaw_api::model_provider::ProviderOutputBlock>,
-    #[serde(default)]
     content: Option<String>,
     /// Reasoning/thinking models may return output in `reasoning_content`.
     #[serde(default)]
@@ -259,22 +258,87 @@ struct NativeResponseMessage {
     tool_calls: Option<Vec<NativeToolCall>>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawNativeResponseMessage {
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<NativeToolCall>>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+impl From<RawNativeResponseMessage> for NativeResponseMessage {
+    fn from(raw: RawNativeResponseMessage) -> Self {
+        let (content, mut output_blocks) = crate::output::assistant_content(raw.content.as_ref());
+        output_blocks.extend(crate::output::chat_reasoning_fields(
+            raw.reasoning_content.as_deref(),
+            None,
+        ));
+        if let Some(calls) = &raw.tool_calls {
+            for call in calls {
+                output_blocks.extend(crate::output::chat_tool_metadata(
+                    call.id.as_deref(),
+                    &call.extensions,
+                    Some(&call.function.extensions),
+                ));
+            }
+        }
+        output_blocks.extend(crate::output::chat_assistant_extensions(raw.extensions));
+        Self {
+            output_blocks,
+            content,
+            reasoning_content: raw.reasoning_content,
+            tool_calls: raw.tool_calls,
+        }
+    }
+}
+
 impl NativeResponseMessage {
     fn into_response(self) -> ProviderChatResponse {
         let text = self.content.clone().filter(|text| !text.is_empty());
+        let mut output_blocks = self.output_blocks;
         let tool_calls = self
             .tool_calls
             .unwrap_or_default()
             .into_iter()
-            .map(|call| ProviderToolCall {
-                id: call.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: call.function.name,
-                arguments: call.function.arguments,
-                extra_content: call.extra_content,
+            .map(|call| {
+                let id = call
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if call.id.as_deref() != Some(id.as_str()) {
+                    output_blocks.push(
+                        zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                            metadata: serde_json::json!({
+                                "kind": "content_metadata",
+                                "type_name": "tool_call_identity",
+                                "fields": {
+                                    "call_id": id,
+                                    "provider_call_id": call.id,
+                                }
+                            }),
+                        },
+                    );
+                }
+                ProviderToolCall {
+                    id,
+                    name: call.function.name,
+                    arguments: call.function.arguments,
+                    extra_content: call.extra_content,
+                }
             })
             .collect();
+        output_blocks.extend(
+            tool_calls
+                .iter()
+                .cloned()
+                .map(|call| zeroclaw_api::model_provider::ProviderOutputBlock::ToolCall { call }),
+        );
         ProviderChatResponse {
-            output_blocks: self.output_blocks,
+            output_blocks,
             text,
             tool_calls,
             usage: None,
