@@ -12919,7 +12919,8 @@ mod tests {
                     Arc::new(Vec::new),
                     false,
                 )
-                .with_mock_api_base(server.uri());
+                .with_mock_api_base(server.uri())
+                .with_approval_timeout_secs(0);
                 let mut request = zeroclaw_api::channel::ChannelApprovalRequest {
                     tool_name: if strict {
                         "session_prompt_set"
@@ -12934,15 +12935,17 @@ mod tests {
                     thread_ts: None,
                     strict_session_prompt_approval: strict,
                 };
-                let response = channel
-                    .request_approval_attributed_with_timeout(
-                        "12345:7",
-                        &request,
-                        Duration::from_millis(100),
-                    )
-                    .await
-                    .expect("approval delivery")
-                    .expect("timeout decision");
+                // Exercise the full card delivery and fallback before timing
+                // out the decision. A short route deadline can expire before
+                // the local HTTP server has received even the first card.
+                let response = tokio::time::timeout(
+                    TELEGRAM_MOCK_TEST_TIMEOUT,
+                    channel.request_approval_attributed("12345:7", &request),
+                )
+                .await
+                .expect("mock approval server stalled")
+                .expect("approval delivery")
+                .expect("timeout decision");
                 assert_eq!(
                     response.source,
                     zeroclaw_api::channel::ApprovalSource::TimedOut
