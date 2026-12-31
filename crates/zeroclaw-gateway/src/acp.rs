@@ -34,6 +34,7 @@ pub async fn handle_ws_acp(
     dashboard: Option<Extension<Arc<crate::dashboard_session::DashboardAuth>>>,
     dashboard_caller: Option<Extension<crate::dashboard_session::DashboardCaller>>,
     dashboard_session: Option<Extension<Arc<crate::dashboard_session::SessionAuth>>>,
+    codex_usage_lookup: Option<Extension<Arc<dyn crate::api_codex_usage::CodexUsageLookup>>>,
     Query(params): Query<AcpQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -118,6 +119,7 @@ pub async fn handle_ws_acp(
             subject,
             pairing_subject,
             session_watch,
+            codex_usage_lookup.map(|Extension(lookup)| lookup),
         )
     })
     .into_response()
@@ -130,10 +132,13 @@ async fn handle_socket(
     subject: Option<String>,
     pairing_subject: Option<String>,
     mut session_watch: Option<crate::dashboard_session::SessionWatch>,
+    codex_usage_lookup: Option<Arc<dyn crate::api_codex_usage::CodexUsageLookup>>,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (input_tx, input_rx) = mpsc::channel::<String>(256);
     let (output_tx, mut output_rx) = mpsc::channel::<String>(256);
+    let codex_usage_lookup: Arc<dyn crate::api_codex_usage::CodexUsageLookup> =
+        codex_usage_lookup.unwrap_or_else(|| Arc::new(crate::api_codex_usage::NativeCodexUsage));
 
     let config = state.config.read().clone();
     let acp_config = AcpServerConfig {
@@ -231,6 +236,7 @@ async fn handle_socket(
         server
     };
     let server = Arc::new(server);
+    let custom_output_tx = output_tx.clone();
 
     let server_task = zeroclaw_spawn::spawn!(Arc::clone(&server).run_messages(input_rx));
 
@@ -258,12 +264,39 @@ async fn handle_socket(
         let Some(message) = message else { break };
         match message {
             Ok(Message::Text(text)) => {
-                if input_tx.send(text.to_string()).await.is_err() {
+                let text = text.to_string();
+                if handle_codex_usage_request(
+                    &text,
+                    &state,
+                    &server,
+                    &session_watch,
+                    pairing_subject.as_deref(),
+                    Arc::clone(&codex_usage_lookup),
+                    &custom_output_tx,
+                )
+                .await
+                {
+                    continue;
+                }
+                if input_tx.send(text).await.is_err() {
                     break;
                 }
             }
             Ok(Message::Binary(bytes)) => match String::from_utf8(bytes.to_vec()) {
                 Ok(text) => {
+                    if handle_codex_usage_request(
+                        &text,
+                        &state,
+                        &server,
+                        &session_watch,
+                        pairing_subject.as_deref(),
+                        Arc::clone(&codex_usage_lookup),
+                        &custom_output_tx,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
                     if input_tx.send(text).await.is_err() {
                         break;
                     }
@@ -319,6 +352,84 @@ async fn handle_socket(
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
         "ACP WebSocket disconnected"
     );
+}
+
+async fn handle_codex_usage_request(
+    text: &str,
+    state: &AppState,
+    server: &Arc<AcpServer>,
+    session_watch: &Option<crate::dashboard_session::SessionWatch>,
+    pairing_subject: Option<&str>,
+    lookup: Arc<dyn crate::api_codex_usage::CodexUsageLookup>,
+    output: &mpsc::Sender<String>,
+) -> bool {
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    if request.get("method").and_then(serde_json::Value::as_str)
+        != Some("_zeroclaw/session/codex_usage")
+    {
+        return false;
+    }
+    let id = request
+        .get("id")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let request_id = id.as_u64().unwrap_or(1);
+    let admin = session_watch
+        .as_ref()
+        .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    let permitted = crate::api_codex_usage::operator(&state.pairing, pairing_subject, admin);
+    let result = if !permitted {
+        crate::api_codex_usage::unavailable(request_id, "not_permitted")
+    } else {
+        let Some(session_id) = request
+            .get("params")
+            .and_then(|params| params.get("sessionId").or_else(|| params.get("session_id")))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return send_codex_usage_reply(
+                output,
+                id,
+                crate::api_codex_usage::unavailable(request_id, "route_unavailable"),
+            )
+            .await;
+        };
+        let snapshot = server
+            .inspect_idle_gateway_session(session_id, |agent, _, _, _| {
+                crate::codex_usage_route::installed(agent)
+                    .map(|(config, route)| (config.clone(), route.to_owned()))
+            })
+            .await
+            .flatten();
+        let Some((config, route)) = snapshot else {
+            return send_codex_usage_reply(
+                output,
+                id,
+                crate::api_codex_usage::unavailable(request_id, "route_unavailable"),
+            )
+            .await;
+        };
+        crate::api_codex_usage::check(
+            request_id,
+            || crate::api_codex_usage::operator(&state.pairing, pairing_subject, admin),
+            || Some((&config, route.as_str())),
+            lookup.as_ref(),
+        )
+        .await
+    };
+    send_codex_usage_reply(output, id, result).await
+}
+
+async fn send_codex_usage_reply(
+    output: &mpsc::Sender<String>,
+    id: serde_json::Value,
+    result: serde_json::Value,
+) -> bool {
+    output
+        .send(serde_json::json!({"jsonrpc":"2.0", "id": id, "result": result}).to_string())
+        .await
+        .is_ok()
 }
 
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
