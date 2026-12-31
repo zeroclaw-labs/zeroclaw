@@ -29057,7 +29057,7 @@ impl Config {
     }
 
     /// Surface every non-default `context_compression` knob that turn-end
-    /// summary compaction does not read (protected counts, pass count,
+    /// summary compaction does not read (protected tail count, pass count,
     /// summarizer provider, identifier policy, trim exemptions) as inert, and
     /// an enabled config whose `threshold_ratio` would silently disable it.
     /// Mirrors `validate_memory_semantics`: one warning per non-default field,
@@ -29095,9 +29095,6 @@ impl Config {
             }
 
             let mut inert: Vec<&'static str> = Vec::new();
-            if cc.protect_first_n != defaults.protect_first_n {
-                inert.push("protect_first_n");
-            }
             if cc.protect_last_n != defaults.protect_last_n {
                 inert.push("protect_last_n");
             }
@@ -67490,6 +67487,7 @@ allowed_users = []
             [runtime_profiles.fast.context_compression]
             threshold_ratio = 0.9
             protect_first_n = 500
+            protect_last_n = 5
 
             [agents.alpha]
             enabled = true
@@ -67508,13 +67506,13 @@ allowed_users = []
             "threshold_ratio is read by summary compaction: {paths:?}"
         );
         assert!(
-            paths.contains(&"runtime_profiles.fast.context_compression.protect_first_n"),
-            "protect_first_n must be flagged: {paths:?}"
+            !paths.contains(&"runtime_profiles.fast.context_compression.protect_first_n"),
+            "protect_first_n is read by summary compaction: {paths:?}"
         );
         let w = warnings
             .iter()
-            .find(|w| w.path == "runtime_profiles.fast.context_compression.protect_first_n")
-            .expect("protect_first_n warning present");
+            .find(|w| w.path == "runtime_profiles.fast.context_compression.protect_last_n")
+            .expect("protect_last_n warning present");
         assert!(
             w.message.contains("non-default value"),
             "message says the value is non-default: {}",

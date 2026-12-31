@@ -159,14 +159,24 @@ pub(super) fn remap_memory_after_trim(
         .saturating_add(inserted)
         .saturating_sub(history.len());
     let start = before.1 + usize::from(before.2);
+    remap_memory_after_removal(injected, start..start.saturating_add(dropped), inserted);
+}
+
+/// A newly inserted breadcrumb shifts both the opening turns and the tail.
+/// Only the tail moves back by the number of removed rows.
+fn remap_memory_after_removal(
+    injected: &mut Option<MemoryPreamble>,
+    removed: std::ops::Range<usize>,
+    inserted: usize,
+) {
     if let Some(target) = injected {
-        if (start..start.saturating_add(dropped)).contains(&target.index) {
+        if removed.contains(&target.index) {
             *injected = None;
-        } else if target.index >= start {
-            target.index = target
-                .index
-                .saturating_sub(dropped)
-                .saturating_add(inserted);
+        } else {
+            if target.index >= removed.end {
+                target.index -= removed.len();
+            }
+            target.index = target.index.saturating_add(inserted);
         }
     }
 }
@@ -4052,7 +4062,7 @@ async fn run_tool_call_loop_scoped<'a>(
             // Compaction runs whether or not the provider reported usage: its
             // own estimate decides the trigger when the measurement is absent.
             if let Some(settings) = knobs.summary_compaction {
-                Box::pin(summary_compaction::compact_after_turn(
+                Box::pin(summary_compaction::compact_history(
                     settings,
                     &ResolvedModelAccess {
                         model_provider,
@@ -4065,8 +4075,11 @@ async fn run_tool_call_loop_scoped<'a>(
                     config.is_none_or(|c| c.channels.session_prompts_enabled),
                     &mut turn_state.crumb_present,
                     injected_memory_preamble,
-                    reported_input_tokens.map(|reported| reported as usize),
-                    tool_schema_tokens,
+                    summary_compaction::CompactionTrigger::Automatic {
+                        reported_input_tokens: reported_input_tokens
+                            .map(|reported| reported as usize),
+                        tool_schema_tokens,
+                    },
                     ctx.context_limits,
                     cancellation_token.as_ref(),
                     on_delta.as_ref(),

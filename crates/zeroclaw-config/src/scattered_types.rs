@@ -364,6 +364,9 @@ pub struct ContextCompressionConfig {
     /// fires. Falls back to the model window when the budget is `0`.
     #[serde(default = "default_threshold_ratio")]
     pub threshold_ratio: f64,
+    /// Opening whole turns excluded from automatic and interactive `/compact`
+    /// summaries (default 3, 0 disables protection). The newest turn and
+    /// regular history limits take precedence.
     #[serde(default = "default_protect_first_n")]
     pub protect_first_n: usize,
     #[serde(default = "default_protect_last_n")]

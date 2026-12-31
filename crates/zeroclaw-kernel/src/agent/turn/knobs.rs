@@ -59,10 +59,11 @@ impl Default for LoopKnobs {
     }
 }
 
-/// The `context_compression` settings turn-end summary compaction reads.
+/// The `context_compression` settings shared by manual and automatic summaries.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SummaryCompaction {
     pub threshold_ratio: f64,
+    pub protect_first_n: usize,
     pub summary_max_chars: usize,
     pub source_max_chars: usize,
     pub timeout_secs: u64,
@@ -80,14 +81,22 @@ impl SummaryCompaction {
         config: &ContextCompressionConfig,
         max_history_turns: usize,
     ) -> Option<Self> {
-        config.enabled.then_some(Self {
+        config
+            .enabled
+            .then(|| Self::for_summary(config, max_history_turns))
+    }
+
+    /// Explicit requests use the same limits without enabling automatic calls.
+    pub(crate) fn for_summary(config: &ContextCompressionConfig, max_history_turns: usize) -> Self {
+        Self {
+            protect_first_n: config.protect_first_n,
             threshold_ratio: config.threshold_ratio,
             summary_max_chars: config.summary_max_chars,
             source_max_chars: config.source_max_chars,
             timeout_secs: config.timeout_secs,
             tool_result_chars: config.tool_result_retrim_chars,
             max_history_turns,
-        })
+        }
     }
 
     /// True when the conversation already holds more complete turns than the
@@ -97,7 +106,7 @@ impl SummaryCompaction {
         turn_count > 1 && turn_count > self.max_history_turns
     }
 
-    /// Newest turns kept when compaction fires because of the turn cap.
+    /// Total turns kept when compaction fires because of the turn cap.
     /// Eighty percent of the cap, matching the token-trigger tail, so the
     /// next few turns do not compact again immediately. A cap of `0` still
     /// keeps the newest complete turn.

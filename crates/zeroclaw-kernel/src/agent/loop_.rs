@@ -3116,10 +3116,85 @@ async fn run_inner(
                         println!("Available commands:");
                         println!("  /help             Show this help message");
                         println!("  /clear /new       Clear conversation history");
+                        println!(
+                            "  /compact          {}",
+                            crate::i18n::get_required_cli_string("cli-agent-compact-help")
+                        );
                         println!("  /quit /exit       Exit interactive mode");
                         println!(
                             "  /think:<level>    Set reasoning depth (off|minimal|low|medium|high|max)\n"
                         );
+                        continue;
+                    }
+                    "/compact" if interactive => {
+                        use super::turn::summary_compaction::{
+                            CompactionOutcome, CompactionTrigger, compact_history,
+                        };
+
+                        let access = ResolvedModelAccess {
+                            model_provider: model_provider.as_ref(),
+                            provider_name: &provider_name,
+                            model: &model_name,
+                            dispatch_model: &model_name,
+                            temperature,
+                        };
+                        // Between turns the REPL has already stripped recalled memory.
+                        let mut memory = None;
+                        let compact = compact_history(
+                            SummaryCompaction::for_summary(
+                                &agent.resolved.context_compression,
+                                eff_max_history_turns,
+                            ),
+                            &access,
+                            &mut history,
+                            config.channels.session_prompts_enabled,
+                            &mut history_has_trim_breadcrumb,
+                            &mut memory,
+                            CompactionTrigger::Manual,
+                            context_limits,
+                            None,
+                            None,
+                            None,
+                            observer.as_ref(),
+                            Some(agent_alias),
+                            &turn_id,
+                        );
+                        let outcome = tokio::select! {
+                            Ok(()) = tokio::signal::ctrl_c() => CompactionOutcome::Failed,
+                            result = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                                cost_tracking_context.clone(), Box::pin(compact),
+                            ) => result,
+                        };
+                        let status = match outcome {
+                            CompactionOutcome::Compacted {
+                                dropped_messages,
+                                tokens_before,
+                                tokens_after,
+                            } => {
+                                if let Some(path) = session_state_file.as_deref() {
+                                    save_interactive_session_history_with_crumb(
+                                        path,
+                                        &history,
+                                        history_has_trim_breadcrumb,
+                                    )?;
+                                }
+                                crate::i18n::get_required_cli_string_with_args(
+                                    "cli-agent-compact-done",
+                                    &[
+                                        ("messages", &dropped_messages.to_string()),
+                                        ("before", &tokens_before.to_string()),
+                                        ("after", &tokens_after.to_string()),
+                                    ],
+                                )
+                            }
+                            CompactionOutcome::Skipped => {
+                                crate::i18n::get_required_cli_string("cli-agent-compact-skipped")
+                            }
+                            CompactionOutcome::Failed => {
+                                crate::i18n::get_required_cli_string("cli-agent-compact-failed")
+                            }
+                        };
+                        println!("{status}\n");
                         continue;
                     }
                     "/clear" | "/new" => {
@@ -20229,6 +20304,7 @@ This is an example, not an invocation."#;
         );
         let knobs = LoopKnobs {
             summary_compaction: Some(SummaryCompaction {
+                protect_first_n: 0,
                 threshold_ratio: 0.5,
                 summary_max_chars: 400,
                 source_max_chars: 50_000,
@@ -20355,6 +20431,7 @@ This is an example, not an invocation."#;
         );
         let knobs = LoopKnobs {
             summary_compaction: Some(SummaryCompaction {
+                protect_first_n: 0,
                 threshold_ratio: 0.5,
                 summary_max_chars: 400,
                 source_max_chars: 50_000,

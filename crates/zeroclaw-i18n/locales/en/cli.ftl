@@ -1925,6 +1925,10 @@ cli-agent-error-provider-partial-response = Partial response:
 cli-doctor-context-window-ok = {$provider_ref}: context window: {$context_window} tokens
 cli-doctor-context-window-zero = {$provider_ref}: context_window is 0 (invalid; set it to the model's real context limit)
 cli-doctor-context-window-unset = {$provider_ref}: no context_window set — will use {$fallback} token fallback when selected; likely far below this model's real limit; set context_window on this profile
+cli-agent-compact-help = Summarize older turns with the active model
+cli-agent-compact-done = Summarized { $messages } messages. Estimated history tokens went from { $before } to { $after }.
+cli-agent-compact-skipped = No turns to summarize between the protected opening and the newest turn.
+cli-agent-compact-failed = Compaction failed or was cancelled. History is unchanged.
 cli-agent-context-bar = ctx: {$used} / {$max}  {$bar}  {$pct}%
 cli-agent-context-bar-unknown = ctx: unknown / {$max}
 cli-doctor-ctxwin-already-set = {$provider_ref}: already has context_window = {$ctx}
