@@ -107,7 +107,7 @@ fn parse_frontmatter(src: &str) -> Result<SkillFrontmatter, DocumentParseError> 
             // A blank/whitespace-only line is a paragraph break *inside* the
             // block scalar, not a terminator — keep collecting. Only a
             // non-indented, non-empty line (a real next key) ends the scalar.
-            // Mirrors `parse_simple_frontmatter` in skills/mod.rs so service
+            // Mirrors `parse_simple_frontmatter` in lib.rs so service
             // read/write cannot truncate multi-paragraph descriptions the
             // agent loader still sees.
             if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {

@@ -1083,36 +1083,18 @@ impl GoalExecutionHost {
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
     ) -> Result<GoalSubmission> {
-        if !settings.enabled() || matches!(command, GoalCommand::Help) {
-            return Ok(GoalSubmission(GoalSubmissionState::Unavailable {
-                ingress,
-                command,
-            }));
-        }
-        if driver.session_key() != ingress.session_key() {
-            bail!("Goal session driver does not match trusted ingress");
-        }
-
-        if matches!(
-            command,
-            GoalCommand::Start { .. } | GoalCommand::Resume { .. }
-        ) {
-            settings.require_execution_admissible()?;
-        }
-
-        let lease = driver.bind(&ingress).await?;
-        self.submit_bound(settings, ingress, driver, command, lease)
+        self.submit_with_lease(settings, ingress, driver, command, None)
+            .await
     }
 
-    /// Reuse a live command lease held by deferred admission. Never rebind the
-    /// same driver while its command serialization is already owned.
-    fn submit_bound(
+    /// Reuse a deferred command lease, or bind the driver for a new command.
+    async fn submit_with_lease(
         &self,
         settings: &GoalHostSettings<'_>,
         ingress: GoalIngressContext,
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
-        lease: GoalSessionLease,
+        lease: Option<GoalSessionLease>,
     ) -> Result<GoalSubmission> {
         if !settings.enabled() || matches!(command, GoalCommand::Help) {
             return Ok(GoalSubmission(GoalSubmissionState::Unavailable {
@@ -1120,15 +1102,22 @@ impl GoalExecutionHost {
                 command,
             }));
         }
-        if driver.session_key() != ingress.session_key() {
-            bail!("Goal session driver does not match trusted ingress");
-        }
+        Self::check_driver_identity(&ingress, driver.as_ref())?;
+
         if matches!(
             command,
             GoalCommand::Start { .. } | GoalCommand::Resume { .. }
         ) {
             settings.require_execution_admissible()?;
         }
+        let lease = match lease {
+            Some(lease) => lease,
+            None => {
+                let lease = driver.bind(&ingress).await?;
+                Self::check_driver_identity(&ingress, driver.as_ref())?;
+                lease
+            }
+        };
         if lease.binding().session_key() != ingress.session_key() {
             bail!("Goal session binding does not match trusted ingress");
         }
@@ -1139,6 +1128,16 @@ impl GoalExecutionHost {
             driver,
             lease: Some(lease),
         }))
+    }
+
+    fn check_driver_identity(
+        ingress: &GoalIngressContext,
+        driver: &dyn GoalSessionDriver,
+    ) -> Result<()> {
+        if driver.session_key() != ingress.session_key() {
+            bail!("Goal session driver does not match trusted ingress");
+        }
+        Ok(())
     }
 
     /// Acquire execution only through the same exact trusted driver boundary
@@ -1324,7 +1323,8 @@ impl GoalRuntime {
     ) -> Result<GoalRuntimeSubmission> {
         let submission = self
             .host
-            .submit_bound(settings, ingress, driver, command, lease)?;
+            .submit_with_lease(settings, ingress, driver, command, Some(lease))
+            .await?;
         self.apply_submission(settings, submission, guards).await
     }
 

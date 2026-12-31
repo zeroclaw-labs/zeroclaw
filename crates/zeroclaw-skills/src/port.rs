@@ -11,7 +11,7 @@ use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{Config, ExternalRegistry, SkillsPromptInjectionMode};
 use zeroclaw_infra::net_guard::Nat64Prefix;
 
-use crate::ports::skills::{
+use zeroclaw_kernel::ports::skills::{
     PreparedElevatedTool, PreparedSkillEntry, Skill, SkillCreationRequest, SkillReviewRequest,
     SkillRuntimePort, SkillTool,
 };
@@ -294,10 +294,10 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
 }
 
 fn goal_child_active() -> bool {
-    crate::goal_accounting::GoalForegroundContext::current()
+    zeroclaw_kernel::goal_accounting::GoalForegroundContext::current()
         .is_some_and(|context| context.depth() > 0)
 }
 
-pub(crate) fn default_skill_runtime_port() -> Arc<dyn SkillRuntimePort> {
+pub fn default_skill_runtime_port() -> Arc<dyn SkillRuntimePort> {
     Arc::new(DefaultSkillRuntimePort)
 }

@@ -5053,13 +5053,16 @@ mod streaming_fallback_tests {
                 native_stream_fixture(stream, LimitFixtureReply::Success).await;
             let (store, _fixture_factory, tracker, scope, _dir) =
                 crate::goal_accounting::tests::fixture().await;
-            let pricing = Arc::new(HashMap::from([(
-                "primary".to_owned(),
-                ["input", "output", "cached_input", "cache_write"]
-                    .into_iter()
-                    .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
-                    .collect(),
-            )]));
+            let rates: HashMap<_, _> = ["input", "output", "cached_input", "cache_write"]
+                .into_iter()
+                .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                .collect();
+            let mut requested_rates = rates.clone();
+            requested_rates.insert("requested-model.output".to_owned(), 2.0);
+            let pricing = Arc::new(HashMap::from([
+                ("primary".to_owned(), requested_rates),
+                ("limit-fixture".to_owned(), rates),
+            ]));
             let factory = RuntimeGoalOperationAccountingFactory::new(
                 store.clone() as Arc<dyn GoalTaskRegistry>,
                 Arc::clone(&tracker),
@@ -5079,8 +5082,11 @@ mod streaming_fallback_tests {
                     let ctx = recovery_test_ctx(&observer, &pacing);
                     let outcome = call_native_limit(&ctx, &provider).await;
                     assert_eq!(outcome.chat_result.unwrap().text.as_deref(), Some("done"));
+                    assert_eq!(outcome.attempts.len(), 1);
+                    assert_eq!(outcome.attempts[0].provider_ref(), "limit-fixture");
+                    assert_eq!(outcome.attempts[0].model(), "requested-model");
                     assert_goal_stream_settlement(
-                        crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(0))
                             .await,
                         expected_state,
                     );
@@ -5090,13 +5096,14 @@ mod streaming_fallback_tests {
             server.abort();
             let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
             assert_eq!(goal.accounting_state, expected_state, "{initial_usage}");
-            assert_eq!(
-                tracker
-                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
-                    .unwrap()
-                    .0,
-                expected_tokens
-            );
+            let (tokens, cost, priced) = tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap();
+            assert_eq!(tokens, expected_tokens);
+            if expected_state == GoalAccountingState::OutcomeUnknown && expected_tokens == 3 {
+                assert!((cost - 0.000003).abs() < 1e-12);
+                assert!(priced);
+            }
             let next = accountant
                 .admit(GoalOperationRequest::new("primary", "requested-model"))
                 .await;

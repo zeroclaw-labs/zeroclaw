@@ -11,7 +11,7 @@ pub use zeroclaw_config::skill_bundles::{
     validate_uniqueness,
 };
 
-/// Lightweight bundle view returned by [`crate::skills::service::SkillsService::list_bundles`].
+/// Lightweight bundle view returned by [`crate::service::SkillsService::list_bundles`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleSummary {
     pub alias: String,
