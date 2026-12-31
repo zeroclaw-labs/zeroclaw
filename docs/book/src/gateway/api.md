@@ -246,6 +246,42 @@ the page degrades gracefully and points you at the raw spec at
 `/api/openapi.json` so you can use any compatible viewer
 (Insomnia, Postman, Swagger UI, etc.).
 
+## Web chat model selection
+
+An operator's `/ws/chat` session greeting includes `agent_default_provider`
+when conversation selection is available. The dashboard sends one of the
+following choices with a new prompt. Omitting `model_selection` preserves
+the original client behavior for unpinned chats. After choosing a conversation
+provider, include the choice on each prompt until explicitly restoring the
+agent default. The gateway rejects an unmarked prompt on a pinned chat so it
+cannot accidentally carry a previous choice into a new turn.
+
+```json
+{"type":"message","content":"Continue","model_selection":{"scope":"conversation","provider":"custom.local"}}
+```
+
+```json
+{"type":"message","content":"Continue","model_selection":{"scope":"agent"}}
+```
+
+The gateway checks operator access and resolves the profile under the
+session's turn permit. It reports the admitted primary in `model_selected`
+with `active_route`. An invalid or unavailable choice returns
+`MODEL_SELECTION_REJECTED` before inference. Tool approvals and steering
+keep the running turn's selection. The terminal frame reports the serving
+model separately.
+
+With ACP web chat enabled, read `_meta.zeroclaw.activeRoute.agentDefaultProvider`
+from the session result and send the same choice in
+`session/prompt` params under `_meta.zeroclaw.modelSelection`. The gateway
+reports the primary in `_zeroclaw/session/model_selected`. A rejected
+selection has the same machine code in `error.data.code`.
+
+Neither prompt format writes configuration. A confirmed default change uses
+`PATCH /api/config` with `test` followed by `replace` for the same
+`agents.<alias>.model_provider` field. The gateway checks the existing
+value, provider inputs and environment ownership before saving.
+
 ## Chat WebSocket: questions and messages
 
 A client of `/ws/chat` can let the agent ask it questions and send it messages.

@@ -446,6 +446,17 @@ impl Chat {
                 return refusal(sender, &error).await;
             }
         };
+        if parsed.get("model_selection").is_some() {
+            return refusal(
+                sender,
+                &json!({
+                    "type": "error",
+                    "code": "MODEL_SELECTION_REJECTED",
+                    "message": "Model selection requires an operator"
+                }),
+            )
+            .await;
+        }
         match parsed["type"].as_str().unwrap_or("") {
             crate::api_codex_usage::REQUEST => {
                 // A scoped chat grant never grants access to the shared subscription.

@@ -20,6 +20,7 @@ use zeroclaw_api::jsonrpc::{
 };
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
 use zeroclaw_api::plan::PlanEntry;
+use zeroclaw_config::live::ConfigRevision;
 use zeroclaw_config::schema::{Config, ResolvedContextLimits};
 use zeroclaw_infra::acp_session_store::{
     AcpSessionData, AcpSessionRestore, AcpSessionStore, FAILURE_TURN_SENTINEL,
@@ -30,7 +31,7 @@ use zeroclaw_providers::turn_accounting::{
     ContextDisplay, SafeguardFallbackDisplay, UsageFold, done_frame_context_limits,
 };
 use zeroclaw_runtime::agent::SteeringInput;
-use zeroclaw_runtime::agent::agent::{Agent, TurnEvent};
+use zeroclaw_runtime::agent::agent::{Agent, PreparedChatProvider, TurnEvent};
 use zeroclaw_runtime::cost::CostTracker;
 use zeroclaw_runtime::rpc::types::{PlanPersistenceOperation, PlanPersistenceStatus};
 use zeroclaw_runtime::tools::CanvasStore;
@@ -180,7 +181,7 @@ struct Session {
     consolidation_memory: Option<Arc<dyn Memory>>,
     agent: Agent,
     _lifecycle_lease: zeroclaw_runtime::live_config_authority::AgentSessionLease,
-    /// `LiveConfig` revision that constructed `agent` (`None` in standalone mode).
+    /// Revision of the installed provider (`None` in standalone mode).
     config_revision: Option<zeroclaw_config::live::ConfigRevision>,
     /// Lifecycle alias generation reserved when `agent` was constructed.
     alias_generation: u64,
@@ -232,7 +233,21 @@ pub struct OperatorRouteMeta {
 /// result, for callers who may not see them.
 pub type OperatorRouteProbe = Arc<dyn Fn(&Agent) -> Option<OperatorRouteMeta> + Send + Sync>;
 
+/// Gateway-only callback evaluated under the session's turn gate. The gateway
+/// owns wire validation and authorization. The result identifies the installed
+/// provider generation for later operator route checks.
+pub type GatewayModelSelector = Arc<
+    dyn Fn(
+            &Agent,
+            Option<ConfigRevision>,
+            &Value,
+        ) -> Result<(PreparedChatProvider, ConfigRevision), &'static str>
+        + Send
+        + Sync,
+>;
+
 pub struct AcpServer {
+    gateway_model_selector: Option<GatewayModelSelector>,
     /// Set by a transport whose client shows a usage control.
     operator_route_probe: Option<OperatorRouteProbe>,
     /// The sole authority for `Config`-backed settings. Managed stdio and
@@ -448,6 +463,7 @@ impl AcpServer {
             scoped_grants: None,
             connection_default_agent: None,
             operator_route_probe: None,
+            gateway_model_selector: None,
             client_elicitation_caps: std::sync::RwLock::new(ElicitationCapabilities::default()),
         }
     }
@@ -715,6 +731,12 @@ impl AcpServer {
     /// results, and in the `data` of prompt errors.
     pub fn with_operator_route_probe(mut self, probe: Option<OperatorRouteProbe>) -> Self {
         self.operator_route_probe = probe;
+        self
+    }
+
+    /// Enable per-prompt profile selection for a dashboard transport.
+    pub fn with_gateway_model_selector(mut self, select: Option<GatewayModelSelector>) -> Self {
+        self.gateway_model_selector = select;
         self
     }
 
@@ -2544,6 +2566,49 @@ impl AcpServer {
         );
     }
 
+    /// Validate the choice before materializing uploads. A malformed attachment
+    /// must likewise leave the installed route and its reported revision alone.
+    fn prepare_chat_prompt(
+        &self,
+        session: &mut Session,
+        params: &Value,
+    ) -> Result<(String, bool), RpcError> {
+        let reject = |message: &str| RpcError {
+            code: INVALID_PARAMS,
+            message: message.to_owned(),
+            data: Some(serde_json::json!({"code": "MODEL_SELECTION_REJECTED"})),
+        };
+        let prepared = match (
+            params.pointer("/_meta/zeroclaw/modelSelection"),
+            &self.gateway_model_selector,
+        ) {
+            (Some(choice), Some(select)) => {
+                Some(select(&session.agent, session.config_revision, choice).map_err(reject)?)
+            }
+            (Some(_), None) => return Err(reject("Model selection requires an operator")),
+            (None, Some(_))
+                if !session
+                    .agent
+                    .installed_model_route()
+                    .automatic_model_routing =>
+            {
+                return Err(reject("Choose a chat model or restore the agent default"));
+            }
+            (None, _) => None,
+        };
+        let workspace =
+            (!session.workspace_dir.is_empty()).then(|| Path::new(&session.workspace_dir));
+        let prompt = Self::materialize_prompt(params, workspace)?;
+        if let Some((update, revision)) = prepared {
+            update.install(&mut session.agent);
+            session.config_revision = Some(revision);
+            (_, session.model_provider, session.model) = session.agent.attribution_fields();
+            Ok((prompt, true))
+        } else {
+            Ok((prompt, false))
+        }
+    }
+
     async fn run_prompt(
         &self,
         params: &Value,
@@ -2570,24 +2635,6 @@ impl AcpServer {
                 message: format!("Session not found: {session_id}"),
                 data: None,
             })?
-        };
-
-        // Snapshot attribution + workspace before releasing the outer lock.
-        // Workspace is required to materialize `resource.blob` into uploads/.
-        let (agent_alias, model_provider, model, workspace_dir) = {
-            // Try-lock: if the inner lock is held by an active turn, we'll
-            // reject below via register_cancel_token anyway. Use a brief
-            // non-blocking peek so we can log the alias even on the error path.
-            if let Ok(s) = session_arc.try_lock() {
-                (
-                    s.agent_alias.clone(),
-                    s.model_provider.clone(),
-                    s.model.clone(),
-                    s.workspace_dir.clone(),
-                )
-            } else {
-                (String::new(), String::new(), String::new(), String::new())
-            }
         };
 
         // Reserve the session turn BEFORE materializing attachments. Materializing
@@ -2635,13 +2682,10 @@ impl AcpServer {
             }
         }
 
-        let (turn_lifecycle_alias, turn_lifecycle_generation) = {
-            let session = session_arc.lock().await;
-            (session.agent_alias.clone(), session.alias_generation)
-        };
+        let mut session = session_arc.lock().await;
         let lifecycle_turn = match self
             .agent_lifecycle
-            .reserve_turn_at(turn_lifecycle_alias, turn_lifecycle_generation)
+            .reserve_turn_at(session.agent_alias.clone(), session.alias_generation)
         {
             Ok(lease) => lease,
             Err(error) => {
@@ -2650,22 +2694,27 @@ impl AcpServer {
             }
         };
 
-        let prompt = match Self::materialize_prompt(
-            params,
-            if workspace_dir.is_empty() {
-                None
-            } else {
-                Some(Path::new(&workspace_dir))
-            },
-        ) {
-            Ok(prompt) => prompt,
-            Err(e) => {
-                // Release the reservation we just took so a bad attachment doesn't
-                // wedge the session for subsequent prompts.
+        let (prompt, selected) = match self.prepare_chat_prompt(&mut session, params) {
+            Ok(prepared) => prepared,
+            Err(error) => {
                 self.remove_cancel_token(&session_id);
-                return Err(e);
+                return Err(error);
             }
         };
+        let agent_alias = session.agent_alias.clone();
+        let model_provider = session.model_provider.clone();
+        let model = session.model.clone();
+        drop(session);
+        if selected {
+            let mut params = serde_json::json!({"sessionId": session_id});
+            self.stamp_operator_route(&session_id, &mut params).await;
+            self.write_notification(&JsonRpcNotification {
+                jsonrpc: "2.0",
+                method: "_zeroclaw/session/model_selected",
+                params,
+            })
+            .await;
+        }
 
         let session_id_s = session_id.clone();
         let agent_alias_s = agent_alias.clone();
@@ -8145,6 +8194,81 @@ mod tests {
             dispatchable_test_agent("anthropic.default"),
         );
         cfg
+    }
+
+    #[tokio::test]
+    async fn chat_model_and_upload_are_prepared_before_either_is_committed() {
+        let cwd = tempfile::tempdir().unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new(make_test_config(cwd.path()));
+        let config = live.handle();
+        let (tx, _rx) = mpsc::channel(16);
+        let server = AcpServer::new_with_live_config_and_writer(
+            live.handle(),
+            Default::default(),
+            AcpServerConfig::default(),
+            tx,
+        )
+        .with_gateway_model_selector(Some(Arc::new(move |agent, installed, choice| {
+            let config = config.read();
+            let revision = config.revision();
+            let update = agent
+                .prepare_chat_provider(
+                    &config,
+                    choice["provider"].as_str(),
+                    installed == Some(revision),
+                )
+                .map_err(|_| "invalid choice")?;
+            Ok((update, revision))
+        })));
+        let created = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent",
+            }))
+            .await
+            .unwrap();
+        let sid = created["sessionId"].as_str().unwrap();
+        let session = server.sessions.lock().await[sid].clone();
+        let mut session = session.lock().await;
+        let prompt = |provider: &str, blob: &str| {
+            serde_json::json!({
+                "_meta": {"zeroclaw": {"modelSelection": {"scope": "conversation", "provider": provider}}},
+                "prompt": [{"type": "resource", "resource": {"uri": "file:///note.pdf", "blob": blob}}],
+            })
+        };
+        let uploads = Path::new(&session.workspace_dir).join("uploads");
+        let valid = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"fixture");
+        let missing = server
+            .prepare_chat_prompt(&mut session, &prompt("custom.missing", &valid))
+            .unwrap_err();
+        assert_eq!(
+            missing.wire_data().unwrap()["code"],
+            "MODEL_SELECTION_REJECTED"
+        );
+        assert!(!uploads.exists() || std::fs::read_dir(&uploads).unwrap().next().is_none());
+        let invalid = server
+            .prepare_chat_prompt(&mut session, &prompt("anthropic.default", "%%%"))
+            .unwrap_err();
+        assert_eq!(invalid.code, INVALID_PARAMS);
+        assert!(
+            session
+                .agent
+                .installed_model_route()
+                .automatic_model_routing
+        );
+        assert!(
+            server
+                .prepare_chat_prompt(&mut session, &prompt("anthropic.default", &valid))
+                .unwrap()
+                .1
+        );
+        assert!(
+            !session
+                .agent
+                .installed_model_route()
+                .automatic_model_routing
+        );
+        assert_eq!(std::fs::read_dir(uploads).unwrap().count(), 1);
     }
 
     #[test]

@@ -3842,6 +3842,27 @@ pub async fn handle_patch(
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
+    // For a guarded agent-default change the alias comparison alone cannot
+    // detect a moved endpoint, a different on-disk route, or an environment
+    // override. Use the same dependency check as the supervised CLI edit.
+    if let [test, replace] = ops.as_slice()
+        && test.op == "test"
+        && replace.op == "replace"
+        && let [from, to] = results.as_slice()
+        && from.path == to.path
+        && let Some(alias) = to
+            .path
+            .strip_prefix("agents.")
+            .and_then(|path| path.strip_suffix(".model_provider"))
+        && let Some(target) = working.agent(alias)
+        && let Err(error) =
+            Box::pin(before.check_model_edit_base(alias, &target.model_provider)).await
+    {
+        return error_response(
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, error.to_string())
+                .with_path(&to.path),
+        );
+    }
     let mut agent_config_reservations = Vec::with_capacity(agent_aliases.len());
     for alias in agent_aliases {
         match state.agent_lifecycle.reserve_config_mutation(&alias) {
@@ -4938,6 +4959,74 @@ mod tests {
                 .get_map_keys("cost.rates.providers.models.openai")
                 .expect("known section"),
             vec!["gpt-4.1".to_string()],
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_chat_default_save_checks_the_previous_value_and_provider_inputs() {
+        const SOURCE: &str = r#"schema_version = 4
+[risk_profiles.default]
+level = "supervised"
+[agents.research]
+model_provider = "custom.first"
+risk_profile = "default"
+[providers.models.custom.first]
+model = "first"
+uri = "http://127.0.0.1:9001"
+[providers.models.custom.next]
+model = "next"
+uri = "http://127.0.0.1:9002"
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let mut config = load_on_disk_for_drift(SOURCE).unwrap();
+        config.data_dir = tmp.path().to_owned();
+        config.config_path = file.clone();
+        config.loaded_from = Some(file.clone());
+        let state = test_state(*config);
+        // Keep the three config handler futures off the debug test stack.
+        let save = |initial: &str| {
+            Box::pin(handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([
+                    {"op": "test", "path": "agents.research.model_provider", "value": initial},
+                    {"op": "replace", "path": "agents.research.model_provider", "value": "custom.next"},
+                ])),
+            ))
+        };
+        let original = state.config.revision();
+        let moved = SOURCE.replace(":9002", ":9003");
+        std::fs::write(&file, &moved).unwrap();
+        assert_eq!(save("custom.first").await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.config.revision(), original);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), moved);
+        std::fs::write(&file, SOURCE).unwrap();
+        assert_eq!(
+            save("custom.obsolete").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(state.config.revision(), original);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SOURCE);
+        let (status, body) = response_json(save("custom.first").await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["saved"], true);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let reloaded = load_on_disk_for_drift(&saved).unwrap();
+        assert_eq!(
+            reloaded.agent("research").unwrap().model_provider.as_str(),
+            "custom.next"
+        );
+        assert_eq!(
+            state
+                .config
+                .read()
+                .agent("research")
+                .unwrap()
+                .model_provider
+                .as_str(),
+            "custom.next"
         );
     }
 

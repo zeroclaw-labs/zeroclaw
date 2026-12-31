@@ -4,7 +4,7 @@ import test from 'node:test';
 import React, { act, createElement } from 'react';
 import { Window } from 'happy-dom';
 import type { AgentContextValue, AgentSessionRuntime, SessionSocket } from './AgentContext.tsx';
-import type { ConversationCostStats, WsMessage } from '../types/api.ts';
+import type { ChatModelSelection, ConversationCostStats, WsMessage } from '../types/api.ts';
 
 // Mount the actual chat page in a DOM: this exercises the socket receiver,
 // context provider, and final meter element rather than a helper snapshot.
@@ -74,7 +74,11 @@ class MeterSocket implements SessionSocket {
   sentMessages = 0;
   connect(): void { this.connected = true; this.onOpen?.(); }
   disconnect(): void { this.connected = false; }
-  sendMessage(): void { this.sentMessages += 1; }
+  selections: (ChatModelSelection | undefined)[] = [];
+  sendMessage(_content: string, selection?: ChatModelSelection): void {
+    this.sentMessages += 1;
+    this.selections.push(selection);
+  }
   sendApprovalResponse(): void {}
 }
 
@@ -128,6 +132,11 @@ async function mountMeter(options: { conversationPerSocket?: boolean } = {}) {
     sockets,
     context: () => current,
     button,
+    async openModels() {
+      const trigger = container.querySelector<HTMLButtonElement>('button[data-model-picker]');
+      assert.ok(trigger && !trigger.disabled, 'model picker is available');
+      await act(async () => { trigger.click(); });
+    },
     text: () => container.textContent ?? '',
     routeMode: () => container.querySelector('button[data-route-mode]')
       ?.getAttribute('data-route-mode') ?? 'hidden',
@@ -1125,6 +1134,126 @@ test('an open Usage panel follows the space left below its header on resize', as
     window.dispatchEvent(new Event('resize'));
     assert.equal(panel.style.getPropertyValue('--usage-room'), '394px');
   } finally {
+    await chat.unmount();
+  }
+});
+
+test('web model choices keep a reply and approval alive and require confirmation to change the default', async () => {
+  const original = globalThis.fetch;
+  let saved = 'custom.first';
+  const patches: unknown[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/api/config/resolve-alias-source')) {
+      return Response.json({ values: ['custom.first', 'custom.second', 'custom.third'] });
+    }
+    if (url.includes('/api/config/prop')) {
+      assert.equal(init?.method ?? 'GET', 'GET');
+      return Response.json({ path: 'agents.ops.model_provider', value: saved });
+    }
+    if (url.endsWith('/api/config') && init?.method === 'PATCH') {
+      const ops = JSON.parse(String(init.body));
+      patches.push(ops);
+      if (ops[0].value !== saved) return Response.json({ error: 'conflict' }, { status: 409 });
+      saved = ops[1].value;
+      return Response.json({ saved: true, results: [] });
+    }
+    return original(input, init);
+  };
+  const chat = await mountMeter();
+  try {
+    const socket = chat.socket;
+    const start: WsMessage = {
+      type: 'session_start', agent_default_provider: saved, session_id: 'meter-session',
+      active_route: { primary_provider_ref: saved, primary_model: 'first-model', prompt_routed: false },
+    };
+    await chat.receive(start);
+    await chat.sendMessage('first');
+    assert.deepEqual(socket.selections, [{ scope: 'agent' }]);
+    await chat.receive({ type: 'chunk', content: 'In flight' });
+    await chat.receive({ type: 'approval_request', request_id: 'approve-1', tool: 'file_write', arguments_summary: 'example' });
+    await chat.openModels();
+    await chat.click('custom.second');
+    await chat.click('Use for this conversation');
+    assert.equal(chat.context()?.conversationModel, 'custom.second');
+    assert.match(chat.text(), /Next · custom.second/);
+    assert.equal(patches.length, 0);
+
+    await chat.openModels();
+    await chat.click('custom.third');
+    await chat.click('Set as agent default');
+    assert.match(chat.text(), /Change the default for ops/);
+    assert.match(chat.text(), /custom.first → custom.third/);
+    assert.equal(patches.length, 0);
+    await chat.click('Save');
+    assert.deepEqual(patches, [[
+      { op: 'test', path: 'agents.ops.model_provider', value: 'custom.first' },
+      { op: 'replace', path: 'agents.ops.model_provider', value: 'custom.third' },
+    ]]);
+    assert.equal(chat.context()?.agentDefault, 'custom.third');
+    assert.equal(chat.context()?.currentModel, 'custom.second');
+    assert.equal(chat.context()?.streamingContent, 'In flight');
+    assert.equal(chat.context()?.pendingApproval?.requestId, 'approve-1');
+    assert.equal(chat.socket, socket);
+    await chat.receive(done({ last_serving_provider_ref: 'custom.first', last_serving_model: 'first-model' }));
+    await chat.sendMessage('second');
+    assert.deepEqual(socket.selections[socket.selections.length - 1], { scope: 'conversation', provider: 'custom.second' });
+    const route = { primary_provider_ref: 'custom.second', primary_model: 'second-model', prompt_routed: false };
+    await chat.receive({ type: 'model_selected', active_route: route, agent_default_provider: saved });
+    assert.equal(chat.context()?.activeRoute.primaryModel, 'second-model');
+    await chat.receive(done({ active_route: route, last_serving_provider_ref: saved, last_serving_model: 'fallback-model' }));
+    await chat.openModels();
+    assert.match(chat.text(), /Last reply · fallback-model/);
+    await chat.click('Restore agent default');
+    await chat.sendMessage('third');
+    assert.equal(chat.context()?.currentModel, 'custom.third');
+    assert.deepEqual(socket.selections[socket.selections.length - 1], { scope: 'agent' });
+    assert.equal(patches.length, 1);
+    assert.equal(chat.sockets.length, 1);
+  } finally {
+    globalThis.fetch = original;
+    await chat.unmount();
+  }
+});
+
+test('a lost save response reads the current default without losing the conversation pin', async () => {
+  const original = globalThis.fetch;
+  let saved = 'custom.first';
+  let hold = false;
+  let finishRead: (() => void) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/api/config/resolve-alias-source')) {
+      return Response.json({ values: ['custom.first', 'custom.next'] });
+    }
+    if (url.includes('/api/config/prop')) {
+      const value = saved;
+      if (hold) await new Promise<void>((resolve) => { finishRead = resolve; });
+      return Response.json({ path: 'agents.ops.model_provider', value });
+    }
+    if (url.endsWith('/api/config') && init?.method === 'PATCH') {
+      saved = 'custom.next';
+      hold = false;
+      throw new Error('response lost');
+    }
+    return original(input, init);
+  };
+  const chat = await mountMeter();
+  try {
+    await chat.receive({ type: 'session_start', session_id: 'meter-session', agent_default_provider: saved });
+    await act(async () => { assert.ok(chat.context()?.chooseConversationModel('custom.first')); });
+    hold = true;
+    await chat.refreshModels();
+    assert.ok(finishRead, 'old property read still in flight');
+    await act(async () => { await assert.rejects(chat.context()!.switchModel('custom.next', 'custom.first')); });
+    assert.equal(chat.context()?.agentDefault, 'custom.next');
+    await act(async () => { finishRead?.(); });
+    assert.equal(chat.context()?.agentDefault, 'custom.next');
+    assert.equal(chat.context()?.conversationModel, 'custom.first');
+    assert.equal(chat.sockets.length, 1);
+  } finally {
+    finishRead?.();
+    globalThis.fetch = original;
     await chat.unmount();
   }
 });

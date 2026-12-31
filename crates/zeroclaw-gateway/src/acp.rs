@@ -29,7 +29,7 @@ use zeroclaw_api::jsonrpc::error_codes::{
     FORBIDDEN, INVALID_REQUEST, SESSION_BUSY, SESSION_NOT_FOUND,
 };
 use zeroclaw_channels::orchestrator::acp_server::{
-    AcpServer, AcpServerConfig, OperatorRouteMeta, OperatorRouteProbe,
+    AcpServer, AcpServerConfig, GatewayModelSelector, OperatorRouteMeta, OperatorRouteProbe,
 };
 use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::session_queue::{SessionActorQueue, SessionGuard, SessionQueueError};
@@ -788,9 +788,23 @@ async fn handle_socket(
             );
         })
         .ok();
-    // The same live operator boundary as `_zeroclaw/session/codex_usage` and
-    // the `/ws/chat` route fields; anyone else gets neither field.
+    // The dashboard sends the choice. This callback checks current authority
+    // when the ACP session admits that prompt, including after a queue wait.
+    let model_selector: Option<GatewayModelSelector> = operator_cutover.then(|| {
+        let pairing = Arc::clone(&state.pairing);
+        let auth_subject = auth_subject.clone();
+        let config = state.config.clone();
+        let admin_check = session_watch.as_ref().map(SessionWatch::operator_check);
+        Arc::new(
+            move |agent: &zeroclaw_runtime::agent::Agent, installed, choice: &serde_json::Value| {
+                let admin = admin_check.as_ref().is_some_and(|check| check());
+                let allowed = crate::chat_model::allowed(&pairing, auth_subject.as_deref(), admin);
+                crate::chat_model::prepare(agent, &config, installed, choice, allowed)
+            },
+        ) as GatewayModelSelector
+    });
     let operator_route_probe: Option<OperatorRouteProbe> = scoped.is_none().then(|| {
+        let published = state.config.clone();
         let pairing = Arc::clone(&state.pairing);
         let auth_subject = auth_subject.clone();
         let admin_check = session_watch
@@ -800,13 +814,22 @@ async fn handle_socket(
             let admin = admin_check.as_ref().is_some_and(|check| check());
             crate::api_codex_usage::operator(&pairing, auth_subject.as_deref(), admin).then(|| {
                 let route = crate::codex_usage_route::active_route_installed(agent);
+                let mut active_route = serde_json::json!({
+                    "primaryProviderRef": route.primary_provider_ref,
+                    "primaryModel": route.primary_model,
+                    "promptRouted": route.prompt_routed,
+                });
+                if operator_cutover
+                    && crate::chat_model::allowed(&pairing, auth_subject.as_deref(), admin)
+                    && let Some(cfg) = published
+                        .read()
+                        .agent(agent.installed_model_route().agent_alias)
+                {
+                    active_route["agentDefaultProvider"] = serde_json::json!(cfg.model_provider);
+                }
                 OperatorRouteMeta {
                     codex_usage_available: crate::codex_usage_route::supports_installed(agent),
-                    active_route: serde_json::json!({
-                        "primaryProviderRef": route.primary_provider_ref,
-                        "primaryModel": route.primary_model,
-                        "promptRouted": route.prompt_routed,
-                    }),
+                    active_route,
                 }
             })
         }) as OperatorRouteProbe
@@ -831,6 +854,7 @@ async fn handle_socket(
             .with_principal_id(principal_id.clone())
             .with_scoped_grants(scoped_grants)
             .with_operator_route_probe(operator_route_probe.clone())
+            .with_gateway_model_selector(model_selector.clone())
             .with_connection_default_agent(default_agent),
         )
     } else {
@@ -848,6 +872,7 @@ async fn handle_socket(
             .with_principal_id(principal_id.clone())
             .with_scoped_grants(scoped_grants)
             .with_operator_route_probe(operator_route_probe)
+            .with_gateway_model_selector(model_selector)
             .with_connection_default_agent(default_agent),
         )
     };

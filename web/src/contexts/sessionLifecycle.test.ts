@@ -1272,6 +1272,54 @@ test('a paired browser keeps model switching, upload and the workspace link', as
   await unmount(mounted.renderer);
 });
 
+test('/model pins only the selected conversation and cannot turn into a write after a downgrade', async () => {
+  configListEntries = [{ path: 'providers.models.custom.other.model' }];
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  const command = async (value: string) => {
+    await typeInComposer(mounted.renderer, value);
+    const send = mounted.renderer.root.findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'Send');
+    assert.ok(send);
+    await act(async () => { send.props.onClick(); });
+  };
+  const greet = async (index: number, selectable = true) => {
+    await openSocket(runtime, index);
+    const socket = runtime.sockets[index]!;
+    await act(async () => socket.emitMessage({
+      type: 'session_start', session_id: socket.sessionId,
+      ...(selectable ? { agent_default_provider: 'custom.main' } : {}),
+    }));
+    await settle();
+  };
+  try {
+    await greet(0);
+    await command('/model custom.other');
+    assert.equal(mounted.context().conversationModel, 'custom.other');
+    assert.equal(await goToSession(mounted, 'B'), true);
+    await greet(1);
+    assert.equal(mounted.context().currentModel, 'custom.main');
+    assert.equal(await goToSession(mounted, 'A'), true);
+    await greet(2);
+    assert.equal(mounted.context().currentModel, 'custom.other');
+    await command('/model default');
+    assert.equal(mounted.context().currentModel, 'custom.main');
+    await command('/model custom.other');
+    await act(async () => runtime.sockets[2]!.emitClose());
+    await greet(2, false);
+    assert.equal(mounted.context().modelSelectionReady, false);
+    await act(async () => mounted.context().sendMessage('preserve the pin'));
+    assert.deepEqual(runtime.sockets[2]!.sent, []);
+    await act(async () => { mounted.context().chooseConversationModel(null); });
+    await command('/model custom.other');
+    assert.equal(mounted.context().conversationModel, null);
+    assert.equal(configPutCalls.length, 0);
+    assert.equal(requestedUrls.some((url) => url.startsWith('PATCH ')), false);
+  } finally {
+    await unmount(mounted.renderer);
+  }
+});
+
 test('a scoped account chats without model switching, upload or the workspace link', async () => {
   setOidcSession(scopedSession);
   try {

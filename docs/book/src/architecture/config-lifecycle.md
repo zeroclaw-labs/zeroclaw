@@ -258,7 +258,14 @@ revision while the record still identifies the original change.
 Each profile owns its endpoint and model ID. Two profiles can point to the
 same endpoint and serve different models. Editing the shared profile itself,
 changing routes or sending a batch can still return `SESSION_BUSY`. Direct
-file edits and dashboard writes follow their existing reload rules.
+file edits follow the reload rules above.
+
+The [web chat picker](../gateway/web-dashboard.md#choose-a-model-for-web-chat)
+can pin a configured provider for one conversation or save an agent default.
+A pin travels with the next prompt. A confirmed default change uses a checked
+config patch. Each unpinned web chat reads the published default when its
+next prompt is admitted. The chat socket reports its own primary provider.
+This leaves the daemon's reload status for other components unchanged.
 
 ## Reload access
 

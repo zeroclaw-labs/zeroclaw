@@ -45,6 +45,37 @@ type SessionModelProvider = (
     Arc<zeroclaw_providers::router::ModelRouteResolver>,
 );
 
+/// A short-lived handoff for one admitted chat prompt. Dropping it (for
+/// example, when an attachment is invalid) leaves the live agent untouched.
+pub struct PreparedChatProvider {
+    automatic: bool,
+    replacement: Option<ChatProviderReplacement>,
+}
+
+struct ChatProviderReplacement {
+    provider: SessionModelProvider,
+    dispatcher: Box<dyn ToolDispatcher>,
+    temperature: Option<f64>,
+    config: Arc<Config>,
+}
+
+impl PreparedChatProvider {
+    pub fn install(self, agent: &mut Agent) {
+        agent.automatic_model_routing = self.automatic;
+        if let Some(change) = self.replacement {
+            let (provider, name, model, resolver) = change.provider;
+            agent.set_model_provider(provider);
+            agent.set_model_provider_name(name);
+            agent.set_model_name(model);
+            agent.set_model_route_resolver(resolver);
+            agent.set_multimodal_config(change.config.multimodal.clone());
+            agent.set_config_generation(change.config);
+            agent.set_temperature(change.temperature);
+            agent.set_tool_dispatcher(change.dispatcher);
+        }
+    }
+}
+
 struct TurnModelSelection {
     selector: String,
     allowed_provider_refs: Option<Arc<HashSet<String>>>,
@@ -1945,8 +1976,8 @@ impl Agent {
     /// then read one identical `Arc<Config>`, so dispatch, route identity, and
     /// reported limits cannot straddle a mid-session `config/set`. Within a
     /// turn the generation is stable. Direct ACP/WS agents intentionally have
-    /// no live model source here: they remain wholly on their construction
-    /// generation until reconnect instead of partially adopting a reload.
+    /// no live model source here. An authorized chat selection installs
+    /// its provider and generation together before entering the turn.
     /// Memory injection settings are not part of the generation; see
     /// `memory_injection_for_turn`, which reads them per turn.
     pub fn sync_config_generation(&mut self) {
@@ -2249,6 +2280,53 @@ impl Agent {
 
     pub fn set_model_name(&mut self, model_name: String) {
         self.model_name = model_name;
+    }
+
+    /// Prepare an operator's configured profile at a chat turn boundary. The
+    /// transport owns authorization and serialization. A missing pin follows
+    /// the agent's current default and restores automatic effort routing.
+    /// Alias and model alone cannot identify a provider generation. A config
+    /// publication can change a profile's endpoint or routes under the same name.
+    pub fn prepare_chat_provider(
+        &self,
+        config: &Config,
+        pin: Option<&str>,
+        same_revision: bool,
+    ) -> Result<PreparedChatProvider> {
+        anyhow::ensure!(
+            self.supplied_capabilities.is_none(),
+            "chat requires configured providers"
+        );
+        let agent = config
+            .agent(&self.agent_alias)
+            .filter(|agent| agent.enabled)
+            .context("chat agent unavailable")?;
+        let target = pin.unwrap_or(&agent.model_provider);
+        let selection = resolve_session_model(config, target, None)?;
+        let temperature = selection
+            .entry
+            .context("chat profile unavailable")?
+            .temperature;
+        let replacement = if same_revision
+            && self.model_provider_name == target
+            && self.model_name == selection.model_name
+        {
+            None
+        } else {
+            let provider = build_session_model_provider(config, target, None)?;
+            let dispatcher =
+                tool_dispatcher_for_provider(&self.config, provider.0.as_ref(), &provider.2);
+            Some(ChatProviderReplacement {
+                provider,
+                dispatcher,
+                temperature,
+                config: Arc::new(config.clone()),
+            })
+        };
+        Ok(PreparedChatProvider {
+            automatic: pin.is_none(),
+            replacement,
+        })
     }
 
     /// Mark the current model/provider selection as an explicit runtime choice.
@@ -4329,6 +4407,14 @@ impl Agent {
         &self,
         dispatcher: &dyn ToolDispatcher,
     ) -> Result<String> {
+        self.render_host_prompt(dispatcher, &self.model_name)
+    }
+
+    fn render_host_prompt(
+        &self,
+        dispatcher: &dyn ToolDispatcher,
+        model_name: &str,
+    ) -> Result<String> {
         let expose_text_tool_protocol =
             !self.config.resolved.strict_tool_parsing || dispatcher.should_send_tool_specs();
         let no_tools: Vec<Box<dyn Tool>> = Vec::new();
@@ -4377,7 +4463,7 @@ impl Agent {
             identity_snapshot: Some(identity_snapshot.as_ref()),
             workspace_dir: &self.workspace_dir,
             agent_workspace_dir: &self.agent_workspace_dir,
-            model_name: &self.model_name,
+            model_name,
             tools: prompt_tools,
             hidden_builtin_names: Some(&hidden_builtin_names),
             skills: &self.skills,
@@ -4440,20 +4526,34 @@ impl Agent {
     pub fn session_prompt_budget(
         &mut self,
     ) -> Result<zeroclaw_infra::session_backend::SessionPromptBudget> {
+        self.session_prompt_budget_with_provider(None)
+    }
+
+    /// Measure the prospective model name without changing the live provider.
+    /// Rendering a host prompt can still fail and refuse the turn.
+    pub fn session_prompt_budget_with_provider(
+        &mut self,
+        prepared: Option<&PreparedChatProvider>,
+    ) -> Result<zeroclaw_infra::session_backend::SessionPromptBudget> {
         if self.stream_generation_pin.strong_count() == 0 {
             self.sync_config_generation();
         }
+        let model = prepared
+            .and_then(|choice| choice.replacement.as_ref())
+            .map_or(self.model_name.as_str(), |change| {
+                change.provider.2.as_str()
+            });
         // A streamed primary turn always prepares both native and XML tool
         // protocol prompts so a provider fallback can switch dispatcher without
         // rebuilding the turn context. Admission must reserve the largest host
         // variant; measuring only the currently selected dispatcher can accept
         // an attachment that makes the alternate prompt fail before dispatch.
         let native_host_prompt_chars = self
-            .build_system_prompt_without_session_prompt_attachments(&NativeToolDispatcher)?
+            .render_host_prompt(&NativeToolDispatcher, model)?
             .chars()
             .count();
         let xml_host_prompt_chars = self
-            .build_system_prompt_without_session_prompt_attachments(&XmlToolDispatcher)?
+            .render_host_prompt(&XmlToolDispatcher, model)?
             .chars()
             .count();
         Ok(zeroclaw_infra::session_backend::SessionPromptBudget::new(
@@ -23800,6 +23900,41 @@ model_provider = "custom.only"
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn chat_model_budget_previews_the_staged_route_without_changing_the_live_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut agent = build_test_agent("custom.original", "first", None);
+        agent.agent_alias = "direct".into();
+        let config = direct_live_generation_config(
+            tmp.path(),
+            "second",
+            "model-with-a-longer-identifier",
+            32_000,
+            10,
+        );
+        let original = agent.attribution_fields();
+        let choice = agent
+            .prepare_chat_provider(&config, Some("custom.second"), false)
+            .unwrap();
+        let budget = agent
+            .session_prompt_budget_with_provider(Some(&choice))
+            .unwrap();
+        assert_eq!(agent.attribution_fields(), original);
+        assert!(agent.installed_model_route().automatic_model_routing);
+        choice.install(&mut agent);
+        assert_eq!(agent.session_prompt_budget().unwrap(), budget);
+        assert_eq!(
+            agent.installed_model_route().model_provider,
+            "custom.second"
+        );
+        assert!(!agent.installed_model_route().automatic_model_routing);
+        agent
+            .prepare_chat_provider(&config, None, true)
+            .unwrap()
+            .install(&mut agent);
+        assert!(agent.installed_model_route().automatic_model_routing);
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import type {
   ApprovalDecision,
+  ChatModelSelection,
   PendingApproval,
   SessionMessagesResponse,
   SessionStateResponse,
@@ -23,6 +24,7 @@ import {
   ApiError,
   HttpError,
   getProp,
+  patchConfig,
   putProp,
   resolveAliasSource,
   listProps,
@@ -181,7 +183,12 @@ export interface AgentContextValue {
   streamingThinking: string;
   currentModel: string | null;
   availableModels: string[];
-  switchModel: (model: string) => Promise<void>;
+  /** The default belongs to the agent. Pins belong to this pane's conversations. */
+  agentDefault: string | null;
+  conversationModel: string | null;
+  modelSelectionReady: boolean;
+  chooseConversationModel: (provider: string | null) => boolean;
+  switchModel: (model: string, expectedDefault?: string) => Promise<void>;
   checkCodexUsage: () => Promise<unknown>;
   codexUsageAvailable: boolean;
   /** True once the current socket has reported its route (even on older daemons). */
@@ -328,7 +335,7 @@ export interface SessionSocket {
   connect(): void;
   disconnect(): void;
   readonly connected: boolean;
-  sendMessage(content: string): void;
+  sendMessage(content: string, selection?: ChatModelSelection): void;
   checkCodexUsage?(expectedSessionId: string): Promise<unknown>;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
   abortSession?(): Promise<void>;
@@ -449,7 +456,12 @@ export function AgentProvider({
   const [typing, setTyping] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
-  const [currentModel, setCurrentModel] = useState<string | null>(null);
+  const [agentDefault, setAgentDefault] = useState<string | null>(null);
+  const [modelSelectionReady, setModelSelectionReady] = useState(false);
+  const [pins, setPins] = useState(() => new Map<string, string>());
+  const conversationModel = pins.get(sessionId) ?? null;
+  const currentModel = conversationModel ?? agentDefault;
+  const defaultSaveRef = useRef<AbortController | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [codexUsageAvailable, setCodexUsageAvailable] = useState(false);
   const [routeReady, setRouteReady] = useState(false);
@@ -913,6 +925,11 @@ export function AgentProvider({
       token = nextToken;
       account = next;
       setLiveConversationUsage(EMPTY_LIVE_USAGE);
+      setPins(new Map());
+      setModelSelectionReady(false);
+      defaultSaveRef.current?.abort();
+      defaultSaveRef.current = null;
+      setModelLoading(false);
       setActiveRoute((current) => ({ ...current, lastServingCostUsd: null }));
     };
     const unsubscribe = subscribeOidcSession(clear);
@@ -964,6 +981,8 @@ export function AgentProvider({
           break;
         }
         sessionStartsRef.current += 1;
+        setModelSelectionReady(Boolean(msg.agent_default_provider));
+        if (msg.agent_default_provider) setAgentDefault(msg.agent_default_provider);
         setCodexUsageAvailable(msg.codex_usage_available === true);
         applyPrimaryRoute(msg.active_route);
         setRouteReady(true);
@@ -998,8 +1017,11 @@ export function AgentProvider({
       case 'connected':
         break;
 
+      case 'model_selected':
       case 'codex_usage_status':
-        // A config change moved this idle chat's route onto or off Codex.
+        // The server reports the admitted primary independently of the
+        // provider that eventually served the reply (which may be a fallback).
+        if (!perSocket && msg.agent_default_provider) setAgentDefault(msg.agent_default_provider);
         if (!perSocket) applyPrimaryRoute(msg.active_route);
         if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
           setCodexUsageAvailable(msg.codex_usage_available);
@@ -1349,7 +1371,9 @@ export function AgentProvider({
         // The limit line says it, and its Retry sends the waiting message; a
         // chat bubble would say it twice.
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
-        const friendlyMessage = msg.code === 'TURN_RESULT_LOST'
+        const friendlyMessage = msg.code === 'MODEL_SELECTION_REJECTED'
+          ? t('agent.model_unavailable')
+          : msg.code === 'TURN_RESULT_LOST'
           ? t('agent.turn_result_lost')
           : msg.code === 'APPROVAL_ACTION_UNAVAILABLE'
             ? t('agent.approval_action_unavailable')
@@ -1390,6 +1414,7 @@ export function AgentProvider({
     // (switchModel / clearAllMessages) before the new session_start arrives.
     setCodexUsageAvailable(false);
     setRouteReady(false);
+    setModelSelectionReady(false);
     setActiveRoute(EMPTY_ACTIVE_ROUTE);
 
     ws.onOpen = () => {
@@ -1417,7 +1442,7 @@ export function AgentProvider({
           clearTimeout(switchTimeoutRef.current);
           switchTimeoutRef.current = null;
         }
-        setCurrentModel(pendingModelSwitchRef.current);
+        setAgentDefault(pendingModelSwitchRef.current);
         setModelInfoVersion((v) => v + 1);
         pendingModelSwitchRef.current = null;
         modelSwitchConfigCommittedRef.current = false;
@@ -1442,6 +1467,7 @@ export function AgentProvider({
       setConnected(false);
       setCodexUsageAvailable(false);
       setRouteReady(false);
+      setModelSelectionReady(false);
 
       // Closed in the middle of a turn (the session ended, the gateway
       // reloaded, the network dropped). The turn can still finish on the
@@ -1581,6 +1607,7 @@ export function AgentProvider({
   useEffect(() => {
     setCodexUsageAvailable(false);
     setRouteReady(false);
+    setModelSelectionReady(false);
     setActiveRoute(EMPTY_ACTIVE_ROUTE);
     // One conversation per socket: none opens until a message starts one.
     if (perSocket && scopedSessionId === null) return;
@@ -1612,9 +1639,20 @@ export function AgentProvider({
     };
   }, [attachSocketCallbacks, agentAlias, sessionId, sessionRuntime, perSocket, scopedSessionId]);
 
+  // A config save in another pane can move this agent's default. A pinned
+  // conversation still uses its own selection.
+  useEffect(() => {
+    const refresh = () => setModelInfoVersion((version) => version + 1);
+    window.addEventListener('zeroclaw-config-mutated', refresh);
+    return () => window.removeEventListener('zeroclaw-config-mutated', refresh);
+  }, []);
+
   // Fetch current model and available models from config.
   useEffect(() => {
     let cancelled = false;
+    // Give each read its own request. After a lost save response, joining an
+    // older in-flight GET could report the pre-save default as current.
+    const read = new AbortController();
 
     async function loadModelInfo() {
       try {
@@ -1627,11 +1665,10 @@ export function AgentProvider({
 
         let activeModel = status.model;
 
-        // An account without the operator dashboard can't switch models (the
-        // switch rewrites the agent's config) and may not read the provider
-        // config: show the model the status reports and offer no others.
+        // An account without the operator dashboard may not read provider
+        // configuration. Show only the model from the agent status.
         if (!navAccessFor(getOidcSession()).operatorPages) {
-          setCurrentModel(activeModel);
+          setAgentDefault(activeModel);
           setAvailableModels([]);
           return;
         }
@@ -1644,7 +1681,7 @@ export function AgentProvider({
         // status model — the wrong model on every agent page.)
         let activeRef: string | null = null;
         try {
-          const refProp = await getProp(`agents.${agentAlias}.model_provider`);
+          const refProp = await getProp(`agents.${agentAlias}.model_provider`, read.signal);
           // NOTE: GET /api/config/prop returns only `{ path, value }` — it has
           // no `populated` field (that exists only on /api/config/list). A set
           // prop has a string value; an unset one returns the "<unset>"
@@ -1659,7 +1696,7 @@ export function AgentProvider({
         if (cancelled) return;
         // Show the agent's configured provider ref (e.g. "kilo.minimax_m3"),
         // falling back to the daemon status model only if unset.
-        setCurrentModel(activeRef ?? activeModel);
+        setAgentDefault(activeRef ?? activeModel);
 
         // Available switch targets = every configured provider ref
         // (`providers.models.<family>.<alias>`), resolved and sorted by the
@@ -1692,6 +1729,7 @@ export function AgentProvider({
 
     return () => {
       cancelled = true;
+      read.abort();
     };
   }, [modelInfoVersion, agentAlias]);
 
@@ -1719,7 +1757,16 @@ export function AgentProvider({
     }
     if (!wsRef.current?.connected) return;
     try {
-      wsRef.current.sendMessage(content);
+      // Never send pinned history to the default after a reconnect to an
+      // older gateway. A steering message remains part of the current turn.
+      if (conversationModel && !modelSelectionReady) {
+        setError(t('agent.model_unavailable'));
+        return;
+      }
+      const selection: ChatModelSelection | undefined = modelSelectionReady && !typingRef.current
+        ? conversationModel ? { scope: 'conversation', provider: conversationModel } : { scope: 'agent' }
+        : undefined;
+      wsRef.current.sendMessage(content, selection);
 
       setTyping(true);
       foldTurnStream({ type: 'turn_start' });
@@ -1737,7 +1784,7 @@ export function AgentProvider({
     } catch {
       setError(t('agent.send_error'));
     }
-  }, [foldTurnStream, perSocket]);
+  }, [foldTurnStream, perSocket, conversationModel, modelSelectionReady]);
 
   const abortLiveSession = useCallback(async (target: string | null): Promise<{ status: string } | undefined> => {
     if (!target) return undefined;
@@ -1764,8 +1811,61 @@ export function AgentProvider({
       : null;
   }, [sessionId]);
 
-  const switchModel = useCallback(async (model: string) => {
-    if (modelLoading) return; // debounce
+  const chooseConversationModel = useCallback((provider: string | null) => {
+    if (activeSessionIdRef.current !== sessionId || !navAccessFor(getOidcSession()).operatorPages) return false;
+    if (provider !== null && (!modelSelectionReady || !availableModels.includes(provider))) return false;
+    setPins((current) => {
+      const next = new Map(current);
+      if (provider === null) next.delete(sessionId);
+      else next.set(sessionId, provider);
+      return next;
+    });
+    setError(null);
+    return true;
+  }, [availableModels, modelSelectionReady, sessionId]);
+
+  const switchModel = useCallback(async (model: string, expectedDefault?: string) => {
+    if (modelLoading || defaultSaveRef.current) return;
+    if (modelSelectionReady) {
+      // The confirmation names the old and new profile. Both operations run
+      // under one config writer lock, so a concurrent edit wins over stale UI.
+      const prior = expectedDefault ?? agentDefault;
+      if (!prior || !availableModels.includes(model)) throw new Error(t('agent.model_unavailable'));
+      const path = 'agents.' + agentAlias + '.model_provider';
+      const save = new AbortController();
+      const timer = setTimeout(() => save.abort(), MODEL_SWITCH_TIMEOUT_MS);
+      defaultSaveRef.current = save;
+      setModelLoading(true);
+      setError(null);
+      try {
+        const result = await patchConfig([
+          { op: 'test', path, value: prior },
+          { op: 'replace', path, value: model },
+        ], { signal: save.signal });
+        if (!result.saved) throw new Error(t('agent.failed_switch_model'));
+        if (defaultSaveRef.current === save) setAgentDefault(model);
+      } catch (err) {
+        if (defaultSaveRef.current === save) {
+          // An ambiguous transport failure can follow a committed save.
+          // Re-read the default and keep the pin and the live turn intact.
+          setModelInfoVersion((v) => v + 1);
+          const stale = err instanceof ApiError && (err.envelope.op_index === 0 || err.status === 409);
+          setError(t(stale ? 'agent.model_save_stale' : 'agent.model_save_failed'));
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        if (defaultSaveRef.current === save) {
+          defaultSaveRef.current = null;
+          setModelLoading(false);
+        }
+      }
+      return;
+    }
+
+    // Older gateways support only an explicit default change while idle.
+    // Never turn a stale confirmation into an unguarded save on a new socket.
+    if (expectedDefault !== undefined) throw new Error(t('agent.model_unavailable'));
     setModelLoading(true);
     pendingModelSwitchRef.current = model;
     modelSwitchConfigCommittedRef.current = false;
@@ -1892,7 +1992,7 @@ export function AgentProvider({
       setModelLoading(false);
       setError(err instanceof Error ? err.message : t('agent.failed_switch_model'));
     }
-  }, [attachSocketCallbacks, modelLoading, typing, agentAlias, foldTurnStream, perSocket, scopedSessionId, abortLiveSession]);
+  }, [attachSocketCallbacks, modelLoading, typing, agentAlias, foldTurnStream, perSocket, scopedSessionId, abortLiveSession, modelSelectionReady, agentDefault, availableModels]);
 
   const deleteMessage = useCallback((id: string) => {
     localMessageMutationVersionRef.current += 1;
@@ -2147,6 +2247,12 @@ export function AgentProvider({
     // The browser cache is a second copy of the same transcript; a delete that
     // leaves it behind is not a delete.
     removeChatHistory(targetSessionId);
+    setPins((current) => {
+      if (!current.has(targetSessionId)) return current;
+      const next = new Map(current);
+      next.delete(targetSessionId);
+      return next;
+    });
     // Decide at completion, not at invocation. The target may have become
     // active while the request was in flight (B delete -> select B), or may
     // have become active again (A -> B -> A). In either case the deleted
@@ -2198,6 +2304,10 @@ export function AgentProvider({
     streamingContent,
     streamingThinking,
     currentModel,
+    agentDefault,
+    conversationModel,
+    modelSelectionReady,
+    chooseConversationModel,
     availableModels,
     switchModel,
     checkCodexUsage,
