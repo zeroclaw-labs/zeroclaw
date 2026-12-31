@@ -760,3 +760,6 @@ mod tests {
         assert!(cjk.ends_with('…'));
     }
 }
+
+#[cfg(test)]
+pub(crate) mod route_fixture;

@@ -32968,6 +32968,26 @@ mod tests {
     }
 
     #[test]
+    fn cost_query_caps_bounded_token_totals_without_wrapping() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = make_cost_query_test_dispatcher(tmp.path());
+        let tracker = d.ctx.cost_tracker.as_ref().unwrap();
+        for tokens in [7, u64::MAX] {
+            tracker
+                .record_usage(zeroclaw_config::cost::types::TokenUsage::new(
+                    "model", tokens, 0, 0, 0.0, 0.0, 0.0,
+                ))
+                .unwrap();
+        }
+        let summary = d
+            .handle_cost_query(&serde_json::json!({"from":"2000-01-01T00:00:00Z"}))
+            .unwrap();
+        assert_eq!(summary["total_tokens"].as_u64(), Some(u64::MAX));
+        assert_eq!(summary["request_count"], 2);
+        assert_eq!(summary["session_cost_usd"], 0.0);
+    }
+
+    #[test]
     fn cost_query_valid_bounds_reach_in_bounds_summary() {
         let tmp = tempfile::TempDir::new().unwrap();
         let d = make_cost_query_test_dispatcher(tmp.path());
@@ -36668,6 +36688,7 @@ mod tests {
             provider_ref: String::new(),
             model: String::new(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -36759,6 +36780,7 @@ mod tests {
             provider_ref: String::new(),
             model: String::new(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         if let TurnEvent::Usage {
@@ -36916,6 +36938,7 @@ mod tests {
             provider_ref: String::new(),
             model: String::new(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let max_ctx = context_usage_max_tokens(&cfg, "test-agent");
@@ -37007,6 +37030,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-b".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let model_ctx_window = if let TurnEvent::Usage {
@@ -37060,6 +37084,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         // budget = trim budget (fills toward), window = full model capacity.
@@ -37093,6 +37118,7 @@ mod tests {
             provider_ref: "llamacpp.default".to_string(),
             model: "local-model".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: Some(4_200),
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37123,6 +37149,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37149,6 +37176,7 @@ mod tests {
             accepted: true,
             // What `record_accepted_chat_response` actually produces for this
             // response: the history estimate floored at the cached subset.
+            accepted_route_model: None,
             estimated_input_tokens: Some(80_000),
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37178,6 +37206,7 @@ mod tests {
             provider_ref: "anthropic.default".to_string(),
             model: "model-c".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37204,6 +37233,7 @@ mod tests {
             provider_ref: "openai.fallback".to_string(),
             model: "model-b".to_string(),
             accepted: false,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
 
@@ -37358,6 +37388,7 @@ mod tests {
             provider_ref: "custom.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37386,6 +37417,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37410,6 +37442,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -37435,6 +37468,7 @@ mod tests {
             provider_ref: "openai.default".to_string(),
             model: "model-a".to_string(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
