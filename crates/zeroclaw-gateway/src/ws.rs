@@ -3088,11 +3088,11 @@ async fn send_terminal_ws_frame(
 }
 
 #[cfg(test)]
-fn record_session_prompt_load_failure(session_key: &str, error: &std::io::Error) {
+fn record_session_prompt_load_failure(session_id: &str, error: &std::io::Error) {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
-        session_key = %session_key,
+        session_id = %session_id,
         channel = WS_CHANNEL_KEY,
     );
     let _guard = span.entered();
@@ -3138,9 +3138,9 @@ mod tests {
             }
         };
         zeroclaw_log::clear_broadcast_hook();
-        assert_eq!(event["zeroclaw"]["session_key"], key);
+        assert_eq!(event["zeroclaw"]["session_id"], key);
         assert_eq!(event["zeroclaw"]["channel_type"], WS_CHANNEL_KEY);
-        assert!(event["attributes"].get("session_key").is_none());
+        assert!(event["attributes"].get("session_id").is_none());
         assert_eq!(event["attributes"]["error"], "synthetic storage failure");
     }
 
