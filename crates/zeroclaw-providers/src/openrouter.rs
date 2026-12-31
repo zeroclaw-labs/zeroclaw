@@ -198,12 +198,41 @@ struct UsageInfo {
     /// do not support prompt caching.
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+    /// Tokens written into the upstream prompt cache on this request.
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+impl UsageInfo {
+    fn into_token_usage(self) -> TokenUsage {
+        let (cached_input_tokens, cache_creation_input_tokens) = self
+            .prompt_tokens_details
+            .map_or((None, None), |d| (d.cached_tokens, d.cache_write_tokens));
+        TokenUsage {
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            cached_input_tokens,
+            cache_creation_input_tokens,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -890,17 +919,10 @@ impl OpenRouterModelProvider {
             &resp_body,
             "native chat",
         )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
+        // OpenRouter reports cache reads/writes under
+        // `usage.prompt_tokens_details` and reasoning tokens under
+        // `usage.completion_tokens_details`; absent fields map to `None`.
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
         let message = native_response
             .choices
             .into_iter()
@@ -1365,17 +1387,10 @@ impl ModelProvider for OpenRouterModelProvider {
             &resp_body,
             "native chat",
         )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
+        // OpenRouter reports cache reads/writes under
+        // `usage.prompt_tokens_details` and reasoning tokens under
+        // `usage.completion_tokens_details`; absent fields map to `None`.
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
         let message = native_response
             .choices
             .into_iter()
@@ -2576,13 +2591,7 @@ data: [DONE]
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-                ..Default::default()
-            })
+            .map(UsageInfo::into_token_usage)
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
@@ -2598,18 +2607,73 @@ data: [DONE]
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-                ..Default::default()
-            })
+            .map(UsageInfo::into_token_usage)
             .expect("usage should be Some");
         assert!(
             usage.cached_input_tokens.is_none(),
             "absent details should map to None (providers without caching are unaffected)"
         );
+    }
+
+    #[tokio::test]
+    async fn native_chat_keeps_cache_write_and_reasoning_tokens_from_usage() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 300,
+                        "total_tokens": 1500,
+                        "prompt_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 256},
+                        "completion_tokens_details": {"reasoning_tokens": 120}
+                    }
+                }))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let provider = OpenRouterModelProvider::builder("test")
+            .test_base_url(&base)
+            .credential(Some("test-key"))
+            .build();
+        let messages = [ChatMessage::user("hi")];
+
+        let native = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "test/model",
+                Some(0.0),
+            )
+            .await?;
+        let tools = [
+            json!({"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}}),
+        ];
+        let with_tools = provider
+            .chat_with_tools(&messages, &tools, "test/model", Some(0.0))
+            .await?;
+        server.abort();
+
+        for usage in [native.usage, with_tools.usage] {
+            let usage = usage.expect("usage should be reported");
+            assert_eq!(usage.input_tokens, Some(1200));
+            assert_eq!(usage.output_tokens, Some(300));
+            assert_eq!(usage.cached_input_tokens, Some(800));
+            assert_eq!(usage.cache_creation_input_tokens, Some(256));
+            assert_eq!(usage.reasoning_tokens, Some(120));
+        }
+        Ok(())
     }
 
     // ═══════════════════════════════════════════════════════════════════════
