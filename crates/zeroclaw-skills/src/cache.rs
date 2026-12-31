@@ -393,7 +393,7 @@ mod tests {
             "fixtures must be equal length so only the prefix content differs"
         );
         assert!(
-            script.len() <= crate::skills::audit::SHEBANG_SNIFF_BYTES,
+            script.len() <= crate::audit::SHEBANG_SNIFF_BYTES,
             "both payloads must fit inside the sniffed prefix window"
         );
 

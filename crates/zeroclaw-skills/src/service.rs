@@ -417,7 +417,7 @@ mod tests {
             include: vec![],
             exclude: vec![],
         }];
-        let mk = |name: &str, tags: &[&str], loc: Option<&str>| crate::skills::Skill {
+        let mk = |name: &str, tags: &[&str], loc: Option<&str>| crate::Skill {
             name: name.into(),
             description: String::new(),
             version: String::new(),

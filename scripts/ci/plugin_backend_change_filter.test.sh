@@ -38,6 +38,8 @@ expect "kernel tools elsewhere" "true" \
     "crates/zeroclaw-kernel/src/tools/mod.rs"
 expect "runtime elsewhere" "true" \
     "crates/zeroclaw-runtime/src/tools/mod.rs"
+expect "skills crate source" "true" \
+    "crates/zeroclaw-skills/src/suggestions.rs"
 expect "SOP crate the runtime builds on" "true" \
     "crates/zeroclaw-sop/src/sop/engine.rs"
 

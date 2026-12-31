@@ -6,6 +6,8 @@
 # affects the plugin backends or the feature-gated runtime coverage they
 # carry (the live-config plugin regression compiles zeroclaw-runtime with
 # plugins-wasm-cranelift, so runtime-only changes must run the job too).
+# zeroclaw-skills is listed because plugin skill loading and the cache-only
+# suggestion tests moved there from zeroclaw-runtime.
 # zeroclaw-sop is listed because zeroclaw-runtime builds on it there.
 # zeroclaw-config is listed for the same reason: it is the canonical home of
 # the operator-facing plugin config surface that zeroclaw-plugins compiles
@@ -43,6 +45,7 @@ while IFS= read -r path; do
         crates/zeroclaw-plugins/*|\
         crates/zeroclaw-kernel/*|\
         crates/zeroclaw-runtime/*|\
+        crates/zeroclaw-skills/*|\
         crates/zeroclaw-sop/*|\
         crates/zeroclaw-config/*|\
         tests/channel_websocket_e2e.rs|\

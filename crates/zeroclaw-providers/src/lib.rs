@@ -1319,57 +1319,39 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// effective bound is derived from this floor by [`stream_idle_timeout`].
 pub(crate) const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The streaming read-idle bound in effect on a provider connection, and
-/// whether a configuration knob can raise it.
+/// The streaming read-idle bound in effect on a provider connection.
+/// `timeout_secs` governs the bound, so idle-timeout errors also name the
+/// knob that raises it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamIdleBound {
-    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`: `timeout_secs` governs the
-    /// bound, so idle-timeout errors also name the knob that raises it.
-    Configurable(std::time::Duration),
-    /// A fixed client constant: no configuration knob moves it, so
-    /// idle-timeout errors name the bound without knob advice.
-    Fixed(std::time::Duration),
-}
+pub(crate) struct StreamIdleBound(std::time::Duration);
 
 impl StreamIdleBound {
-    /// The bound's duration, regardless of whether it is configurable.
+    /// The bound's duration.
     pub(crate) fn duration(self) -> std::time::Duration {
-        match self {
-            StreamIdleBound::Configurable(duration) | StreamIdleBound::Fixed(duration) => duration,
-        }
+        self.0
     }
 }
 
 /// Effective streaming idle bound for a provider configured with
 /// `timeout_secs`: the 300 s [`STREAM_IDLE_TIMEOUT`] floor, or `timeout_secs`
-/// when set higher, as a [`StreamIdleBound::Configurable`] bound. An unset or
-/// lower `timeout_secs` keeps the 300 s default, so the bound is never
-/// tightened below the floor.
+/// when set higher. An unset or lower `timeout_secs` keeps the 300 s default,
+/// so the bound is never tightened below the floor.
 pub(crate) fn stream_idle_timeout(timeout_secs: u64) -> StreamIdleBound {
-    StreamIdleBound::Configurable(
-        STREAM_IDLE_TIMEOUT.max(std::time::Duration::from_secs(timeout_secs)),
-    )
+    StreamIdleBound(STREAM_IDLE_TIMEOUT.max(std::time::Duration::from_secs(timeout_secs)))
 }
 
 /// Error text for a failed streaming read. A read/idle timeout names the bound
-/// that fired instead of reqwest's bare "operation timed out"; when
-/// `timeout_secs` governs the bound the message also says that raising it
-/// waits longer. Every other error, including connect failures, keeps the
-/// sanitized reqwest chain unchanged.
+/// that fired instead of reqwest's bare "operation timed out" and says that
+/// raising `timeout_secs` waits longer. Every other error, including connect
+/// failures, keeps the sanitized reqwest chain unchanged.
 pub(crate) fn stream_idle_error_message(
     error: &reqwest::Error,
     idle_timeout: StreamIdleBound,
 ) -> String {
     if error.is_timeout() && !error.is_connect() {
         let secs = idle_timeout.duration().as_secs();
-        let advice = match idle_timeout {
-            StreamIdleBound::Configurable(_) => {
-                format!("; raise timeout_secs above {secs}s to wait longer")
-            }
-            StreamIdleBound::Fixed(_) => String::new(),
-        };
         format!(
-            "no data from provider for {secs}s (stream idle timeout{advice}): {}",
+            "no data from provider for {secs}s (stream idle timeout; raise timeout_secs above {secs}s to wait longer): {}",
             format_error_chain(error)
         )
     } else {
@@ -2463,6 +2445,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("lowrefusal", "LowRefusal", false),
             ("hopscotch", "Hopscotch", false),
             ("obscurify", "Obscurify.ai", false),
+            ("aimlapi", "AI/ML API", false),
             ("inference_net", "Inference.net", false),
             ("sidehop", "Sidehop", false),
             ("martllm", "MartLLM", false),
@@ -2926,6 +2909,97 @@ mod tests {
         assert_eq!(canonicalize_v2_model_provider_name("bf16"), "bf16");
         for alias in ["bf16.ai", "bf16-ai", "bf16_ai"] {
             assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn resolve_aimlapi_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("AIMLAPI_API_KEY", Some("  aimlapi-env-key  "));
+        assert!(resolve_model_provider_credential("aimlapi", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("aimlapi", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn aimlapi_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let aimlapi = providers
+            .iter()
+            .find(|provider| provider.name == "aimlapi")
+            .expect("AI/ML API provider should be listed");
+        assert_eq!(aimlapi.display_name, "AI/ML API");
+        assert!(!aimlapi.local);
+        assert!(
+            create_model_provider("aimlapi", Some("provider-test-credential")).is_ok(),
+            "AI/ML API should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    /// The AI/ML API key rides in `Authorization: Bearer` to the configured
+    /// endpoint only. A redirect to another origin must arrive without it.
+    #[tokio::test]
+    async fn aimlapi_bearer_key_is_not_forwarded_across_a_redirect() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let foreign = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&foreign)
+            .await;
+
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("{}/v1/chat/completions", foreign.uri()).as_str(),
+            ))
+            .mount(&origin)
+            .await;
+
+        let provider = create_model_provider_with_url(
+            "aimlapi",
+            Some("aimlapi-redirect-test-key"),
+            Some(&format!("{}/v1", origin.uri())),
+        )
+        .expect("AI/ML API provider builds with an explicit endpoint");
+        let _ = provider
+            .simple_chat("hi", "openai/gpt-5.6-luna", None)
+            .await;
+
+        let origin_requests = origin.received_requests().await.unwrap();
+        assert!(
+            origin_requests.iter().any(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("Bearer aimlapi-redirect-test-key")
+            }),
+            "the configured AI/ML API endpoint should receive the bearer key"
+        );
+        let foreign_requests = foreign.received_requests().await.unwrap();
+        assert!(
+            !foreign_requests.is_empty(),
+            "the redirect should have been followed to the foreign origin"
+        );
+        for request in foreign_requests {
+            assert!(
+                request.headers.get("authorization").is_none(),
+                "the AI/ML API key must not follow a redirect to another origin"
+            );
         }
     }
 
@@ -5078,6 +5152,10 @@ model = "{MODEL}"
         assert_eq!(
             default_model_provider_url("bf16"),
             Some("https://api.bf16.ai/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("aimlapi"),
+            Some("https://api.aimlapi.com/v1")
         );
     }
 
