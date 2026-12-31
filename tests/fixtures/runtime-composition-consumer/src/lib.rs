@@ -463,8 +463,9 @@ mod tests {
         c
     }
 
-    /// The configured native factory must refuse this config. A generic turn
-    /// succeeds only if it keeps using the supplied provider source.
+    /// The kernel compatibility adapter must fail closed when the application
+    /// has not registered its config-backed factory. A generic turn succeeds
+    /// only if it keeps using the supplied provider source.
     #[test]
     fn native_provider_construction_trap_is_armed() {
         let root = tempfile::TempDir::new().unwrap();
@@ -476,15 +477,19 @@ mod tests {
             model: Some("consumer-model"),
             principal: None,
         };
-        let error = match zeroclaw_kernel::composition::defaults::ConfigProviders
-            .model_provider(&request)
-        {
-            Ok(_) => panic!("native provider construction trap did not refuse"),
-            Err(error) => error,
-        };
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                zeroclaw_kernel::composition::defaults::ConfigProviders.model_provider(&request);
+        }))
+        .expect_err("native provider construction trap did not refuse");
+        let error = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
         assert!(
-            error.to_string().contains("requires `uri`"),
-            "unexpected native trap error: {error:#}"
+            error.contains("config-backed capabilities are owned by the application layer"),
+            "unexpected native trap panic: {error}"
         );
     }
 
