@@ -1984,7 +1984,7 @@ impl DelegateTool {
                 live_config: self.live_config.clone(),
                 execution_capability: self.execution_capability.clone(),
                 acp_sessions: None,
-                sandbox: None,
+                session_tools: None,
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
@@ -10296,7 +10296,7 @@ mod tests {
                 live_config: None,
                 execution_capability: None,
                 acp_sessions: None,
-                sandbox: None,
+                session_tools: None,
             },
         )
         .unwrap();

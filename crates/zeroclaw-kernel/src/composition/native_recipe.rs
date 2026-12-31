@@ -45,7 +45,7 @@ pub fn native_compat_registry(
         live_config,
         execution_capability,
         acp_sessions,
-        sandbox,
+        session_tools,
     } = inputs;
     let config = request.config.as_ref();
     let risk_profile = config
@@ -87,6 +87,6 @@ pub fn native_compat_registry(
         live_config,
         execution_capability,
         acp_sessions,
-        sandbox,
+        session_tools,
     )
 }

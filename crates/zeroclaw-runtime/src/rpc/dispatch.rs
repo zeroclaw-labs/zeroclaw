@@ -49745,6 +49745,81 @@ mod tests {
             .await;
     }
 
+    #[cfg(feature = "browser-native")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_knowledge_registry_preserves_an_open_browser_session() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let driver = MockServer::start().await;
+        let page = "https://example.com/";
+        for (verb, route, value) in [
+            (
+                "POST",
+                "/session",
+                json!({"sessionId":"kept", "capabilities":{"browserName":"chrome"}}),
+            ),
+            ("POST", "/session/kept/url", Value::Null),
+            ("GET", "/session/kept/url", json!(page)),
+            ("POST", "/session/kept/execute/sync", json!("kept page")),
+            ("DELETE", "/session/kept", Value::Null),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value":value})))
+                .mount(&driver)
+                .await;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), false);
+        config.tools.optional.push("browser".into());
+        config.browser.automation_enabled = true;
+        config.browser.allowed_domains = vec!["example.com".into()];
+        config.browser.backend = "rust_native".into();
+        config.browser.native_webdriver_url = driver.uri();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let result = handle
+            .lock()
+            .await
+            .execute_tool_for_test("browser", json!({"action":"open","url":page}))
+            .await
+            .expect("browser registered")
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        for enabled in [true, false] {
+            set_knowledge(&dispatcher, enabled).await;
+            answer(&dispatcher, &sid).await.unwrap();
+            let agent = handle.lock().await;
+            assert_eq!(agent.tool_names().contains(&"knowledge"), enabled);
+            let result = agent
+                .execute_tool_for_test("browser", json!({"action":"snapshot"}))
+                .await
+                .expect("browser still registered")
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+        }
+        let requests = driver.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/session")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/session/kept/execute/sync")
+                .count(),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn live_knowledge_registry_rebuilds_on_the_same_session() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -50270,6 +50345,57 @@ mod tests {
             |agent| agent.tool_names().contains(&"knowledge"),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn live_knowledge_registry_stops_a_skill_that_still_holds_disabled_knowledge() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = answering_model().await;
+        let mut config = answered_knowledge_fixture(&tmp, &server.uri(), true);
+        let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+        risk.allowed_tools = vec!["ops__lookup".into()];
+        let bundle = tmp.path().join("skills");
+        std::fs::create_dir_all(bundle.join("ops")).unwrap();
+        std::fs::write(
+            bundle.join("ops/SKILL.toml"),
+            r#"
+[skill]
+name = "ops"
+description = "Knowledge lookup"
+[[tools]]
+name = "lookup"
+description = "Look up a graph node"
+kind = "builtin"
+command = ""
+target = "knowledge"
+"#,
+        )
+        .unwrap();
+        config.skill_bundles.insert(
+            "fixture".into(),
+            zeroclaw_config::schema::SkillBundleConfig {
+                directory: Some(bundle.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("test-agent").unwrap().skill_bundles = vec!["fixture".into()];
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        {
+            let agent = handle.lock().await;
+            assert!(agent.tool_names().contains(&"ops__lookup"));
+            assert!(!agent.tool_names().contains(&"knowledge"));
+        }
+        set_knowledge(&dispatcher, false).await;
+        let result = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"hello"}))
+            .await;
+        assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        set_knowledge(&dispatcher, true).await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(!server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

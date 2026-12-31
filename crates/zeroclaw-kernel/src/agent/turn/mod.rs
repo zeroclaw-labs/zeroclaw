@@ -5179,7 +5179,7 @@ pub async fn assemble_owned_execution_with_capabilities(
                 .as_ref()
                 .map(AgentExecutionAdmission::capability),
             acp_sessions: None,
-            sandbox: None,
+            session_tools: None,
         })?,
         None => crate::tools::supplied_registry_base()?,
     };

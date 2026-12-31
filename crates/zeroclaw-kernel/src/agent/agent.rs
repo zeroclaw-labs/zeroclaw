@@ -3815,9 +3815,9 @@ impl Agent {
                 live_config: live_config.clone(),
                 execution_capability,
                 acp_sessions,
-                sandbox: registry_recipe
+                session_tools: registry_recipe
                     .as_ref()
-                    .map(|recipe| recipe.sandbox.clone()),
+                    .map(|recipe| recipe.session_tools.clone()),
             })?,
             None => tools::supplied_registry_base()?,
         };
