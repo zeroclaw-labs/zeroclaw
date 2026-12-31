@@ -3558,6 +3558,18 @@ pub struct Synap402ModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+/// Canonical OakLM OpenAI-compatible API base URL.
+pub const OAKLM_DEFAULT_URL: &str = "https://api.oaklm.com/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.oaklm"]
+pub struct OaklmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── GMI Cloud ──
 
 #[derive(
@@ -4915,6 +4927,7 @@ impl_default_family_endpoint! {
     CommentLlmModelProviderConfig,
     DropRouterModelProviderConfig,
     Synap402ModelProviderConfig,
+    OaklmModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
