@@ -1523,8 +1523,15 @@ impl SessionWatch {
     /// borrowed watch, such as ACP response metadata stamping.
     pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let require_admin = self.require_admin;
+        // Preserve the admission decision for this socket.  A dashboard
+        // session can be refreshed in place while the socket is alive; its
+        // watch is responsible for ending the session when the grant is
+        // revoked.  Re-reading the mutable grant snapshot here made an
+        // already-admitted operator appear non-operator between turns and
+        // silently removed ACP route metadata from otherwise valid replies.
+        let admitted_admin = self.session.is_admin();
         let session = Arc::clone(&self.session);
-        move || require_admin && session.is_admin() && session.ended_now().is_none()
+        move || require_admin && admitted_admin && session.ended_now().is_none()
     }
 
     pub(crate) fn new(
