@@ -5997,6 +5997,8 @@ impl DelegateTool {
                                 return Ok(Self::bounded_tools_refusal(agent_name));
                             };
                             Arc::clone(replacement)
+                        } else if let Some(dispatch) = &child_dispatch {
+                            crate::tools::ArcDelegatingTool::guarded(tool, dispatch)
                         } else {
                             tool
                         };
