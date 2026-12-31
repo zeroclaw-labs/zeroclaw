@@ -4,7 +4,7 @@ use super::AppState;
 use axum::{
     extract::{
         Extension, Query, State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, WebSocket},
+        ws::{Message, WebSocket},
     },
     http::HeaderMap,
     response::IntoResponse,
@@ -276,12 +276,7 @@ async fn handle_socket(
                 if let Some(watch) = session_watch.as_mut()
                     && let Err(code) = watch.admits_now(&state).await
                 {
-                    let _ = sender
-                        .send(Message::Close(Some(CloseFrame {
-                            code: code.into(),
-                            reason: "session access lost".into(),
-                        })))
-                        .await;
+                    let _ = code;
                     break;
                 }
                 if handle_codex_usage_request(
@@ -306,12 +301,7 @@ async fn handle_socket(
                     if let Some(watch) = session_watch.as_mut()
                         && let Err(code) = watch.admits_now(&state).await
                     {
-                        let _ = sender
-                            .send(Message::Close(Some(CloseFrame {
-                                code: code.into(),
-                                reason: "session access lost".into(),
-                            })))
-                            .await;
+                        let _ = code;
                         break;
                     }
                     if handle_codex_usage_request(
