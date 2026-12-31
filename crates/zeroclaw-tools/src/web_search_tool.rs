@@ -2027,9 +2027,13 @@ impl WebSearchTool {
         zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search").build()
     }
 
-    async fn search_keenable(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_keenable(
+        &self,
+        query: &str,
+        objective: Option<&str>,
+    ) -> anyhow::Result<String> {
         let client = self.keenable_client()?;
-        self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query)
+        self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query, objective)
             .await
     }
 
@@ -2139,6 +2143,7 @@ impl WebSearchTool {
         client: &reqwest::Client,
         base_url: &str,
         query: &str,
+        objective: Option<&str>,
     ) -> anyhow::Result<String> {
         let api_key = self.resolve_keenable_api_key()?;
         let path = if api_key.is_some() {
@@ -2151,11 +2156,15 @@ impl WebSearchTool {
         // `snippet_max_length` is a hint (the API rounds up to a word
         // boundary). Sizing it to the per-result cap keeps the provider from
         // shipping text that `cap_result_content` would drop anyway.
-        let body = serde_json::json!({
+        let objective = objective.map(str::trim).filter(|value| !value.is_empty());
+        let mut body = serde_json::json!({
             "query": query,
             "max_results": self.max_results,
             "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
         });
+        if let Some(objective) = objective {
+            body["objective"] = serde_json::Value::String(objective.to_string());
+        }
 
         let mut request = client
             .post(&url)
@@ -3349,14 +3358,23 @@ impl Tool for WebSearchTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let mut properties = json!({
+            "query": {
+                "type": "string",
+                "description": "The search query. Be specific for better results."
+            }
+        });
+        if resolve_web_search_provider(&self.model_provider).route
+            == WebSearchProviderRoute::Keenable
+        {
+            properties["objective"] = json!({
+                "type": "string",
+                "description": "Optional one to three sentences describing what you are trying to achieve. Keenable uses it to rank results toward that goal."
+            });
+        }
         json!({
             "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "The search query. Be specific for better results."
-                }
-            },
+            "properties": properties,
             "required": ["query"]
         })
     }
@@ -3387,6 +3405,11 @@ impl WebSearchTool {
         if query.trim().is_empty() {
             anyhow::bail!("Search query cannot be empty");
         }
+        let objective = args
+            .get("objective")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
 
         let resolution = resolve_web_search_provider(&self.model_provider);
         // The query is tool input, which the operator's tool I/O logging
@@ -3439,7 +3462,7 @@ impl WebSearchTool {
             WebSearchProviderRoute::ContextDev => {
                 self.search_contextdev(contextdev::URL, query).await?
             }
-            WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
+            WebSearchProviderRoute::Keenable => self.search_keenable(query, objective).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
             WebSearchProviderRoute::Exa => self.search_exa(query).await?,
@@ -6635,7 +6658,7 @@ mod tests {
         let client = tool
             .keenable_client()
             .expect("client builder should succeed without a proxy");
-        tool.search_keenable_with_client(&client, &server.uri(), "what is rust")
+        tool.search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
 
@@ -6815,7 +6838,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let result = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
         assert!(
@@ -6843,6 +6866,140 @@ mod tests {
         assert_eq!(body["query"], "what is rust");
         assert_eq!(body["max_results"], 5);
         assert_eq!(body["snippet_max_length"], MAX_RESULT_CONTENT_CHARS);
+    }
+
+    #[test]
+    fn test_keenable_schema_exposes_optional_objective() {
+        let schema = keenable_tool(PathBuf::new(), false).parameters_schema();
+        assert_eq!(schema["required"], json!(["query"]));
+        assert_eq!(schema["properties"]["query"]["type"], "string");
+        assert_eq!(schema["properties"]["objective"]["type"], "string");
+        assert!(
+            schema["properties"]["objective"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("one to three sentences")),
+            "objective description should explain its expected shape: {schema}"
+        );
+    }
+
+    #[test]
+    fn test_non_keenable_schema_is_unchanged_without_objective() {
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query. Be specific for better results."
+                }
+            },
+            "required": ["query"]
+        });
+        for provider in ["duckduckgo", "brave", "deepseek", "firecrawl"] {
+            let tool = WebSearchTool::new(provider.to_string(), None, None, 5, 15);
+            assert_eq!(
+                tool.parameters_schema(),
+                expected,
+                "non-Keenable schema changed for {provider}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_keenable_request_includes_objective_only_when_nonblank() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "query": "what is rust",
+                "results": []
+            })))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[web_search]\n").unwrap();
+        let tool = keenable_tool(config_path, false);
+        let client = tool.keenable_client().unwrap();
+
+        tool.search_keenable_with_client(
+            &client,
+            &server.uri(),
+            "what is rust",
+            Some("  Explain Rust ownership to a new developer. Focus on borrow rules.  "),
+        )
+        .await
+        .expect("objective request should succeed against the mock");
+        tool.search_keenable_with_client(&client, &server.uri(), "what is rust", Some("   "))
+            .await
+            .expect("blank objective request should succeed against the mock");
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 2);
+        let with_objective: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(
+            with_objective["objective"],
+            "Explain Rust ownership to a new developer. Focus on borrow rules."
+        );
+        assert_eq!(with_objective["query"], "what is rust");
+        let without_objective: serde_json::Value =
+            serde_json::from_slice(&recorded[1].body).unwrap();
+        assert!(
+            without_objective.get("objective").is_none(),
+            "a blank objective must leave the Keenable request unchanged: {without_objective}"
+        );
+        assert_eq!(
+            without_objective,
+            json!({
+                "query": "what is rust",
+                "max_results": 5,
+                "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_keenable_request_ignores_objective_argument() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            "[web_search]\nsearch_provider = \"deepseek\"\ndeepseek_api_key = \"fixture-key\"\nmax_results = 2\n",
+        )
+        .unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        config.save().await.unwrap();
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tools/search"))
+            .and(header("authorization", "Bearer fixture-key"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"query": "rust", "count": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "title": "First",
+                    "url": "https://example.com/one",
+                    "snippet": "First description"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = tool
+            .execute_with_deepseek_origin(
+                json!({"query": "rust", "objective": "Understand ownership"}),
+                &server.uri(),
+            )
+            .await
+            .unwrap();
+        assert!(result.success);
     }
 
     #[tokio::test]
@@ -6878,7 +7035,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let result = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
         assert!(result.contains("No results found"));
@@ -6925,7 +7082,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let err = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect_err("429 must surface as an error");
         let msg = err.to_string();
@@ -7095,7 +7252,7 @@ mod tests {
             .expect("client builder should succeed without a proxy");
 
         let err = tool
-            .search_keenable_with_client(&client, &origin.uri(), "what is rust")
+            .search_keenable_with_client(&client, &origin.uri(), "what is rust", None)
             .await
             .expect_err("a redirect must surface as a failure, not be followed");
         let msg = err.to_string();
@@ -7231,7 +7388,7 @@ mod tests {
             .keenable_client()
             .expect("client builder should succeed without a proxy");
         let err = tool
-            .search_keenable_with_client(&client, &format!("http://{addr}"), "what is rust")
+            .search_keenable_with_client(&client, &format!("http://{addr}"), "what is rust", None)
             .await
             .expect_err("a body past the cap must be rejected");
         let msg = err.to_string();
@@ -7262,7 +7419,12 @@ mod tests {
             .expect("client builder should succeed without a proxy");
 
         let err = tool
-            .search_keenable_with_client(&client, &format!("http://{address}"), "private query")
+            .search_keenable_with_client(
+                &client,
+                &format!("http://{address}"),
+                "private query",
+                None,
+            )
             .await
             .expect_err("a closed port must fail");
 
