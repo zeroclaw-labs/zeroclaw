@@ -718,6 +718,7 @@ mod argument_preservation_tests {
             turn_id: "argument-preservation",
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
         let name = spec.name.clone();
@@ -778,6 +779,7 @@ mod argument_preservation_tests {
             session_prompt_approval_required: true,
             channel_name: "",
             channel_reply_target: None,
+            channel_alias: None,
             channel_thread_ts: None,
             cancellation_token: None,
             on_delta: None,
@@ -1288,6 +1290,7 @@ mod cost_usd_regression_tests {
             turn_id: "turn-cost-regression",
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
 
@@ -1424,6 +1427,7 @@ mod cost_usd_regression_tests {
             session_prompt_approval_required: true,
             channel_name: "",
             channel_reply_target: None,
+            channel_alias: None,
             channel_thread_ts: None,
             cancellation_token: None,
             on_delta: None,
@@ -1768,6 +1772,7 @@ mod cost_usd_regression_tests {
             turn_id: "malformed-protocol-usage",
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
         let specs = IterationToolSpecs {
@@ -1851,6 +1856,7 @@ mod cost_usd_regression_tests {
             turn_id,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         }
     }
