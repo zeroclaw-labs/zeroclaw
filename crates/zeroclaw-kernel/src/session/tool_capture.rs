@@ -505,6 +505,7 @@ impl PreparedToolPort for PreparedTool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let resolved_event_present = resolved_event_id.is_some();
         let observer = self
             .scope
             .owner
@@ -560,7 +561,15 @@ impl PreparedToolPort for PreparedTool {
                                 scope
                                     .approval_resolution_event(&request_id, &invocation)?
                                     .ok_or_else(|| {
-                                        anyhow::Error::msg("approval_resolution_absent")
+                                        let head = scope
+                                            .owner
+                                            .store
+                                            .head(&scope.stream)
+                                            .map(|cursor| cursor.sequence)
+                                            .unwrap_or_default();
+                                        anyhow::Error::msg(format!(
+                                            "approval_resolution_absent: request_id={request_id:?} invocation={invocation:?} head={head} in_memory={resolved_event_present}"
+                                        ))
                                     })?
                                     .event_id
                                     .clone(),
