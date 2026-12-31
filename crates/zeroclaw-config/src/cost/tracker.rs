@@ -233,7 +233,7 @@ pub struct ConversationUsageReport {
 struct ConversationRow {
     id: String,
     usage: TokenUsage,
-    session_id: String,
+    session_id: Option<String>,
     conversation_id: Option<String>,
     agent_alias: Option<String>,
     #[serde(rename = "goal_task_id", alias = "task_id")]
@@ -248,8 +248,12 @@ impl ConversationRow {
         CostRecord {
             id: self.id,
             usage: self.usage,
-            session_id: self.session_id,
-            conversation_id: self.conversation_id,
+            // New rows use `session_id` as the actual conversation key. The
+            // temporary upstream tracker format used `conversation_id` for
+            // that same fact, so prefer it when present while reading old
+            // rows and never expose a second identity in the normalized
+            // record.
+            session_id: self.conversation_id.or(self.session_id),
             agent_alias: self.agent_alias,
             task_id: self.task_id,
         }
