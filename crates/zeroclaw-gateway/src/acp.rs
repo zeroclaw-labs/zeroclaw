@@ -383,10 +383,13 @@ async fn handle_codex_usage_request(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let request_id = id.as_u64().unwrap_or(1);
-    let admin = session_watch
+    let operator_check = session_watch
         .as_ref()
-        .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
-    let permitted = crate::api_codex_usage::operator(&state.pairing, pairing_subject, admin);
+        .map(crate::dashboard_session::SessionWatch::operator_check)
+        .map(Arc::new);
+    let is_operator = || operator_check.as_ref().is_some_and(|check| check());
+    let permitted =
+        crate::api_codex_usage::operator(&state.pairing, pairing_subject, is_operator());
     let result = if !permitted {
         crate::api_codex_usage::unavailable(request_id, "not_permitted")
     } else {
@@ -403,13 +406,20 @@ async fn handle_codex_usage_request(
             .await;
         };
         let snapshot = server
-            .inspect_idle_gateway_session(session_id, |agent, _, _, _| {
-                crate::codex_usage_route::installed(agent)
-                    .map(|(config, route)| (config.clone(), route.to_owned()))
+            .inspect_idle_gateway_session(session_id, |agent, alias, revision, generation| {
+                crate::codex_usage_route::installed(agent).map(|(config, route)| {
+                    (
+                        config.clone(),
+                        route.to_owned(),
+                        alias.to_owned(),
+                        revision,
+                        generation,
+                    )
+                })
             })
             .await
             .flatten();
-        let Some((config, route)) = snapshot else {
+        let Some((config, route, alias, revision, generation)) = snapshot else {
             return send_codex_usage_reply(
                 output,
                 id,
@@ -417,13 +427,31 @@ async fn handle_codex_usage_request(
             )
             .await;
         };
-        crate::api_codex_usage::check(
+        let result = crate::api_codex_usage::check(
             request_id,
-            || crate::api_codex_usage::operator(&state.pairing, pairing_subject, admin),
+            || crate::api_codex_usage::operator(&state.pairing, pairing_subject, is_operator()),
             || Some((&config, route.as_str())),
             lookup.as_ref(),
         )
-        .await
+        .await;
+        let still_current = server
+            .inspect_idle_gateway_session(
+                session_id,
+                |agent, current_alias, current_revision, current_generation| {
+                    current_alias == alias
+                        && current_revision == revision
+                        && current_generation == generation
+                        && crate::codex_usage_route::installed(agent)
+                            .is_some_and(|(_, current_route)| current_route == route)
+                },
+            )
+            .await
+            .unwrap_or(false);
+        if still_current {
+            result
+        } else {
+            crate::api_codex_usage::unavailable(request_id, "route_unavailable")
+        }
     };
     send_codex_usage_reply(output, id, result).await
 }
