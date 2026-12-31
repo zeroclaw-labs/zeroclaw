@@ -4202,7 +4202,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // tool call paired with a result.
         let mut cancelled_in_preparation = false;
         let PreparedToolCalls {
-            mut shell_approvals,
+            shell_approvals,
             preflight_loop_stopped,
             mut ordered_results,
             mut executable_indices,
@@ -4325,9 +4325,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // Hooks and preparation may rewrite tool names or arguments. Decide
         // parallel eligibility from the final executable calls so policy is
         // applied to what the runtime will actually dispatch.
-        let approvals = executable_indices
-            .iter()
-            .map(|idx| shell_approvals.remove(idx));
+        let approvals = call_prep::retained_shell_approvals(shell_approvals, &executable_indices);
         let allow_parallel_execution =
             parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
 

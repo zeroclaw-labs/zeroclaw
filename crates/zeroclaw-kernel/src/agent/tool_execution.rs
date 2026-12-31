@@ -424,9 +424,11 @@ pub(crate) async fn execute_one_tool(
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<ToolExecutionOutcome> {
     execute_one_tool_with_provenance(
-        call_name,
-        call_arguments,
-        tool_call_id,
+        &ParsedToolCall {
+            name: call_name.to_owned(),
+            arguments: call_arguments,
+            tool_call_id: tool_call_id.map(str::to_owned),
+        },
         dispatch,
         meta,
         observer,
@@ -492,9 +494,7 @@ async fn invoke_tool(
 }
 
 async fn execute_one_tool_with_provenance(
-    call_name: &str,
-    call_arguments: serde_json::Value,
-    tool_call_id: Option<&str>,
+    call: &ParsedToolCall,
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -504,6 +504,9 @@ async fn execute_one_tool_with_provenance(
     max_tool_result_chars: usize,
     shell_approval: Option<ShellApproval>,
 ) -> Result<CompletedToolExecution> {
+    let call_name = call.name.as_str();
+    let call_arguments = &call.arguments;
+    let tool_call_id = call.tool_call_id.as_deref();
     let full_args = call_arguments.to_string();
     let sensitive_session_prompt = is_sensitive_session_prompt_tool(call_name);
     let observable_args = (!sensitive_session_prompt).then_some(full_args.clone());
@@ -765,7 +768,7 @@ async fn execute_one_tool_with_provenance(
                         .then_some(receipt_generator)
                         .flatten()
                         .map(|receipt_gen| {
-                            receipt_gen.generate_now(call_name, &call_arguments, normalized_output)
+                            receipt_gen.generate_now(call_name, call_arguments, normalized_output)
                         });
                     observer.record_event(&ObserverEvent::ToolCall {
                         tool: call_name.to_string(),
@@ -954,7 +957,7 @@ async fn execute_one_tool_with_provenance(
     if !sensitive_session_prompt
         && let Some(tx) = event_tx
         && let Ok(out) = &outcome
-        && let Some(plan_event) = maybe_plan_event(call_name, out.success, &call_arguments)
+        && let Some(plan_event) = maybe_plan_event(call_name, out.success, call_arguments)
     {
         let _ = tx.send(plan_event).await;
     }
@@ -1061,9 +1064,7 @@ pub(crate) async fn execute_tools_parallel(
         .iter()
         .map(|call| {
             execute_one_tool_with_provenance(
-                &call.name,
-                call.arguments.clone(),
-                call.tool_call_id.as_deref(),
+                call,
                 dispatch,
                 meta,
                 observer,
@@ -1163,9 +1164,7 @@ pub(crate) async fn execute_tools_sequential(
             continue;
         }
         let outcome = match execute_one_tool_with_provenance(
-            &call.name,
-            call.arguments.clone(),
-            call.tool_call_id.as_deref(),
+            call,
             call_dispatch,
             meta,
             observer,

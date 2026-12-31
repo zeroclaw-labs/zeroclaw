@@ -62,6 +62,15 @@ impl ShellApproval {
     }
 }
 
+pub(super) fn retained_shell_approvals(
+    mut approvals: std::collections::HashMap<usize, ShellApproval>,
+    executable_indices: &[usize],
+) -> impl Iterator<Item = Option<ShellApproval>> {
+    executable_indices
+        .iter()
+        .map(move |idx| approvals.remove(idx))
+}
+
 pub(crate) struct PreparedToolCalls {
     /// Keyed by original batch position so recovery skips cannot move authority.
     pub(crate) shell_approvals: std::collections::HashMap<usize, ShellApproval>,
@@ -2122,7 +2131,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_approval_only_reaches_the_original_dispatch_once() {
-        use crate::agent::tool_execution::{ToolDispatchContext, execute_tools_parallel};
+        use crate::agent::tool_execution::{
+            ToolDispatchContext, execute_tools_parallel, execute_tools_sequential,
+        };
         use crate::tools::{RateLimitedTool, ShellTool};
         use zeroclaw_api::tool::ToolExecutionContext;
 
@@ -2147,6 +2158,9 @@ mod tests {
                 args: serde_json::Value,
                 context: &ToolExecutionContext,
             ) -> anyhow::Result<ToolResult> {
+                if args["command"] == "touch skipped" {
+                    return self.0.execute_with_context(args, context).await;
+                }
                 // A child can recover an ambient context or copy the original.
                 // Neither can spend the parent's decision, even with identical args.
                 assert!(!self.0.execute(args.clone()).await?.success);
@@ -2164,67 +2178,110 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let profile = zeroclaw_config::schema::RiskProfileConfig {
-            auto_approve: vec!["shell".into()],
-            allowed_commands: vec!["touch".into()],
-            ..Default::default()
-        };
-        let policy = Arc::new(crate::security::SecurityPolicy::from_risk_profile(
-            &profile,
-            dir.path(),
-        ));
-        let shell = ShellTool::new(
-            policy.clone(),
-            Arc::new(crate::platform::NativeRuntime::new()),
-        );
-        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Probe(RateLimitedTool::new(shell, policy)))];
-        let approval = crate::approval::ApprovalManager::from_risk_profile(&profile);
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let (tx, _rx) = mpsc::channel(8);
-        let ctx = lifecycle_ctx(&observer, &pacing, &tx, Some(&approval), None);
-        let calls = [parsed_call(
-            "shell",
-            serde_json::json!({"command":"touch marker","approved":true}),
-            "call",
-        )];
-        let mut prepared = prepare_tool_calls(
-            &ctx,
-            &tools,
-            None,
-            &[],
-            &calls,
-            &mut HashSet::new(),
-            &mut HashSet::new(),
-            0,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-        let dispatch = ToolDispatchContext {
-            tools_registry: &tools,
-            activated_tools: None,
-            excluded_tools: &[],
-            approval: Some(&approval),
-            model_switch_callback: None,
-            interactive_authorization: false,
-        };
-        execute_tools_parallel(
-            &prepared.executable_calls,
-            dispatch,
-            &ctx.meta(),
-            &observer,
-            None,
-            None,
-            None,
-            0,
-            std::iter::once(prepared.shell_approvals.remove(&0)),
-        )
-        .await
-        .unwrap();
-        assert!(dir.path().join("marker").exists());
+        for parallel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = zeroclaw_config::schema::RiskProfileConfig {
+                auto_approve: vec!["shell".into()],
+                allowed_commands: vec!["touch".into()],
+                ..Default::default()
+            };
+            let policy = Arc::new(crate::security::SecurityPolicy::from_risk_profile(
+                &profile,
+                dir.path(),
+            ));
+            let shell = ShellTool::new(
+                policy.clone(),
+                Arc::new(crate::platform::NativeRuntime::new()),
+            );
+            let tools: Vec<Box<dyn Tool>> =
+                vec![Box::new(Probe(RateLimitedTool::new(shell, policy)))];
+            let approval = crate::approval::ApprovalManager::from_risk_profile(&profile);
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let (tx, _rx) = mpsc::channel(64);
+            let ctx = lifecycle_ctx(&observer, &pacing, &tx, Some(&approval), None);
+            // An approved slot is skipped after preparation. Its sibling has
+            // the same ID and command but no decision. Only the last call may run.
+            let calls = ["touch skipped", "touch skipped", "touch marker"].map(|command| {
+                parsed_call(
+                    "shell",
+                    serde_json::json!({"command":command,"approved":true}),
+                    "same-id",
+                )
+            });
+            let mut prepared = prepare_tool_calls(
+                &ctx,
+                &tools,
+                None,
+                &[],
+                &calls,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            let dispatch = ToolDispatchContext {
+                tools_registry: &tools,
+                activated_tools: None,
+                excluded_tools: &[],
+                approval: Some(&approval),
+                model_switch_callback: None,
+                interactive_authorization: false,
+            };
+            assert_eq!(prepared.executable_indices, [0, 1, 2]);
+            assert!(prepared.shell_approvals.contains_key(&0));
+            assert!(prepared.shell_approvals.remove(&1).is_some());
+            let retained = &prepared.executable_calls[1..];
+            let approvals = super::retained_shell_approvals(
+                prepared.shell_approvals,
+                &prepared.executable_indices[1..],
+            );
+            let outcomes = if parallel {
+                execute_tools_parallel(
+                    retained,
+                    dispatch,
+                    &ctx.meta(),
+                    &observer,
+                    None,
+                    None,
+                    None,
+                    0,
+                    approvals,
+                )
+                .await
+            } else {
+                execute_tools_sequential(
+                    retained,
+                    dispatch,
+                    &ctx.meta(),
+                    &observer,
+                    None,
+                    None,
+                    None,
+                    0,
+                    None,
+                    approvals,
+                )
+                .await
+            }
+            .unwrap();
+            assert_eq!(outcomes.len(), 2);
+            let refused = &outcomes[0].as_ref().unwrap().outcome;
+            assert!(
+                !refused.success && refused.output.contains("explicit approval"),
+                "parallel={parallel}: {}",
+                refused.output
+            );
+            assert!(
+                outcomes[1].as_ref().unwrap().outcome.success,
+                "parallel={parallel}"
+            );
+            assert!(!dir.path().join("skipped").exists());
+            assert!(dir.path().join("marker").exists());
+        }
     }
 
     async fn prepared_approved_arg(
