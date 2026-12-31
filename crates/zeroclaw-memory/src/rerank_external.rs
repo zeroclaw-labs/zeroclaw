@@ -134,8 +134,9 @@ pub enum RerankFailure {
     Refused,
     /// The configured CA certificate file could not be read or used.
     CaCertificate,
-    /// An API key would have crossed the network in plain `http`, so nothing
-    /// was sent.
+    /// The request would have gone in plain `http` although it needs TLS: an
+    /// API key would have crossed the network, or a CA certificate is
+    /// configured. Nothing was sent.
     InsecureTransport,
 }
 
@@ -449,6 +450,10 @@ impl ExternalRerankSettings {
         // With redirects off, an `http` endpoint never uses TLS, so it does not
         // need the system's certificates.
         let tls = url.scheme() != "http";
+        // Loading the config only warns about this, so it is checked here too.
+        if !tls && self.tls_ca_cert_path.is_some() {
+            return Err(RerankFailure::InsecureTransport);
+        }
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -504,10 +509,15 @@ impl ExternalRerankSettings {
     }
 }
 
-/// The bytes of a CA file, which must be a regular file.
+/// The bytes of a CA file, which must be an absolute path to a regular file.
 async fn read_ca(path: &Path) -> Result<Vec<u8>, RerankFailure> {
     use tokio::io::AsyncReadExt;
     let unreadable = |_| RerankFailure::CaCertificate;
+    // Loading the config only warns about a relative path, which would be read
+    // from whatever directory the process runs in.
+    if !path.is_absolute() {
+        return Err(RerankFailure::CaCertificate);
+    }
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     // Opening a pipe would otherwise wait for a writer, past any deadline.
@@ -1333,6 +1343,38 @@ mod tests {
         assert_eq!(ask(trusted.clone()).await, Ok(vec![1, 0]));
         std::fs::write(file.path(), other_pem).unwrap();
         assert_eq!(ask(trusted).await, Err(RerankFailure::Transport));
+    }
+
+    /// Loading the config only warns about a relative path, so the call checks.
+    #[tokio::test]
+    async fn a_relative_ca_path_fails_the_call() {
+        let (pem, port) = private_ca_server().await;
+        // In the working directory, so the bare name would open.
+        let file = tempfile::NamedTempFile::new_in(".").unwrap();
+        std::fs::write(file.path(), pem).unwrap();
+        let relative = Path::new(file.path().file_name().unwrap());
+        assert!(relative.is_file());
+        assert_eq!(
+            trusting(port, relative)
+                .rerank("query", &["one", "two"])
+                .await,
+            Err(RerankFailure::CaCertificate)
+        );
+    }
+
+    /// Asking for a CA means expecting TLS, so nothing goes out without it.
+    #[tokio::test]
+    async fn a_ca_path_with_plain_http_sends_nothing() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (port, _server) = plain_server();
+        let configured = ExternalRerankSettings {
+            tls_ca_cert_path: Some(file.path().to_path_buf()),
+            ..settings(&format!("http://127.0.0.1:{port}"))
+        };
+        assert_eq!(
+            configured.rerank("query", &["one", "two"]).await,
+            Err(RerankFailure::InsecureTransport)
+        );
     }
 
     #[tokio::test]

@@ -148,7 +148,9 @@ elsewhere on your network needs `https` once it has a key. For an endpoint with
 a certificate from a private authority, set `tls_ca_cert_path` to the absolute
 path of a PEM file. Those certificates are trusted in addition to the public
 roots. The file is read on each call, and a file that cannot be read or used
-fails the call. The server certificate must be a leaf certificate: issue it from
+fails the call. So does a relative path, or a CA path on an `http` endpoint,
+even if ZeroClaw started with that config and only warned about it. The server
+certificate must be a leaf certificate: issue it from
 your own CA rather than using one self-signed certificate for both.
 
 ```bash
