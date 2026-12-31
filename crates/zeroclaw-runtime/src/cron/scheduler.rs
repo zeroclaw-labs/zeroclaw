@@ -2106,22 +2106,7 @@ async fn run_agent_job_for_occurrence(
             },
         ),
         Err(e) => {
-            let mut error_attributes = ::serde_json::json!({
-                "job_id": job.id,
-                "agent_alias": agent_alias,
-            });
-            if let Some(exceeded) = crate::agent::context_window_exceeded_from_error(&e) {
-                error_attributes["error_kind"] = "context_window_exceeded".into();
-                error_attributes["estimated_tokens"] = exceeded.estimated_tokens.into();
-                error_attributes["model_context_window"] = exceeded.model_context_window.into();
-                error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
-                error_attributes["system_tokens"] = exceeded.system_tokens.into();
-                error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
-                error_attributes["provider_attempted"] = false.into();
-            } else {
-                error_attributes["error_kind"] = "agent_error".into();
-                error_attributes["error_bytes"] = e.to_string().len().into();
-            }
+            let error_attributes = cron_job_error_attributes(&job.id, agent_alias, &e);
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)

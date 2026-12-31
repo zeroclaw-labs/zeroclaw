@@ -775,6 +775,12 @@ impl SessionsSearchTool {
     }
 }
 
+impl Default for SessionsSearchTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait]
 impl Tool for SessionsSearchTool {
     fn requires_unrestricted_principal(&self) -> bool {
