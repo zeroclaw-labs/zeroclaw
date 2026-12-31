@@ -479,6 +479,10 @@ impl Tool for SkillBuiltinTool {
     }
 }
 
+#[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+#[doc(hidden)]
+pub const SKILL_TOOL_SOURCE_FOR_TEST: &[u8] = include_bytes!("skill_tool.rs");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,7 +1680,3 @@ mod shell_grammar_tests {
         assert_eq!(portable.builds(), 0);
     }
 }
-
-#[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
-#[doc(hidden)]
-pub const SKILL_TOOL_SOURCE_FOR_TEST: &[u8] = include_bytes!("skill_tool.rs");

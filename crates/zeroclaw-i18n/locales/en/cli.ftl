@@ -1635,16 +1635,14 @@ history-compaction-summary-header = [Earlier conversation summarized to fit the 
 # meet or exceed the context budget, so no amount of conversation trimming can
 # fit the request (#5808).
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations
-# Refusal returned to the user when the non-droppable system floor alone meets
-# or exceeds the context token budget, so the request is not sent to the model
-# at all (incident #11908: warning-only let a 563K-char system prompt reach
-# the provider against a 40K-token budget).
-turn-system-floor-exceeds-budget-error = This request was not sent: the system prompt and tool definitions alone ({$floor} tokens) exceed this agent's context budget ({$budget} tokens). Raise [runtime_profiles.<name>] max_context_tokens or shrink the system prompt (workspace bootstrap files, enabled tools, skills).
 # Refusal returned when the ingress policy layer (RFC #6971) drops an inbound
 # turn before it reaches the model. Unreachable under the default `Loop` policy
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+# Returned to the model for a later tool call in the same reply as a question
+# that waits for a user response, so nothing runs before the answer is known.
+turn-tool-skipped-after-question = Skipped because an earlier tool call in this reply waits for the user's answer. Review that result and re-issue this call if it is still needed.
 turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.

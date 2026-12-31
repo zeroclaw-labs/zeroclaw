@@ -318,6 +318,7 @@ impl LiveConfigAuthority {
         AgentExecutionCapability {
             config: self.live_handle(),
             agent_lifecycle: self.agent_lifecycle(),
+            scheduled_owner: None,
         }
     }
 
@@ -426,6 +427,10 @@ pub enum AgentExecutionError {
 pub struct AgentExecutionCapability {
     config: LiveConfigHandle,
     agent_lifecycle: AgentLifecycleCoordinator,
+    // A scheduled registry (a cron job's or a headless SOP step's) may retain
+    // the workspace and stricter exclusions installed on this exact policy.
+    // Never grant that scope to a child with a policy of its own.
+    scheduled_owner: Option<(Arc<str>, std::sync::Weak<crate::security::SecurityPolicy>)>,
 }
 
 /// An admitted target snapshot and its owned lifecycle lease. Clones share
@@ -544,7 +549,20 @@ impl AgentExecutionCapability {
         Self {
             config,
             agent_lifecycle,
+            scheduled_owner: None,
         }
+    }
+
+    pub(crate) fn owns_scheduled_policy(
+        &self,
+        alias: &str,
+        policy: &Arc<crate::security::SecurityPolicy>,
+    ) -> bool {
+        self.scheduled_owner
+            .as_ref()
+            .is_some_and(|(owner, registered)| {
+                owner.as_ref() == alias && registered.ptr_eq(&Arc::downgrade(policy))
+            })
     }
 
     pub fn config_handle(&self) -> LiveConfigHandle {
@@ -608,6 +626,15 @@ impl AgentExecutionCapability {
 }
 
 impl AgentExecutionAdmission {
+    pub(crate) fn scheduled_registry_capability(
+        &self,
+        policy: &Arc<crate::security::SecurityPolicy>,
+    ) -> AgentExecutionCapability {
+        let mut capability = self.capability();
+        capability.scheduled_owner = Some((Arc::from(self.alias()), Arc::downgrade(policy)));
+        capability
+    }
+
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.config)
     }

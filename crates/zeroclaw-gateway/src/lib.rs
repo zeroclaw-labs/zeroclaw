@@ -118,17 +118,14 @@ const ENFILE: i32 = 23; // too many open files (system-wide)
 
 fn is_recoverable_accept_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    if matches!(
-        e.kind(),
-        ErrorKind::ConnectionAborted | ErrorKind::Interrupted | ErrorKind::WouldBlock
-    ) {
-        return true;
-    }
     #[cfg(unix)]
     if matches!(e.raw_os_error(), Some(EMFILE) | Some(ENFILE)) {
         return true;
     }
-    false
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::Interrupted | ErrorKind::WouldBlock
+    )
 }
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
