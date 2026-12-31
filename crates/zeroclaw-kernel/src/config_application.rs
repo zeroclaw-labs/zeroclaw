@@ -37,8 +37,18 @@ impl ConfigApplicationLedger {
         let paths = changed_paths.unwrap_or(&unknown);
         // A changed subtree invalidates earlier acknowledgements in it,
         // including removed aliases. Unrelated paths keep their real revision.
-        self.records
-            .retain(|(path, _), _| !paths.iter().any(|changed| path.starts_with(changed)));
+        self.records.retain(|(path, _), _| {
+            // A newly materialized channel family or alias can itself be
+            // the acknowledged path. Subsequent child edits supersede that
+            // whole-subtree claim too, including pending acknowledgements.
+            let channel_subtree = matches!(path.as_slice(),
+                [root, family] | [root, family, _]
+                    if root == "channels" && matches!(family.as_str(), "telegram" | "slack")
+            );
+            !paths.iter().any(|changed| {
+                path.starts_with(changed) || (channel_subtree && changed.starts_with(path))
+            })
+        });
         for path in paths {
             self.records.insert(
                 (path.clone(), ConfigApplicationTarget::Daemon),

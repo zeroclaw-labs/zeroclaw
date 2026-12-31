@@ -93,6 +93,79 @@ impl std::fmt::Display for ChannelUpdateRefused {
 
 impl std::error::Error for ChannelUpdateRefused {}
 
+/// One installed channel supervisor. Preparation may reserve capacity or
+/// validate a route but cannot change a listener before publication. The writer
+/// lock is held here, so preparation must not wait for another config writer.
+#[async_trait::async_trait]
+pub trait ListenerOwner: Send + Sync {
+    /// The path is the exact [channels, family, alias, enabled] target, even
+    /// when the semantic change added a whole alias. Return None to retain
+    /// the normal channel retirement path. An error refuses the edit, and its
+    /// text goes to the log, not to the client.
+    async fn prepare(
+        &self,
+        current: &Config,
+        next: &Config,
+        path: &[String],
+    ) -> Result<Option<PreparedListener>, &'static str>;
+}
+
+/// After publication the supervisor takes responsibility for the receipt.
+/// Dropping the prepared action before publication abandons any reservation.
+pub type PreparedListener = Box<dyn FnOnce(ListenerReceipt) + Send + Sync>;
+type ListenerOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn ListenerOwner>>>>;
+
+type ListenerMap = HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>>;
+type WeakListenerMap = std::sync::Weak<parking_lot::RwLock<ListenerMap>>;
+type LocalListenerHandles = Arc<parking_lot::Mutex<HashMap<String, Vec<WeakListenerMap>>>>;
+
+/// Acknowledgement of a single published listener change. The weak identity
+/// cannot keep a retired supervisor alive or acknowledge its successor.
+#[must_use]
+pub struct ListenerReceipt {
+    revision: zeroclaw_config::live::ConfigRevision,
+    path: Option<Vec<String>>,
+    results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
+    owner: std::sync::Weak<dyn ListenerOwner>,
+    slot: ListenerOwnerSlot,
+}
+
+impl ListenerReceipt {
+    fn current_owner(&self) -> Option<Arc<dyn ListenerOwner>> {
+        self.slot
+            .lock()
+            .as_ref()
+            .filter(|registered| registered.ptr_eq(&self.owner))?
+            .upgrade()
+    }
+
+    /// Confirm only after the listener has actually entered or left service.
+    pub fn complete(mut self, applied: bool) {
+        self.finish(applied);
+    }
+
+    fn finish(&mut self, applied: bool) {
+        let Some(path) = self.path.take() else { return };
+        let current = self.slot.lock();
+        let applied = applied
+            && current.as_ref().is_some_and(|registered| {
+                registered.ptr_eq(&self.owner) && registered.strong_count() > 0
+            });
+        self.results.lock().complete(
+            self.revision,
+            &ConfigApplicationTarget::Daemon,
+            &[path],
+            applied,
+        );
+    }
+}
+
+impl Drop for ListenerReceipt {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
+}
+
 /// An installed listener can check a replacement for the same bot before
 /// the writer touches disk. Raw channel credentials never enter status.
 #[async_trait::async_trait]
@@ -111,7 +184,8 @@ pub trait TelegramRotation: Send + Sync {
 
 /// Drop on refusal, validation failure, or a failed save. Installation is a
 /// synchronous change to the live adapter after the commit is published.
-pub type PreparedTelegramRotation = Box<dyn FnOnce() + Send + Sync>;
+pub type PreparedChannelUpdate = Box<dyn FnOnce() + Send + Sync>;
+pub type PreparedTelegramRotation = PreparedChannelUpdate;
 type TelegramOwners =
     Arc<parking_lot::Mutex<HashMap<String, std::sync::Weak<dyn TelegramRotation>>>>;
 
@@ -137,6 +211,10 @@ pub struct LiveConfigAuthority {
     agent_lifecycle: AgentLifecycleCoordinator,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
     telegram_owners: TelegramOwners,
+    listener_owner: ListenerOwnerSlot,
+    // Trusted local sessions own their own tool maps. Keep only weak
+    // subscriptions, never an agent, a channel or another routing table.
+    local_listener_handles: LocalListenerHandles,
 }
 
 impl LiveConfigAuthority {
@@ -150,6 +228,8 @@ impl LiveConfigAuthority {
             agent_lifecycle: AgentLifecycleCoordinator::default(),
             application_results: Arc::default(),
             telegram_owners: Arc::default(),
+            listener_owner: Arc::default(),
+            local_listener_handles: Arc::default(),
         }
     }
 
@@ -204,6 +284,8 @@ impl LiveConfigAuthority {
             agent_lifecycle: AgentLifecycleCoordinator::with_ownership(ownership),
             application_results: Arc::default(),
             telegram_owners: Arc::default(),
+            listener_owner: Arc::default(),
+            local_listener_handles: Arc::default(),
         }
     }
 
@@ -212,6 +294,93 @@ impl LiveConfigAuthority {
     /// one pair and exposes no write path.
     pub fn live_handle(&self) -> LiveConfigHandle {
         self.live.handle()
+    }
+
+    /// The supervisor owns its strong reference and registers under the
+    /// config writer lock. Replacement ends the prior registration.
+    pub fn register_listener_owner(&self, owner: Arc<dyn ListenerOwner>) {
+        *self.listener_owner.lock() = Some(Arc::downgrade(&owner));
+    }
+
+    /// Serialize the registry lookup, initial population and subscription
+    /// with the refresh below. An empty initial map still needs updates
+    /// when the first listener starts.
+    #[doc(hidden)]
+    pub fn populate_local_listener_handles(
+        &self,
+        alias: &str,
+        handles: &crate::agent::agent::AgentChannelHandles,
+        factory: impl FnOnce() -> ListenerMap,
+    ) {
+        let mut sessions = self.local_listener_handles.lock();
+        let channels = factory();
+        sessions.retain(|_, maps| {
+            maps.retain(|map| map.strong_count() != 0);
+            !maps.is_empty()
+        });
+        let maps = sessions.entry(alias.to_owned()).or_default();
+        for handle in [
+            handles.ask_user.as_ref(),
+            handles.channel_room.as_ref(),
+            Some(&handles.reaction),
+            handles.poll.as_ref(),
+            handles.escalate.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let weak = Arc::downgrade(handle);
+            if !maps.iter().any(|registered| registered.ptr_eq(&weak)) {
+                let mut active = handle.write();
+                for (name, channel) in &channels {
+                    active
+                        .entry(name.clone())
+                        .or_insert_with(|| Arc::clone(channel));
+                }
+                maps.push(weak);
+            }
+        }
+    }
+
+    /// Publish the new channel registry and release its write guard BEFORE
+    /// calling this method with the captured, agent-filtered old and new
+    /// maps. A racing session either saw the new registry or is subscribed
+    /// in time for this refresh. Never wait for an agent's current prompt.
+    pub fn refresh_local_listener_handles(
+        &self,
+        maps: impl Fn(&str) -> (ListenerMap, ListenerMap),
+    ) {
+        let mut sessions = self.local_listener_handles.lock();
+        sessions.retain(|alias, handles| {
+            let mut changes = None;
+            handles.retain(|handle| {
+                let Some(handle) = handle.upgrade() else {
+                    return false;
+                };
+                let (before, after) = changes.get_or_insert_with(|| maps(alias));
+                let mut active = handle.write();
+                for (key, old) in before.iter() {
+                    if let Some(entry) = active.get_mut(key)
+                        && Arc::ptr_eq(entry, old)
+                    {
+                        if let Some(new) = after.get(key) {
+                            *entry = Arc::clone(new);
+                        } else {
+                            active.remove(key);
+                        }
+                    }
+                }
+                // Do not restore an intentionally withheld old entry or
+                // overwrite a foreign sender with the same name.
+                for (key, new) in after.iter() {
+                    if !before.contains_key(key) && !active.contains_key(key) {
+                        active.insert(key.clone(), Arc::clone(new));
+                    }
+                }
+                true
+            });
+            !handles.is_empty()
+        });
     }
 
     /// The receive loop registers under the writer lock. Its local lease is
@@ -337,6 +506,7 @@ impl LiveConfigAuthority {
             application_results: Arc::clone(&self.application_results),
             application_attempts: Vec::new(),
             telegram_owners: self.telegram_owners.clone(),
+            listener_owner: self.listener_owner.clone(),
         })
     }
 
@@ -1650,6 +1820,76 @@ pub struct ConfigCommit {
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
     application_attempts: Vec<(ConfigApplicationTarget, Vec<Vec<String>>)>,
     telegram_owners: TelegramOwners,
+    listener_owner: ListenerOwnerSlot,
+}
+
+/// Adding the first member of a skipped-empty map changes the family
+/// subtree. Expand it only when it unambiguously names one new listener.
+fn listener_target(current: &Config, next: &Config, path: &[String]) -> Option<Vec<String>> {
+    fn changed_alias<'a, T>(
+        old: &HashMap<String, T>,
+        new: &'a HashMap<String, T>,
+        rest: &'a [String],
+        enabled: impl Fn(&T) -> bool,
+    ) -> Option<&'a str> {
+        match rest {
+            [alias, field] if field == "enabled" => {
+                (enabled(old.get(alias)?) != enabled(new.get(alias)?)).then_some(alias)
+            }
+            [alias] if !old.contains_key(alias) && enabled(new.get(alias)?) => Some(alias),
+            [] if old.is_empty() && new.len() == 1 => {
+                let (alias, channel) = new.iter().next()?;
+                enabled(channel).then_some(alias)
+            }
+            _ => None,
+        }
+    }
+
+    let [root, family, rest @ ..] = path else {
+        return None;
+    };
+    if root != "channels" {
+        return None;
+    }
+    let alias = match family.as_str() {
+        "telegram" => changed_alias(
+            &current.channels.telegram,
+            &next.channels.telegram,
+            rest,
+            |c| c.enabled,
+        )?,
+        "slack" => changed_alias(&current.channels.slack, &next.channels.slack, rest, |c| {
+            c.enabled
+        })?,
+        _ => return None,
+    };
+    // The environment lookup is dotted. Do not conflate component boundaries.
+    if alias.is_empty()
+        || alias.contains('.')
+        || current.prop_is_env_overridden(&format!("channels.{family}.{alias}.enabled"))
+    {
+        return None;
+    }
+    // A whole-alias addition is not a toggle on an installed adapter.
+    // Require a complete candidate before presenting it to a supervisor.
+    if rest.len() < 2 {
+        match family.as_str() {
+            "telegram" => next
+                .channels
+                .telegram
+                .get(alias)?
+                .validate_bot_token(alias)
+                .ok()?,
+            "slack" => drop(next.channels.slack.get(alias)?.resolved_bot_token()?),
+            _ => return None,
+        }
+    }
+    Some(vec![
+        root.clone(),
+        family.clone(),
+        alias.to_owned(),
+        "enabled".into(),
+    ])
 }
 
 impl ConfigCommit {
@@ -1688,6 +1928,72 @@ impl ConfigCommit {
         })
     }
 
+    /// Common supervised path for ordinary HTTP and RPC channel writes.
+    /// Keep the original semantic path in the ledger, including additions.
+    pub async fn prepare_channel_update(
+        &mut self,
+        current: &Config,
+        next: &Config,
+    ) -> Result<Option<PreparedChannelUpdate>, ChannelUpdateRefused> {
+        let registration = self.listener_owner.lock().clone();
+        if registration.is_none() && self.telegram_owners.lock().is_empty() {
+            return Ok(None);
+        }
+        let Ok(paths) = Config::semantic_changed_paths(current, next) else {
+            return Ok(None);
+        };
+        let [path] = paths.as_slice() else {
+            return Ok(None);
+        };
+        let Some(target) = listener_target(current, next, path) else {
+            return self.prepare_telegram_rotation_at(current, next, path).await;
+        };
+        let Some(identity) = registration else {
+            return Ok(None);
+        };
+        let Some(owner) = identity.upgrade() else {
+            return Ok(None);
+        };
+        let refuse = |cause| {
+            let channel = target.get(1..3).unwrap_or_default().join(".");
+            ChannelUpdateRefused::log(channel, cause)
+        };
+        let prepared = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            owner.prepare(current, next, &target),
+        )
+        .await
+        .map_err(|_| refuse("Channel listener preparation timed out"))?
+        .map_err(refuse)?;
+        let Some(activate) = prepared else {
+            return Ok(None);
+        };
+        drop(owner);
+        let receipt = ListenerReceipt {
+            revision: self
+                .next_revision()
+                .map_err(|_| refuse("Config revision unavailable"))?,
+            path: Some(path.clone()),
+            results: self.application_results.clone(),
+            owner: identity,
+            slot: self.listener_owner.clone(),
+        };
+        if receipt.current_owner().is_none() {
+            return Err(refuse(
+                "Channel supervisor changed while preparing the update",
+            ));
+        }
+        self.register_application(ConfigApplicationTarget::Daemon, vec![path.clone()]);
+        let live = self.live.clone();
+        Ok(Some(Box::new(move || {
+            if live.published_revision() == receipt.revision
+                && let Some(_owner) = receipt.current_owner()
+            {
+                activate(receipt);
+            }
+        })))
+    }
+
     /// Only one changed token on an already enabled alias can qualify.
     /// Structural and mixed writes retain normal retirement. Never send the
     /// credential to an adapter under a different alias or configuration.
@@ -1705,7 +2011,16 @@ impl ConfigCommit {
         let [path] = changed.as_slice() else {
             return Ok(None);
         };
-        let [root, family, alias, field] = path.as_slice() else {
+        self.prepare_telegram_rotation_at(current, next, path).await
+    }
+
+    async fn prepare_telegram_rotation_at(
+        &self,
+        current: &Config,
+        next: &Config,
+        path: &[String],
+    ) -> Result<Option<PreparedTelegramRotation>, ChannelUpdateRefused> {
+        let [root, family, alias, field] = path else {
             return Ok(None);
         };
         if root != "channels" || family != "telegram" || field != "bot_token" {
@@ -1760,7 +2075,7 @@ impl ConfigCommit {
             .map_err(|_| refuse("Config revision unavailable"))?;
         let live = self.live.clone();
         let results = self.application_results.clone();
-        let path = path.clone();
+        let path = path.to_vec();
         Ok(Some(Box::new(move || {
             let mut ledger = results.lock();
             if live.published_revision() != revision {
@@ -2021,6 +2336,67 @@ mod tests {
         assert!(!logged.to_string().contains("TEST-TOKEN"), "{logged}");
     }
 
+    #[tokio::test]
+    async fn listener_refusal_keeps_its_cause_in_the_log() {
+        struct Refusing;
+        #[async_trait::async_trait]
+        impl ListenerOwner for Refusing {
+            async fn prepare(
+                &self,
+                _: &Config,
+                _: &Config,
+                _: &[String],
+            ) -> Result<Option<PreparedListener>, &'static str> {
+                Err("fixture cause")
+            }
+        }
+        let mut config = Config::default();
+        config.channels.slack.insert(
+            "refused_listener".into(),
+            zeroclaw_config::schema::SlackConfig {
+                bot_token: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
+        let mut candidate = config.clone();
+        candidate
+            .channels
+            .slack
+            .get_mut("refused_listener")
+            .unwrap()
+            .enabled = true;
+        let authority = LiveConfigAuthority::for_tests(config.clone());
+        let owner = Arc::new(Refusing);
+        authority.register_listener_owner(owner.clone());
+        let mut commit = authority.begin_config_commit().await.unwrap();
+
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let refusal = commit
+            .prepare_channel_update(&config, &candidate)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args(
+                "channel-update-refused",
+                &[("channel", "slack.refused_listener")],
+            )
+        );
+        assert!(!refusal.contains("fixture cause"), "{refusal}");
+        let logged = loop {
+            let event = events.try_recv().expect("the refusal must be logged");
+            if event["attributes"]["channel"] == "slack.refused_listener" {
+                break event;
+            }
+        };
+        assert_eq!(logged["attributes"]["error"], "fixture cause");
+    }
+
     #[test]
     fn refusals_follow_the_active_locale() {
         const CHILD_ENV: &str = "ZEROCLAW_CONFIG_REFUSAL_LOCALE_TEST_CHILD";
@@ -2067,6 +2443,205 @@ mod tests {
             assert_ne!(
                 refusal,
                 crate::i18n::get_english_cli_string_with_args(key, &args)
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_listener_registration_covers_the_factory_read_and_prunes_dead_maps() {
+        use crate::agent::agent::AgentChannelHandles;
+        let authority = LiveConfigAuthority::for_tests(Config::default());
+        let handles = AgentChannelHandles::default();
+        let captured = std::sync::Barrier::new(2);
+        let release = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                authority.populate_local_listener_handles("desk", &handles, || {
+                    captured.wait();
+                    release.wait();
+                    ListenerMap::new()
+                });
+            });
+            captured.wait();
+            let guarded = authority.local_listener_handles.try_lock().is_none();
+            let refresh = scope.spawn(|| {
+                let seen = std::cell::Cell::new(0);
+                authority.refresh_local_listener_handles(|alias| {
+                    assert_eq!(alias, "desk");
+                    seen.set(seen.get() + 1);
+                    (ListenerMap::new(), ListenerMap::new())
+                });
+                seen.get()
+            });
+            release.wait();
+            assert!(guarded);
+            assert_eq!(refresh.join().unwrap(), 1);
+        });
+        // No second registration on a repeat population, no ownership of
+        // the map after the caller releases the session.
+        authority.populate_local_listener_handles("desk", &handles, ListenerMap::new);
+        assert_eq!(authority.local_listener_handles.lock()["desk"].len(), 1);
+        let weak = Arc::downgrade(&handles.reaction);
+        drop(handles);
+        assert!(weak.upgrade().is_none());
+        authority.refresh_local_listener_handles(|_| panic!("retired session"));
+        assert!(authority.local_listener_handles.lock().is_empty());
+    }
+
+    #[derive(Default)]
+    struct ListenerProbe {
+        receipts: Arc<parking_lot::Mutex<Vec<ListenerReceipt>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ListenerOwner for ListenerProbe {
+        async fn prepare(
+            &self,
+            _: &Config,
+            _: &Config,
+            path: &[String],
+        ) -> Result<Option<PreparedListener>, &'static str> {
+            assert_eq!(path, ["channels", "telegram", "desk", "enabled"]);
+            let receipts = self.receipts.clone();
+            Ok(Some(Box::new(move |receipt| receipts.lock().push(receipt))))
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_listener_only_prepares_unambiguous_configured_targets() {
+        let authority = LiveConfigAuthority::for_tests(Config::default());
+        let probe = Arc::new(ListenerProbe::default());
+        authority.register_listener_owner(probe.clone());
+        let mut writer = authority.begin_config_commit().await.unwrap();
+        let current = writer.current_config();
+        let mut candidate = current.clone();
+        candidate
+            .channels
+            .telegram
+            .insert("desk".into(), Default::default());
+        assert!(
+            writer
+                .prepare_channel_update(&current, &candidate)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        candidate.channels.telegram.get_mut("desk").unwrap().enabled = true;
+        assert!(
+            writer
+                .prepare_channel_update(&current, &candidate)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        candidate
+            .channels
+            .telegram
+            .get_mut("desk")
+            .unwrap()
+            .bot_token = "41:fixture".into();
+        candidate.channels.cli = !current.channels.cli;
+        assert!(
+            writer
+                .prepare_channel_update(&current, &candidate)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        candidate.channels.cli = current.channels.cli;
+        candidate
+            .channels
+            .telegram
+            .insert("other".into(), Default::default());
+        assert!(
+            writer
+                .prepare_channel_update(&current, &candidate)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        candidate.channels.telegram.remove("other");
+        let activate = writer
+            .prepare_channel_update(&current, &candidate)
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = writer.next_revision().unwrap();
+        assert!(probe.receipts.lock().is_empty());
+        writer.publish(revision, candidate).unwrap();
+        activate();
+        let first = authority.application_status();
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].path, ["channels", "telegram"]);
+        assert_eq!(
+            first.records[0].outcome,
+            crate::config_application::ConfigApplicationOutcome::Pending
+        );
+        let receipt = probe.receipts.lock().pop().unwrap();
+        drop(writer);
+
+        // A newer child edit invalidates the older whole-family claim.
+        let writer = authority.begin_config_commit().await.unwrap();
+        let mut next = writer.current_config();
+        next.channels.telegram.get_mut("desk").unwrap().enabled = false;
+        writer
+            .publish(writer.next_revision().unwrap(), next)
+            .unwrap();
+        receipt.complete(true);
+        let after = authority.application_status();
+        assert_eq!(after.records.len(), 1);
+        assert_eq!(
+            after.records[0].path,
+            ["channels", "telegram", "desk", "enabled"]
+        );
+        assert_eq!(
+            after.records[0].outcome,
+            crate::config_application::ConfigApplicationOutcome::QueuedForReload
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_listener_retirement_before_and_after_activation_rejects_the_receipt() {
+        use crate::config_application::ConfigApplicationOutcome;
+        for replace_before_activation in [true, false] {
+            let mut config = Config::default();
+            config.channels.telegram.insert(
+                "desk".into(),
+                zeroclaw_config::schema::TelegramConfig {
+                    bot_token: "41:fixture".into(),
+                    ..Default::default()
+                },
+            );
+            let authority = LiveConfigAuthority::for_tests(config);
+            let probe = Arc::new(ListenerProbe::default());
+            authority.register_listener_owner(probe.clone());
+            let mut writer = authority.begin_config_commit().await.unwrap();
+            let current = writer.current_config();
+            let mut next = current.clone();
+            next.channels.telegram.get_mut("desk").unwrap().enabled = true;
+            let activate = writer
+                .prepare_channel_update(&current, &next)
+                .await
+                .unwrap()
+                .unwrap();
+            writer
+                .publish(writer.next_revision().unwrap(), next)
+                .unwrap();
+            let replacement = Arc::new(ListenerProbe::default());
+            if replace_before_activation {
+                authority.register_listener_owner(replacement.clone());
+                activate();
+                assert!(probe.receipts.lock().is_empty());
+            } else {
+                activate();
+                let receipt = probe.receipts.lock().pop().unwrap();
+                authority.register_listener_owner(replacement.clone());
+                receipt.complete(true);
+            }
+            assert!(replacement.receipts.lock().is_empty());
+            assert_eq!(
+                authority.application_status().records[0].outcome,
+                ConfigApplicationOutcome::Rejected
             );
         }
     }
