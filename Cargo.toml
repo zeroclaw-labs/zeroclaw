@@ -30,6 +30,7 @@ members = [
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
   "crates/zeroclaw-session-host",
+  "crates/zeroclaw-skills",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
@@ -105,6 +106,7 @@ zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-session-host = { path = "crates/zeroclaw-session-host", version = "0.9.1" }
+zeroclaw-skills = { path = "crates/zeroclaw-skills", version = "0.9.1" }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }

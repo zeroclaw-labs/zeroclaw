@@ -15361,6 +15361,7 @@ dependencies = [
  "zeroclaw-security",
  "zeroclaw-service",
  "zeroclaw-session-host",
+ "zeroclaw-skills",
  "zeroclaw-sop-graph",
  "zeroclaw-spawn",
  "zeroclaw-tls",
@@ -15444,6 +15445,44 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-infra",
  "zeroclaw-kernel",
+]
+
+[[package]]
+name = "zeroclaw-skills"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cap-fs-ext",
+ "cap-std",
+ "chrono",
+ "console",
+ "directories",
+ "parking_lot",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "uuid",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
+ "zeroclaw-log",
+ "zeroclaw-memory",
+ "zeroclaw-observability",
+ "zeroclaw-plugins",
+ "zeroclaw-providers",
+ "zeroclaw-security",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
+ "zeroclaw-tools",
 ]
 
 [[package]]
