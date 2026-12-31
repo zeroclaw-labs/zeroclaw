@@ -224,12 +224,44 @@ impl Tool for SkillShellTool {
 
         reapply_command_env(&mut cmd, builder_env);
 
-        Ok(zeroclaw_kernel::tools::shell::run_shell_command(
-            cmd,
-            self.timeout_secs,
-            self.security.shell_max_memory_mb,
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(self.timeout_secs),
+            cmd.output(),
         )
-        .await)
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error.to_string()),
+                });
+            }
+            Err(_) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "skill shell command timed out after {}s",
+                        self.timeout_secs
+                    )),
+                });
+            }
+        };
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&stderr);
+        }
+        Ok(ToolResult {
+            success: output.status.success(),
+            output: ToolOutput::text(text),
+            error: (!output.status.success()).then(|| format!("exit status: {}", output.status)),
+        })
     }
 }
 
