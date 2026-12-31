@@ -170,6 +170,7 @@ async fn handle_socket(
         (operator_check.is_some() || pairing_subject.is_some()).then(|| {
             let pairing = Arc::clone(&state.pairing);
             let operator_check = operator_check.clone();
+            let pairing_subject = pairing_subject.clone();
             Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
                 crate::api_codex_usage::operator(
                     &pairing,
@@ -194,7 +195,7 @@ async fn handle_socket(
             state.config.clone(),
             state.agent_lifecycle.clone(),
             acp_config,
-            output_tx,
+            output_tx.clone(),
             store,
         )
         .with_canvas_store(canvas_store)
@@ -208,7 +209,7 @@ async fn handle_socket(
             state.config.clone(),
             state.agent_lifecycle.clone(),
             acp_config,
-            output_tx,
+            output_tx.clone(),
         )
         .with_canvas_store(canvas_store)
         .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
@@ -238,7 +239,8 @@ async fn handle_socket(
     let server = Arc::new(server);
     let custom_output_tx = output_tx.clone();
 
-    let server_task = zeroclaw_spawn::spawn!(Arc::clone(&server).run_messages(input_rx));
+    let server_for_task = Arc::clone(&server);
+    let server_task = zeroclaw_spawn::spawn!(server_for_task.run_messages(input_rx));
 
     let output_task = zeroclaw_spawn::spawn!(async move {
         while let Some(line) = output_rx.recv().await {
