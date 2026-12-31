@@ -1,18 +1,18 @@
 //! Cross-subsystem tests exercising `ScopedToolRegistry::assemble` together
 //! with the default `skills` runtime port.
 
-use crate::ports::skills::{Skill, SkillTool};
-use crate::security::SecurityPolicy;
-use crate::tools::scoped::{
-    ScopedAssembled, ScopedAssembly, ScopedToolRegistry, tool_allowed_in_context_for_test,
-};
-use crate::tools::{self, AllToolsResult, Tool, ToolResult};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroclaw_api::memory_traits::PrincipalScope;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, RuntimeProfileConfig};
+use zeroclaw_kernel::ports::skills::{Skill, SkillTool};
+use zeroclaw_kernel::tools::scoped::{
+    ScopedAssembled, ScopedAssembly, ScopedToolRegistry, tool_allowed_in_context_for_test,
+};
+use zeroclaw_kernel::tools::{self, AllToolsResult, Tool, ToolResult};
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
+use zeroclaw_security::security::SecurityPolicy;
 
 zeroclaw_api::mock_tool_attribution!(CountingTool);
 
@@ -79,7 +79,7 @@ async fn assemble_pipeline(
         security: &security,
         built: built_with_counting_tools(calls, &["shell", "file_write"]),
         skills,
-        runtime: Arc::new(crate::platform::NativeRuntime::new()),
+        runtime: Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
         caller_allowed,
         connect_mcp: false,
         connect_peripherals: false,
@@ -231,7 +231,7 @@ async fn assert_principal_binding_actual_captures(acp_delivery: bool) {
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "default",
-        Arc::new(crate::platform::NativeRuntime::new()),
+        Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
         Arc::clone(&original),
         None,
         None,
@@ -276,7 +276,7 @@ async fn assert_principal_binding_actual_captures(acp_delivery: bool) {
         security: &security,
         built,
         skills: std::slice::from_ref(&skill),
-        runtime: Arc::new(crate::platform::NativeRuntime::new()),
+        runtime: Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
         caller_allowed: None,
         connect_mcp: false,
         connect_peripherals: false,
@@ -425,7 +425,7 @@ async fn scoped_assembly_threads_configured_nat64_prefixes_to_skill_http() {
         security: &security,
         built: AllToolsResult::with_tools_for_test(Vec::new()),
         skills: std::slice::from_ref(&skill),
-        runtime: Arc::new(crate::platform::NativeRuntime::new()),
+        runtime: Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
         caller_allowed: None,
         connect_mcp: false,
         connect_peripherals: false,
