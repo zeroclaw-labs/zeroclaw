@@ -69,6 +69,28 @@ mod tests {
     const AUTOM_PROVIDER: &str = "autom";
     const SOFYA_PROVIDER: &str = "sofya";
     const SEARCHAPI_PROVIDER: &str = "searchapi";
+    const TINYFISH_PROVIDER: &str = "tinyfish";
+
+    #[test]
+    fn duckduckgo_lite_requires_an_explicit_selection() {
+        for name in [
+            "duckduckgo-lite",
+            "duckduckgo_lite",
+            " DDG-Lite ",
+            "ddg_lite",
+        ] {
+            let resolved = resolve_web_search_provider(name);
+            assert_eq!(resolved.route, WebSearchProviderRoute::DuckDuckGoLite);
+            assert_eq!(resolved.canonical_provider, "duckduckgo-lite");
+            assert!(!resolved.used_fallback);
+        }
+        for name in ["", "default", "ddg", "duckduckgo"] {
+            let resolved = resolve_web_search_provider(name);
+            assert_eq!(resolved.route, WebSearchProviderRoute::DuckDuckGo);
+            assert_eq!(resolved.canonical_provider, "duckduckgo");
+            assert!(!resolved.used_fallback);
+        }
+    }
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -257,6 +279,21 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::SearchApi);
             assert_eq!(resolved.canonical_provider, SEARCHAPI_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_tinyfish() {
+        for alias in [
+            "tinyfish",
+            "tinyfish-search",
+            "tinyfish_search",
+            " TinyFish ",
+        ] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::TinyFish);
+            assert_eq!(resolved.canonical_provider, TINYFISH_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }

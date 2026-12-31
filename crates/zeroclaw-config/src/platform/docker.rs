@@ -29,6 +29,7 @@ pub struct DockerRuntime {
     config: DockerRuntimeConfig,
     /// Absolute launcher resolved by the TUI-aware runtime factory, when one
     /// was supplied. Ambient callers continue resolving at command build time.
+    #[cfg(unix)]
     resolved_launcher: Option<PathBuf>,
 }
 
@@ -36,10 +37,12 @@ impl DockerRuntime {
     pub fn new(config: DockerRuntimeConfig) -> Self {
         Self {
             config,
+            #[cfg(unix)]
             resolved_launcher: None,
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_resolved_launcher(
         config: DockerRuntimeConfig,
         resolved_launcher: Option<PathBuf>,
@@ -899,12 +902,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn docker_effective_path_uses_injected_absolute_entry() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("docker");
-        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
         let runtime = DockerRuntime::new(DockerRuntimeConfig {
             mount_workspace: false,
             ..DockerRuntimeConfig::default()

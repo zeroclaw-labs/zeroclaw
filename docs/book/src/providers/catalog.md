@@ -847,6 +847,18 @@ model = "deepseek-v4.1-flash-1017"
 api_key = "..."
 ```
 
+**Sidehop**: slot `sidehop`. OpenAI-compatible endpoint
+`https://api.sidehop.com/v1` with bearer-token auth.
+`GET https://api.sidehop.com/v1/models` lists available model IDs, prices and
+capabilities without a key. Create a key at
+[sidehop.com/dashboard/keys](https://sidehop.com/dashboard/keys/).
+
+```toml
+[providers.models.sidehop.default]
+model = "glm-5.3"
+api_key = "..."
+```
+
 **MartLLM**: slot `martllm`. OpenAI-compatible endpoint
 `https://api.martllm.com/v1` with bearer-token auth.
 `GET https://api.martllm.com/v1/models` lists available model IDs without a
@@ -882,6 +894,47 @@ model = "claude-sonnet-5.5"
 api_key = "..."
 ```
 
+**CommentLLM**: slot `commentllm`. Prepaid API access to abliterated
+open-weight models (GLM, DeepSeek, Kimi, Qwen, and Hy4) and one security
+build, for authorized security work, coding, and research under an
+[acceptable use policy](https://commentllm.com/legal/acceptable-use).
+OpenAI-compatible endpoint `https://api.commentllm.com/v1` with bearer-token
+auth. `GET https://api.commentllm.com/v1/models` lists available model IDs
+without a key. Browse the [models](https://commentllm.com/models) for limits
+and prices.
+
+```toml
+[providers.models.commentllm.default]
+model = "comment-deepseek-v4.1-flash"
+api_key = "..."
+```
+
+**DropRouter**: slot `droprouter`. Prepaid API for models from several labs on
+one key. DropRouter passes each request to a third-party supplier.
+OpenAI-compatible endpoint `https://droprouter.com/v1` with bearer-token auth.
+`GET https://droprouter.com/v1/models` lists model IDs without a key, including
+image, video, and embedding models. Browse the
+[models](https://droprouter.com/models) for limits and prices.
+
+```toml
+[providers.models.droprouter.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
+**Guts Verse**: slot `gutsverse`. API gateway for models from several labs on
+one key. Guts Verse passes each request to a third-party provider that runs the
+model. OpenAI-compatible endpoint `https://api.gutsverse.com/v1` with
+bearer-token auth. `GET https://api.gutsverse.com/v1/models` lists model IDs,
+context lengths, and prices without a key; the list also includes image models.
+Create a key in the [console](https://gutsverse.com/console).
+
+```toml
+[providers.models.gutsverse.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a
@@ -890,6 +943,20 @@ key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
 ```toml
 [providers.models.synap402.default]
 model = "deepseek/deepseek-v4-flash"
+api_key = "..."
+```
+
+**OakLM**: slot `oaklm`. OpenAI-compatible endpoint
+`https://api.oaklm.com/v1` with bearer-token auth. It is a third-party gateway
+for text models, paid from prepaid credit or with a 30-day plan.
+`GET https://api.oaklm.com/v1/models` requires a key and lists model IDs with
+context windows, output limits and prices. Models and prices are also on
+[oaklm.com/models](https://oaklm.com/models). Create a key at
+[oaklm.com](https://oaklm.com/#keys).
+
+```toml
+[providers.models.oaklm.default]
+model = "deepseek-v4.1-flash-1214"
 api_key = "..."
 ```
 
@@ -911,6 +978,48 @@ api_key = "..."
 To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
+
+**AI API (aiapi.network)**: slot `aiapi_network`. Hosted API that serves models
+from several labs, with prepaid credit and optional monthly limits on each key
+or sub-key. OpenAI-compatible endpoint `https://api.aiapi.network/v1` with
+bearer-token auth. `GET /v1/models` requires a key, so the model picker stays
+empty until you paste a credential. It lists every model the key can use,
+including image, video, audio and embedding models, so pick a text model. Browse
+the [models](https://aiapi.network/models) for model IDs, or see the
+[quickstart](https://docs.aiapi.network/quickstart) to create a key.
+Native tool calling is on by default and vision is off, the reverse of a
+`custom` alias. Set `vision = true` on aliases using a model that accepts
+images, and `native_tools = false` for a model without tool support.
+
+```toml
+[providers.models.aiapi_network.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
+To bridge an existing `AI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__aiapi_network__default__api_key="$AI_API_KEY"`.
+
+**AI/ML API**: slot `aimlapi`. An OpenAI-compatible gateway to chat models
+from OpenAI, Anthropic, Google, DeepSeek, Qwen and other labs under one key.
+The endpoint is `https://api.aimlapi.com/v1` with bearer-token auth.
+`GET https://api.aimlapi.com/v1/models` is public; the model picker lists the
+entries whose `type` is `openai/chat-completions`. Current models and prices
+are on [aimlapi.com/models](https://aimlapi.com/models). Create a key at
+[aimlapi.com/app/keys](https://aimlapi.com/app/keys). Set `vision = true` on
+aliases using multimodal models such as `openai/gpt-6-luna`.
+
+```toml
+[providers.models.aimlapi.default]
+model = "openai/gpt-6-luna"
+api_key = "..."
+vision = true
+```
+
+To bridge an existing `AIMLAPI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__aimlapi__default__api_key="$AIMLAPI_API_KEY"`.
 
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.

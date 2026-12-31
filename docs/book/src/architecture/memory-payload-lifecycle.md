@@ -113,6 +113,11 @@ when the turn has no safe session scope or is not user-initiated. Generic memory
 loading filters autosave noise and relevance, but does not by itself enforce
 that channel-loop Conversation exclusion.
 
+Maximal marginal relevance (MMR) reranking breaks ties in favor of the
+earlier candidate in relevance order. With `mmr_lambda = 1.0`, a scoreless
+recall keeps the backend's order, so a newest-first list stays newest first
+when the result is limited.
+
 With `rerank_enabled = true` and `rerank_strategy = "external"`, one more
 party sees memory: the endpoint in `[memory.external_rerank]` receives the
 recall query and the text of the candidate memories, after the scope,
@@ -145,6 +150,11 @@ current turn a new memory. Review prompt-assembly changes by asking:
   remain filtered;
 - whether anything new receives memory text before the final selection;
 - whether the user or operator can see when older context was removed.
+
+The interactive CLI keeps the injected block for the current request and
+its retries. It removes that block before retaining the turn for the next
+request or saving the session file. User-authored text and the assistant's
+reply remain part of the transcript.
 
 ## Session history and trimming
 
