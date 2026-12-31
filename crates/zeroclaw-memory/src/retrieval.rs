@@ -49,6 +49,7 @@ struct RetrievalCacheKey {
     namespace: Option<String>,
     since: Option<String>,
     until: Option<String>,
+    prompt_only: bool,
     // None delegates to the backend default, which this layer does not own.
     search_mode: Option<SearchMode>,
 }
@@ -62,6 +63,7 @@ impl RetrievalCacheKey {
             namespace: namespace.map(str::to_string),
             since: options.since.map(str::to_string),
             until: options.until.map(str::to_string),
+            prompt_only: false,
             search_mode: options.search_mode,
         }
     }
@@ -215,14 +217,20 @@ impl RetrievalPipeline {
         limit: usize,
         namespace: Option<&str>,
         options: RecallOptions<'_>,
+        prompt_only: bool,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         // The key has no allowlist dimension. Never serve a cross-agent
         // request from the cache for this handle's ordinary reads.
         if !self.config.cache_enabled || options.allowed_agent_ids.is_some() {
-            return self.backend_recall(query, limit, namespace, options).await;
+            return self
+                .backend_recall(query, limit, namespace, options, prompt_only)
+                .await;
         }
 
-        let ck = RetrievalCacheKey::new(query, limit, namespace, options);
+        // Prompt candidates exclude raw autosaves, so they never share a slot
+        // with an archive recall for the same query.
+        let mut ck = RetrievalCacheKey::new(query, limit, namespace, options);
+        ck.prompt_only = prompt_only;
         if let Some(cached) = self.check_cache(&ck) {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -237,7 +245,7 @@ impl RetrievalPipeline {
         // mutation turns the eventual store into a no-op (store_in_cache_if_current).
         let generation = self.generation.load(Ordering::SeqCst);
         let results = self
-            .backend_recall(query, limit, namespace, options)
+            .backend_recall(query, limit, namespace, options, prompt_only)
             .await?;
         if !results.is_empty() {
             self.store_in_cache_if_current(ck, results.clone(), generation);
@@ -252,7 +260,14 @@ impl RetrievalPipeline {
         limit: usize,
         namespace: Option<&str>,
         options: RecallOptions<'_>,
+        prompt_only: bool,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
+        if prompt_only {
+            return self
+                .memory
+                .recall_for_prompt(query, limit, options.session_id)
+                .await;
+        }
         match namespace {
             Some(ns) => {
                 self.memory
@@ -285,6 +300,7 @@ impl RetrievalPipeline {
             limit,
             namespace,
             RecallOptions::new(session_id, since, until),
+            false,
         )
         .await
     }
@@ -330,6 +346,18 @@ impl Memory for RetrievalPipeline {
             .await;
         self.invalidate_cache();
         result
+    }
+
+    async fn recall_for_prompt_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.memory
+            .recall_for_prompt_for_principal(scope, query, limit, session_id)
+            .await
     }
 
     async fn recall_for_principal(
@@ -433,6 +461,34 @@ impl Memory for RetrievalPipeline {
         result
     }
 
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.cached_recall(
+            query,
+            limit,
+            None,
+            RecallOptions::new(session_id, None, None),
+            true,
+        )
+        .await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.memory
+            .recall_for_prompt_for_agents(allowed_agent_ids, query, limit, session_id)
+            .await
+    }
+
     async fn recall(
         &self,
         query: &str,
@@ -446,6 +502,7 @@ impl Memory for RetrievalPipeline {
             limit,
             None,
             RecallOptions::new(session_id, since, until),
+            false,
         )
         .await
     }
@@ -456,7 +513,7 @@ impl Memory for RetrievalPipeline {
         limit: usize,
         options: RecallOptions<'_>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.cached_recall(query, limit, None, options).await
+        self.cached_recall(query, limit, None, options, false).await
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -646,6 +703,7 @@ impl Memory for RetrievalPipeline {
             limit,
             Some(namespace),
             RecallOptions::new(session_id, since, until),
+            false,
         )
         .await
     }
@@ -717,7 +775,7 @@ impl Memory for RetrievalPipeline {
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         let options = RecallOptions::new(session_id, since, until).for_agents(allowed_agent_ids);
-        self.cached_recall(query, limit, None, options).await
+        self.cached_recall(query, limit, None, options, false).await
     }
 
     async fn ensure_agent_uuid(&self, alias: &str) -> anyhow::Result<String> {

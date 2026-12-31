@@ -189,45 +189,6 @@ pub fn context_window_exceeded_from_error(err: &anyhow::Error) -> Option<&Contex
         .find_map(|source| source.downcast_ref::<ContextWindowExceeded>())
 }
 
-/// The non-droppable request floor meets or exceeds the operator's context
-/// token budget. The floor is the system messages plus the native tool
-/// definitions serialized into the same provider request — no history trim
-/// can remove either share — so the turn is refused before any provider call
-/// instead of dispatching a request the budget already rejects.
-#[derive(Debug)]
-pub struct SystemPromptFloorExceedsBudget {
-    /// The measured floor in tokens: system-prompt messages plus native tool
-    /// schema tokens when the request carries tool definitions.
-    pub system_floor_tokens: usize,
-    pub context_token_budget: usize,
-}
-
-impl std::fmt::Display for SystemPromptFloorExceedsBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&crate::i18n::get_required_cli_string_with_args(
-            "turn-system-floor-exceeds-budget-error",
-            &[
-                ("floor", &self.system_floor_tokens.to_string()),
-                ("budget", &self.context_token_budget.to_string()),
-            ],
-        ))
-    }
-}
-
-impl std::error::Error for SystemPromptFloorExceedsBudget {}
-
-impl SystemPromptFloorExceedsBudget {
-    /// Operator-facing remediation naming the measured floor and the resolved
-    /// budget; the log record and the refusal share this exact wording.
-    #[must_use]
-    pub fn remediation(&self) -> String {
-        crate::agent::history::context_floor_remediation(
-            self.system_floor_tokens,
-            self.context_token_budget,
-        )
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct StreamInterruptedAfterOutput {
     /// Conservative signal for manual follow-up, never permission to replay.
@@ -450,21 +411,6 @@ fn terminal_completion_error_message_with_renderer(
             "turn-context-window-exceeded-error"
         };
         return Some(render(key, &[]));
-    }
-    // The fail-closed budget refusal never reaches a provider, so a cron job
-    // that dies on it must surface the same remediation as an interactive
-    // turn instead of the generic provider-failure projection below.
-    if let Some(floor) = err
-        .chain()
-        .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-    {
-        return Some(render(
-            "turn-system-floor-exceeds-budget-error",
-            &[
-                ("floor", &floor.system_floor_tokens.to_string()),
-                ("budget", &floor.context_token_budget.to_string()),
-            ],
-        ));
     }
     // A refusal that is still the final cause sits beneath Reliable's
     // envelopes; it needs safety-specific guidance rather than the generic
@@ -768,23 +714,6 @@ mod tests {
         assert!(terminal_completion_error_message(&untyped, None).is_none());
     }
 
-    #[test]
-    fn system_floor_refusal_projects_its_remediation_at_terminal_completion() {
-        let error = anyhow::Error::new(SystemPromptFloorExceedsBudget {
-            system_floor_tokens: 143_448,
-            context_token_budget: 40_000,
-        });
-        let delivered = terminal_completion_error_message(&error, Some("cron-job"))
-            .expect("floor refusal must have a terminal projection");
-        assert_eq!(
-            delivered,
-            crate::i18n::get_required_cli_string_with_args(
-                "turn-system-floor-exceeds-budget-error",
-                &[("floor", "143448"), ("budget", "40000")],
-            ),
-        );
-    }
-
     /// When the refused window is the unconfigured-model compatibility stub,
     /// the refusal must not advise choosing a larger model: the window number
     /// was sized from the operator's budget, so raising `max_context_tokens`
@@ -813,39 +742,6 @@ mod tests {
         assert!(
             delivered.contains("max_context_tokens"),
             "the fallback-window remediation must name max_context_tokens: {delivered:?}"
-        );
-    }
-
-    /// The floor refusal must be a typed, user-communicable error: the turn
-    /// stops before the provider call and the delivered text names the
-    /// remediation instead of a raw diagnostic string.
-    #[test]
-    fn prompt_budget_cap_floor_refusal_is_typed_and_localized() {
-        let error = anyhow::Error::new(SystemPromptFloorExceedsBudget {
-            system_floor_tokens: 143_448,
-            context_token_budget: 40_000,
-        });
-        let typed = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("floor refusal must keep its typed cause");
-        assert_eq!(typed.system_floor_tokens, 143_448);
-        assert_eq!(typed.context_token_budget, 40_000);
-        let delivered = typed.to_string();
-        assert_eq!(
-            delivered,
-            crate::i18n::get_required_cli_string_with_args(
-                "turn-system-floor-exceeds-budget-error",
-                &[("floor", "143448"), ("budget", "40000")],
-            ),
-        );
-        assert!(
-            !delivered.is_empty() && !delivered.contains("Fluent"),
-            "floor refusal must render a real localized message: {delivered:?}"
-        );
-        assert!(
-            delivered.contains("143448") && delivered.contains("40000"),
-            "floor refusal must interpolate the measured floor and budget: {delivered:?}"
         );
     }
 

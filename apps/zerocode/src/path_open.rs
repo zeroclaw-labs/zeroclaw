@@ -442,7 +442,7 @@ impl ExistsProbe {
 
 /// Block until background existence checks settle, so tests can render twice
 /// and see real files linked.
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub(crate) fn wait_for_path_checks() {
     EXISTS_PROBE.wait_idle();
 }
