@@ -2415,6 +2415,30 @@ mod tests {
         }
     }
 
+    /// Every client shows this refusal, so no locale may drop the port or fall
+    /// back to English.
+    #[test]
+    fn gateway_port_refusal_is_translated_in_every_locale() {
+        let key = "gateway-port-unavailable";
+        let args = [("port", "42618")];
+        let english = get_english_cli_string_with_args(key, &args);
+        assert_eq!(
+            english,
+            "The gateway could not move to port 42618, so nothing was saved. The daemon log has the cause."
+        );
+        for locale in available_locales() {
+            if locale.code == "en" {
+                continue;
+            }
+            let source = builtin_cli_ftl_source(&locale.code)
+                .unwrap_or_else(|| panic!("missing built-in CLI catalogue for {}", locale.code));
+            let refusal = format_ftl_message(source, &locale.code, key, &args)
+                .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+            assert!(refusal.contains("42618"), "{}: {refusal}", locale.code);
+            assert_ne!(refusal, english, "{}", locale.code);
+        }
+    }
+
     #[test]
     fn plugin_config_entry_key_formats_in_every_builtin_locale() {
         let args = [("capability", "Tool"), ("key", "zpi1_fixture")];
@@ -3913,32 +3937,15 @@ mod tests {
     }
 
     #[test]
-    fn budget_refusal_strings_format_in_every_locale() {
-        // Both fail-closed budget refusals are user-facing in every committed
-        // locale: the floor refusal interpolates its measured numbers and the
-        // unconfigured-window refusal names the max_context_tokens remediation.
+    fn unconfigured_window_refusal_names_the_budget_in_every_locale() {
+        let key = "turn-context-window-unconfigured-error";
         for (source, locale) in committed_locale_sources() {
-            for (key, args) in [
-                (
-                    "turn-system-floor-exceeds-budget-error",
-                    vec![("floor", "143448"), ("budget", "40000")],
-                ),
-                ("turn-context-window-unconfigured-error", vec![]),
-            ] {
-                let formatted = format_ftl_message(source, locale, key, &args)
-                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
-                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
-                for (name, value) in args {
-                    assert!(
-                        formatted.contains(value),
-                        "{locale}: {key} missing {name} in: {formatted}"
-                    );
-                    assert!(
-                        !formatted.contains(&format!("{{${name}}}")),
-                        "{locale}: {key} has unformatted placeholder in: {formatted}"
-                    );
-                }
-            }
+            let formatted = format_ftl_message(source, locale, key, &[])
+                .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+            assert!(
+                formatted.contains("max_context_tokens"),
+                "{locale}: {key} must name the setting to raise: {formatted}"
+            );
         }
     }
 

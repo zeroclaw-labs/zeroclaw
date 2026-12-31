@@ -378,6 +378,7 @@ pub struct NativeRuntime {
     shell: String,
     /// Absolute launcher resolved by the TUI-aware runtime factory, when one
     /// was supplied. Ambient callers continue resolving at command build time.
+    #[cfg(not(target_os = "windows"))]
     resolved_shell: Option<PathBuf>,
     /// Set when the shell is absent from the host (see [`shell_is_absent`]).
     /// The runtime then reports no shell (`ShellDialect::None`)
@@ -418,11 +419,13 @@ impl NativeRuntime {
     pub fn with_shell(shell: String) -> Self {
         Self {
             shell,
+            #[cfg(not(target_os = "windows"))]
             resolved_shell: None,
             shell_unavailable: false,
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     pub(crate) fn with_shell_and_resolved_path(
         shell: String,
         resolved_shell: Option<PathBuf>,
@@ -821,48 +824,10 @@ mod tests {
         assert!(!shell_is_absent_on_host(&dir.path().to_string_lossy()));
     }
 
-    /// A directory holding an executable `sh` that the current user cannot
-    /// search. Permissions are restored on drop so the tempdir can be removed.
-    #[cfg(all(unix, not(target_os = "android")))]
-    struct LockedDir {
-        _outer: tempfile::TempDir,
-        path: PathBuf,
-    }
-
-    #[cfg(all(unix, not(target_os = "android")))]
-    impl Drop for LockedDir {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
-        }
-    }
-
-    /// `None` when the process ignores directory permissions (root): the case
-    /// cannot be built there.
-    #[cfg(all(unix, not(target_os = "android")))]
-    fn unsearchable_dir_with_sh() -> Option<LockedDir> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let outer = tempfile::tempdir().unwrap();
-        let path = outer.path().join("locked");
-        std::fs::create_dir(&path).unwrap();
-        let shell = path.join("sh");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let locked = LockedDir {
-            _outer: outer,
-            path,
-        };
-        // Directory permissions are not enforced for this process.
-        std::fs::symlink_metadata(&shell).is_err().then_some(locked)
-    }
-
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn shell_absence_is_not_concluded_from_an_unprobeable_entry() {
-        let Some(guard) = unsearchable_dir_with_sh() else {
+        let Some(guard) = crate::platform::unsearchable_dir_with_sh() else {
             eprintln!(
                 "skipped: directory permissions are not enforced for this process (running as root?)"
             );
@@ -926,8 +891,6 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn shell_absence_ignores_unusable_path_entries() {
-        use std::os::unix::fs::PermissionsExt;
-
         let empty = tempfile::tempdir().unwrap();
         // An entry that is not a directory (the resolver would report
         // NotADirectory for it, masking the real NotFound) and a relative one.
@@ -944,8 +907,7 @@ mod tests {
         // A shell present in a later entry is found even if earlier entries are unusable.
         let bin = tempfile::tempdir().unwrap();
         let shell = bin.path().join("sh");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
         let entries = [not_a_dir, bin.path().to_path_buf()];
         assert!(!shell_is_absent(OsStr::new("sh"), &entries));
     }
@@ -1059,14 +1021,12 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     fn unix_powershell_shell_uses_safe_invocation_args() {
         use std::ffi::OsStr;
-        use std::os::unix::fs::PermissionsExt;
 
         let script = r#"Write-Output "quoted safe value" | Select-Object -First 1"#;
         let cwd = std::env::temp_dir();
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("pwsh");
-        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
         let command = NativeRuntime::with_shell(launcher.to_string_lossy().into_owned())
             .build_shell_command(script, &cwd)
             .unwrap();
@@ -1458,13 +1418,14 @@ mod tests {
 
     #[cfg(all(unix, not(target_os = "android")))]
     fn bash_test_path() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt;
-
         // Command construction only needs a file with executable permissions.
         let dir = tempfile::tempdir().unwrap();
         let bash = dir.path().join("bash");
-        std::fs::write(&bash, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = ["/bin/bash", "/usr/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|candidate| std::path::Path::new(candidate).exists())
+            .unwrap();
+        std::os::unix::fs::symlink(target, &bash).unwrap();
         dir
     }
 
@@ -1510,15 +1471,11 @@ mod tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn absolute_shell_is_resolved_again_for_each_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
         let second = dir.path().join("second");
-        for target in [&first, &second] {
-            std::fs::write(target, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::os::unix::fs::symlink("/bin/sh", &first).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &second).unwrap();
         let link = dir.path().join("sh");
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let configured = link.to_str().unwrap().to_owned();
@@ -1618,14 +1575,11 @@ mod tests {
     #[test]
     #[cfg(all(unix, not(target_os = "android")))]
     fn posix_shell_invocation_disables_user_startup_files_only_where_supported() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::env::temp_dir();
         for shell_name in ["zsh", "bash", "sh", "dash", "ksh", "fish"] {
             let launcher = dir.path().join(shell_name);
-            std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
 
             let command = NativeRuntime::with_shell(launcher.to_string_lossy().into_owned())
                 .build_shell_command("echo startup-args", &cwd)

@@ -166,11 +166,12 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, Context.dev (no key required), or Codex (opt-in subscription) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo HTML (default, no key), DuckDuckGo Lite (no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, Codex (opt-in subscription), or AI/ML API |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
 | `memory_store` | Store a fact, preference, or note in long-term memory |
+| `sessions_search` | Search the calling agent's own past session messages by keyword. Arguments: `query` (required), `limit` (1 to 50, default 10), optional `session_key`, and optional `roles` (`user`, `assistant`, or `tool`). Returns a JSON array of matching messages newest first, each with session key, message id, role, creation time, and a content snippet of at most 300 characters. Backends without a searchable transcript index return an empty array; search failures return a tool error instead of an empty array |
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
 
@@ -208,6 +209,53 @@ JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
 literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
 spans and incomplete escaped tails are omitted rather than exposed.
 This does not make remote content trusted instructions.
+
+### Identifying direct page requests
+
+By default, `web_fetch` sends `ZeroClaw/0.1 (web_fetch)` as its HTTP
+User-Agent. To identify your deployment to the sites it visits, set a public
+label in `config.toml`. Remove the key to restore the default.
+
+```toml
+[web_fetch]
+user_agent = "DocsBot/2.0 (public index)"
+```
+
+Use 1–512 printable ASCII characters with no leading or trailing spaces.
+Every site in a redirect chain receives the same label, so keep secrets and
+personal details out of it. The setting applies only to direct page requests.
+Search providers and the optional Firecrawl fallback use separate clients.
+The tool still takes just a URL. A published change takes effect on the next
+fetch. Reload after editing the file directly.
+
+### DuckDuckGo HTML and Lite
+
+On builds with `tools-external`, the default `duckduckgo` provider sends
+search terms to `html.duckduckgo.com/html/`. To try the more compact Lite
+page, select `duckduckgo-lite` in `config.toml` and reload.
+
+```toml
+[web_search]
+search_provider = "duckduckgo-lite"
+```
+
+Lite sends the search terms to `lite.duckduckgo.com/lite/` and labels the
+results `(via DuckDuckGo Lite)`. Both options use DuckDuckGo's
+[non-JavaScript search pages](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript)
+and require no API key. See [DuckDuckGo's privacy policy](https://duckduckgo.com/privacy)
+for how it handles queries.
+
+Both pages can rate-limit automated searches. ZeroClaw shares the same
+request pacing across them and never retries a blocked query on the other
+page. Set `search_provider = "duckduckgo"` to switch back to HTML.
+
+You can test Lite from a source checkout with one public example query
+to DuckDuckGo.
+
+```sh
+cargo test --locked -p zeroclaw-tools --features tools-external --lib duckduckgo_lite_live -- --ignored
+```
+
 ### Parallel provider
 
 To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
@@ -355,6 +403,31 @@ to a third-party service under SpecStream's
 [Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
 
+### Exa provider
+
+[Exa](https://docs.exa.ai) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "exa"
+exa_api_key = "..." # set via the CLI so it is stored encrypted
+# exa_search_type = "lite" # optional; default "auto"
+```
+
+The key can also come from `ZEROCLAW_web_search__exa_api_key`, and the
+search type from `ZEROCLAW_web_search__exa_search_type`, which wins over
+the file value when set. Search queries
+and the configured result limit are sent to `https://api.exa.ai/search`, with
+the key only in the `x-api-key` header, and redirects are not followed. Each
+result is a title, URL, and highlights snippet like the other providers.
+`exa_search_type` defaults to `"auto"` (live retrieval, full parameter set);
+`"lite"` is the cheaper cache-only tier, which never fetches a page live and
+rejects `contents.summary`, `outputSchema`, `subpages` and freshness
+parameters. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
+
 ### Autom provider
 
 [Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
@@ -422,6 +495,33 @@ and snippet of an organic Google result; some links are Google redirect URLs
 Google has no results for is reported as no results, not as an error. Selecting
 this provider sends search queries to a third-party service. It does not change
 the default provider and is not used as an automatic fallback.
+
+### TinyFish provider
+
+[TinyFish Search](https://docs.tinyfish.ai/tinysearch/api/search) is an explicit,
+opt-in backend for `web_search_tool` that returns ranked web results with title,
+URL, and snippet:
+
+```toml
+[web_search]
+search_provider = "tinyfish"
+tinyfish_api_key = "..."
+```
+
+Search queries (at most 2,000 characters) are sent to
+`https://api.search.tinyfish.ai`. ZeroClaw sends the key only in the `X-API-Key`
+header, plus an `X-TF-Client-Name: zeroclaw` header that carries no user data.
+The API has no result-count parameter, so results are trimmed locally to
+`max_results`. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
+
+Live check, with `TINYFISH_API_KEY` exported:
+
+```bash
+cargo test -p zeroclaw-tools --features tools-external --lib tinyfish_live -- --ignored --nocapture
+```
+
 ### Perplexity provider
 
 Perplexity is an explicit, opt-in backend for `web_search_tool`:
@@ -468,6 +568,26 @@ Set `[web_search].deepseek_api_key` through ZeroClaw's secret configuration or i
 
 ZeroClaw sends search queries of up to 128 Unicode characters to DeepSeek, which charges for successful searches that return results. See the [DeepSeek Search and Fetch guide](https://api-docs.deepseek.com/guides/search/) for billing details.
 
+### AI/ML API provider
+
+The [AI/ML API Toolbox](https://docs.aimlapi.com/quickstart/mcp) is an explicit,
+opt-in backend for `web_search_tool`. It uses the same key as the `aimlapi`
+model provider:
+
+```toml
+[web_search]
+search_provider = "aimlapi"
+aimlapi_api_key = "..."
+```
+
+Search queries and the configured result limit are sent to
+`https://tools.aimlapi.com/v1/tools/run`, which runs the Toolbox web search
+tool and returns a title, URL and snippet per result. ZeroClaw sends the key
+only as a Bearer authorization header to that host and does not follow
+redirects. Each search is billed per run to the AI/ML API account that owns the
+key. Selecting this provider sends search queries to a third-party service. It
+does not change the default provider and is not used as an automatic fallback.
+
 Additional first-party built-ins, included in full but not in minimal:
 
 | Tool | Notes |
@@ -487,6 +607,77 @@ Selected tools also retain these prerequisites:
 | Hardware probes | `--features hardware`: GPIO reads/writes, device discovery, firmware flashing |
 | `sop_*` tools | Registered when the SOP runtime is enabled (`sop.sops_dir` set to a non-empty value; unset by default, which disables it; the documented value is `shared/sops`): run and inspect SOPs |
 | `discord_search` | Registered when a Discord alias has `archive` enabled |
+
+## Sending files with send_via
+
+`send_via` sends an extra message to another channel during a turn (`target`
+plus `body`). In that immediate mode it also accepts `attachments`, a list of
+file paths:
+
+```json
+{
+  "target": "client_mail",
+  "body": "The report you asked for is attached.",
+  "attachments": ["out/report.pdf", "out/figures.zip"]
+}
+```
+
+The `attachments` list is off until the operator allows it. All of these must
+hold, or the call is refused and nothing is sent:
+
+- The call is an immediate send. A routing instruction (no `body`) cannot carry
+  files.
+- The target channel can deliver files. Email (IMAP/SMTP), Slack and Matrix
+  can; every other channel, including plugin channels, is refused by name.
+  The channel's own limits still apply: Slack takes at most 8 files of up to
+  20 MiB each and refuses empty files, and it refuses the whole send before
+  posting anything when a file breaks those limits.
+- The peer group the target resolves to sets `attachments_enabled = true`
+  (see [Peer groups](../channels/peer-groups.md)). The default is `false`.
+- Every path passes the same read policy as `file_read`: relative paths resolve
+  from the workspace, `..` components are refused, symlinks are resolved before
+  the check, the file must be inside the workspace or a readable allowed
+  root, and it must match `file_read_allowed_patterns` when that list is set.
+  Runtime configuration files such as `config.toml` are refused by path;
+  a copy or hard link inside the workspace is not recognised.
+  Each path must name a regular file.
+- The call stays within the limits in `[tools.send_via]`:
+
+```toml
+[tools.send_via]
+max_attachments = 10                       # files per call
+max_attachment_bytes = 10485760            # 10 MiB per file
+max_total_attachment_bytes = 20971520      # 20 MiB per call
+```
+
+An unknown key or a wrong value in this table is handled like a broken
+security section: the defaults may be looser than a limit you tightened, such
+as `max_attachments = 0`, so the daemon refuses to start until the table is
+fixed, or until it is started with `--allow-degraded-security`. The same
+applies when this table is set and a mistake elsewhere in `[tools]` drops the
+whole `[tools]` table.
+
+Sizes are checked on the bytes actually read. Every file is checked and loaded
+before the message is sent, so one refused file means no message and no partial
+delivery. A failure in the channel itself after sending has started, such as a
+network error halfway through an upload, can still leave part of the message
+delivered. The limits are read from the live configuration on every call, so a
+change applies to the next send and to the limits the tool advertises to the
+model, without rebuilding the tool registry.
+
+`send_via` messages are sent with inline attachments off. Several channels
+(among them Slack, Matrix, Telegram and Discord) normally turn file markers such
+as `[FILE:/path]` or `[IMAGE:/path]`, or a message that is only a file path,
+into uploads. For a `send_via` message the built-in channels do not: markers
+and bare paths in `body` are delivered as plain text and never become uploads.
+Files go through `attachments` only. Ordinary replies keep their channel's
+marker handling.
+
+A plugin channel receives `body` as written, with no inline-attachments flag,
+because the plugin interface does not carry one. A plugin that turns markers
+into media still does so for a `send_via` message. A plugin runs in its own
+sandbox with no access to host files, so it cannot upload a file from the
+workspace this way.
 
 ## Built-in schema discovery
 

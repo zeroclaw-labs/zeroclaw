@@ -17,7 +17,7 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `model`: model identifier sent to the provider.
 - `temperature`: optional sampling temperature.
 - `top_p`, `top_k`, and `min_p`: optional advanced sampling parameters for OpenAI-compatible providers (including `custom`), OpenAI, OpenAI Responses, and OpenRouter. `top_p` (`0.0..=1.0`) sets nucleus sampling, `top_k` (`>= 0`, where `0` disables top-K filtering on backends like llama.cpp and OpenRouter) limits candidate tokens, and `min_p` (`0.0..=1.0`) sets the minimum probability threshold relative to the top token. Leave unset to omit each field from request bodies.
-- `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) gives a non-streamed request 600 seconds, the default of Anthropic's own SDKs, because a reply up to its default `max_tokens` can take minutes; an `anthropic` entry with a custom `uri` keeps 120, as before.
+- `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses, OpenAI-compatible, Codex, and OpenRouter providers. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) gives a non-streamed request 600 seconds, the default of Anthropic's own SDKs, because a reply up to its default `max_tokens` can take minutes; an `anthropic` entry with a custom `uri` keeps 120, as before.
 - `max_tokens`: optional response length cap. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) sends 32,000, because the Messages API requires a value and counts thinking tokens against it. An `anthropic` entry with a custom `uri` (another vendor's Anthropic-compatible API, such as MiniMax or Z.AI, or a gateway) sends 4,096, because that endpoint's output limit isn't known; set `max_tokens` to raise it. `bedrock` sends 4,096.
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
@@ -131,8 +131,9 @@ thinking_passthrough = true
   snapshot dates, `-latest`) resolve to the same shape as the bare name.
   When the runtime requests a display mode, the snake_case `display` key
   rides on both shapes
-  (`omitted`, `updates`, `summarized`); with no display requested the key
-  is omitted entirely.
+  (`omitted`, `updates`, `summarized`, `titles`); with no display requested
+  the key is omitted entirely. The passthrough adds no `anthropic-beta`
+  header, so the gateway must send the one the display mode needs.
 - **Escape hatch**: for shapes this feature does not cover, `provider_extra`
   still merges arbitrary top-level JSON into every request body, including a
   static `thinking` object, at your own risk, with no response handling.
@@ -521,7 +522,14 @@ level has a native token budget (`high` or `max`). Accepted values:
   response path. Readable thinking progress is surfaced live while the
   model works; the signed reasoning payload is retained separately for
   history replay and never shown.
-- `summarized`: same streaming behavior, requesting summarized thinking.
+- `summarized`: same streaming behavior, requesting summarized thinking. On
+  Claude Opus 5.6 and Sonnet 5.6 each summary arrives only after the reasoning
+  in its block has ended.
+- `titles`: short status lines that say what Claude is working on, streamed
+  while it thinks, in place of the summary. The request carries the
+  `thinking-display-titles-2026-12-01` beta instead. A block can have no title,
+  and requests that do not stream behave like `omitted`. See
+  [Thinking titles](https://platform.claude.com/docs/en/build-with-claude/thinking/titles).
 
 ```toml
 [runtime_profiles.deep.thinking]
@@ -534,8 +542,8 @@ Set `runtime_profile = "deep"` in an existing agent entry to use this
 example. If the agent already selects a runtime profile, put the
 thinking settings in that profile instead.
 
-The setting requires an Anthropic account enrolled in the
-`thinking-display-updates` beta; without enrollment the API rejects the
+`omitted`, `updates`, and `summarized` require an Anthropic account enrolled in
+the `thinking-display-updates` beta; without enrollment the API rejects the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 

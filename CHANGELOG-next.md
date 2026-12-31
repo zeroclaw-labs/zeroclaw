@@ -29,7 +29,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 - **Tighter checks on tools and unattended work.**
   - Shell commands now apply the workspace path check to arguments containing `://` ([GHSA-c465-588p-7gpc](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/GHSA-c465-588p-7gpc)).
   - Cron jobs, heartbeats and sub-agents follow the risk profile's approvals (#12809, closes #10968), MCP tool arguments go through the file policy (#12800, closes #12799), and `/webhook/gmail` refuses requests without its secret (#12792).
-  - WebAssembly plugins run on Wasmtime 48.0.11, which addresses 17 advisories, two of them critical (#13066).
+  - WebAssembly plugins run on Wasmtime 48.0.12, which addresses RUSTSEC-2026-0691, RUSTSEC-2026-0692, and RUSTSEC-2026-0693. The earlier 48.0.11 update covered 17 advisories, two of them critical (#13066).
 - **More sign-in options for OIDC deployments.**
   - `[oidc.<alias>]` can request extra scopes for people (`scopes`) and for services (`service_scopes`) (#12497).
   - Okta and Microsoft Entra ID deployments can configure custom claim names and accept untyped access tokens under strict audience rules (#12498). See [Known issues](#known-issues) for testing limits.
@@ -117,9 +117,11 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 
 ### Security
 
+- Ratify and implement the canonical `sandbox_policy` filesystem contract (RFC #6996, #7821): one resolver feeding application-layer path guards, legacy-field compatibility mapping, always-on default write guardrails with per-entry exceptions, subagent/bounded-delegation narrowing over effective capability sets, and removal of inert network fields. Legacy `allowed_roots` now derives a real write allowlist under unrestricted profiles, with a one-time upgrade warning naming the affected profile and the restoring edit.
 - **Shell path checks now cover arguments containing `://`.** The shell tool applies workspace and forbidden-path checks to those arguments. See [GHSA-c465-588p-7gpc](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/GHSA-c465-588p-7gpc).
 - **Dependency advisories**
-  - Wasmtime 48.0.11 addresses 17 advisories, including two critical ones (#13066). The earlier 48.0.9 and 48.0.10 updates covered RUSTSEC-2026-0566 through -0573 and RUSTSEC-2026-0587 (#12577, #12610). Rebuild precompiled `.cwasm` components for 48.0.11. The `.wasm` format is unchanged.
+  - Wasmtime 48.0.12 addresses RUSTSEC-2026-0691, RUSTSEC-2026-0692, and RUSTSEC-2026-0693. The earlier 48.0.11 update covered 17 advisories, including two critical ones (#13066). The 48.0.9 and 48.0.10 updates covered RUSTSEC-2026-0566 through -0573 and RUSTSEC-2026-0587 (#12577, #12610). Rebuild precompiled `.cwasm` components for 48.0.12. The `.wasm` format is unchanged.
+  - Matrix SDK 0.20.1 addresses RUSTSEC-2026-0699 through RUSTSEC-2026-0704.
   - `serde_json` 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The second let crafted JSON overflow the stack while parsing (#13126).
   - `lettre` 0.11.26 for RUSTSEC-2026-0665 to -0669, two of which allowed header and SMTP command injection in the email channel (#13237), after 0.11.24 for RUSTSEC-2026-0560 to -0565 (#12552, #12565).
   - `curve25519-dalek` 5.1.0 for RUSTSEC-2026-0620, used by Matrix and WhatsApp Web (#12811).
@@ -349,6 +351,12 @@ The config file still uses `schema_version = 4`. Review retired settings before 
 
 ### Checks that can stop a working setup
 
+- **Sandbox policy is now enforced at the application layer immediately (RFC #6996, #7821).** `sandbox_policy` on a risk profile is the canonical filesystem model: `deny_read`/`allow_read`/`deny_write` are checked by file, search, and Git tools even when no OS sandbox backend is active. Three intentional narrowing changes ship with it:
+  - **Default write guardrails are always on.** A default deny-write list (shell configs, Git control surfaces, `.env`, `.mcp.json`, editor/agent control directories, and ZeroClaw's own `config.toml`, `.secret_key`, `auth-profiles.json`, `IDENTITY.md`, `SOUL.md`, `shared/skills/`) blocks writes that previously succeeded. There is deliberately no switch that disables the whole list; relax one entry at a time with `sandbox_policy.guardrail_exceptions = [".vscode/settings.json"]` (a non-empty list emits a WARN).
+  - **Legacy `allowed_roots` now derives a write allowlist.** A profile with `workspace_only = false` (including `Full` autonomy) and a non-empty `allowed_roots` previously meant "extra roots, writes unrestricted elsewhere"; the canonical resolver now confines writes to the workspace, `/tmp`, and the listed roots. The first start after upgrade warns once, naming the profile; to restore the old behavior, remove `allowed_roots` or set an explicit `sandbox_policy.allow_write`.
+  - **Explicit `allow_write` is authoritative over `workspace_only`.** `workspace_only` now scopes only the implicit workspace grant; an explicit canonical `allow_write` (including an explicit `[]`) replaces it — name `"."` in the list to keep the workspace writable.
+  - Network-shaped `sandbox_policy` fields (`allowed_domains`, `denied_domains`, `allow_unix_sockets`, raw `bubblewrap_args`) are rejected at parse time instead of being silently ignored; they return with the separately reviewed network-policy RFC.
+  - Rollback for a blocked write: add the specific path to `guardrail_exceptions`, or revert the deployment — no persisted-data migration is involved.
 - **Unattended runs follow the risk profile's approvals** (#12809). On a supervised profile, cron jobs, heartbeats and `spawn_subagent` children cannot call tools outside `auto_approve`. An `always_ask` tool requires a person to approve it.
   - Review the tools required for each job and add only those intended for unattended use to `risk_profiles.<alias>.auto_approve`.
 - **The built-in `zeroclaw` documentation skill is off by default** (#13203, closes #13197).
@@ -385,7 +393,7 @@ The config file still uses `schema_version = 4`. Review retired settings before 
   - Run `docker compose exec zeroclaw zeroclaw gateway get-paircode` and exchange the code at `/pair`.
 - **The Windows `setup.bat` verifies the release checksum and no longer falls back to a source build automatically** (#12166).
   - Keep `setup.bat` and `scripts/install_windows_prebuilt.ps1` together from the same checkout. Choose `--dist` explicitly to build from source.
-- **Runtime-only builds have stricter requirements for precompiled `.cwasm` plugins** (#12789, #13066). Components must match Wasmtime 48.0.11 and carry a signature from a trusted native builder. The config file cannot set those trust keys yet.
+- **Runtime-only builds have stricter requirements for precompiled `.cwasm` plugins** (#12789, #13066). Components must match Wasmtime 48.0.12 and carry a signature from a trusted native builder. The config file cannot set those trust keys yet.
   - Use a build with `plugins-wasm-cranelift` to run registry `.wasm` plugins. The 32-bit ARM and experimental Android archives omit that feature.
 - **`agent-browser` actions time out after 60 seconds by default** (#10210).
   - Increase `browser.timeout_secs` if an action legitimately takes longer.

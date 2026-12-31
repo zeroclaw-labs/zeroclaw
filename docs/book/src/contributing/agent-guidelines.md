@@ -63,6 +63,7 @@ The stability-tier definitions and versioning policy live in [FND-001](../founda
 | `zeroclaw-infra` | Beta | |
 | `zeroclaw-buildinfo` | Experimental | Shared `build.rs` stamp: renders `git describe`, or `ZEROCLAW_BUILD_ID` when the checkout is absent, into `ZEROCLAW_VERSION` for the daemon and relay binaries; build-dependency only, no runtime API |
 | `zeroclaw-commands` | Experimental | Built-in command catalog and metadata |
+| `zeroclaw-goal` | Experimental | Transport-neutral Goal policy and execution contracts |
 | `zeroclaw-tool-call-parser` | Beta | Stable at v0.8.0 |
 | `zeroclaw-channels` | Experimental | Plugin migration at v1.0.0 |
 | `zeroclaw-tools` | Experimental | Plugin migration at v1.0.0 |
@@ -83,7 +84,7 @@ A PR carrying either `risk:high` or `domain:security` needs deep review and defa
 
 ## Skill Discovery
 
-Repository-owned coding-assistant skills live in `.claude/skills/`. Inspect the available `*/SKILL.md` files and load only the skill matching the requested operation. Do not maintain a second skill catalog in this page; the directory is the current inventory and each skill file owns its workflow.
+Repository-owned coding-assistant skills live in `.agents/skills/`. Inspect the available `*/SKILL.md` files and load only the skill matching the requested operation. Do not maintain a second skill catalog in this page; the directory is the current inventory and each skill file owns its workflow.
 
 ## Protected Operational Documents
 
@@ -92,7 +93,7 @@ These files are consumed by skills or development tooling. Do not move or delete
 | File | Consumer |
 | --- | --- |
 | `docs/book/src/contributing/pr-review-protocol.md` | PR review skill |
-| `.claude/skills/changelog-generation/SKILL.md` | Changelog skill loader and release runbook |
+| `.agents/skills/changelog-generation/SKILL.md` | Changelog skill loader and release runbook |
 | `docs/book/src/maintainers/reviewer-playbook.md` | Issue triage skill |
 | `docs/book/src/maintainers/pr-workflow.md` | Issue triage and maintainer workflow |
 | `docs/book/src/contributing/privacy.md` | Issue and PR privacy gates |

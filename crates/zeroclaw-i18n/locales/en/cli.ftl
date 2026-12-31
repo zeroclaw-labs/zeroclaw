@@ -63,6 +63,7 @@ cli-config-init-about = Initialize unconfigured sections with defaults (enabled=
 cli-config-migrate-about = Migrate config.toml to the current schema version on disk (preserves comments)
 
 cli-service-install-about = Install daemon service unit for auto-start and restart
+cli-service-install-pass-env-help = Comma-separated environment variable names to copy from the current shell into the service file (systemd/launchd only); values are stored in plaintext
 cli-service-start-about = Start daemon service
 cli-service-stop-about = Stop daemon service
 cli-service-restart-about = Restart daemon service to apply latest config
@@ -73,6 +74,7 @@ cli-service-logs-about = Tail daemon service logs
 cli-channel-list-about = List all configured channels
 cli-channel-start-about = Start all configured channels
 cli-channel-doctor-about = Run health checks for configured channels
+channel-doctor-wecom-configuration-only = healthy = configuration check only (the webhook API has no message-free probe); delivery is validated on real sends
 cli-channel-add-about = Add a new channel configuration
 cli-channel-remove-about = Remove a channel configuration
 cli-channel-send-about = Send a one-off message to a configured channel
@@ -195,7 +197,8 @@ cli-memory-list-long-about = Filter memory entries by category or session. Use -
 cli-memory-get-about = Get a specific memory entry by key
 cli-memory-stats-about = Show memory backend statistics and health
 cli-memory-clear-about = Clear memories by category, by key, or clear all
-cli-memory-clear-long-about = Clear memories by category, by key, or clear all. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-long-about = Clear all memories or choose one filter. --key and --category cannot be combined. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-conflicting-filters = --key and --category cannot be combined. Use only one filter.
 cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite or postgres)
 
 cli-estop-status-about = Not enforced: refuses to run
@@ -511,6 +514,11 @@ command-config-description = Show current configuration
 command-thinking-description = Show or set the reasoning effort
 channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
 channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
+channel-whatsapp-web-voice-drop-not-configured = ⚠️ Audio message skipped: audio messages cannot be transcribed here. Please send your message as text.
+channel-whatsapp-web-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
+channel-whatsapp-web-voice-drop-download-failed = ⚠️ Audio message skipped: the recording could not be downloaded from WhatsApp. Please send it again.
+channel-whatsapp-web-voice-drop-transcription-failed = ⚠️ Audio message skipped: the recording could not be transcribed. Please try again, or send your message as text.
+channel-whatsapp-web-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
 channel-signal-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-signal-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
 channel-line-bind-success = ✅ Paired! You can now chat.
@@ -545,6 +553,23 @@ channel-telegram-unauthorized-allowlist =
     Ask the operator to authorize this Telegram account: { $identity }
 
     After the operator authorizes it, send your message again.
+
+# ── Matrix: owner notice for turned-away senders ──
+# Delivered as a DM to `channels.matrix.<alias>.owner_user_id` when the
+# sender allowlist turns an inbound message away. Unlike Telegram, Matrix
+# sends no public stub to the turned-away sender, so this notice is the only
+# signal about the attempt — there is deliberately no sender-echo guard.
+# The sender allowlist runs before room and mention filtering.
+# Limited to one notice per (sender, room) pair and one in total per alias
+# every five minutes. Owner changes apply after the listener is rebuilt.
+channel-matrix-unauthorized-owner-notice =
+    ⚠️ Unauthorized message turned away.
+
+    Sender: { $sender }
+    Room: { $room }
+    Preview: { $preview }
+
+    To authorize this sender, add their MXID to the channel's `peer_groups` `external_peers` (channel alias: { $alias }).
 
 # Onboarding — OpenAI auth picker
 onboard-openai-auth-note =
@@ -594,8 +619,13 @@ cli-self-test-web-dist-dir-pass-literal = {$path} (literal path)
 cli-self-test-web-dist-dir-fail-expansion = WARNING: {$path} — {$reason}; gateway.web_dist_dir is read verbatim, so expand the value yourself (e.g. an absolute path)
 cli-self-test-gateway-not-in-build = not included in this build (CLI-only)
 
-# Service lifecycle warnings.
+# Service lifecycle warnings and environment capture errors.
 cli-service-systemd-linger-disabled-warning = systemd user lingering is disabled. ZeroClaw's user service may stop after logout. Enable it with: loginctl enable-linger {$user}
+cli-service-pass-env-invalid-name = Invalid environment variable name '{$name}'; expected a letter or underscore followed by letters, digits, or underscores
+cli-service-pass-env-missing = Environment variable '{$name}' is not set in the current shell
+cli-service-pass-env-not-unicode = Environment variable '{$name}' does not contain valid Unicode
+cli-service-pass-env-invalid-launchd-value = Environment variable '{$name}' contains a control character that launchd plist XML cannot represent
+cli-service-pass-env-unsupported = --pass-env is only supported for systemd and launchd service installation
 cli-config-lifecycle-dir-not-directory =
     Config lifecycle path {$path} is not a directory. ZeroClaw creates it as a directory, so something else replaced it. Check what it is, remove it, then retry:
     {$command}
@@ -682,6 +712,7 @@ cli-sop-valid = ✅ {$name} — valid
 cli-sop-deleted = Deleted SOP: {$name}
 cli-sop-renamed = Renamed SOP {$from} to {$to}
 cli-sop-warnings = ⚠️  {$name} — {$count} warning(s):
+cli-sop-unknown-step-bullet = Step {$step}: unknown step bullet '{$key}'
 cli-sop-all-passed = All SOPs passed validation.
 cli-sop-load-failed = ❌ {$name} — failed to load: {$error}
 cli-sop-load-failed-summary = {$count} SOP(s) failed to load.
@@ -839,10 +870,12 @@ cli-quickstart-peer-groups-prompt = Peer groups (Enter on a row to remove, + Add
 cli-quickstart-channel-to-authorize-prompt = Channel to authorize
 cli-quickstart-external-peers-prompt = External peers (comma- or newline-separated, blank for none)
 cli-quickstart-agent-alias-prompt = Agent alias
-cli-quickstart-edit-system-prompt = Edit system prompt in $EDITOR? (blank if you skip)
-cli-quickstart-personality-start-template = Start with template (open in $EDITOR)
-cli-quickstart-personality-start-current = Start from current content (open in $EDITOR)
-cli-quickstart-personality-start-scratch = Start from scratch (open in $EDITOR)
+cli-quickstart-editor-unavailable = No text editor was found. Continuing without changes. Set VISUAL or EDITOR before running Quickstart to edit these files.
+cli-quickstart-editor-failed = Could not edit the text: { $error }. Continuing without changes. Check VISUAL or EDITOR if this keeps happening.
+cli-quickstart-edit-system-prompt = Edit system prompt in a text editor? (blank if you skip)
+cli-quickstart-personality-start-template = Start with template (open in editor)
+cli-quickstart-personality-start-current = Start from current content (open in editor)
+cli-quickstart-personality-start-scratch = Start from scratch (open in editor)
 cli-quickstart-personality-skip = Skip
 cli-quickstart-esc-go-back = {" "}(Esc to go back)
 cli-quickstart-esc-return-checklist = {" "}(Esc to return to checklist)
@@ -877,6 +910,7 @@ cli-quickstart-error-no-profile = no `{$alias}` profile configured
 cli-quickstart-error-unknown-risk-preset = unknown risk preset `{$preset}`
 cli-quickstart-error-unknown-runtime-preset = unknown runtime preset `{$preset}`
 cli-quickstart-error-channel-bound = channel `{$reference}` is already bound to agent `{$owner}`
+cli-quickstart-error-channel-not-compiled = channel type `{$kind}` is not compiled into this binary
 cli-quickstart-error-channel-required = channel type and alias are required
 cli-quickstart-error-channel-field-not-advertised = channel field `{$field}` is not available in Quickstart
 cli-quickstart-error-channel-token-required = Telegram bot token is required
@@ -1023,6 +1057,12 @@ cli-pairing-retry-or-rotate = Try again shortly, or revoke existing pairings and
 cli-pairing-rotate-no-code = The rotate request completed without returning a replacement code.
 cli-pairing-check-enabled = Check whether pairing is enabled, then request a new device code:
 cli-pairing-inspect = To inspect the running gateway:
+cli-pairing-bound-user = {"  "}This code pairs as { $principal }: the device that redeems it gets that roster user's permissions, not the operator's.
+cli-pairing-shared-operator = {"  "}This code pairs as the shared operator, with the operator's full access.
+cli-pairing-bound-no-code = No code was minted for user { $user }. Check that pairing is enabled and that [users.{ $user }] exists in the running gateway's config, then run:
+cli-pairing-rotate-device-no-code = No replacement code was issued. To re-pair the device as a roster user, run:
+cli-pairing-rotate-device-unbound = Mint an unbound code only for a device that should have the operator's full access:
+cli-pairing-bound-unconfirmed = The gateway minted a pairing code but did not confirm it is bound to user { $user }, so the code is not shown. The gateway is probably older than this CLI: update it and run the command again. The unshown code stays pending, unbound, until it expires or another code is minted.
 cli-gateway-running-q = {"   "}Is the gateway running? Start it with:
 cli-status-title = 🦀 ZeroClaw Status
 cli-security-status-title = ZeroClaw Security Status
@@ -1034,6 +1074,7 @@ cli-security-status-autonomy = Autonomy:   {$v}
 cli-security-status-approvals = Approvals:  medium-risk approval required: {$medium}, high-risk commands blocked: {$high}
 cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$active} ({$description})
 cli-security-status-sandbox-description-docker-runtime = Docker runtime container isolation (runtime.kind = "docker"; no additional sandbox wrapper)
+cli-security-status-filesystem = Filesystem: application-layer enforcement active for {$covered}; backend consumes canonical policy: {$backend}; guardrails: {$guardrails} ({$exceptions} exception(s))
 cli-security-status-sandbox-description-firejail-args-rejected = Firejail selected, but firejail_args were rejected; commands are blocked ({$reason})
 cli-security-firejail-args-error-empty = firejail_args rejected: an entry is empty
 cli-security-firejail-args-error-whitespace = firejail_args rejected: {$arg} has leading or trailing whitespace
@@ -1049,6 +1090,7 @@ cli-security-status-warning-agent-disabled = agent is disabled
 cli-security-status-warning-sandbox-disabled = sandboxing is disabled for this agent risk profile
 cli-security-status-warning-optional-sandbox-disabled-docker-runtime = additional OS sandboxing is disabled; Docker runtime containment remains active
 cli-security-status-warning-sandbox-none = active sandbox is application-layer only
+cli-security-status-warning-filesystem-app-layer-only = filesystem policy is enforced at the application layer for the covered file/repository tools only; arbitrary shell or child-process I/O is not confined, and no OS sandbox backend consumes sandbox_policy yet (RFC 6996 Phase 2)
 cli-security-status-warning-sandbox-fallback = requested sandbox backend `{$requested}` fell back to `{$active}`
 cli-security-status-warning-workspace-not-restricted = workspace-only filesystem policy is disabled
 cli-security-status-warning-shell-env-passthrough = {$count} shell environment variable(s) are passed through
@@ -1318,6 +1360,7 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-pre-existing-validation-warning = warning: config still has a pre-existing validation error: {$error}
 cli-config-auth-applied = Authorization change applied to the running daemon.
 cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
 cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
@@ -1552,6 +1595,8 @@ turn-interrupted-by-user = [interrupted by user]
 # on this path, so the wording names the channel, not a user.
 turn-cancelled-client-rpc = [turn cancelled via client]
 turn-stream-interrupted = [stream interrupted]
+turn-interrupted-continue-text = The model stream stopped after partial output. Review the last visible text and ask to continue from there without repeating earlier work.
+turn-interrupted-verify-work = The model stream stopped after output began. Check which actions completed before continuing. Do not repeat any action whose result is still unknown.
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
@@ -1590,16 +1635,14 @@ history-compaction-summary-header = [Earlier conversation summarized to fit the 
 # meet or exceed the context budget, so no amount of conversation trimming can
 # fit the request (#5808).
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations
-# Refusal returned to the user when the non-droppable system floor alone meets
-# or exceeds the context token budget, so the request is not sent to the model
-# at all (incident #11908: warning-only let a 563K-char system prompt reach
-# the provider against a 40K-token budget).
-turn-system-floor-exceeds-budget-error = This request was not sent: the system prompt and tool definitions alone ({$floor} tokens) exceed this agent's context budget ({$budget} tokens). Raise [runtime_profiles.<name>] max_context_tokens or shrink the system prompt (workspace bootstrap files, enabled tools, skills).
 # Refusal returned when the ingress policy layer (RFC #6971) drops an inbound
 # turn before it reaches the model. Unreachable under the default `Loop` policy
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+# Returned to the model for a later tool call in the same reply as a question
+# that waits for a user response, so nothing runs before the answer is known.
+turn-tool-skipped-after-question = Skipped because an earlier tool call in this reply waits for the user's answer. Review that result and re-issue this call if it is still needed.
 turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
@@ -1807,6 +1850,13 @@ cli-daemon-started-gateway = Gateway:  {$url}
 cli-daemon-started-socket = Socket:   {$path}
 cli-daemon-started-pairing = Pairing:    enabled (see gateway output above for current status)
 cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
+cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
+cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
+
+# ── gateway port change in a running daemon ──
+# Returned over RPC and HTTP when a config edit asks the gateway to move to a
+# port it cannot take. The daemon log has the cause, in English.
+gateway-port-unavailable = The gateway could not move to port {$port}, so nothing was saved. The daemon log has the cause.
 
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.
@@ -1865,6 +1915,8 @@ cli-agent-error-provider-connection-local = The local model server at {$endpoint
 cli-agent-error-provider-connection-remote = Cannot reach the model provider at {$endpoint}. Check network access or choose another provider.
 cli-agent-error-provider-connection = Cannot reach the selected model provider. Check network access or choose another provider.
 cli-agent-error-provider-timeout = The selected model provider timed out. Try again or choose another provider.
+cli-agent-error-provider-stream-idle-timeout = The selected model provider sent no data for {$seconds} s (stream idle timeout). Raise timeout_secs above {$seconds} to wait longer, try again, or choose another provider.
+cli-agent-error-provider-stream-idle-timeout-unspecified = The selected model provider sent no data before the stream idle timeout. Try again or choose another provider.
 cli-agent-error-provider-generic = The selected model provider failed. Review provider configuration or choose another provider.
 cli-agent-error-provider-refusal = The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.
 cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.
@@ -2014,6 +2066,9 @@ channel-telegram-voice-drop-empty-transcript = ⚠️ Audio message skipped: not
 channel-telegram-voice-drop-transcription-rejected = ⚠️ Audio message skipped: the transcription service could not process this recording - it may be too long or in an unsupported format. Please try a shorter recording or a different format.
 channel-telegram-voice-drop-retries-exhausted = ⚠️ Audio message skipped: attempts to retrieve or transcribe this recording kept failing. Please try sending it again in a moment.
 channel-telegram-voice-transcript = Transcript: { $transcript }
+channel-slack-error-too-many-attachments = Slack accepts at most { $limit } attachments per message; got { $count }
+channel-slack-error-attachment-too-large = Slack outbound attachment exceeds { $limit } bytes: { $file }
+channel-slack-error-attachment-empty = Slack outbound attachment is empty: { $file }
 channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
@@ -2029,7 +2084,11 @@ channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
-peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
+peer-delivery-route-required = target {$target} is an external peer on {$channel} with no route, so this send cannot be delivered: {$channel} identifies external peers by user, not by a place to post. Configure where messages to this peer are posted with a route in a peer group that lists this agent, [peer_groups.<name>.routes."<peer>"] destination = "<where to post>", or post where the peer can read it and mention the peer there
+peer-delivery-routes-unsupported = target {$target} has a route on {$channel}, but {$channel} does not support peer routes; remove the route from the peer groups that list this agent so messages go to the peer directly
+peer-delivery-route-conflict = target {$target} is routed differently on {$channel} by peer groups {$groups}; make those routes agree or keep the route in one group
+peer-delivery-routed = delivered to external peer {$target} on {$channel} by posting in {$destination}, the channel or thread its route names (readable by everyone there)
+peer-delivery-routed-failed = could not deliver to external peer {$target} on {$channel} in {$destination}, the channel or thread its route names: {$error}
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
 tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
@@ -2064,6 +2123,22 @@ delegate-owned-background-unavailable = Background delegation and task managemen
 rpc-config-set-many-empty = config/set-many requires at least one entry in `sets`
 rpc-config-set-many-limit = config/set-many accepts at most { $limit } entries in `sets`; got { $count }
 rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop }`) rejected; nothing was saved: { $reason }
+
+# Supervised agent model-edit refusals
+rpc-model-edit-environment-owned = cannot change a model selection owned by the environment
+rpc-model-edit-verify-disk = cannot verify current model settings on disk
+rpc-model-edit-parse-disk = cannot parse model settings on disk
+rpc-model-edit-agent-selection-drift = agent selection changed on disk, reload before editing
+rpc-model-edit-restore-settings = cannot restore original model settings
+rpc-model-edit-missing-config-dir = missing config directory
+rpc-model-edit-route-credentials = cannot verify model route credentials on disk
+rpc-model-edit-routes-drift = model routes changed on disk, reload before editing
+rpc-model-edit-provider-reference-drift = provider reference changed on disk, reload before editing
+rpc-model-edit-missing-provider-profile = missing provider profile
+rpc-model-edit-provider-credentials = cannot verify provider credentials on disk
+rpc-model-edit-provider-settings-drift = provider settings changed on disk, reload before editing
+rpc-model-edit-check-inputs = checking model edit inputs
+rpc-model-edit-compare-settings = cannot compare model settings
 rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restrictions; only administrators may modify or trigger them.
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
@@ -2143,3 +2218,24 @@ cli-plugin-interrupted-command-unavailable = Could not update '{$name}': {$error
 cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
 cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
 cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
+
+# Local workspace identity recovery
+cli-history-terminal = Identity history requires a private interactive terminal.
+cli-history-key = Enter the offline recovery key
+cli-history-save = Save this recovery key privately outside the agent's reach. It will only be shown once. Re-enter it to enable capture.
+cli-history-enabled = Identity history enabled. Retention is 30 days and 1 MiB per workspace.
+cli-history-disabled = Identity history disabled. Existing versions still expire.
+cli-history-error = Cannot complete identity history operation. Check the agent, permissions, file, size and recovery key. Preview again if the file or history changed.
+cli-history-restore = Replace this file with the previewed version and save the current version for undo?
+cli-history-restored = Restored. List versions to undo this change.
+cli-history-purge = Permanently remove all saved versions for both files and disable capture?
+cli-history-purged = History purged. Capture is off.
+cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
+
+# A scoped tool process must report its result before an independent operator
+# terminates the daemon. This is an accident guard, not an authorization boundary.
+service-control-active-turn-refused = Service stop, restart, or uninstall was not performed because this command is running inside an active agent turn. Finish and report the current result first, then have an independent operator run the service command. Do not unset the session marker or use another termination command to bypass this guard.
+
+# Durable transcript recovery record only; hydration does not send a message or
+# automatically replay tools. The preceding durable user row owns the request.
+channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
