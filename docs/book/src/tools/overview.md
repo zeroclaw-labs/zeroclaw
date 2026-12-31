@@ -208,6 +208,25 @@ JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
 literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
 spans and incomplete escaped tails are omitted rather than exposed.
 This does not make remote content trusted instructions.
+
+### Identifying direct page requests
+
+By default, `web_fetch` sends `ZeroClaw/0.1 (web_fetch)` as its HTTP
+User-Agent. To identify your deployment to the sites it visits, set a public
+label in `config.toml`. Remove the key to restore the default.
+
+```toml
+[web_fetch]
+user_agent = "DocsBot/2.0 (public index)"
+```
+
+Use 1–512 printable ASCII characters with no leading or trailing spaces.
+Every site in a redirect chain receives the same label, so keep secrets and
+personal details out of it. The setting applies only to direct page requests.
+Search providers and the optional Firecrawl fallback use separate clients.
+The tool still takes just a URL. A published change takes effect on the next
+fetch. Reload after editing the file directly.
+
 ### Parallel provider
 
 To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for

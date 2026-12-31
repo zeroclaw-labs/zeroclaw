@@ -1717,6 +1717,19 @@ fn contains_bot_mention(content: &str, bot_user_id: &str) -> bool {
     content.contains(&tags[0]) || content.contains(&tags[1])
 }
 
+/// Whether the gateway payload's `mentions` array names `user_id`. Discord
+/// lists a user there both for a `<@id>` tag and for a reply sent with the
+/// mention toggle on; the reply leaves no tag in `content`.
+fn payload_mentions_user(d: &serde_json::Value, user_id: &str) -> bool {
+    d.get("mentions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|mentions| {
+            mentions
+                .iter()
+                .any(|m| m.get("id").and_then(serde_json::Value::as_str) == Some(user_id))
+        })
+}
+
 fn is_conversational_message_type(message_type: u64) -> bool {
     matches!(message_type, 0 | 19)
 }
@@ -3517,7 +3530,11 @@ impl Channel for DiscordChannel {
                     // inherently private and implicitly addressed to the bot, so bypass
                     // the mention gate — requiring a @mention in a DM is never correct.
                     let is_dm = d.get("guild_id").is_none();
-                    let effective_mention_only = self.mention_only && !is_dm;
+                    // A reply that pings the bot is an @-mention as well, even
+                    // though its content carries no `<@id>` tag.
+                    let effective_mention_only = self.mention_only
+                        && !is_dm
+                        && !payload_mentions_user(d, &bot_user_id);
                     let atts = d
                         .get("attachments")
                         .and_then(|a| a.as_array())
@@ -7218,6 +7235,31 @@ mod tests {
     fn bot_user_id_from_empty_token() {
         let id = DiscordChannel::bot_user_id_from_token("");
         assert_eq!(id, Some(String::new()));
+    }
+
+    #[test]
+    fn a_reply_that_pings_the_bot_counts_as_a_mention() {
+        // A reply with the mention toggle on: the bot is in `mentions`, but
+        // the content has no `<@id>` tag.
+        let reply = serde_json::json!({
+            "guild_id": "1",
+            "content": "and what about tomorrow?",
+            "mentions": [{ "id": "12345", "username": "zc", "bot": true }],
+            "referenced_message": { "author": { "id": "12345" } },
+        });
+        assert!(payload_mentions_user(&reply, "12345"));
+
+        let quiet_reply = serde_json::json!({
+            "guild_id": "1",
+            "content": "and what about tomorrow?",
+            "mentions": [],
+            "referenced_message": { "author": { "id": "12345" } },
+        });
+        assert!(!payload_mentions_user(&quiet_reply, "12345"));
+
+        let someone_else = serde_json::json!({ "mentions": [{ "id": "99999" }] });
+        assert!(!payload_mentions_user(&someone_else, "12345"));
+        assert!(!payload_mentions_user(&serde_json::json!({}), "12345"));
     }
 
     #[test]
