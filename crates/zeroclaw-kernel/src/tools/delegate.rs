@@ -316,6 +316,8 @@ impl UnrestrictedToolWithholding {
 
 #[derive(Clone)]
 struct OwnedParentTools {
+    #[cfg(feature = "tools-external")]
+    browser_scope: Option<super::BrowserScope>,
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
     origins: crate::tools::NativeMemoryOrigins,
     mcp_registry: Arc<std::sync::OnceLock<Arc<zeroclaw_tools::mcp_client::McpRegistry>>>,
@@ -445,6 +447,8 @@ impl Default for OwnedParentTools {
             tools: Arc::new(RwLock::new(Vec::new())),
             origins: Default::default(),
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(feature = "tools-external")]
+            browser_scope: None,
             memory_policies: None,
             exclude_memory: false,
         }
@@ -814,6 +818,8 @@ impl DelegateTool {
             tools: parent_tools,
             origins: Default::default(),
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(feature = "tools-external")]
+            browser_scope: None,
             memory_policies: None,
             exclude_memory,
         };
@@ -830,9 +836,17 @@ impl DelegateTool {
             tools,
             origins,
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(feature = "tools-external")]
+            browser_scope: None,
             memory_policies: None,
             exclude_memory,
         };
+        self
+    }
+
+    #[cfg(feature = "tools-external")]
+    pub(crate) fn with_browser_scope(mut self, scope: Option<super::BrowserScope>) -> Self {
+        self.parent_tools.browser_scope = scope;
         self
     }
 
@@ -1727,46 +1741,6 @@ impl DelegateTool {
         (replacements, Arc::downgrade(&binding))
     }
 
-    /// Build a target-bound `capability_status` query for a bounded child.
-    ///
-    /// The inherited parent instance keeps the parent's security policy and
-    /// caller handle. Replacing it here leaves that shared object unchanged.
-    /// Supplied tools keep their own implementation.
-    #[cfg(feature = "tools-external")]
-    fn capability_status_for_bounded_target(
-        &self,
-        target_policy: Arc<SecurityPolicy>,
-        target_config: Option<&Config>,
-    ) -> Arc<dyn Tool> {
-        let settings = self.browser_readiness_resolver(target_config);
-        let caller = super::CapabilityStatusCallerHandle::new();
-        Arc::new(super::RateLimitedTool::new(
-            super::CapabilityStatusTool::new_with_resolver(
-                Arc::clone(&target_policy),
-                settings,
-                caller,
-            ),
-            target_policy,
-        ))
-    }
-
-    #[cfg(feature = "tools-external")]
-    fn browser_readiness_resolver(
-        &self,
-        target_config: Option<&Config>,
-    ) -> super::BrowserReadinessResolver {
-        if let Some(live) = self.live_config.clone() {
-            Arc::new(move || super::BrowserReadinessView::from_config(&live.read()))
-        } else if let Some(root) = self.root_config.clone() {
-            Arc::new(move || super::BrowserReadinessView::from_config(&root))
-        } else if let Some(config) = target_config {
-            let snapshot = config.clone();
-            Arc::new(move || super::BrowserReadinessView::from_config(&snapshot))
-        } else {
-            Arc::new(super::BrowserReadinessView::unavailable)
-        }
-    }
-
     fn bounded_parent_tools(
         &self,
         tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
@@ -1776,6 +1750,8 @@ impl DelegateTool {
             tools,
             origins: self.parent_tools.origins.clone(),
             mcp_registry: Arc::clone(&self.parent_tools.mcp_registry),
+            #[cfg(feature = "tools-external")]
+            browser_scope: None,
             memory_policies: Some(self.memory_policies_for_target(target)),
             // Sticky: a memory-excluded ancestor stays excluded across hops
             // even when this hop's inherited list is empty.
@@ -5856,19 +5832,39 @@ impl DelegateTool {
                     };
                     bounded_base_tools.push(effective);
                 }
+                // A bounded hop uses the installed browser, but gets its own
+                // narrowing handle. The sealed registry (including later SOP
+                // filters) decides if this hop may probe it.
                 #[cfg(feature = "tools-external")]
-                if construction != crate::composition::RegistryConstruction::SuppliedOnly {
-                    for tool in &mut bounded_base_tools {
-                        if tool.name() == "capability_status"
-                            && tool.tool_provenance()
-                                == zeroclaw_api::attribution::ToolProvenance::Native
+                let browser_scope = self
+                    .parent_tools
+                    .browser_scope
+                    .as_ref()
+                    .map(super::BrowserScope::bounded_child);
+                #[cfg(feature = "tools-external")]
+                if let Some(scope) = &browser_scope {
+                    bounded_base_tools.retain_mut(|tool| {
+                        if tool.name() != "capability_status"
+                            || self.parent_tools.origins.is_supplied(tool)
+                            || tool.tool_provenance()
+                                != zeroclaw_api::attribution::ToolProvenance::Native
                         {
-                            *tool = self.capability_status_for_bounded_target(
-                                Arc::clone(&target_policy),
-                                target_config.or(self.root_config.as_deref()),
-                            );
+                            return true;
                         }
-                    }
+                        // A supplied-only recipe cannot build a native child
+                        // query or safely reuse the parent's authority.
+                        if construction == crate::composition::RegistryConstruction::SuppliedOnly {
+                            return false;
+                        }
+                        *tool = Arc::new(super::RateLimitedTool::new(
+                            super::CapabilityStatusTool::new(
+                                Arc::clone(&target_policy),
+                                scope.clone(),
+                            ),
+                            Arc::clone(&target_policy),
+                        ));
+                        true
+                    });
                 }
                 let target_parent_tools = Arc::new(RwLock::new(bounded_base_tools.clone()));
 
@@ -5933,8 +5929,14 @@ impl DelegateTool {
                         // route, so this tool enforces the target profile's
                         // own delegation-approval decision itself.
                         operator_approval_available: false,
-                        parent_tools: self
-                            .bounded_parent_tools(Arc::clone(&target_parent_tools), &target_policy),
+                        parent_tools: OwnedParentTools {
+                            #[cfg(feature = "tools-external")]
+                            browser_scope: browser_scope.clone(),
+                            ..self.bounded_parent_tools(
+                                Arc::clone(&target_parent_tools),
+                                &target_policy,
+                            )
+                        },
                         unrestricted_tools: self.unrestricted_tools.for_child(),
                         runtime: Some(Arc::clone(&bounded_runtime)),
                         multimodal_config: self.multimodal_config.clone(),
@@ -5984,7 +5986,11 @@ impl DelegateTool {
                         .map(|(_, binding)| binding.clone())
                         .unwrap_or_default(),
                 );
-                bounded_built.delegate_handle = Some(Arc::clone(&target_parent_tools));
+                bounded_built.delegate_handle = Some(target_parent_tools);
+                #[cfg(feature = "tools-external")]
+                {
+                    bounded_built.browser_scope = browser_scope;
+                }
                 // Seal the already-filtered set through the one assembly seam.
                 // The policy is `SecurityPolicy::default()` (no allow/deny
                 // lists), so `assemble`'s built-in filter is a provable identity
@@ -8308,7 +8314,8 @@ mod tests {
         }
 
         fn tool_provenance(&self) -> ::zeroclaw_api::attribution::ToolProvenance {
-            ::zeroclaw_api::attribution::ToolProvenance::Extension
+            // A source can have native attribution without being the factory's tool.
+            ::zeroclaw_api::attribution::ToolProvenance::Native
         }
     }
 
@@ -20791,11 +20798,18 @@ mod tests {
         assert!(result.success, "got: {:?}", result.error);
     }
 
-    /// A bounded child that keeps `capability_status` but loses `browser`
-    /// must answer from the target policy, not the parent's readiness.
+    /// An admitted status query cannot probe a browser withheld by the
+    /// caller, the child profile, or a later SOP filter.
     #[cfg(feature = "tools-external")]
     #[tokio::test]
-    async fn bounded_delegate_capability_status_uses_target_browser_policy() {
+    async fn bounded_delegate_capability_status_tracks_the_executable_scope() {
+        for blocked_by in ["caller", "child", "sop", "none"] {
+            assert_bounded_browser_scope(blocked_by).await;
+        }
+    }
+
+    #[cfg(feature = "tools-external")]
+    async fn assert_bounded_browser_scope(blocked_by: &str) {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
 
         let temp = TempDir::new().unwrap();
@@ -20806,7 +20820,10 @@ mod tests {
         };
         config.browser.enabled = true;
         config.browser.automation_enabled = true;
-        config.browser.backend = "agent_browser".into();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        config.browser.backend = "rust_native".into();
+        config.browser.native_webdriver_url = format!("http://{}", listener.local_addr().unwrap());
         config.browser.allowed_domains = vec!["example.com".into()];
         config.runtime_profiles.insert(
             "agentic".to_string(),
@@ -20829,7 +20846,6 @@ mod tests {
         config.risk_profiles.insert(
             "child".to_string(),
             RiskProfileConfig {
-                excluded_tools: vec!["browser".to_string()],
                 auto_approve: vec!["capability_status".to_string()],
                 ..RiskProfileConfig::default()
             },
@@ -20854,29 +20870,36 @@ mod tests {
                 ..AliasedAgentConfig::default()
             },
         );
+        if matches!(blocked_by, "caller" | "child") {
+            config
+                .risk_profiles
+                .get_mut(blocked_by)
+                .unwrap()
+                .excluded_tools = vec!["browser".into()];
+        }
         let config = Arc::new(config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy"));
+        let scope = crate::tools::BrowserScope::new(&config.browser, true, None);
         let parent_status: Arc<dyn Tool> = Arc::new(crate::tools::RateLimitedTool::new(
-            crate::tools::CapabilityStatusTool::new(
-                Arc::clone(&caller_policy),
-                &config.browser,
-                config.tools.is_enabled("browser"),
-            ),
+            crate::tools::CapabilityStatusTool::new(Arc::clone(&caller_policy), scope.clone()),
             Arc::clone(&caller_policy),
         ));
-        let parent_before = parent_status
-            .execute(serde_json::json!({"capability": "browser"}))
-            .await
-            .unwrap();
-        let parent_before_payload = parent_before
-            .output
-            .data()
-            .cloned()
-            .unwrap_or_else(|| serde_json::from_str(parent_before.output.as_str()).unwrap());
-        assert_ne!(
-            parent_before_payload["state"], "policy_blocked",
-            "parent policy still allows browser: {parent_before_payload}"
+        let browser: Arc<dyn Tool> = Arc::new(
+            crate::tools::BrowserTool::new_with_backend(
+                Arc::clone(&caller_policy),
+                config.browser.allowed_domains.clone(),
+                None,
+                config.browser.backend.clone(),
+                None,
+                true,
+                config.browser.native_webdriver_url.clone(),
+                None,
+                crate::tools::ComputerUseConfig::default(),
+                config.browser.timeout_secs,
+                Vec::new(),
+            )
+            .unwrap(),
         );
 
         let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
@@ -20884,34 +20907,58 @@ mod tests {
             .with_caller_alias("caller")
             .with_risk_profiles(config.risk_profiles.clone())
             .with_runtime_profiles(config.runtime_profiles.clone())
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::clone(&parent_status)])));
+            .with_parent_tools(Arc::new(RwLock::new(vec![
+                Arc::clone(&parent_status),
+                browser,
+            ])))
+            .with_browser_scope(Some(scope));
         let child_config = config.agents.get("child").expect("child agent").clone();
         let provider = CapabilityStatusThenFinalModelProvider::new();
-        let result = tool
-            .execute_agentic(
-                "child",
-                &child_config,
-                "openrouter",
-                "model-test",
-                &provider,
-                "check browser readiness",
-                None,
-            )
-            .await
-            .unwrap();
+        let run = tool.execute_agentic(
+            "child",
+            &child_config,
+            "openrouter",
+            "model-test",
+            &provider,
+            "check browser readiness",
+            None,
+        );
+        let result = if blocked_by == "sop" {
+            let step =
+                crate::ports::sop::TestStepScope::allowing("run-1", 1, &["capability_status"]);
+            crate::ports::sop::with_active_step_scope(step, run).await
+        } else {
+            run.await
+        }
+        .unwrap();
         assert!(result.success, "got: {:?}", result.error);
         let child_payload = provider
             .tool_message()
             .expect("child should call capability_status");
-        assert!(
-            child_payload.contains("policy_blocked"),
-            "target that excludes browser must not inherit parent readiness: {child_payload}"
-        );
-        assert!(
-            child_payload.contains("browser_tool_excluded"),
-            "got: {child_payload}"
-        );
-
+        let native = zeroclaw_tools::browser::rust_native_backend_compiled();
+        let backend_state = if native {
+            "available"
+        } else {
+            "unsupported_build"
+        };
+        if blocked_by == "none" {
+            assert!(child_payload.contains(backend_state), "{child_payload}");
+            assert_eq!(listener.accept().is_ok(), native);
+        } else {
+            assert!(
+                child_payload.contains("policy_blocked"),
+                "{blocked_by}: {child_payload}"
+            );
+            assert!(
+                child_payload.contains("browser_tool_excluded"),
+                "{child_payload}"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{blocked_by}"
+            );
+        }
         let parent_after = parent_status
             .execute(serde_json::json!({"capability": "browser"}))
             .await
@@ -20921,11 +20968,16 @@ mod tests {
             .data()
             .cloned()
             .unwrap_or_else(|| serde_json::from_str(parent_after.output.as_str()).unwrap());
+        let expected = if blocked_by == "caller" {
+            "policy_blocked"
+        } else {
+            backend_state
+        };
         assert_eq!(
-            parent_after_payload["state"], parent_before_payload["state"],
-            "bounded assembly must not rebind the shared parent instance"
+            parent_after_payload["state"], expected,
+            "parent changed after {blocked_by}"
         );
-        assert_ne!(parent_after_payload["state"], "policy_blocked");
+        assert_eq!(listener.accept().is_ok(), native && blocked_by != "caller");
     }
 
     /// A supplied `capability_status` object must keep its implementation in
@@ -21103,12 +21155,19 @@ mod tests {
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy"));
         let supplied: Arc<dyn Tool> = Arc::new(SuppliedCapabilityStatusTool);
+        let origins = crate::tools::NativeMemoryOrigins::default();
+        origins.mark_supplied(&supplied);
         let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_risk_profiles(config.risk_profiles.clone())
             .with_runtime_profiles(config.runtime_profiles.clone())
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::clone(&supplied)])));
+            .with_owned_parent_tools(Arc::new(RwLock::new(vec![Arc::clone(&supplied)])), origins)
+            .with_browser_scope(Some(crate::tools::BrowserScope::new(
+                &config.browser,
+                true,
+                None,
+            )));
         let child_config = config.agents.get("child").expect("child agent").clone();
         let provider = CapabilityStatusThenFinalModelProvider::new();
         let result = tool

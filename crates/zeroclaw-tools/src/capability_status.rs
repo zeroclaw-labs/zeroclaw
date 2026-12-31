@@ -13,8 +13,10 @@ use crate::browser::{
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{BrowserConfig, Config};
 
@@ -23,6 +25,7 @@ const CAPABILITY_BROWSER: &str = "browser";
 /// Stable reason codes returned with the primary guidance state.
 pub mod reason {
     pub const AUTOMATION_DISABLED: &str = "browser_automation_disabled";
+    pub const REBUILD_REQUIRED: &str = "browser_registry_rebuild_required";
     pub const BACKEND_NOT_COMPILED: &str = "browser_backend_not_compiled";
     pub const BACKEND_INVALID: &str = "browser_backend_invalid";
     pub const AGENT_BROWSER_UNAVAILABLE: &str = "browser_agent_browser_unavailable";
@@ -76,10 +79,10 @@ pub struct CapabilityReadiness {
 
 /// On-demand view of the `[browser]` facts this query needs.
 ///
-/// The owning config remains the source of truth. Callers resolve this view
-/// at query time instead of copying those fields onto the tool.
+/// Compare the configuration used to build the native browser with the
+/// latest publication. Neither view grants permission to probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserReadinessView {
+struct BrowserReadinessView {
     pub automation_enabled: bool,
     pub backend: String,
     pub timeout_secs: u64,
@@ -111,100 +114,65 @@ impl BrowserReadinessView {
             browser_selected,
         }
     }
-
-    /// Fail closed when no owning config is available to resolve.
-    pub fn unavailable() -> Self {
-        Self {
-            automation_enabled: false,
-            backend: String::new(),
-            timeout_secs: 0,
-            native_headless: true,
-            native_webdriver_url: String::new(),
-            native_chrome_path: None,
-            allowed_domains: Vec::new(),
-            allowed_private_hosts: Vec::new(),
-            browser_selected: false,
-        }
-    }
 }
 
-/// Resolves the current browser readiness facts from their owning config.
-pub type BrowserReadinessResolver = Arc<dyn Fn() -> BrowserReadinessView + Send + Sync>;
+/// The browser inputs applied to this registry and its bounded descendants.
+/// Only the live config owns publication. A changed publication cannot
+/// retarget an installed browser, so it must not retarget its probes either.
+#[derive(Clone)]
+pub struct BrowserScope(Arc<BrowserScopeInner>);
 
-/// Late-bound caller allowlist for this registry's `capability_status` tool.
-///
-/// Factory construction does not receive `caller_allowed`; scoped assembly
-/// binds the live list before the tool can be invoked. `None` means the
-/// caller did not narrow the registry.
-#[derive(Clone, Default)]
-pub struct CapabilityStatusCallerHandle {
-    inner: Arc<parking_lot::RwLock<Option<Vec<String>>>>,
+struct BrowserScopeInner {
+    applied: Arc<BrowserReadinessView>,
+    live: Option<LiveConfigHandle>,
+    parent: Option<BrowserScope>,
+    withdrawn: AtomicBool,
 }
 
-impl CapabilityStatusCallerHandle {
-    pub fn new() -> Self {
-        Self::default()
+impl BrowserScope {
+    pub fn new(browser: &BrowserConfig, selected: bool, live: Option<LiveConfigHandle>) -> Self {
+        Self(Arc::new(BrowserScopeInner {
+            applied: Arc::new(BrowserReadinessView::from_browser(browser, selected)),
+            live,
+            parent: None,
+            withdrawn: AtomicBool::new(false),
+        }))
     }
 
-    /// Bind the scoped caller allowlist. `None` means unrestricted.
-    pub fn bind(&self, caller_allowed: Option<&[String]>) {
-        *self.inner.write() = caller_allowed.map(<[String]>::to_vec);
+    /// A child can lose the browser without changing its parent's status.
+    pub fn bounded_child(&self) -> Self {
+        Self(Arc::new(BrowserScopeInner {
+            applied: Arc::clone(&self.0.applied),
+            live: self.0.live.clone(),
+            parent: Some(self.clone()),
+            withdrawn: AtomicBool::new(false),
+        }))
+    }
+
+    /// Sealing and subsequent narrowing can only remove execution authority.
+    pub fn withdraw_browser(&self) {
+        self.0.withdrawn.store(true, Ordering::Release);
     }
 
     fn allows_browser(&self) -> bool {
-        self.inner
-            .read()
-            .as_ref()
-            .is_none_or(|list| list.iter().any(|name| name == "browser"))
+        !self.0.withdrawn.load(Ordering::Acquire)
+            && self.0.parent.as_ref().is_none_or(Self::allows_browser)
     }
 }
 
 /// Read-only `capability_status` tool. V1 accepts only `browser`.
 pub struct CapabilityStatusTool {
     security: Arc<SecurityPolicy>,
-    settings: BrowserReadinessResolver,
-    caller: CapabilityStatusCallerHandle,
+    scope: BrowserScope,
     /// Test-only override for the agent-browser binary path.
     agent_browser_bin: Option<std::path::PathBuf>,
 }
 
 impl CapabilityStatusTool {
-    /// Construct from the browser config owner, the agent's tool selection,
-    /// and the live security policy handle.
-    pub fn new(
-        security: Arc<SecurityPolicy>,
-        browser: &BrowserConfig,
-        browser_selected: bool,
-    ) -> Self {
-        Self::new_with_caller(
-            security,
-            browser,
-            browser_selected,
-            CapabilityStatusCallerHandle::new(),
-        )
-    }
-
-    /// Construct with a late-bound caller allowlist handle.
-    pub fn new_with_caller(
-        security: Arc<SecurityPolicy>,
-        browser: &BrowserConfig,
-        browser_selected: bool,
-        caller: CapabilityStatusCallerHandle,
-    ) -> Self {
-        let view = BrowserReadinessView::from_browser(browser, browser_selected);
-        Self::new_with_resolver(security, Arc::new(move || view.clone()), caller)
-    }
-
-    /// Construct with a getter that resolves `[browser]` facts at query time.
-    pub fn new_with_resolver(
-        security: Arc<SecurityPolicy>,
-        settings: BrowserReadinessResolver,
-        caller: CapabilityStatusCallerHandle,
-    ) -> Self {
+    pub fn new(security: Arc<SecurityPolicy>, scope: BrowserScope) -> Self {
         Self {
             security,
-            settings,
-            caller,
+            scope,
             agent_browser_bin: None,
         }
     }
@@ -214,90 +182,167 @@ impl CapabilityStatusTool {
         self.agent_browser_bin = Some(bin);
     }
 
-    #[cfg(test)]
-    fn bind_caller_allowed_for_tests(&self, caller_allowed: Option<&[String]>) {
-        self.caller.bind(caller_allowed);
-    }
-
     /// Derive browser readiness from current owners. Never grants access.
     pub async fn browser_readiness(&self) -> CapabilityReadiness {
-        let settings = (self.settings)();
+        let settings = &self.scope.0.applied;
+        self.check_backends(
+            rust_native_backend_available_async(
+                settings.native_headless,
+                &settings.native_webdriver_url,
+                settings.native_chrome_path.as_deref(),
+            ),
+            probe_agent_browser_cli(self.agent_browser_bin.as_deref()),
+        )
+        .await
+    }
+
+    /// Check the current publication and registry without holding a read
+    /// guard across backend I/O.
+    fn probe_blocker(&self) -> Option<CapabilityReadiness> {
+        let applied = &*self.scope.0.applied;
+        let published = self
+            .scope
+            .0
+            .live
+            .as_ref()
+            .map(|live| BrowserReadinessView::from_config(&live.read()));
+        let settings = published.as_ref().unwrap_or(applied);
         if !settings.automation_enabled {
-            return readiness(
+            return Some(readiness(
                 CapabilityReadinessState::Disabled,
                 reason::AUTOMATION_DISABLED,
                 None,
-            );
+            ));
         }
 
-        if !settings.browser_selected
-            || !self.security.is_tool_allowed("browser")
-            || !self.caller.allows_browser()
-        {
-            return readiness(
+        if !settings.browser_selected || !self.security.is_tool_allowed("browser") {
+            return Some(readiness(
                 CapabilityReadinessState::PolicyBlocked,
                 reason::TOOL_EXCLUDED,
                 None,
-            );
+            ));
         }
 
         if !self.security.can_act() {
-            return readiness(
+            return Some(readiness(
                 CapabilityReadinessState::PolicyBlocked,
                 reason::READ_ONLY,
                 None,
-            );
+            ));
+        }
+
+        if settings != applied {
+            return Some(readiness(
+                CapabilityReadinessState::Unknown,
+                reason::REBUILD_REQUIRED,
+                None,
+            ));
         }
 
         if !browser_destination_lists_valid(
             &settings.allowed_domains,
             &settings.allowed_private_hosts,
         ) {
-            return readiness(
+            return Some(readiness(
                 CapabilityReadinessState::MissingConfiguration,
                 reason::DESTINATION_LIST_INVALID,
                 None,
-            );
+            ));
+        }
+
+        if !self.scope.allows_browser() {
+            return Some(readiness(
+                CapabilityReadinessState::PolicyBlocked,
+                reason::TOOL_EXCLUDED,
+                None,
+            ));
         }
 
         if settings.timeout_secs == 0 {
-            return readiness(
+            return Some(readiness(
                 CapabilityReadinessState::MissingConfiguration,
                 reason::TIMEOUT_INVALID,
                 None,
-            );
+            ));
         }
 
-        let configured = match BrowserBackendKind::parse(&settings.backend) {
-            Ok(kind) => kind,
-            Err(_) => {
+        None
+    }
+
+    /// Probe futures are lazy. Check admission before polling either one,
+    /// then discard its result if authority changed while it was pending.
+    async fn check_backends(
+        &self,
+        native: impl Future<Output = bool>,
+        cli: impl Future<Output = AgentBrowserProbe>,
+    ) -> CapabilityReadiness {
+        if let Some(blocked) = self.probe_blocker() {
+            return blocked;
+        }
+        let settings = &self.scope.0.applied;
+        let Ok(configured) = BrowserBackendKind::parse(&settings.backend) else {
+            return readiness(
+                CapabilityReadinessState::MissingConfiguration,
+                reason::BACKEND_INVALID,
+                None,
+            );
+        };
+        match configured {
+            BrowserBackendKind::ComputerUse => {
                 return readiness(
-                    CapabilityReadinessState::MissingConfiguration,
-                    reason::BACKEND_INVALID,
-                    None,
+                    CapabilityReadinessState::Unknown,
+                    reason::COMPUTER_USE_UNRESOLVED,
+                    Some(configured.as_str()),
                 );
             }
-        };
+            BrowserBackendKind::RustNative | BrowserBackendKind::Auto => {
+                let report = Self::rust_native_readiness(settings, native).await;
+                if let Some(blocked) = self.probe_blocker() {
+                    return blocked;
+                }
+                if configured == BrowserBackendKind::RustNative
+                    || report.state == CapabilityReadinessState::Available
+                {
+                    return report;
+                }
+            }
+            BrowserBackendKind::AgentBrowser => {}
+        }
 
-        match configured {
-            BrowserBackendKind::ComputerUse => readiness(
+        let result = cli.await;
+        if let Some(blocked) = self.probe_blocker() {
+            return blocked;
+        }
+        match result {
+            AgentBrowserProbe::Available => readiness(
+                CapabilityReadinessState::Available,
+                reason::BACKEND_AVAILABLE,
+                Some(BrowserBackendKind::AgentBrowser.as_str()),
+            ),
+            AgentBrowserProbe::TimedOut => readiness(
+                CapabilityReadinessState::Unknown,
+                reason::PROBE_TIMED_OUT,
+                Some(configured.as_str()),
+            ),
+            // Auto can still fall through to computer_use at execution time.
+            AgentBrowserProbe::Unusable if configured == BrowserBackendKind::Auto => readiness(
                 CapabilityReadinessState::Unknown,
                 reason::COMPUTER_USE_UNRESOLVED,
                 Some(configured.as_str()),
             ),
-            BrowserBackendKind::RustNative => {
-                self.rust_native_readiness(configured, &settings).await
-            }
-            BrowserBackendKind::AgentBrowser => self.agent_browser_readiness(configured).await,
-            BrowserBackendKind::Auto => self.auto_readiness(&settings).await,
+            AgentBrowserProbe::Unusable => readiness(
+                CapabilityReadinessState::DependencyUnavailable,
+                reason::AGENT_BROWSER_UNAVAILABLE,
+                Some(configured.as_str()),
+            ),
         }
     }
 
     async fn rust_native_readiness(
-        &self,
-        configured: BrowserBackendKind,
         settings: &BrowserReadinessView,
+        probe: impl Future<Output = bool>,
     ) -> CapabilityReadiness {
+        let configured = BrowserBackendKind::RustNative;
         if !rust_native_backend_compiled() {
             return readiness(
                 CapabilityReadinessState::UnsupportedBuild,
@@ -318,13 +363,7 @@ impl CapabilityStatusTool {
                 Some(configured.as_str()),
             );
         }
-        if rust_native_backend_available_async(
-            settings.native_headless,
-            &settings.native_webdriver_url,
-            settings.native_chrome_path.as_deref(),
-        )
-        .await
-        {
+        if probe.await {
             readiness(
                 CapabilityReadinessState::Available,
                 reason::BACKEND_AVAILABLE,
@@ -336,67 +375,6 @@ impl CapabilityStatusTool {
                 reason::NATIVE_WEBDRIVER_UNAVAILABLE,
                 Some(configured.as_str()),
             )
-        }
-    }
-
-    async fn agent_browser_readiness(&self, configured: BrowserBackendKind) -> CapabilityReadiness {
-        match probe_agent_browser_cli(self.agent_browser_bin.as_deref()).await {
-            AgentBrowserProbe::Available => readiness(
-                CapabilityReadinessState::Available,
-                reason::BACKEND_AVAILABLE,
-                Some(configured.as_str()),
-            ),
-            AgentBrowserProbe::Unusable => readiness(
-                CapabilityReadinessState::DependencyUnavailable,
-                reason::AGENT_BROWSER_UNAVAILABLE,
-                Some(configured.as_str()),
-            ),
-            AgentBrowserProbe::TimedOut => readiness(
-                CapabilityReadinessState::Unknown,
-                reason::PROBE_TIMED_OUT,
-                Some(configured.as_str()),
-            ),
-        }
-    }
-
-    async fn auto_readiness(&self, settings: &BrowserReadinessView) -> CapabilityReadiness {
-        if rust_native_backend_compiled()
-            && rust_native_webdriver_url_valid(&settings.native_webdriver_url)
-            && rust_native_backend_available_async(
-                settings.native_headless,
-                &settings.native_webdriver_url,
-                settings.native_chrome_path.as_deref(),
-            )
-            .await
-        {
-            return readiness(
-                CapabilityReadinessState::Available,
-                reason::BACKEND_AVAILABLE,
-                Some(BrowserBackendKind::RustNative.as_str()),
-            );
-        }
-
-        match probe_agent_browser_cli(self.agent_browser_bin.as_deref()).await {
-            AgentBrowserProbe::Available => readiness(
-                CapabilityReadinessState::Available,
-                reason::BACKEND_AVAILABLE,
-                Some(BrowserBackendKind::AgentBrowser.as_str()),
-            ),
-            AgentBrowserProbe::TimedOut => readiness(
-                CapabilityReadinessState::Unknown,
-                reason::PROBE_TIMED_OUT,
-                Some(BrowserBackendKind::Auto.as_str()),
-            ),
-            AgentBrowserProbe::Unusable => {
-                // `auto` may still fall through to `computer_use` at execution
-                // time. That backend is not ordinary browser readiness, so the
-                // query stays unknown instead of reporting available.
-                readiness(
-                    CapabilityReadinessState::Unknown,
-                    reason::COMPUTER_USE_UNRESOLVED,
-                    Some(BrowserBackendKind::Auto.as_str()),
-                )
-            }
         }
     }
 
@@ -444,6 +422,9 @@ fn guidance_for(report: &CapabilityReadiness) -> String {
             "tool-capability-status-guidance-policy-blocked"
         }
         (CapabilityReadinessState::Available, _) => "tool-capability-status-guidance-available",
+        (CapabilityReadinessState::Unknown, reason::REBUILD_REQUIRED) => {
+            "tool-capability-status-guidance-rebuild-required"
+        }
         (CapabilityReadinessState::Unknown, reason::COMPUTER_USE_UNRESOLVED) => {
             "tool-capability-status-guidance-unknown-computer-use"
         }
@@ -524,7 +505,7 @@ mod tests {
     }
 
     fn tool_with(browser: BrowserConfig, security: SecurityPolicy) -> CapabilityStatusTool {
-        CapabilityStatusTool::new(Arc::new(security), &browser, true)
+        CapabilityStatusTool::new(Arc::new(security), BrowserScope::new(&browser, true, None))
     }
 
     fn result_json(result: &ToolResult) -> Value {
@@ -573,7 +554,7 @@ mod tests {
     #[tokio::test]
     async fn caller_allowlist_without_browser_reports_policy_blocked() {
         let tool = tool_with(browser_config(), SecurityPolicy::default());
-        tool.bind_caller_allowed_for_tests(Some(&["capability_status".into()]));
+        tool.scope.withdraw_browser();
         let report = tool.browser_readiness().await;
         assert_eq!(report.state, CapabilityReadinessState::PolicyBlocked);
         assert_eq!(report.reason, reason::TOOL_EXCLUDED);
@@ -620,8 +601,7 @@ mod tests {
     async fn unselected_browser_tool_reports_policy_blocked() {
         let tool = CapabilityStatusTool::new(
             Arc::new(SecurityPolicy::default()),
-            &browser_config(),
-            false,
+            BrowserScope::new(&browser_config(), false, None),
         );
         let report = tool.browser_readiness().await;
         assert_eq!(report.state, CapabilityReadinessState::PolicyBlocked);
@@ -729,11 +709,9 @@ mod tests {
             },
             ..Config::default()
         });
-        let handle = live.handle();
-        let tool = CapabilityStatusTool::new_with_resolver(
+        let tool = CapabilityStatusTool::new(
             Arc::new(SecurityPolicy::default()),
-            Arc::new(move || BrowserReadinessView::from_config(&handle.read())),
-            CapabilityStatusCallerHandle::new(),
+            BrowserScope::new(&live.snapshot().browser, true, Some(live.handle())),
         );
 
         let first = tool.browser_readiness().await;
@@ -745,8 +723,60 @@ mod tests {
         live.publish(revision, enabled).unwrap();
 
         let second = tool.browser_readiness().await;
-        assert_ne!(second.state, CapabilityReadinessState::Disabled);
-        assert_ne!(second.reason, reason::AUTOMATION_DISABLED);
+        assert_eq!(second.state, CapabilityReadinessState::Unknown);
+        assert_eq!(second.reason, reason::REBUILD_REQUIRED);
+    }
+
+    #[cfg(feature = "browser-native")]
+    #[tokio::test]
+    async fn auto_rechecks_publication_after_the_native_probe() {
+        for reachable in [false, true] {
+            let live = zeroclaw_config::live::LiveConfig::new(Config {
+                browser: BrowserConfig {
+                    backend: "auto".into(),
+                    ..browser_config()
+                },
+                ..Config::default()
+            });
+            let tool = CapabilityStatusTool::new(
+                Arc::new(SecurityPolicy::default()),
+                BrowserScope::new(&live.snapshot().browser, true, Some(live.handle())),
+            );
+            let (release, pending) = tokio::sync::oneshot::channel();
+            let mut query = tokio_test::task::spawn(
+                tool.check_backends(async { pending.await.unwrap() }, async {
+                    panic!("must not launch the CLI after a settings change")
+                }),
+            );
+            tokio_test::assert_pending!(query.poll());
+            let mut changed = live.snapshot();
+            let expected = if reachable {
+                changed.browser.native_webdriver_url = "http://127.0.0.1:9090".into();
+                reason::REBUILD_REQUIRED
+            } else {
+                changed.browser.automation_enabled = false;
+                reason::AUTOMATION_DISABLED
+            };
+            live.publish(live.next_revision().unwrap(), changed)
+                .unwrap();
+            release.send(reachable).unwrap();
+            assert_eq!(tokio_test::assert_ready!(query.poll()).reason, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_success_cannot_outlive_the_callers_browser_scope() {
+        let tool = tool_with(browser_config(), SecurityPolicy::default());
+        let result = tool
+            .check_backends(
+                async { panic!("agent_browser must skip the native probe") },
+                async {
+                    tool.scope.withdraw_browser();
+                    AgentBrowserProbe::Available
+                },
+            )
+            .await;
+        assert_eq!(result.reason, reason::TOOL_EXCLUDED);
     }
 
     #[test]

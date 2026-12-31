@@ -40,6 +40,7 @@ tool-capability-status-guidance-dependency-unavailable = The selected browser ba
 tool-capability-status-guidance-policy-blocked = This agent's effective tool or security policy excludes browser automation. Ask the operator to adjust policy. This query cannot grant access.
 tool-capability-status-guidance-available = A browser-specific backend is currently usable. Destination and action policy still apply to each request, and execution revalidates readiness.
 tool-capability-status-guidance-unknown-computer-use = computer_use is not ordinary browser readiness. Desktop observation and input stay unresolved until the desktop-control contract is implemented. A reachable sidecar does not make browser automation available.
+tool-capability-status-guidance-rebuild-required = Browser settings have changed. Rebuild this agent's tool registry before checking the new backend.
 tool-capability-status-guidance-unknown-probe = Browser readiness could not be established safely because a bounded probe did not complete. Retry later. This query does not start a backend.
 tool-capability-status-guidance-unsupported-capability = V1 capability_status accepts only capability=browser.
 tool-capability-status-error-unsupported-capability = capability_status V1 supports only capability=browser.

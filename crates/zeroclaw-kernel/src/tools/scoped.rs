@@ -396,6 +396,7 @@ pub struct ScopedToolRegistry(
     /// The session memory route the registry's memory-starting tools share;
     /// see [`ScopedToolRegistry::pin_session_memory`].
     Option<Arc<zeroclaw_tools::session_memory::SessionMemoryRoute>>,
+    #[cfg(feature = "tools-external")] Option<tools::BrowserScope>,
 );
 
 impl std::ops::Deref for ScopedToolRegistry {
@@ -421,6 +422,8 @@ impl ScopedToolRegistry {
     /// [`Self::assemble`] (or the test-only constructor).
     pub(crate) fn retain(&mut self, f: impl FnMut(&Box<dyn Tool>) -> bool) {
         self.0.retain(f);
+        #[cfg(feature = "tools-external")]
+        Self::narrow_browser_scope(&self.0, &self.3, self.6.as_ref());
         if let Some(parent) = &self.4 {
             parent.write().retain(|tool| {
                 !self.3.origins.is_supplied(tool) || self.3.retains_source(&self.0, tool)
@@ -428,6 +431,23 @@ impl ScopedToolRegistry {
         }
         self.3.retain(&self.0);
         self.refresh_builtin_schemas();
+    }
+
+    /// Only an executable native browser permits a probe. A supplied
+    /// namesake cannot restore a browser withheld from this registry.
+    #[cfg(feature = "tools-external")]
+    fn narrow_browser_scope(
+        tools: &[Box<dyn Tool>],
+        projection: &tools::NativeMemoryProjection,
+        scope: Option<&tools::BrowserScope>,
+    ) {
+        if let Some(scope) = scope
+            && !tools.iter().any(|tool| {
+                tool.name() == "browser" && !projection.is_supplied_entry(tool.as_ref())
+            })
+        {
+            scope.withdraw_browser();
+        }
     }
 
     /// Schema exposure is derived from the current scoped registry and the
@@ -576,6 +596,8 @@ impl ScopedToolRegistry {
             RegistryConstruction::NativeCompat,
             Default::default(),
             None,
+            None,
+            #[cfg(feature = "tools-external")]
             None,
         )
     }
@@ -799,10 +821,6 @@ impl ScopedToolRegistry {
     ) -> ScopedAssembled {
         if construction == RegistryConstruction::SuppliedOnly {
             let mut built = spec.built;
-            #[cfg(feature = "tools-external")]
-            if let Some(handle) = built.capability_status_caller.as_ref() {
-                handle.bind(spec.caller_allowed);
-            }
             // The delegate's parent view gets the same memory/delivery context
             // filter as the registry, as it does in native compatibility mode.
             if let Some(parent) = built.delegate_handle.as_ref() {
@@ -836,6 +854,8 @@ impl ScopedToolRegistry {
                 &mut built.native_memory,
                 built.delegate_handle.as_ref(),
             );
+            #[cfg(feature = "tools-external")]
+            Self::narrow_browser_scope(&tools, &built.native_memory, built.browser_scope.as_ref());
             return ScopedAssembled {
                 registry: Self(
                     tools,
@@ -844,6 +864,8 @@ impl ScopedToolRegistry {
                     built.native_memory,
                     built.delegate_handle.clone(),
                     built.session_memory,
+                    #[cfg(feature = "tools-external")]
+                    built.browser_scope,
                 ),
                 delegate_handle: built.delegate_handle,
                 ask_user_handle: built.ask_user_handle,
@@ -896,13 +918,8 @@ impl ScopedToolRegistry {
             // binding and to bind descendant registries to live RPC authority.
             delegate_tool: bound_delegate_tool,
             #[cfg(feature = "tools-external")]
-            capability_status_caller,
+            browser_scope,
         } = built;
-
-        #[cfg(feature = "tools-external")]
-        if let Some(handle) = capability_status_caller.as_ref() {
-            handle.bind(caller_allowed);
-        }
 
         // 1. Peripherals. Loading CONNECTS hardware (serial opens are exclusive for
         //    real devices), so this is gated: execution surfaces pass
@@ -1763,6 +1780,8 @@ impl ScopedToolRegistry {
         #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "seal", 7, 0);
         let sealed = tools_registry.seal(pipeline_id, &mut native_memory, delegate_handle.as_ref());
+        #[cfg(feature = "tools-external")]
+        Self::narrow_browser_scope(&sealed, &native_memory, browser_scope.as_ref());
         ScopedAssembled {
             registry: ScopedToolRegistry(
                 sealed,
@@ -1771,6 +1790,8 @@ impl ScopedToolRegistry {
                 native_memory,
                 delegate_handle.clone(),
                 session_memory,
+                #[cfg(feature = "tools-external")]
+                browser_scope,
             ),
             delegate_handle,
             ask_user_handle,
@@ -1896,7 +1917,7 @@ mod tests {
             capability_slots: Vec::new(),
             delegate_tool: None,
             #[cfg(feature = "tools-external")]
-            capability_status_caller: None,
+            browser_scope: None,
         }
     }
 
@@ -1933,7 +1954,7 @@ mod tests {
             capability_slots: Vec::new(),
             delegate_tool: None,
             #[cfg(feature = "tools-external")]
-            capability_status_caller: None,
+            browser_scope: None,
         }
     }
 
@@ -3134,6 +3155,8 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                #[cfg(feature = "tools-external")]
+                None,
             );
             supplied_only
                 .check_session_memory_pin(&pin_target())
@@ -3153,6 +3176,8 @@ mod tests {
                 projection,
                 None,
                 None,
+                #[cfg(feature = "tools-external")]
+                None,
             );
             native_compat
                 .check_session_memory_pin(&pin_target())
@@ -3165,6 +3190,8 @@ mod tests {
                 RegistryConstruction::NativeCompat,
                 Default::default(),
                 None,
+                None,
+                #[cfg(feature = "tools-external")]
                 None,
             );
             assert!(
@@ -3743,6 +3770,8 @@ mod tests {
                 RegistryConstruction::NativeCompat,
                 Default::default(),
                 None,
+                None,
+                #[cfg(feature = "tools-external")]
                 None,
             ),
             delegate_handle: None,
