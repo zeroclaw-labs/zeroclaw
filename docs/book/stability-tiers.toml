@@ -1,0 +1,195 @@
+# Cargo owns product membership. These annotations describe existing packages.
+# Omit tier until Core records a decision. Targets refer to product releases,
+# never to automatic promotions. Markdown links are relative to maintainers/.
+[packages]
+zeroclaw = { purpose = "Provides the ZeroClaw command line and starts the daemon" }
+zeroclaw-a2a = { purpose = "Talks to other agents over the [A2A protocol](../gateway/a2a-discovery.md)" }
+zeroclaw-api = { purpose = "Defines the shared Rust types and traits", tier = "Experimental", target = { goal = "Stable", version = "1.0.0", note = "formal milestone" } }
+zeroclaw-buildinfo = { purpose = "Stamps the version into builds", tier = "Experimental" }
+zeroclaw-channels = { purpose = "[Connects to chat apps](../channels/overview.md) such as Telegram and Discord", tier = "Experimental", target = { goal = "Plugin migration", version = "1.0.0" } }
+zeroclaw-commands = { purpose = "Lists the built-in slash commands", tier = "Experimental" }
+zeroclaw-config = { purpose = "Reads and saves [settings](../architecture/config-lifecycle.md)", tier = "Beta", target = { goal = "Stable", version = "0.8.0" } }
+zeroclaw-desktop = { purpose = "Runs the desktop system tray app" }
+zeroclaw-desktop-proto = { purpose = "Defines the messages for controlling a desktop" }
+zeroclaw-dist = { purpose = "Lists the systems that releases are built for" }
+zeroclaw-eval = { purpose = "Replays recorded cases to test the agent", tier = "Experimental" }
+zeroclaw-gateway = { purpose = "[Serves the web dashboard](../gateway/web-dashboard.md) and gateway", tier = "Experimental", target = { goal = "Separate binary", version = "0.9.0" } }
+zeroclaw-gemini-live = { purpose = "Holds live voice conversations through Google Gemini" }
+zeroclaw-goal = { purpose = "Holds the policy for goals", tier = "Experimental" }
+zeroclaw-hardware = { purpose = "[Connects to hardware](../hardware/index.md)", tier = "Experimental" }
+zeroclaw-i18n = { purpose = "Translates command-line and tool text" }
+zeroclaw-infra = { purpose = "Stores conversation history", tier = "Beta" }
+zeroclaw-kernel = { purpose = "Runs the [agent loop](../architecture/request-lifecycle.md) and core tools" }
+zeroclaw-log = { purpose = "Writes logs", tier = "Beta" }
+zeroclaw-macros = { purpose = "Generates code for the config schema", tier = "Beta" }
+zeroclaw-memory = { purpose = "Keeps [long-term memory](../architecture/memory-payload-lifecycle.md)", tier = "Beta" }
+zeroclaw-observability = { purpose = "Tracks activity, usage and [cost](../ops/cost-tracking.md)" }
+zeroclaw-plugins = { purpose = "[Runs plugins](../plugins/index.md)", tier = "Experimental" }
+zeroclaw-providers = { purpose = "[Connects to AI models](../providers/overview.md)", tier = "Beta" }
+zeroclaw-relay-proto = { purpose = "Defines the messages the relay uses" }
+zeroclaw-rpc-client = { purpose = "Connects apps to a running ZeroClaw" }
+zeroclaw-rpc-proto = { purpose = "Defines the messages apps and ZeroClaw exchange" }
+zeroclaw-runtime = { purpose = "Runs [scheduled jobs](../agents/scheduled-jobs.md) and [SOPs](../sop/index.md)", tier = "Experimental" }
+zeroclaw-security = { purpose = "Applies [security policy](../security/overview.md) and approvals" }
+zeroclaw-service = { purpose = "Runs ZeroClaw as a [background service](../ops/service.md)" }
+zeroclaw-skills = { purpose = "Loads, audits and manages [skills](../tools/skills.md)" }
+zeroclaw-sop-graph = { purpose = "Describes SOPs as a graph for display" }
+zeroclaw-spawn = { purpose = "Starts background tasks with log attribution", tier = "Beta" }
+zeroclaw-tls = { purpose = "Secures network connections" }
+zeroclaw-tool-call-parser = { purpose = "Reads tool calls in model replies", tier = "Beta", target = { goal = "Stable", version = "0.8.0" } }
+zeroclaw-tools = { purpose = "[Runs tools](../tools/overview.md) such as the browser", tier = "Experimental", target = { goal = "Plugin migration", version = "1.0.0" } }
+zeroclaw-tunnel = { purpose = "Opens [remote access](../ops/network-deployment.md) through services such as Tailscale and ngrok" }
+zerocode = { purpose = "[Provides the terminal interface](../zerocode/overview.md)", tier = "Experimental" }
+zerorelay = { purpose = "Forwards connections between clients and daemons" }
+
+# List the implementation owner first, followed by other relevant packages.
+
+[[features]]
+name = "Team chat"
+includes = "[Slack](../channels/slack.md), [Discord](../channels/discord.md), [Microsoft Teams](../channels/msteams.md), [Mattermost](../channels/mattermost.md), [Zulip](../channels/zulip.md), [Matrix](../channels/matrix.md), [XMPP](../channels/xmpp.md), [Nextcloud Talk](../channels/nextcloud-talk.md)"
+packages = ["zeroclaw-channels", "zeroclaw-gateway", "zeroclaw-tools"]
+
+[[features]]
+name = "Personal messaging"
+includes = "[Telegram](../channels/telegram.md), [WhatsApp](../channels/whatsapp.md), [Signal](../channels/signal.md), [LINE](../channels/line.md), [iMessage, WeChat, WeCom, DingTalk, Lark, QQ, Mochat, Linq, Sendblue](../channels/chat-others.md)"
+packages = ["zeroclaw-channels", "zeroclaw-gateway"]
+
+[[features]]
+name = "Social media"
+includes = "[Bluesky, Nostr, Reddit, X](../channels/social.md)"
+packages = ["zeroclaw-channels"]
+
+[[features]]
+name = "Email"
+includes = "[IMAP and SMTP, Gmail](../channels/email.md)"
+packages = ["zeroclaw-channels", "zeroclaw-gateway", "zeroclaw-tools"]
+
+[[features]]
+name = "Voice"
+includes = "[Phone calls, wake word, spoken replies](../channels/voice.md)"
+packages = ["zeroclaw-channels", "zeroclaw-providers", "zeroclaw-gemini-live"]
+
+[[features]]
+name = "Work events"
+includes = "[GitHub, Gitea, Forgejo](../channels/git.md), [Notion](../channels/chat-others.md)"
+packages = ["zeroclaw-channels"]
+
+[[features]]
+name = "Automation triggers"
+includes = "[Webhooks](../channels/webhook.md), [MQTT](../channels/mqtt.md), [AMQP](../channels/amqp.md), [file changes](../channels/filesystem.md)"
+packages = ["zeroclaw-channels", "zeroclaw-gateway", "zeroclaw-runtime"]
+
+[[features]]
+name = "Code editors"
+includes = "[Agent Client Protocol](../channels/acp.md)"
+packages = ["zeroclaw-channels", "zeroclaw-infra", "zeroclaw-gateway"]
+
+[[features]]
+name = "AI models, cloud"
+includes = "[Anthropic, OpenAI, Gemini, Bedrock, Azure OpenAI, OpenRouter and others](../providers/catalog.md)"
+packages = ["zeroclaw-providers"]
+
+[[features]]
+name = "AI models, local"
+includes = "[Ollama, Hailo-Ollama](../providers/catalog.md)"
+packages = ["zeroclaw-providers"]
+
+[[features]]
+name = "Speech to text"
+includes = "[Transcription services](../providers/transcription.md)"
+packages = ["zeroclaw-providers", "zeroclaw-channels"]
+
+[[features]]
+name = "Shell commands and file reading"
+includes = "[`shell`, `file_read`](../tools/overview.md)"
+packages = ["zeroclaw-kernel", "zeroclaw-config", "zeroclaw-security"]
+
+[[features]]
+name = "Sub-agents"
+includes = "[`delegate`, `spawn_subagent`](../agents/delegation.md)"
+packages = ["zeroclaw-kernel", "zeroclaw-config"]
+
+[[features]]
+name = "File editing and search"
+includes = "[`file_write`, `file_edit`, `glob_search`, `content_search`](../tools/overview.md)"
+packages = ["zeroclaw-tools"]
+
+[[features]]
+name = "Web access"
+includes = "[Web search, page fetch, HTTP requests](../tools/overview.md)"
+packages = ["zeroclaw-tools", "zeroclaw-providers"]
+
+[[features]]
+name = "Browser control"
+includes = "[`browser`](../tools/browser.md)"
+packages = ["zeroclaw-tools"]
+
+[[features]]
+name = "MCP servers"
+includes = "[Model Context Protocol](../tools/mcp.md)"
+packages = ["zeroclaw-tools", "zeroclaw-kernel"]
+
+[[features]]
+name = "Work apps"
+includes = "Google Workspace, Microsoft 365, Jira, Notion, LinkedIn, Composio"
+packages = ["zeroclaw-tools"]
+
+[[features]]
+name = "Coding assistants"
+includes = "Claude Code, Codex CLI, OpenCode"
+packages = ["zeroclaw-tools", "zeroclaw-kernel"]
+
+[[features]]
+name = "Long-term memory"
+includes = "[SQLite, Markdown, PostgreSQL, MariaDB, Qdrant](../architecture/decisions/ADR-005-pluggable-memory-backends.md)"
+packages = ["zeroclaw-memory", "zeroclaw-tools", "zeroclaw-kernel"]
+
+[[features]]
+name = "Skills"
+includes = "[Skills and skill bundles](../tools/skills.md)"
+packages = ["zeroclaw-skills", "zeroclaw-runtime", "zeroclaw-kernel", "zeroclaw-gateway", "zerocode", "zeroclaw-channels"]
+
+[[features]]
+name = "Scheduled jobs"
+includes = "[`cron_*`](../agents/scheduled-jobs.md)"
+packages = ["zeroclaw-runtime", "zeroclaw-gateway", "zerocode"]
+
+[[features]]
+name = "SOPs"
+includes = "[Standard operating procedures](../sop/index.md)"
+packages = ["zeroclaw-runtime", "zeroclaw-gateway", "zeroclaw-kernel", "zerocode", "zeroclaw-channels", "zeroclaw-sop-graph"]
+
+[[features]]
+name = "Web dashboard and HTTP API"
+includes = "[Dashboard](../gateway/web-dashboard.md), [API](../gateway/api.md)"
+packages = ["zeroclaw-gateway"]
+
+[[features]]
+name = "Terminal interface"
+includes = "[ZeroCode](../zerocode/overview.md)"
+packages = ["zerocode", "zeroclaw-runtime", "zeroclaw-rpc-proto"]
+
+[[features]]
+name = "Plugins"
+includes = "[Tool, channel and memory plugins](../plugins/index.md)"
+packages = ["zeroclaw-plugins", "zeroclaw-kernel", "zeroclaw-gateway"]
+
+[[features]]
+name = "Hardware"
+includes = "[Arduino, STM32 Nucleo, Raspberry Pi](../hardware/index.md)"
+packages = ["zeroclaw-hardware", "zeroclaw-kernel", "zeroclaw-tools", "zeroclaw-memory"]
+
+[[features]]
+name = "Sandboxing"
+includes = "[Limits on what commands can reach](../security/sandboxing.md)"
+packages = ["zeroclaw-security", "zeroclaw-config", "zeroclaw-kernel"]
+
+[[features]]
+name = "Approvals"
+includes = "[Asking before the agent acts](../security/autonomy.md)"
+packages = ["zeroclaw-kernel", "zeroclaw-security", "zeroclaw-runtime", "zeroclaw-gateway", "zeroclaw-channels"]
+
+[[features]]
+name = "Remote access"
+includes = "[Cloudflare, Tailscale, ngrok, Pinggy, OpenVPN](../ops/network-deployment.md)"
+packages = ["zeroclaw-tunnel", "zeroclaw-gateway"]

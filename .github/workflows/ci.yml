@@ -2409,6 +2409,9 @@ jobs:
       all_features: ${{ steps.all_features.outputs.value }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Include the usual PR and queue base for the optional layout comparison.
+          fetch-depth: 2
       - name: Test installer target detection
         run: bash scripts/ci/install_target_triple_test.sh
       - name: Test installer CLI package-version parsing
@@ -2426,6 +2429,19 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Check generated install surfaces are in sync with the spec
         run: cargo generate installers --check
+      - name: Check generated stability tables
+        run: cargo generate stability-tiers --check
+      - name: Summarize stability review items
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            cargo generate stability-tiers --report --since "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            cargo generate stability-tiers --report | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Source comparison unavailable in this checkout." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Check source-backed SOP syntax reference
         run: cargo generate sop-syntax --check
       - name: Check the OpenRPC contract matches zeroclaw-rpc-proto

@@ -311,6 +311,15 @@ else
   echo "  skip: cargo not on PATH; run 'cargo generate installers' before committing"
 fi
 
+# Refresh the tracked reference during explicit release preparation. Reached
+# targets and unassigned tiers are review items, never automatic promotions.
+if [[ $RELEASE_MODE -eq 1 ]]; then
+  ( cd "$REPO_ROOT" && cargo generate stability-tiers ) ||
+    generation_failure "cargo generate stability-tiers failed"
+  ( cd "$REPO_ROOT" && cargo generate stability-tiers --report ) ||
+    generation_failure "stability review report failed"
+fi
+
 echo ""
 if [[ $changed -gt 0 ]]; then
   echo "Done. $changed file(s) updated to v$VERSION."

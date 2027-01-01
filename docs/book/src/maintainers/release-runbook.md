@@ -192,6 +192,15 @@ availability remains hand-authored and is not inferred by the generator. This
 script also refreshes the Nix git dependency hashes (`nix/hashes.json`) via
 `scripts/dev/refresh-nix-hashes.sh`.
 
+Release preparation also regenerates the [stability tables](./stability-tiers.md)
+and reports unassigned packages and targets at or before the workspace version.
+The Installer Drift job checks the tables and reports feature mappings affected
+by added or removed files when it has the event base. For the full release range,
+run `cargo generate stability-tiers --report --since vPREV` with the previous
+release tag available locally. The comparison ends at HEAD and treats file
+moves as a removal and an addition. Review in-place refactors separately.
+A target alone never promotes a component.
+
 Release mode requires `cargo`, `jq`, `nix-prefetch-git`, `perl`, `sha256sum`,
 Python 3.11+ with `tomllib`, Bash 4+ on `PATH`, the lockfile, and the Nix
 refresh script before it edits files. On macOS, install a modern Bash and put

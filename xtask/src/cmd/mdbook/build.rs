@@ -113,6 +113,7 @@ pub fn prepare_generated_book_inputs(root: &Path, entries: &[LocaleEntry]) -> an
     crate::cmd::mdbook::keymap::run(root)?;
     crate::cmd::mdbook::hardware::run(root)?;
     crate::cmd::mdbook::feature_matrix::run(root)?;
+    crate::generate::stability_tiers::check_reference(root)?;
     crate::cmd::mdbook::plugins::run(root)?;
     Ok(())
 }

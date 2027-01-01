@@ -27,6 +27,18 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Refresh the stability reference from Cargo and recorded Core decisions.
+    StabilityTiers {
+        /// Check the tracked tables without writing them.
+        #[arg(long)]
+        check: bool,
+        /// Print a read-only Markdown summary for release review.
+        #[arg(long)]
+        report: bool,
+        /// Include feature groups with files added or removed since this Git revision.
+        #[arg(long, requires = "report")]
+        since: Option<String>,
+    },
     /// Render the OpenRPC contract document for the daemon RPC from
     /// `zeroclaw-rpc-proto`.
     Openrpc {
@@ -62,6 +74,16 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Cmd::Installers { targets, check } => xtask::generate::run(&targets, check),
         Cmd::ReviewDocs { check } => xtask::generate::review_docs::run(check),
+        Cmd::StabilityTiers {
+            check,
+            report,
+            since,
+        } => xtask::generate::stability_tiers::run(
+            &xtask::util::repo_root(),
+            check,
+            report,
+            since.as_deref(),
+        ),
         Cmd::Openrpc { check } => xtask::generate::openrpc::run(check),
         Cmd::SopSyntax { check } => xtask::generate::sop_syntax::run(check),
         Cmd::Features {
