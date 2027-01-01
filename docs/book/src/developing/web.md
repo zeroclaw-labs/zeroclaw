@@ -45,7 +45,7 @@ Tests for plain functions sit next to the code they cover and end in `.logic.tes
 - use the `@/` alias only in `import type` statements;
 - avoid JSX and TypeScript syntax that type stripping can't remove, such as enums and constructor parameter properties.
 
-Tests that need the alias at runtime, JSX, or a DOM stub use another name and run under `jiti`, listed explicitly in a `test:*` script. CI runs `npm run test:logic` in the Web Permission Tests job, with most of the dashboard's other test scripts.
+Tests that need the alias at runtime, JSX, or a DOM stub use another name and run under `jiti`, listed explicitly in a `test:*` script. Run `npm test` for the complete dashboard test suite, including the mounted Canvas browser regression (Chromium is required in CI). The Web Permission Tests job uses the same command after `cargo web check`. Use the targeted `test:*` commands for focused development.
 
 ## CI and release builds
 
