@@ -219,9 +219,15 @@ impl AcpTurnHub {
     ) -> Option<AcpTurnEventFrame> {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = turns.get_mut(session_id)?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&payload).ok()?;
+        // Selection acknowledges this socket's choice. The next socket gets
+        // fresh operator metadata on resume. Do not replay the old default
+        // or consume a sequence number for this connection-only notice.
+        if !is_terminal && parsed["method"] == "_zeroclaw/session/model_selected" {
+            return None;
+        }
         let seq = turn.next_seq;
         turn.next_seq = turn.next_seq.saturating_add(1);
-        let mut parsed: serde_json::Value = serde_json::from_str(&payload).ok()?;
         let envelope = if is_terminal {
             parsed.get_mut("result")
         } else {
@@ -1155,7 +1161,7 @@ async fn handle_socket(
                         && let Some(origin) =
                             turn_hub.running_server(sid, principal_id.as_deref())
                         && !Arc::ptr_eq(&origin, &server)
-                        && let Some(result) = server
+                        && let Some(mut result) = server
                             .try_adopt_disconnected_session(&origin, sid)
                             .await
                     {
@@ -1163,6 +1169,18 @@ async fn handle_socket(
                             server.replay_loaded_session_history(sid).await;
                         }
                         if let Some(id) = parsed.get("id") {
+                            // A busy agent cannot report its installed route here. The
+                            // conversation still needs a fresh selection capability,
+                            // even if the turn finishes before the reattach request.
+                            if operator_cutover
+                                && let Some(alias) = server.gateway_session_agent_alias(sid).await
+                                && crate::chat_model::allowed(&state.pairing, auth_subject.as_deref(),
+                                    session_watch.as_ref().is_some_and(SessionWatch::is_operator))
+                                && let Some(agent) = state.config.read().agent(&alias)
+                            {
+                                result["_meta"]["zeroclaw"]["agentDefaultProvider"] =
+                                    serde_json::json!(agent.model_provider);
+                            }
                             server.write_rpc_result(id.clone(), result).await;
                         }
                         continue;
@@ -2259,6 +2277,14 @@ mod tests {
         .await
         .expect("first turn must acquire permit");
 
+        // The operator's choice goes to the originating socket only. Neither
+        // its metadata nor a sequence gap belongs in another socket's replay.
+        assert!(hub.record_frame(
+            "sess-reload",
+            serde_json::json!({"method":"_zeroclaw/session/model_selected",
+                "params":{"_meta":{"zeroclaw":{"activeRoute":{"agentDefaultProvider":"custom.first"}}}}}).to_string(),
+            false
+        ).is_none());
         // Emit 3 tool calls + partial output before the client reloads.
         assert_eq!(
             hub.record_frame(

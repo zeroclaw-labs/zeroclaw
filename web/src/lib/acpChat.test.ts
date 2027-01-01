@@ -450,6 +450,41 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     assert.deepEqual(events, ['turn_reset', 'open', 'session_start']);
   });
 
+  await t.test('busy adoption restores the picker without inventing a serving route', async (t) => {
+    for (const inFlight of [true, false]) {
+      const resumed = new AcpChatSocket({ agentAlias: 'test', sessionId: 'pinned', autoReconnect: false });
+      t.after(() => resumed.disconnect());
+      const events: WsMessage[] = [];
+      resumed.onMessage = (message) => events.push(message);
+      resumed.connect();
+      const socket = sockets[sockets.length - 1]!;
+      socket.open();
+      socket.reply('initialize', { protocolVersion: 1 });
+      await Promise.resolve();
+      socket.reply('session/resume', { _meta: { zeroclaw: { agentDefaultProvider: 'custom.live' } } });
+      await Promise.resolve();
+      socket.reply('_zeroclaw/session/reattach', { inFlight });
+      await Promise.resolve();
+      const start = events.find((event) => event.type === 'session_start');
+      assert.equal(start?.agent_default_provider, 'custom.live');
+      assert.equal(start?.active_route, undefined);
+      if (inFlight) {
+        socket.receive({
+          method: '_zeroclaw/turn_complete',
+          params: { sessionId: 'pinned', error: { message: 'missing', data: { code: 'MODEL_SELECTION_REJECTED' } } },
+        });
+        assert.equal(events[events.length - 1]?.code, 'MODEL_SELECTION_REJECTED');
+        assert.equal(events[events.length - 1]?.replayed_completion, false);
+      }
+      const selection = { scope: 'conversation' as const, provider: 'custom.other' };
+      resumed.sendMessage('continue', selection);
+      assert.deepEqual(socket.reply('session/prompt', { content: 'resumed', stopReason: 'end_turn' }), {
+        sessionId: 'pinned', prompt: 'continue', _meta: { zeroclaw: { modelSelection: selection } },
+      });
+      await Promise.resolve();
+    }
+  });
+
   await t.test('Codex usage availability reaches session_start and replayed completion', async (t) => {
     async function open(method: 'session/new' | 'session/resume', zeroclaw?: Record<string, unknown>) {
       const usage = new AcpChatSocket({ agentAlias: 'test', sessionId: 'flagged', autoReconnect: false });

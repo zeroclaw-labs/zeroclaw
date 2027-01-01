@@ -274,8 +274,11 @@ model separately.
 With ACP web chat enabled, read `_meta.zeroclaw.activeRoute.agentDefaultProvider`
 from the session result and send the same choice in
 `session/prompt` params under `_meta.zeroclaw.modelSelection`. The gateway
-reports the primary in `_zeroclaw/session/model_selected`. A rejected
-selection has the same machine code in `error.data.code`.
+reports the primary in `_zeroclaw/session/model_selected` on the original
+connection only. If a reconnect adopts a busy session, the resume result
+provides the current default in `_meta.zeroclaw.agentDefaultProvider`
+without waiting for the active reply or attributing it to that default.
+A rejected selection has the same machine code in `error.data.code`.
 
 Neither prompt format writes configuration. A confirmed default change uses
 `PATCH /api/config` with `test` followed by `replace` for the same

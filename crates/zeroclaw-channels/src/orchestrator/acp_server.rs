@@ -2591,6 +2591,16 @@ impl AcpServer {
         self.sessions.lock().await.contains_key(id)
     }
 
+    /// An adopted session may still hold its agent lock for a running reply.
+    /// Read its immutable alias without waiting for that reply or an approval.
+    pub async fn gateway_session_agent_alias(&self, id: &str) -> Option<Arc<str>> {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|live| Arc::clone(&live.agent_alias))
+    }
+
     /// Count a request before spawning its task so disconnect cannot release
     /// the session out from under an accepted turn.
     pub fn accept_gateway_request(self: &Arc<Self>, session_id: &str) -> AcceptedAcpRequest {

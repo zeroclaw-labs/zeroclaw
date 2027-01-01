@@ -354,12 +354,14 @@ export class AcpChatSocket {
           this.activePrompt = false;
           const params = record(notification.params);
           if (params?.error) {
+            const data = record(record(params.error)?.data);
+            const rejected = data?.code === 'MODEL_SELECTION_REJECTED';
             this.onMessage?.({
               type: 'error',
-              code: 'PROVIDER_ERROR',
+              code: rejected ? 'MODEL_SELECTION_REJECTED' : 'PROVIDER_ERROR',
               message: stringValue(record(params.error)?.message),
-              replayed_completion: true,
-              ...operatorRouteFields(record(record(params.error)?.data)?._meta),
+              replayed_completion: !rejected,
+              ...operatorRouteFields(data?._meta),
             });
           } else if (params?.result) {
             const result = params.result as AcpSessionPromptResult;
@@ -553,6 +555,10 @@ export class AcpChatSocket {
         );
         messageCount = resumed.messageCount ?? 0;
         operatorRoute = operatorRouteFields(resumed._meta);
+        // On live adoption the agent can be busy. The gateway advertises the
+        // default independently, without claiming it served the current turn.
+        const adoptedDefault = stringValue(record(record(resumed._meta)?.zeroclaw)?.agentDefaultProvider);
+        if (adoptedDefault) operatorRoute.agent_default_provider = adoptedDefault;
         resumedExisting = true;
       } catch (error) {
         if (!(error instanceof AcpError) || error.code !== ACP_SESSION_NOT_FOUND) throw error;
