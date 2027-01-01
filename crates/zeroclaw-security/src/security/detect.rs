@@ -50,6 +50,12 @@ pub struct SandboxPosture {
 /// report a backend as active while every subsequent spawn failed; validating
 /// through the real construction keeps the two answers in step.
 ///
+/// Bubblewrap answers the same way and at the same price: a posture query runs
+/// the launcher for its version and its help, then wraps a trivial command in
+/// the full bind set to confirm the namespace can be created at all. Creating a
+/// sandbox therefore spawns that probe twice — once to decide selection, once
+/// to build the backend — which is the cost of the two answers agreeing.
+///
 /// The ruleset is dropped without `restrict_self`, so the calling process is
 /// never confined.
 #[must_use]
@@ -67,6 +73,26 @@ pub fn sandbox_posture(
 
     let (active_backend, _) =
         configured_backend_selection(&sandbox.backend, runtime_kind, workspace_dir, extra_roots);
+
+    // A refusal is not an absence. `create_sandbox` answers an explicitly
+    // requested bubblewrap that refuses with a sandbox that blocks every
+    // command, so the posture has to name that backend and the reason instead
+    // of describing the unsandboxed fallback the daemon did not take. Asked
+    // only once selection has already reported the backend unusable, on the
+    // same failure path the factory takes.
+    #[cfg(all(
+        feature = "sandbox-bubblewrap",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if !matches!(active_backend, SelectedSandboxBackend::Bubblewrap)
+        && let Some(refusal) = bubblewrap_refusal(&sandbox.backend, workspace_dir, extra_roots)
+    {
+        return sandbox_posture_result(
+            requested_backend,
+            SelectedSandboxBackend::Bubblewrap.name(),
+            refusal.description,
+        );
+    }
 
     sandbox_posture_result(
         requested_backend,
@@ -255,17 +281,25 @@ fn detect_best_backend_with(
         if is_available(SelectedSandboxBackend::Firejail) {
             return SelectedSandboxBackend::Firejail;
         }
-    }
 
-    #[cfg(target_os = "macos")]
-    {
+        // Bubblewrap stays *behind* firejail on purpose: it declares
+        // `coding_cli_unsupported_reason`, so preferring it would reject coding
+        // CLI commands that firejail runs. It is still worth offering as the
+        // last resort, because several distributions ship firejail without its
+        // setuid bit — there it cannot create its lockfile and is unavailable
+        // to a non-root daemon, while `bwrap` runs unprivileged. Without this
+        // the auto posture reports "no sandbox" on such a host even though a
+        // working one is installed.
         #[cfg(feature = "sandbox-bubblewrap")]
         {
             if is_available(SelectedSandboxBackend::Bubblewrap) {
                 return SelectedSandboxBackend::Bubblewrap;
             }
         }
+    }
 
+    #[cfg(target_os = "macos")]
+    {
         if is_available(SelectedSandboxBackend::SandboxExec) {
             return SelectedSandboxBackend::SandboxExec;
         }
@@ -286,7 +320,9 @@ fn probe_requested_backend(
     extra_roots: &SandboxExtraRoots,
 ) -> (bool, Option<String>) {
     match backend {
-        SelectedSandboxBackend::Bubblewrap => return bubblewrap_availability(),
+        SelectedSandboxBackend::Bubblewrap => {
+            return bubblewrap_availability(workspace_dir, extra_roots);
+        }
         SelectedSandboxBackend::Landlock => {
             return landlock_availability(workspace_dir, extra_roots);
         }
@@ -302,18 +338,45 @@ fn probe_requested_backend(
     feature = "sandbox-bubblewrap",
     any(target_os = "linux", target_os = "macos")
 ))]
-fn bubblewrap_availability() -> (bool, Option<String>) {
-    match super::bubblewrap::BubblewrapSandbox::probe() {
+fn bubblewrap_availability(
+    workspace_dir: Option<&Path>,
+    extra_roots: &SandboxExtraRoots,
+) -> (bool, Option<String>) {
+    match bubblewrap_with_roots(workspace_dir, extra_roots) {
         Ok(_) => (true, None),
         Err(error) => (false, Some(error.to_string())),
     }
+}
+
+/// Build the bubblewrap backend the way execution will. The namespace carries
+/// system roots only, so the workspace and the policy's extra roots decide
+/// both what a wrapped command can see and whether the backend is usable here
+/// at all: a write-only root has no bind that expresses it, and a host that
+/// forbids unprivileged user namespaces refuses the namespace itself.
+#[cfg(all(
+    feature = "sandbox-bubblewrap",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn bubblewrap_with_roots(
+    workspace_dir: Option<&Path>,
+    extra_roots: &SandboxExtraRoots,
+) -> std::io::Result<super::bubblewrap::BubblewrapSandbox> {
+    super::bubblewrap::BubblewrapSandbox::with_roots(
+        workspace_dir.map(Path::to_path_buf),
+        extra_roots.read_write.clone(),
+        extra_roots.read_only.clone(),
+        extra_roots.write_only.clone(),
+    )
 }
 
 #[cfg(not(all(
     feature = "sandbox-bubblewrap",
     any(target_os = "linux", target_os = "macos")
 )))]
-fn bubblewrap_availability() -> (bool, Option<String>) {
+fn bubblewrap_availability(
+    _workspace_dir: Option<&Path>,
+    _extra_roots: &SandboxExtraRoots,
+) -> (bool, Option<String>) {
     (
         false,
         Some("the bubblewrap backend is not compiled for this build".to_string()),
@@ -346,7 +409,7 @@ fn sandbox_backend_available(
             {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
-                    super::bubblewrap::BubblewrapSandbox::probe().is_ok()
+                    bubblewrap_with_roots(workspace_dir, extra_roots).is_ok()
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
@@ -495,6 +558,17 @@ pub fn create_sandbox(
                 warn_if_denials_unenforced(policy);
                 return built;
             }
+            #[cfg(all(
+                feature = "sandbox-bubblewrap",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            if let Some(refusal) = bubblewrap_refusal(requested, workspace_dir, extra_roots) {
+                log_requested_backend_unavailable(
+                    selected_backend_label(requested),
+                    unavailable_reason,
+                );
+                return Arc::new(refusal);
+            }
             log_requested_backend_unavailable(
                 selected_backend_label(requested),
                 unavailable_reason,
@@ -565,6 +639,96 @@ fn detect_best_sandbox(
 
     log_auto_backend_selection(SelectedSandboxBackend::None, runtime_kind);
     Arc::new(super::traits::NoopSandbox)
+}
+
+/// Decide whether an explicitly requested bubblewrap that is not available
+/// refused the configuration or is simply not installed.
+///
+/// Selection already asked `bubblewrap_with_roots` the same question and kept
+/// only its text, so the kind of failure is asked again here — once, on the
+/// failure path. A missing launcher is an absence and keeps the fallback every
+/// other backend gets. Anything else is a refusal: the write-only tier says no
+/// in order to withhold access, and a host that forbids user namespaces cannot
+/// confine the command at all. Neither may be answered by running the command
+/// with access to the whole host.
+#[cfg(all(
+    feature = "sandbox-bubblewrap",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn bubblewrap_refusal(
+    requested: &SandboxBackend,
+    workspace_dir: Option<&Path>,
+    extra_roots: &SandboxExtraRoots,
+) -> Option<FailedBubblewrapSandbox> {
+    if !matches!(requested, SandboxBackend::Bubblewrap) {
+        return None;
+    }
+
+    match bubblewrap_with_roots(workspace_dir, extra_roots) {
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(FailedBubblewrapSandbox {
+            description: bubblewrap_refused_description(&error),
+            error,
+        }),
+    }
+}
+
+/// The refusal is read by an operator in `security status` and by the model in
+/// the error of every blocked command, so it comes from the catalogue rather
+/// than a literal, and carries the reason bubblewrap itself gave.
+#[cfg(all(
+    feature = "sandbox-bubblewrap",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn bubblewrap_refused_description(error: &std::io::Error) -> String {
+    zeroclaw_i18n::get_required_cli_string_with_args(
+        "cli-security-status-sandbox-description-bubblewrap-refused",
+        &[("reason", &error.to_string())],
+    )
+}
+
+/// Bubblewrap refused the configuration it was handed, and the refusal must
+/// not become permission. The write-only tier is refused precisely to withhold
+/// read access, so answering with no sandbox at all would grant strictly more
+/// than the bind that was refused. Firejail blocks commands the same way when
+/// it cannot accept its arguments, and Seatbelt when it cannot initialize.
+#[cfg(all(
+    feature = "sandbox-bubblewrap",
+    any(target_os = "linux", target_os = "macos")
+))]
+struct FailedBubblewrapSandbox {
+    error: std::io::Error,
+    description: String,
+}
+
+#[cfg(all(
+    feature = "sandbox-bubblewrap",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl Sandbox for FailedBubblewrapSandbox {
+    fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
+        self.check_initialization()
+    }
+
+    fn check_initialization(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            self.error.kind(),
+            self.description.clone(),
+        ))
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "bubblewrap"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -704,9 +868,19 @@ fn create_selected_sandbox(
                 any(target_os = "linux", target_os = "macos")
             ))]
             {
-                super::bubblewrap::BubblewrapSandbox::new()
-                    .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
-                    .ok()
+                // Once bubblewrap is selected, a refusal blocks execution
+                // instead of dropping to the unsandboxed fallback. Auto never
+                // reaches this with a refusing configuration, since selection
+                // asked the same question first.
+                let sandbox: Arc<dyn Sandbox> =
+                    match bubblewrap_with_roots(workspace_dir, extra_roots) {
+                        Ok(sandbox) => Arc::new(sandbox),
+                        Err(error) => Arc::new(FailedBubblewrapSandbox {
+                            description: bubblewrap_refused_description(&error),
+                            error,
+                        }),
+                    };
+                Some(sandbox)
             }
             #[cfg(not(all(
                 feature = "sandbox-bubblewrap",
@@ -914,6 +1088,119 @@ mod tests {
 
     fn default_policy() -> SandboxPolicy {
         SandboxPolicy::default()
+    }
+
+    /// The refusal has to be reachable through the factory, not merely
+    /// constructible. Selection asks the same question the factory does, so a
+    /// refusing configuration is filtered out before the factory ever sees it
+    /// — and without the explicit-path check the daemon would answer a refusal
+    /// with no sandbox at all.
+    #[cfg(all(feature = "sandbox-bubblewrap", target_os = "linux"))]
+    #[test]
+    fn explicitly_requested_bubblewrap_that_refuses_blocks_commands() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = SandboxConfig {
+            enabled: Some(true),
+            backend: SandboxBackend::Bubblewrap,
+            firejail_args: Vec::new(),
+            ..SandboxConfig::default()
+        };
+        let extra_roots = SandboxExtraRoots {
+            write_only: vec![fixture.path().join("drop")],
+            ..SandboxExtraRoots::default()
+        };
+
+        let sandbox = create_sandbox(
+            &config,
+            &default_policy(),
+            RuntimeKind::Native,
+            Some(fixture.path()),
+            &extra_roots,
+        );
+
+        assert!(!sandbox.is_available());
+        let mut command = std::process::Command::new("/bin/echo");
+        command.arg("must not run");
+        let error = sandbox
+            .wrap_command(&mut command)
+            .expect_err("a refused bubblewrap must block the command, not run it unsandboxed");
+        assert!(
+            error.to_string().contains("allowed_roots_write_only"),
+            "the blocked command must carry the refusal's own reason: {error}"
+        );
+    }
+
+    /// The posture answers the operator asking why commands are blocked. A
+    /// refused bubblewrap is what the daemon runs with, not the unsandboxed
+    /// fallback selection reported, so status names that backend and carries
+    /// the reason instead of describing application-layer-only security.
+    #[cfg(all(feature = "sandbox-bubblewrap", target_os = "linux"))]
+    #[test]
+    fn refused_bubblewrap_is_the_reported_posture() {
+        let fixture = tempfile::tempdir().unwrap();
+        let sandbox_cfg = SandboxConfig {
+            enabled: Some(true),
+            backend: SandboxBackend::Bubblewrap,
+            firejail_args: Vec::new(),
+            ..SandboxConfig::default()
+        };
+        let extra_roots = SandboxExtraRoots {
+            write_only: vec![fixture.path().join("drop")],
+            ..SandboxExtraRoots::default()
+        };
+
+        let posture = sandbox_posture(
+            &sandbox_cfg,
+            RuntimeKind::Native,
+            Some(fixture.path()),
+            &extra_roots,
+        );
+
+        assert_eq!(posture.requested_backend, "bubblewrap");
+        assert_eq!(posture.active_backend, "bubblewrap");
+        assert!(
+            posture
+                .active_description
+                .contains("allowed_roots_write_only"),
+            "the posture must carry the refusal's own reason: {}",
+            posture.active_description
+        );
+        assert!(
+            !posture.fallback,
+            "a refusal is not a fallback to another backend"
+        );
+    }
+
+    /// A refusal must not turn into permission. Bubblewrap refuses a write-only
+    /// tier precisely to withhold read access, so answering with no sandbox at
+    /// all would grant more than the bind it refused.
+    #[cfg(all(
+        feature = "sandbox-bubblewrap",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn refused_bubblewrap_blocks_commands_instead_of_dropping_the_sandbox() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "allowed_roots_write_only has no faithful translation",
+        );
+        let sandbox = FailedBubblewrapSandbox {
+            description: bubblewrap_refused_description(&error),
+            error,
+        };
+        assert!(!sandbox.is_available());
+        assert_eq!(sandbox.name(), "bubblewrap");
+
+        for _ in 0..2 {
+            let mut command = std::process::Command::new("/bin/echo");
+            command.arg("must not run");
+            let error = sandbox.wrap_command(&mut command).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            assert!(
+                error.to_string().contains("allowed_roots_write_only"),
+                "the blocked command must carry the refusal's own reason: {error}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1244,6 +1531,22 @@ mod tests {
         );
         // If Docker is available, it will be selected; if not, NoopSandbox fallback.
         assert!(sandbox.is_available());
+    }
+
+    /// Where firejail is unavailable — several distributions ship it without
+    /// its setuid bit, so it cannot even create its lockfile under a normal
+    /// user — bubblewrap is offered as the last resort instead of reporting no
+    /// sandbox at all. It used to be offered under macOS only, where `bwrap`
+    /// does not exist, so this host had no sandbox despite having a working one
+    /// installed.
+    #[cfg(all(target_os = "linux", feature = "sandbox-bubblewrap"))]
+    #[test]
+    fn native_runtime_uses_bubblewrap_when_firejail_is_unavailable() {
+        let selected = detect_best_backend_with(RuntimeKind::Native, |backend| {
+            matches!(backend, SelectedSandboxBackend::Bubblewrap)
+        });
+
+        assert_eq!(selected, SelectedSandboxBackend::Bubblewrap);
     }
 
     #[test]
