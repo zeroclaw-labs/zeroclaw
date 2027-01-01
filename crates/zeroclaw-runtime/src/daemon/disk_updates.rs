@@ -4,6 +4,7 @@
 //! loaded at startup, as now in force and as last read.
 
 use crate::LiveConfigAuthority;
+use crate::live_config_authority::remedy_command;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -34,20 +35,34 @@ type Check<T> = Result<T, &'static str>;
 /// A failure to open or read the file. Its stamp stays the same when the cause
 /// clears, so unlike a refused edit it is worth another try.
 const UNREADABLE: &str = "config could not be read";
+const WRITABLE_DIR: &str = "config directory is writable by its group or other users";
+const WRITABLE_FILE: &str = "config file is writable by its group or other users";
 
 fn directory(path: &Path) -> Check<Directory> {
     let meta = std::fs::symlink_metadata(path.parent().ok_or("missing config directory")?)
         .map_err(|_| "unreadable config directory")?;
+    if !meta.is_dir() {
+        return Err("config directory path is a symlink or not a directory");
+    }
     // SAFETY: geteuid takes no arguments and has no preconditions.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
-        return Err("unsafe config directory");
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err("config directory is not owned by the daemon user");
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(WRITABLE_DIR);
     }
     Ok(Directory(meta.dev(), meta.ino(), meta.uid()))
 }
 
 fn stamp(meta: &std::fs::Metadata, root: Directory) -> Check<Stamp> {
-    if !meta.is_file() || meta.uid() != root.2 || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
-        return Err("unsafe config file");
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err("config file must be a regular file with a single link");
+    }
+    if meta.uid() != root.2 {
+        return Err("config file is not owned by the daemon user");
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(WRITABLE_FILE);
     }
     if meta.len() > MAX_BYTES {
         return Err("oversized config file");
@@ -317,7 +332,22 @@ pub(super) async fn start(
     let mut observer = match armed {
         Ok(observer) => observer,
         Err(reason) => {
-            warn(reason);
+            let path = &config.config_path;
+            let command = match reason {
+                WRITABLE_DIR => path.parent().map(|dir| remedy_command("chmod 700", dir)),
+                WRITABLE_FILE => Some(remedy_command("chmod 600", path)),
+                _ => None,
+            };
+            let message = match command {
+                Some(command) => format!(
+                    "Live edits to config.toml are off ({reason}). Run `{command}`, then reload or restart the daemon."
+                ),
+                None => format!(
+                    "Live edits to config.toml are off for {} ({reason}).",
+                    path.display()
+                ),
+            };
+            warn(reason, &message);
             return None;
         }
     };
@@ -367,7 +397,10 @@ pub(super) async fn start(
                     // Another writer's publication is worth a second look at
                     // the file, but not a second line in the log.
                     if refused.is_none_or(|(file, _, logged)| (file, logged) != (stamp, reason)) {
-                        warn(reason);
+                        warn(
+                            reason,
+                            "Disk config change not applied. Review config.toml before requesting a daemon reload.",
+                        );
                     }
                     refused = Some((stamp, authority.published_revision(), reason));
                 }
@@ -376,13 +409,13 @@ pub(super) async fn start(
     }))
 }
 
-fn warn(reason: &'static str) {
+fn warn(reason: &'static str, message: &str) {
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
             .with_attrs(serde_json::json!({"reason": reason})),
-        "Disk config change not applied. Review config.toml before requesting a daemon reload."
+        message
     );
 }
 
@@ -787,6 +820,82 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn disk_updates_arm_after_load_or_init_under_umask_0002() {
+        const CHILD: &str = "ZEROCLAW_DISK_UPDATES_UMASK_CHILD";
+        const TEST_NAME: &str =
+            "daemon::disk_updates::tests::disk_updates_arm_after_load_or_init_under_umask_0002";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME])
+                .env(CHILD, "1")
+                .env("HOME", tmp.path())
+                .env("ZEROCLAW_CONFIG_DIR", tmp.path().join("install"))
+                .env_remove("ZEROCLAW_DATA_DIR")
+                .env_remove("ZEROCLAW_WORKSPACE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        // SAFETY: Only this test runs in the child with the process-wide umask.
+        unsafe { libc::umask(0o002) };
+        let config = Box::pin(Config::load_or_init()).await.unwrap();
+        let authority = LiveConfigAuthority::for_tests(config.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = start(authority, &config, cancel.clone()).await.unwrap();
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_updates_report_writable_paths_at_startup() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("my install");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, CONFIG).unwrap();
+        let config = Config {
+            config_path: path.clone(),
+            loaded_from: Some(path.clone()),
+            ..Config::default()
+        };
+        for (target, mode, kind, remedy) in [
+            (&path, 0o660, "file", "chmod 600"),
+            (&dir, 0o775, "directory", "chmod 700"),
+        ] {
+            private(&dir, 0o700);
+            private(&path, 0o600);
+            private(target, mode);
+            let authority = LiveConfigAuthority::for_tests(config.clone());
+            assert!(
+                start(authority, &config, Default::default())
+                    .await
+                    .is_none()
+            );
+            let reason = format!("config {kind} is writable by its group or other users");
+            let command = format!("{remedy} {}", crate::util::shell_escape(target.as_os_str()));
+            let event = std::iter::from_fn(|| events.try_recv().ok())
+                .find(|event| event["attributes"]["reason"] == reason)
+                .unwrap_or_else(|| panic!("missing startup warning for {reason}"));
+            let message = event["message"].as_str().unwrap();
+            assert!(message.contains("Live edits to config.toml are off"));
+            assert!(message.contains(&reason));
+            assert!(message.contains(&command), "{message}");
+            assert!(message.contains("reload or restart"));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_updates_log_a_refused_file_once() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -825,7 +934,14 @@ mod tests {
         assert!(Sample::parse(&CONFIG.replace("version = 4", "version = 3")).is_err());
         let mut other_owner = watcher.root;
         other_owner.2 = other_owner.2.wrapping_add(1);
-        assert!(stamp(&std::fs::metadata(path).unwrap(), other_owner).is_err());
+        assert_eq!(
+            directory(&path.join("config.toml")),
+            Err("config directory path is a symlink or not a directory")
+        );
+        assert_eq!(
+            stamp(&std::fs::metadata(path).unwrap(), other_owner),
+            Err("config file is not owned by the daemon user")
+        );
         let mut other_directory = watcher.root;
         other_directory.1 = other_directory.1.wrapping_add(1);
         assert!(identity(path, other_directory).is_err());
