@@ -105,9 +105,9 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
         title={t('reload_btn.button_title')}
       >
         {state.kind === 'reloading' || state.kind === 'waiting' ? (
-          <Loader2 className="h-4 w-4 animate-spin" />
+          <Loader2 className="size-4 animate-spin" />
         ) : (
-          <RotateCw className="h-4 w-4" />
+          <RotateCw className="size-4" />
         )}
         {state.kind === 'reloading'
           ? t('reload_btn.reloading')
@@ -146,7 +146,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
                 className="text-lg font-semibold flex items-center gap-2"
                 style={{ color: 'var(--pc-text-primary)' }}
               >
-                <RotateCw className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
+                <RotateCw className="size-5" style={{ color: 'var(--pc-accent)' }} />
                 {t('reload_btn.modal_title')}
               </h3>
               <button
@@ -154,7 +154,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
                 onClick={() => setState({ kind: 'idle' })}
                 className="btn-icon"
               >
-                <X className="h-5 w-5" />
+                <X className="size-5" />
               </button>
             </div>
 

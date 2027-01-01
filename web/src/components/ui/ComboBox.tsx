@@ -162,7 +162,7 @@ export function ComboBox({
           }}
           className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 text-pc-text-muted hover:text-pc-text"
         >
-          <ChevronsUpDown className="h-4 w-4" />
+          <ChevronsUpDown className="size-4" />
         </button>
       </div>
       {open && (

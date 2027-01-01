@@ -163,7 +163,7 @@ export function ChatTabBar({
               ].join(' ')}
             >
               <StatusDot streaming={ind?.streaming} unread={ind?.unread} active={active} />
-              <AgentAvatar alias={tab.alias} className="h-3.5 w-3.5 shrink-0" imageClassName="h-5 w-5 shrink-0" />
+              <AgentAvatar alias={tab.alias} className="size-3.5 shrink-0" imageClassName="h-5 w-5 shrink-0" />
               <span className="max-w-[160px] truncate">{tab.label}</span>
               <span
                 role="button"
@@ -183,7 +183,7 @@ export function ChatTabBar({
                     : 'hover:bg-status-error/15 hover:text-status-error cursor-pointer',
                 ].join(' ')}
               >
-                <X className="h-3 w-3" />
+                <X className="size-3" />
               </span>
             </button>
           );
@@ -201,9 +201,9 @@ export function ChatTabBar({
             aria-expanded={pickerOpen}
             aria-label={t('workspace.open_chat')}
             title={t('workspace.open_chat')}
-            className="inline-flex items-center justify-center h-8 w-8 rounded-[var(--radius-md)] text-pc-text-secondary border border-transparent transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="inline-flex items-center justify-center size-8 rounded-[var(--radius-md)] text-pc-text-secondary border border-transparent transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="size-4" />
           </button>
 
           {pickerOpen && (
@@ -214,7 +214,7 @@ export function ChatTabBar({
             >
               {pickerLoading && (
                 <div className="flex items-center gap-2 px-3 py-2 text-xs text-pc-text-muted">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="size-3.5 animate-spin" />
                   {t('common.loading')}
                 </div>
               )}
@@ -234,7 +234,7 @@ export function ChatTabBar({
                     onClick={() => { onOpen(alias); setPickerOpen(false); }}
                     className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-pc-text transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:bg-[var(--pc-hover)]"
                   >
-                    <AgentAvatar alias={alias} className="h-3.5 w-3.5 text-pc-accent shrink-0" imageClassName="h-5 w-5 shrink-0" />
+                    <AgentAvatar alias={alias} className="size-3.5 text-pc-accent shrink-0" imageClassName="h-5 w-5 shrink-0" />
                     <span className="truncate">{alias}</span>
                     {/* Say what picking this will do, so choosing an agent that
                         is already open does not look like a no-op. */}
@@ -259,7 +259,7 @@ export function ChatTabBar({
           aria-label={layout === 'split' ? t('workspace.layout_tabs') : t('workspace.layout_split')}
           title={layout === 'split' ? t('workspace.layout_tabs') : t('workspace.layout_split')}
         >
-          {layout === 'split' ? <Square className="h-3.5 w-3.5" /> : <Columns2 className="h-3.5 w-3.5" />}
+          {layout === 'split' ? <Square className="size-3.5" /> : <Columns2 className="size-3.5" />}
           <span className="hidden sm:inline">
             {layout === 'split' ? t('workspace.layout_tabs') : t('workspace.layout_split')}
           </span>
@@ -278,14 +278,14 @@ export function ChatTabBar({
 function StatusDot({ streaming, unread, active }: { streaming?: boolean; unread?: boolean; active: boolean }) {
   if (streaming) {
     return (
-      <span className="relative inline-flex h-2 w-2 shrink-0" aria-hidden>
-        <span className="absolute inline-flex h-full w-full rounded-full bg-pc-accent opacity-60 animate-ping" />
-        <span className="relative inline-flex h-2 w-2 rounded-full bg-pc-accent" />
+      <span className="relative inline-flex size-2 shrink-0" aria-hidden>
+        <span className="absolute inline-flex size-full rounded-full bg-pc-accent opacity-60 animate-ping" />
+        <span className="relative inline-flex size-2 rounded-full bg-pc-accent" />
       </span>
     );
   }
   if (unread) {
-    return <span className="inline-flex h-2 w-2 shrink-0 rounded-full bg-pc-accent" aria-hidden />;
+    return <span className="inline-flex size-2 shrink-0 rounded-full bg-pc-accent" aria-hidden />;
   }
   return (
     <span

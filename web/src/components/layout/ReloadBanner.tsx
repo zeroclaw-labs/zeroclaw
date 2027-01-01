@@ -68,7 +68,7 @@ export default function ReloadBanner() {
   if (isQuickstart && pendingReload && driftedCount === 0) {
     return (
       <div className="px-4 py-3 border-b border-status-info/20 bg-status-info/[0.06] flex items-start gap-3">
-        <AlertTriangle className="h-4 w-4 flex-shrink-0 mt-0.5 text-status-info" />
+        <AlertTriangle className="size-4 flex-shrink-0 mt-0.5 text-status-info" />
         <p className="text-sm font-medium text-pc-text">
           {t('reload_banner.quickstart_saved')}
         </p>
@@ -88,7 +88,7 @@ export default function ReloadBanner() {
 
   return (
     <div className="px-4 py-3 border-b border-status-warning/25 bg-status-warning/[0.06] flex items-center gap-3">
-      <AlertTriangle className="h-4 w-4 flex-shrink-0 mt-0.5 text-status-warning" />
+      <AlertTriangle className="size-4 flex-shrink-0 mt-0.5 text-status-warning" />
       <div className="flex-1 min-w-0">
         <p className="text-sm font-medium text-pc-text">
           {pendingReload && driftedCount > 0
@@ -137,7 +137,7 @@ export default function ReloadBanner() {
         title={t('reload_banner.dismiss')}
         className="flex-shrink-0 p-1 rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
       >
-        <X className="h-4 w-4" />
+        <X className="size-4" />
       </button>
     </div>
   );

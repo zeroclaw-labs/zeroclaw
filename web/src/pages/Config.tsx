@@ -223,7 +223,7 @@ export default function Config() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 loading-ring"
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -341,7 +341,7 @@ export default function Config() {
             onClick={() => navigate(-1)}
             className="self-start"
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t("common.back")}
           </Button>
           <WireTabForm
@@ -416,13 +416,13 @@ export default function Config() {
               }
               className="self-start"
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="size-4" />
               {t("config.back_to")}{activeSection.label}
             </Button>
             {isAgent && (
               <Link to={`/agent/${encodeURIComponent(typeParam)}`}>
                 <Button variant="ghost" size="sm">
-                  <MessageSquare className="h-4 w-4" />
+                  <MessageSquare className="size-4" />
                   {t("config.open_chat")}
                 </Button>
               </Link>
@@ -496,7 +496,7 @@ export default function Config() {
             }
             className="self-start"
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t("config.back_to")}{activeSection.label}
           </Button>
           <FieldForm
@@ -688,7 +688,7 @@ export default function Config() {
           // pane; the navigator on the left is the call to action.
           <div className="flex h-full items-center justify-center">
             <div className="text-center max-w-sm">
-              <Sparkles className="h-8 w-8 mx-auto mb-3 text-pc-text-faint" />
+              <Sparkles className="size-8 mx-auto mb-3 text-pc-text-faint" />
               <p className="text-sm font-medium text-pc-text-secondary">
                 {t("config.empty_title")}
               </p>
@@ -707,7 +707,7 @@ export default function Config() {
               className="md:hidden self-start"
               onClick={() => navigate("/config")}
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="size-4" />
               {t("config.all_settings")}
             </Button>
             {/* Layout note: every wrapper between <main> (the scroll
@@ -727,7 +727,7 @@ export default function Config() {
                   {crumbs.map((crumb, i) => (
                     <span key={i} className="flex items-center gap-1.5">
                       {i > 0 && (
-                        <ChevronRight className="h-3 w-3 text-pc-text-faint" />
+                        <ChevronRight className="size-3 text-pc-text-faint" />
                       )}
                       {crumb.url && i < crumbs.length - 1 ? (
                         <button
@@ -754,7 +754,7 @@ export default function Config() {
                     onClick={() => navigate("/quickstart")}
                     title={t("cfg.header.quickstart")}
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <Sparkles className="size-3.5" />
                     {t("cfg.header.quickstart")}
                   </Button>
                   <ReloadDaemonButton
@@ -897,7 +897,7 @@ function AliasListView({
         onClick={onBack}
         className="self-start"
       >
-        <ArrowLeft className="h-4 w-4" />
+        <ArrowLeft className="size-4" />
         {t("common.back")}
       </Button>
 
@@ -918,7 +918,7 @@ function AliasListView({
       {loading ? (
         <div className="flex items-center justify-center py-12">
           <div
-            className="h-8 w-8 loading-ring"
+            className="size-8 loading-ring"
           />
         </div>
       ) : (
@@ -1477,10 +1477,10 @@ function AliasRow({
           className="input-electric flex-1 px-3 py-1.5 text-sm"
         />
         <button type="button" onClick={commitRename} disabled={busy} title={t("common.save")} className="btn-icon flex-shrink-0">
-          <Check className="h-4 w-4" />
+          <Check className="size-4" />
         </button>
         <button type="button" onClick={() => setMode("idle")} disabled={busy} title={t("common.cancel")} className="btn-icon flex-shrink-0">
-          <X className="h-4 w-4" />
+          <X className="size-4" />
         </button>
       </div>
     );
@@ -1493,7 +1493,7 @@ function AliasRow({
         <div className="flex items-center justify-between gap-3">
           <span className="font-medium text-pc-text text-sm">{alias}</span>
           <button type="button" onClick={() => setMode("idle")} title={t("common.cancel")} className="btn-icon flex-shrink-0">
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </div>
         {plan == null ? (
@@ -1569,13 +1569,13 @@ function AliasRow({
             {mapPath}.{alias}
           </code>
         </div>
-        <ChevronRight className="h-4 w-4 flex-shrink-0 text-pc-text-muted" />
+        <ChevronRight className="size-4 flex-shrink-0 text-pc-text-muted" />
       </button>
       <button type="button" onClick={startRename} title={t("config.rename_alias_title")} className="btn-icon flex-shrink-0">
-        <Pencil className="h-4 w-4" />
+        <Pencil className="size-4" />
       </button>
       <button type="button" onClick={startDelete} title={t("config.delete_alias_title")} className="btn-icon flex-shrink-0">
-        <Trash2 className="h-4 w-4" />
+        <Trash2 className="size-4" />
       </button>
     </div>
   );
@@ -1637,7 +1637,7 @@ function SectionOverview({
           onClick={() => setShowPicker(false)}
           className="self-start"
         >
-          <ArrowLeft className="h-4 w-4" />
+          <ArrowLeft className="size-4" />
           {t("config.back_to")}{section.label}
         </Button>
         <SectionPicker
@@ -1663,7 +1663,7 @@ function SectionOverview({
           onClick={() => setShowPicker(true)}
           className="flex-shrink-0"
         >
-          <Plus className="h-4 w-4" />
+          <Plus className="size-4" />
           {t("config.add")}
         </Button>
       </div>
@@ -1725,7 +1725,7 @@ function ConfiguredOnlyPicker({
     return (
       <div className="flex items-center justify-center py-12">
         <div
-          className="h-8 w-8 loading-ring"
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -1773,7 +1773,7 @@ function ConfiguredOnlyPicker({
                 {item.badge}
               </Badge>
             )}
-            <ChevronRight className="h-4 w-4 text-pc-text-muted" />
+            <ChevronRight className="size-4 text-pc-text-muted" />
           </div>
         </button>
       ))}

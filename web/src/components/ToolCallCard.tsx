@@ -65,17 +65,17 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
   return (
     <Card padded={false} className="bg-pc-elevated p-3 text-xs">
       <div className="flex items-center gap-2">
-        <Icon className="h-4 w-4 flex-shrink-0 text-pc-accent" />
+        <Icon className="size-4 flex-shrink-0 text-pc-accent" />
         <span className="font-mono text-pc-text truncate">{toolCall.name}</span>
         <span className="ml-auto flex-shrink-0">
           {resolved ? (
             <Badge tone="ok">
-              <CheckCircle2 className="h-3 w-3" />
+              <CheckCircle2 className="size-3" />
               {t('tool_call.done')}
             </Badge>
           ) : (
             <Badge tone="neutral">
-              <Loader2 className="h-3 w-3 animate-spin" />
+              <Loader2 className="size-3 animate-spin" />
               {t('tool_call.running')}
             </Badge>
           )}

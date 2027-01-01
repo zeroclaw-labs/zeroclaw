@@ -210,7 +210,7 @@ export function ChannelAddForm({
 
       <div className="flex justify-end">
         <Button size="sm" disabled={!canAdd} onClick={submit}>
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add")}
         </Button>
       </div>

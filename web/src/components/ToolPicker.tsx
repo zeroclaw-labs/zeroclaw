@@ -266,9 +266,9 @@ export default function ToolPicker({
                   onClick={() => removeChip(name)}
                   disabled={disabled}
                   aria-label={`${t('tool_picker.remove_prefix')}${name}`}
-                  className="inline-flex h-9 w-9 flex-shrink-0 items-center justify-center self-stretch rounded-full hover:bg-pc-accent/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  className="inline-flex size-9 flex-shrink-0 items-center justify-center self-stretch rounded-full hover:bg-pc-accent/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="size-3.5" />
                 </button>
               </span>
             );
@@ -277,7 +277,7 @@ export default function ToolPicker({
       </div>
 
       <div className="relative">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-pc-text-faint pointer-events-none" />
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-pc-text-faint pointer-events-none" />
         <input
           id={id}
           type="text"
@@ -350,7 +350,7 @@ export default function ToolPicker({
       {loading ? (
         <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-text-muted">
           <div
-            className="h-4 w-4 loading-ring"
+            className="size-4 loading-ring"
           />
           {t('tool_picker.loading')}
         </div>
@@ -372,7 +372,7 @@ export default function ToolPicker({
               can see (and keep or drop) tools the catalog no longer lists. */}
           {unknownSelected.length > 0 && (
             <ToolGroup
-              icon={<X className="h-3.5 w-3.5 text-status-warning" />}
+              icon={<X className="size-3.5 text-status-warning" />}
               label={t('tool_picker.group_unknown')}
               count={unknownSelected.length}
             >
@@ -392,7 +392,7 @@ export default function ToolPicker({
 
           {agentEntries.length > 0 && (
             <ToolGroup
-              icon={<Wrench className="h-3.5 w-3.5 text-pc-accent" />}
+              icon={<Wrench className="size-3.5 text-pc-accent" />}
               label={t('tool_picker.group_agent')}
               count={agentEntries.length}
             >
@@ -411,7 +411,7 @@ export default function ToolPicker({
 
           {cliEntries.length > 0 && (
             <ToolGroup
-              icon={<Terminal className="h-3.5 w-3.5 text-pc-text-muted" />}
+              icon={<Terminal className="size-3.5 text-pc-text-muted" />}
               label={t('tool_picker.group_cli')}
               count={cliEntries.length}
             >

@@ -295,7 +295,7 @@ export default function AgentWorkspaceExplorer() {
       <div className="flex items-center gap-3 flex-wrap">
         <Link to={`/agent/${encodeURIComponent(alias)}`} className="inline-block">
           <Button variant="ghost" size="sm">
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t('workspace.back_to_chat_prefix')} ({alias})
           </Button>
         </Link>
@@ -312,7 +312,7 @@ export default function AgentWorkspaceExplorer() {
             onClick={() => setCreatingDir(true)}
             title={t('workspace.new_folder_title')}
           >
-            <FolderPlus className="h-4 w-4" />
+            <FolderPlus className="size-4" />
             {t('workspace.new_folder')}
           </Button>
           <Button
@@ -323,7 +323,7 @@ export default function AgentWorkspaceExplorer() {
             title={t('common.refresh')}
             aria-label={t('common.refresh')}
           >
-            <RefreshCw className="h-4 w-4" />
+            <RefreshCw className="size-4" />
           </Button>
         </div>
       </div>
@@ -344,17 +344,17 @@ export default function AgentWorkspaceExplorer() {
                   onClick={() => setCwd(parent)}
                   className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text-secondary hover:bg-[var(--pc-hover)] transition-colors"
                 >
-                  <ArrowUp className="h-3.5 w-3.5 flex-shrink-0" />
+                  <ArrowUp className="size-3.5 flex-shrink-0" />
                   {t('workspace.up_one_level')}
                 </button>
               </li>
             )}
             {loading ? (
               <li className="px-3 py-6 flex items-center justify-center">
-                <div className="h-5 w-5 loading-ring" />
+                <div className="size-5 loading-ring" />
               </li>
             ) : entries.length === 0 ? (
-              <li className="px-3 py-3 text-xs italic text-pc-text-faint">
+              <li className="p-3 text-xs italic text-pc-text-faint">
                 {t('workspace.empty')}
               </li>
             ) : (
@@ -376,9 +376,9 @@ export default function AgentWorkspaceExplorer() {
                         className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text min-w-0"
                       >
                         {entry.kind === 'dir' ? (
-                          <FolderOpen className="h-3.5 w-3.5 flex-shrink-0 text-pc-accent" />
+                          <FolderOpen className="size-3.5 flex-shrink-0 text-pc-accent" />
                         ) : (
-                          <FileText className="h-3.5 w-3.5 flex-shrink-0 text-pc-text-muted" />
+                          <FileText className="size-3.5 flex-shrink-0 text-pc-text-muted" />
                         )}
                         <span className="flex-1 min-w-0 truncate">{entry.name}</span>
                         {entry.kind === 'file' && typeof entry.size === 'number' && (
@@ -392,7 +392,7 @@ export default function AgentWorkspaceExplorer() {
                           className="px-2 flex items-center text-pc-text-faint"
                           title={t('workspace.protected_title')}
                         >
-                          <Lock className="h-3.5 w-3.5" />
+                          <Lock className="size-3.5" />
                         </span>
                       ) : (
                         <>
@@ -403,7 +403,7 @@ export default function AgentWorkspaceExplorer() {
                             title={t('workspace.rename_move_title')}
                             className="px-2 text-pc-text-muted hover:text-pc-text transition-colors disabled:opacity-30"
                           >
-                            <Edit2 className="h-3.5 w-3.5" />
+                            <Edit2 className="size-3.5" />
                           </button>
                           <button
                             type="button"
@@ -412,7 +412,7 @@ export default function AgentWorkspaceExplorer() {
                             title={t('common.delete')}
                             className="px-2 text-pc-text-muted hover:text-status-error transition-colors disabled:opacity-30"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Trash2 className="size-3.5" />
                           </button>
                         </>
                       )}
@@ -432,7 +432,7 @@ export default function AgentWorkspaceExplorer() {
           {selected ? (
             <>
               <div className="flex items-center gap-2 px-4 py-2 border-b border-pc-border text-xs text-pc-text-secondary bg-pc-elevated">
-                <FileText className="h-3.5 w-3.5 flex-shrink-0" />
+                <FileText className="size-3.5 flex-shrink-0" />
                 <code className="flex-1 min-w-0 truncate font-mono text-pc-text">
                   {selected}
                 </code>
@@ -444,7 +444,7 @@ export default function AgentWorkspaceExplorer() {
               </div>
               <div className="flex-1 overflow-auto p-4">
                 {viewerLoading ? (
-                  <div className="h-5 w-5 loading-ring" />
+                  <div className="size-5 loading-ring" />
                 ) : viewerError ? (
                   <p className="text-sm text-status-error">
                     {viewerError}

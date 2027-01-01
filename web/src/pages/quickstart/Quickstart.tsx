@@ -261,7 +261,7 @@ export default function Quickstart() {
       <Stepper steps={steps} />
 
       <Section
-        icon={<Cpu className="h-4 w-4" />}
+        icon={<Cpu className="size-4" />}
         title={t("quickstart.model_provider_title")}
         done={providerDone}
         summary={
@@ -300,7 +300,7 @@ export default function Quickstart() {
       </Section>
 
       <PresetSection
-        icon={<ShieldCheck className="h-4 w-4" />}
+        icon={<ShieldCheck className="size-4" />}
         title={t("quickstart.risk_profile_title")}
         rows={(state?.risk_presets ?? []).map((p) => ({
           value: p.preset_name,
@@ -315,7 +315,7 @@ export default function Quickstart() {
       />
 
       <PresetSection
-        icon={<Cpu className="h-4 w-4" />}
+        icon={<Cpu className="size-4" />}
         title={t("quickstart.runtime_profile_title")}
         rows={(state?.runtime_presets ?? []).map((p) => ({
           value: p.preset_name,
@@ -331,7 +331,7 @@ export default function Quickstart() {
       />
 
       <PresetSection
-        icon={<HardDrive className="h-4 w-4" />}
+        icon={<HardDrive className="size-4" />}
         title={t("quickstart.memory_title")}
         rows={(state?.memory_kinds ?? []).map((k) => ({
           value: k,
@@ -346,7 +346,7 @@ export default function Quickstart() {
       />
 
       <Section
-        icon={<Radio className="h-4 w-4" />}
+        icon={<Radio className="size-4" />}
         title={t("quickstart.channels_title")}
         done={true}
         summary={
@@ -381,7 +381,7 @@ export default function Quickstart() {
       </Section>
 
       <Section
-        icon={<Users className="h-4 w-4" />}
+        icon={<Users className="size-4" />}
         title={t("quickstart.peer_groups_title")}
         done={true}
         summary={
@@ -407,7 +407,7 @@ export default function Quickstart() {
       </Section>
 
       <Section
-        icon={<Bot className="h-4 w-4" />}
+        icon={<Bot className="size-4" />}
         title={t("quickstart.agent_title")}
         done={form.agentName.trim() !== ""}
         summary={form.agentName.trim() || null}
@@ -426,7 +426,7 @@ export default function Quickstart() {
       </Section>
 
       <Section
-        icon={<FileText className="h-4 w-4" />}
+        icon={<FileText className="size-4" />}
         title={t("quickstart.personality_files_title")}
         done={true}
         summary={
@@ -520,7 +520,7 @@ function Stepper({ steps }: { steps: { label: string; done: boolean }[] }) {
                       : "bg-pc-elevated text-pc-text-muted"
                 }`}
               >
-                {step.done ? <Check className="h-3 w-3" /> : i + 1}
+                {step.done ? <Check className="size-3" /> : i + 1}
               </span>
               <span className="truncate">{step.label}</span>
             </div>
@@ -563,7 +563,7 @@ function Section({
           {icon}
         </span>
         <h2 className="font-semibold flex-1 flex items-center gap-2 text-pc-text">
-          {done && <Check className="h-4 w-4 text-status-success" />}
+          {done && <Check className="size-4 text-status-success" />}
           {title}
         </h2>
         {summary && (
@@ -625,7 +625,7 @@ function PresetSection({
                   )}
                 </div>
                 {selected && (
-                  <ChevronRight className="h-4 w-4 flex-shrink-0 text-pc-accent" />
+                  <ChevronRight className="size-4 flex-shrink-0 text-pc-accent" />
                 )}
               </button>
             );
@@ -656,7 +656,7 @@ function StagedRow({
         )}
       </div>
       <Button variant="ghost" size="sm" onClick={onRemove} title={t("quickstart.clear")}>
-        <Trash2 className="h-4 w-4" />
+        <Trash2 className="size-4" />
       </Button>
     </div>
   );
@@ -922,7 +922,7 @@ function ProviderForm({
             });
           }}
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add")}
         </Button>
       </div>
@@ -971,7 +971,7 @@ function ChannelsList({
                 </span>
               </div>
               <Button variant="ghost" size="sm" onClick={() => onRemove(i)}>
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="size-4" />
               </Button>
             </div>
           ))}
@@ -992,7 +992,7 @@ function ChannelsList({
         />
       ) : (
         <Button variant="ghost" size="md" onClick={() => setAdding(true)}>
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add_channel")}
         </Button>
       )}
@@ -1053,7 +1053,7 @@ function PeerGroupsList({
                 </code>
               </div>
               <Button variant="ghost" size="sm" onClick={() => onRemove(i)}>
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="size-4" />
               </Button>
             </div>
           ))}
@@ -1077,7 +1077,7 @@ function PeerGroupsList({
         />
       ) : (
         <Button variant="ghost" size="md" onClick={() => setAdding(true)}>
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add_peer_group")}
         </Button>
       )}
@@ -1157,7 +1157,7 @@ function PeerGroupAddForm({
           disabled={!canAdd}
           onClick={() => onAdd({ name, channel, external_peers: peers })}
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add")}
         </Button>
       </div>
@@ -1237,7 +1237,7 @@ function PersonalityFilesList({
                       onClick={() => onRemove(fn)}
                       title={t("quickstart.discard")}
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Trash2 className="size-4" />
                     </Button>
                   )}
                   <Button

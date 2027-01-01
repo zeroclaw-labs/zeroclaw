@@ -576,7 +576,7 @@ export default function SopCanvas({
               title={t('sops.undo_hint')}
               className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-surface px-2 py-1 text-xs text-pc-text-muted hover:text-pc-text disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Undo2 className="h-3.5 w-3.5" aria-hidden /> {t('sops.undo')}
+              <Undo2 className="size-3.5" aria-hidden /> {t('sops.undo')}
             </button>
           ) : null}
           <button
@@ -584,7 +584,7 @@ export default function SopCanvas({
             onClick={onAddStep}
             className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-xs text-[#0b1220] hover:bg-pc-accent-light"
           >
-            <Plus className="h-3.5 w-3.5" aria-hidden /> {t('sops.add_step')}
+            <Plus className="size-3.5" aria-hidden /> {t('sops.add_step')}
           </button>
         </div>
       )}

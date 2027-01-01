@@ -104,7 +104,7 @@ export default function SectionPicker({
     return (
       <div className="flex items-center justify-center py-12">
         <div
-          className="h-8 w-8 loading-ring"
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -170,7 +170,7 @@ export default function SectionPicker({
               </div>
               {item.badge && (
                 <Badge tone={badgeTone(item.badge)}>
-                  {badgeIsGood(item.badge) && <Check className="h-3 w-3" />}
+                  {badgeIsGood(item.badge) && <Check className="size-3" />}
                   {item.badge}
                 </Badge>
               )}
@@ -182,7 +182,7 @@ export default function SectionPicker({
       {onBack && (
         <div>
           <Button variant="ghost" size="md" onClick={onBack}>
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t("common.back")}
           </Button>
         </div>

@@ -78,7 +78,7 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, 
 
   return (
     <div className="px-4 py-1.5 border-b text-[11px] font-mono flex items-center gap-2" style={{ borderColor: 'var(--pc-border)', background: 'var(--pc-bg-surface)' }}>
-      <BarChart2 className="h-3 w-3 shrink-0" style={{ color: 'var(--pc-text-muted)' }} />
+      <BarChart2 className="size-3 shrink-0" style={{ color: 'var(--pc-text-muted)' }} />
       <span style={{ color: 'var(--pc-text-secondary)' }}>
         {counts}  [
         {/* Draw the meter with CSS cells: the █/░ glyphs are missing from the
@@ -140,7 +140,7 @@ function ScopedChatWorkspace({ alias }: { alias: string }) {
   if (loading) {
     return (
       <div className="min-h-[60vh] flex items-center justify-center">
-        <div className="h-8 w-8 loading-ring" />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -159,7 +159,7 @@ function AvailabilityLoadError({ error, onRetry }: { error: string; onRetry: () 
     <div className="p-6">
       <Card padded={false} className="p-6 w-full max-w-lg" data-agents-load-error="">
         <div className="flex items-center gap-2 mb-2">
-          <AlertCircle className="h-5 w-5 shrink-0 text-status-error" />
+          <AlertCircle className="size-5 shrink-0 text-status-error" />
           <h2 className="text-lg font-semibold" style={{ color: 'var(--pc-text-primary)' }}>
             {t('agent.availability_load_failed')}
           </h2>
@@ -910,7 +910,7 @@ export function AgentChatInner({
           pane's header. */}
       <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex items-center gap-2 min-w-0">
-          <AvatarIcon src={avatar} className="h-4 w-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
+          <AvatarIcon src={avatar} className="size-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
           <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
           {operator && (
             <Link
@@ -918,7 +918,7 @@ export function AgentChatInner({
               className="inline-flex items-center gap-1 px-2 h-6 rounded-[var(--radius-md)] text-xs font-medium text-pc-text-secondary transition-colors hover:text-pc-text hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               title={t('agentchat.open_workspace')}
             >
-              <FolderOpen className="h-3.5 w-3.5" />
+              <FolderOpen className="size-3.5" />
               {t('agentchat.files')}
             </Link>
           )}
@@ -964,7 +964,7 @@ export function AgentChatInner({
                     ? t('agent.model_switching')
                     : (currentModel ?? (availableModels.length === 0 ? t('agent.model_loading') : t('agent.select_model')))}
                 </span>
-                <ChevronDown className="h-3 w-3 shrink-0" />
+                <ChevronDown className="size-3 shrink-0" />
               </button>
 
               {modelMenuOpen && (
@@ -1003,7 +1003,7 @@ export function AgentChatInner({
 
       {error && (
         <div className="px-4 py-2 border-b border-status-error/20 bg-status-error/10 text-status-error flex items-center gap-2 text-sm animate-fade-in">
-          <AlertCircle className="h-4 w-4 shrink-0" />
+          <AlertCircle className="size-4 shrink-0" />
           {error}
         </div>
       )}
@@ -1012,7 +1012,7 @@ export function AgentChatInner({
           data-conversation-limit={conversationLimited ? '' : undefined}
           className="px-4 py-2 border-b border-pc-border bg-pc-surface text-pc-text-secondary flex items-center gap-2 text-sm animate-fade-in"
         >
-          <AlertCircle className="h-4 w-4 shrink-0" />
+          <AlertCircle className="size-4 shrink-0" />
           <span className="flex-1">
             {sessionOpenElsewhere ? t('agent.session_busy') : t('agent.conversation_limit')}
           </span>
@@ -1030,7 +1030,7 @@ export function AgentChatInner({
             onClick={toggleCompact}
             aria-label={t('agent.compact_mode')}
           >
-            {compact ? <Maximize2 className="h-3 w-3" /> : <Minimize2 className="h-3 w-3" />}
+            {compact ? <Maximize2 className="size-3" /> : <Minimize2 className="size-3" />}
             {t('agent.compact_mode')}
           </Button>
           <Button
@@ -1040,7 +1040,7 @@ export function AgentChatInner({
             aria-label={showToolActivity ? t('agent.tool_activity_hide') : t('agent.tool_activity_show')}
             aria-pressed={showToolActivity}
           >
-            <Wrench className="h-3 w-3" />
+            <Wrench className="size-3" />
             {showToolActivity ? t('agent.tool_activity_hide') : t('agent.tool_activity_show')}
           </Button>
           <Button
@@ -1052,8 +1052,8 @@ export function AgentChatInner({
           >
             {/* A check while on, so the pressed state doesn't rely on the
                 accent colour alone. */}
-            {keepThinkingCollapsed && <Check className="h-3 w-3" />}
-            <Brain className="h-3 w-3" />
+            {keepThinkingCollapsed && <Check className="size-3" />}
+            <Brain className="size-3" />
             {t('agent.thinking_keep_collapsed')}
           </Button>
           <Button
@@ -1062,7 +1062,7 @@ export function AgentChatInner({
             onClick={handleClearAll}
             aria-label={t('agent.clear_all')}
           >
-            <Trash2 className="h-3 w-3" />
+            <Trash2 className="size-3" />
             {t('agent.clear_all')}
           </Button>
         </div>
@@ -1078,8 +1078,8 @@ export function AgentChatInner({
       >
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
-            <div className="h-14 w-14 rounded-[var(--radius-lg)] flex items-center justify-center mb-4 bg-pc-accent/10">
-              <AvatarIcon src={avatar} className="h-7 w-7 text-pc-accent" imageClassName="h-full w-full" />
+            <div className="size-14 rounded-[var(--radius-lg)] flex items-center justify-center mb-4 bg-pc-accent/10">
+              <AvatarIcon src={avatar} className="size-7 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             {/* Until the transcript lands, an empty list means "still loading",
                 not "empty conversation" — saying the latter misreports a
@@ -1118,8 +1118,8 @@ export function AgentChatInner({
 
         {typing && (
           <div className="flex items-start gap-3 animate-fade-in">
-            <div className="flex-shrink-0 w-8 h-8 rounded-[var(--radius-md)] flex items-center justify-center border border-pc-border bg-pc-elevated">
-              <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
+            <div className="flex-shrink-0 size-8 rounded-[var(--radius-md)] flex items-center justify-center border border-pc-border bg-pc-elevated">
+              <AvatarIcon src={avatar} className="size-4 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             {liveContent || streamingThinking ? (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
@@ -1133,9 +1133,9 @@ export function AgentChatInner({
               </div>
             ) : (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated flex items-center gap-1.5">
-                <span className="bounce-dot w-1.5 h-1.5 rounded-full bg-pc-accent" />
-                <span className="bounce-dot w-1.5 h-1.5 rounded-full bg-pc-accent" />
-                <span className="bounce-dot w-1.5 h-1.5 rounded-full bg-pc-accent" />
+                <span className="bounce-dot size-1.5 rounded-full bg-pc-accent" />
+                <span className="bounce-dot size-1.5 rounded-full bg-pc-accent" />
+                <span className="bounce-dot size-1.5 rounded-full bg-pc-accent" />
               </div>
             )}
           </div>
@@ -1204,8 +1204,8 @@ export function AgentChatInner({
                 title={t('agent.attach_image')}
               >
                 {uploading
-                  ? <Loader2 className="h-4 w-4 animate-spin" />
-                  : <ImagePlus className="h-4 w-4" />}
+                  ? <Loader2 className="size-4 animate-spin" />
+                  : <ImagePlus className="size-4" />}
               </Button>
             </>
           )}
@@ -1240,7 +1240,7 @@ export function AgentChatInner({
               aria-label={t('agent.stop')}
               title={t('agent.stop')}
             >
-              <Square className="h-4 w-4" fill="currentColor" />
+              <Square className="size-4" fill="currentColor" />
             </Button>
           ) : (
             <Button
@@ -1251,7 +1251,7 @@ export function AgentChatInner({
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.send')}
             >
-              <Send className="h-4 w-4" />
+              <Send className="size-4" />
             </Button>
           )}
           </span>
@@ -1334,11 +1334,11 @@ const MessageItem = memo(function MessageItem({
           }`}
         >
           {msg.notice ? (
-            <AlertCircle className="h-4 w-4 text-status-warning" />
+            <AlertCircle className="size-4 text-status-warning" />
           ) : msg.role === 'user' ? (
-            <User className="h-4 w-4 text-pc-accent" />
+            <User className="size-4 text-pc-accent" />
           ) : (
-            <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
+            <AvatarIcon src={avatar} className="size-4 text-pc-accent" imageClassName="h-full w-full" />
           )}
         </div>
       )}
@@ -1378,9 +1378,9 @@ const MessageItem = memo(function MessageItem({
             className="p-1 rounded-[var(--radius-sm)] text-pc-text-muted hover:text-pc-text transition-colors"
           >
             {isCopied ? (
-              <Check className="h-3.5 w-3.5 text-status-success" />
+              <Check className="size-3.5 text-status-success" />
             ) : (
-              <Copy className="h-3.5 w-3.5" />
+              <Copy className="size-3.5" />
             )}
           </button>
           <button
@@ -1388,7 +1388,7 @@ const MessageItem = memo(function MessageItem({
             aria-label={t('agent.delete_message')}
             className="p-1 rounded-[var(--radius-sm)] text-pc-text-muted hover:text-status-error transition-colors"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="size-3.5" />
           </button>
         </div>
       </div>

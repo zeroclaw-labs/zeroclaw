@@ -114,7 +114,7 @@ function BoolSwitch({
       role="switch"
       aria-checked={value}
       onClick={() => onChange(!value)}
-      className="inline-flex items-center gap-2 rounded-full px-1 py-1 select-none"
+      className="inline-flex items-center gap-2 rounded-full p-1 select-none"
       style={{
         background: value
           ? "var(--color-status-success-alpha-08)"
@@ -134,7 +134,7 @@ function BoolSwitch({
         }}
       >
         <span
-          className="absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all"
+          className="absolute top-0.5 size-3 rounded-full bg-white transition-all"
           style={{ left: value ? "calc(100% - 14px)" : "2px" }}
         />
       </span>
@@ -831,7 +831,7 @@ function AgentEmptyAliasFallback({
         className="inline-flex items-center gap-1 underline"
         style={{ color: "var(--pc-text-link)" }}
       >
-        {t("fieldform.configure_prefix")}{label} <ExternalLink className="h-3 w-3" />
+        {t("fieldform.configure_prefix")}{label} <ExternalLink className="size-3" />
       </Link>
     </div>
   );
@@ -1380,7 +1380,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       return (
         <div className="flex items-center justify-center py-12">
           <div
-            className="h-8 w-8 loading-ring"
+            className="size-8 loading-ring"
           />
         </div>
       );
@@ -1679,9 +1679,9 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 className="flex-shrink-0"
               >
                 {saving ? (
-                  <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />
+                  <LoaderCircle className="size-4 animate-spin" aria-hidden />
                 ) : (
-                  <Save className="h-4 w-4" />
+                  <Save className="size-4" />
                 )}
                 {saving ? t("fieldform.saving") : t("common.save")}
               </Button>
@@ -1821,7 +1821,7 @@ function SecretMapBlock({
           disabled={busy}
           className="btn-secondary text-sm px-3 py-1.5 inline-flex items-center gap-1"
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("fieldform.secret_map_add")}
         </button>
       </div>
@@ -2177,7 +2177,7 @@ function FieldRow({
             title={t("fieldform.reset_to_default")}
             className="btn-icon flex-shrink-0"
           >
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="size-4" />
           </button>
         )}
       </div>
@@ -2321,7 +2321,7 @@ function FieldRow({
                   title={`${t("fieldform.edit_in_source_prefix")}${value}${t("fieldform.edit_in_source_suffix")}`}
                   className="btn-icon flex-shrink-0"
                 >
-                  <ExternalLink className="h-4 w-4" />
+                  <ExternalLink className="size-4" />
                 </Link>
               )}
             </div>
@@ -2418,7 +2418,7 @@ function FieldRow({
                 title={t("fieldform.browse_shared_title")}
                 aria-expanded={pickerOpen}
               >
-                <FolderOpen className="h-4 w-4" />
+                <FolderOpen className="size-4" />
                 {t("fieldform.browse")}
               </button>
             </div>
@@ -2479,7 +2479,7 @@ function FieldRow({
               aria-label={t("cfg.field.commentHide")}
               className="btn-icon flex-shrink-0"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="size-3.5" />
             </button>
           </div>
         ) : (
@@ -2488,7 +2488,7 @@ function FieldRow({
             onClick={() => setShowComment(true)}
             className="inline-flex items-center gap-1 text-xs text-pc-text-faint hover:text-pc-text-secondary transition-colors"
           >
-            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <MessageSquarePlus className="size-3.5" />
             {t("cfg.field.commentAdd")}
           </button>
         )}
@@ -2581,7 +2581,7 @@ function ArrayFieldEditor({
             }}
             aria-pressed={mode === "rows"}
           >
-            <ListIcon className="h-3 w-3" /> {t("fieldform.mode_rows")}
+            <ListIcon className="size-3" /> {t("fieldform.mode_rows")}
           </button>
           <button
             type="button"
@@ -2599,7 +2599,7 @@ function ArrayFieldEditor({
             }}
             aria-pressed={mode === "text"}
           >
-            <TypeIcon className="h-3 w-3" /> {t("fieldform.mode_text")}
+            <TypeIcon className="size-3" /> {t("fieldform.mode_text")}
           </button>
         </div>
       </div>
@@ -2645,7 +2645,7 @@ function ArrayFieldEditor({
                     title={t("fieldform.remove_entry")}
                     className="btn-icon flex-shrink-0"
                   >
-                    <Trash2 className="h-4 w-4" />
+                    <Trash2 className="size-4" />
                   </button>
                 </li>
               ))}
@@ -2656,7 +2656,7 @@ function ArrayFieldEditor({
             onClick={addRow}
             className="btn-secondary text-xs px-3 py-1.5 inline-flex items-center gap-1"
           >
-            <Plus className="h-3 w-3" /> {t("fieldform.add")}
+            <Plus className="size-3" /> {t("fieldform.add")}
           </button>
         </>
       ) : (
@@ -2765,7 +2765,7 @@ function ObjectArrayEditor({
           onClick={addRow}
           className="btn-secondary text-xs px-3 py-1.5 inline-flex items-center gap-1"
         >
-          <Plus className="h-3 w-3" /> {t("fieldform.add")}
+          <Plus className="size-3" /> {t("fieldform.add")}
         </button>
       </div>
       {rows.length === 0 ? (
@@ -2807,7 +2807,7 @@ function ObjectArrayEditor({
                   title={t("fieldform.remove_entry")}
                   className="btn-icon"
                 >
-                  <Trash2 className="h-4 w-4" />
+                  <Trash2 className="size-4" />
                 </button>
               </div>
               {elementProps.map((p) => (
@@ -3020,7 +3020,7 @@ function KeyValueChipEditor({
             }}
             aria-pressed={mode === "rows"}
           >
-            <ListIcon className="h-3 w-3" /> {t("fieldform.mode_rows")}
+            <ListIcon className="size-3" /> {t("fieldform.mode_rows")}
           </button>
           <button
             type="button"
@@ -3038,7 +3038,7 @@ function KeyValueChipEditor({
             }}
             aria-pressed={mode === "text"}
           >
-            <TypeIcon className="h-3 w-3" /> {t("fieldform.mode_text")}
+            <TypeIcon className="size-3" /> {t("fieldform.mode_text")}
           </button>
         </div>
       </div>
@@ -3110,7 +3110,7 @@ function KeyValueChipEditor({
                     title={t("fieldform.remove_entry")}
                     className="btn-icon flex-shrink-0"
                   >
-                    <Trash2 className="h-4 w-4" />
+                    <Trash2 className="size-4" />
                   </button>
                 </li>
               ))}
@@ -3121,7 +3121,7 @@ function KeyValueChipEditor({
             onClick={() => onChange([...pairs, ["", ""]])}
             className="btn-secondary text-xs px-2.5 py-1 inline-flex items-center gap-1"
           >
-            <Plus className="h-3 w-3" /> {t("fieldform.add")}
+            <Plus className="size-3" /> {t("fieldform.add")}
           </button>
         </>
       )}

@@ -350,7 +350,7 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
         className="relative w-full max-w-xl overflow-hidden rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface shadow-[var(--pc-shadow-md)]"
       >
         <div className="flex items-center gap-2.5 border-b border-pc-border px-3.5">
-          <Search className="h-4 w-4 shrink-0 text-pc-text-muted" aria-hidden="true" />
+          <Search className="size-4 shrink-0 text-pc-text-muted" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
@@ -419,7 +419,7 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
                     {d.sublabel}
                   </span>
                   {isSel && (
-                    <CornerDownLeft className="h-3.5 w-3.5 shrink-0 text-pc-text-muted" aria-hidden="true" />
+                    <CornerDownLeft className="size-3.5 shrink-0 text-pc-text-muted" aria-hidden="true" />
                   )}
                 </button>
               );

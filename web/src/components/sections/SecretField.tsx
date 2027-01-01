@@ -90,9 +90,9 @@ export function SecretField({
           }
         >
           {revealed ? (
-            <EyeOff className="h-4 w-4" />
+            <EyeOff className="size-4" />
           ) : (
-            <Eye className="h-4 w-4" />
+            <Eye className="size-4" />
           )}
         </button>
       </div>
@@ -108,7 +108,7 @@ export function SecretField({
           aria-label={t("fieldform.secret_cancel_change")}
           className="btn-icon flex-shrink-0"
         >
-          <X className="h-4 w-4" />
+          <X className="size-4" />
         </button>
       )}
     </div>

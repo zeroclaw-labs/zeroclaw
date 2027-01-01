@@ -229,7 +229,7 @@ function ProcessRamCard({ process }: { process?: ProcessStats }) {
             color: "#fbbf24",
           }}
         >
-          <MemoryStick className="h-5 w-5" />
+          <MemoryStick className="size-5" />
         </div>
         <span
           className="text-xs uppercase tracking-wider font-medium"
@@ -269,7 +269,7 @@ function ProcessCpuCard({ process }: { process?: ProcessStats }) {
             color: "#a78bfa",
           }}
         >
-          <Cpu className="h-5 w-5" />
+          <Cpu className="size-5" />
         </div>
         <span
           className="text-xs uppercase tracking-wider font-medium"
@@ -310,7 +310,7 @@ function OpenRouterCreditsCard({
             color: "#38bdf8",
           }}
         >
-          <WalletCards className="h-5 w-5" />
+          <WalletCards className="size-5" />
         </div>
         <span
           className="text-xs uppercase tracking-wider font-medium"
@@ -519,7 +519,7 @@ function OverviewTab({
                     color: accent,
                   }}
                 >
-                  <Icon className="h-5 w-5" />
+                  <Icon className="size-5" />
                 </div>
                 <span
                   className="text-xs uppercase tracking-wider font-medium"
@@ -554,7 +554,7 @@ function OverviewTab({
         <div className="card p-5 animate-slide-in-up">
           <div className="flex items-center gap-2 mb-5">
             <DollarSign
-              className="h-5 w-5"
+              className="size-5"
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
@@ -656,7 +656,7 @@ function OverviewTab({
 
         <div className="card p-5 animate-slide-in-up flex flex-col">
           <div className="flex items-center gap-2 mb-5">
-            <Radio className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
+            <Radio className="size-5" style={{ color: "var(--pc-accent)" }} />
             <h2
               className="text-sm font-semibold uppercase tracking-wider"
               style={{ color: "var(--pc-text-primary)" }}
@@ -761,7 +761,7 @@ function OverviewTab({
         <div className="card p-5 animate-slide-in-up">
           <div className="flex items-center gap-2 mb-5">
             <Activity
-              className="h-5 w-5"
+              className="size-5"
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
@@ -857,7 +857,7 @@ function OverviewTab({
                                   className="inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-[var(--radius-md)] border border-pc-border bg-transparent px-2 text-[11px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
                                 >
                                   {t("dashboard.fix")}
-                                  <ArrowRight className="h-3 w-3" />
+                                  <ArrowRight className="size-3" />
                                 </button>
                               )}
                             </div>
@@ -894,7 +894,7 @@ function OverviewTab({
         <div className="card p-5 animate-slide-in-up">
           <div className="flex items-center gap-2 mb-5">
             <Monitor
-              className="h-5 w-5"
+              className="size-5"
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
@@ -1169,7 +1169,7 @@ function SessionsTab() {
       <div className="flex items-center justify-center h-48">
         <div className="flex items-center gap-3">
           <div
-            className="h-6 w-6 loading-ring"
+            className="size-6 loading-ring"
           />
           <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             {t("dashboard.loading_sessions")}
@@ -1197,7 +1197,7 @@ function SessionsTab() {
   return (
     <div className="card p-5 animate-slide-in-up space-y-4">
       <div className="flex items-center gap-2 flex-wrap">
-        <Users className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
+        <Users className="size-5" style={{ color: "var(--pc-accent)" }} />
         <h2
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: "var(--pc-text-primary)" }}
@@ -1218,7 +1218,7 @@ function SessionsTab() {
         <div className="ml-auto flex items-center gap-2 flex-wrap">
           <div className="relative">
             <Search
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <input
@@ -1233,7 +1233,7 @@ function SessionsTab() {
           </div>
           <div className="relative">
             <ArrowUpDown
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
@@ -1252,7 +1252,7 @@ function SessionsTab() {
           </div>
           <div className="relative">
             <Bot
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
@@ -1271,7 +1271,7 @@ function SessionsTab() {
           </div>
           <div className="relative">
             <Filter
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
@@ -1353,7 +1353,7 @@ function SessionsTab() {
                   style={{ color: "var(--pc-text-muted)" }}
                 >
                   <span className="flex items-center gap-1">
-                    <MessageSquare className="h-3 w-3" />
+                    <MessageSquare className="size-3" />
                     {session.message_count}
                   </span>
                   <span>{formatRelative(session.last_activity)}</span>
@@ -1370,7 +1370,7 @@ function SessionsTab() {
                   title={t("dashboard.view_messages")}
                   style={{ color: "var(--pc-text-muted)" }}
                 >
-                  <Eye className="h-4 w-4" />
+                  <Eye className="size-4" />
                 </button>
                 <button
                   type="button"
@@ -1380,7 +1380,7 @@ function SessionsTab() {
                   title={t(session.session_key.startsWith("gw_") ? "dashboard.delete_session" : "dashboard.delete_unavailable")}
                   style={{ color: "var(--color-status-error)" }}
                 >
-                  <Trash2 className="h-4 w-4" />
+                  <Trash2 className="size-4" />
                 </button>
               </div>
             </div>
@@ -1465,7 +1465,7 @@ function SessionsTab() {
                   style={{ color: "var(--pc-text-muted)" }}
                   title={t("common.close")}
                 >
-                  <X className="h-4 w-4" />
+                  <X className="size-4" />
                 </button>
               </div>
             </div>
@@ -1594,7 +1594,7 @@ function ChannelsTab() {
       <div className="flex items-center justify-center h-48">
         <div className="flex items-center gap-3">
           <div
-            className="h-6 w-6 loading-ring"
+            className="size-6 loading-ring"
           />
           <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             {t("dashboard.loading_channels")}
@@ -1660,7 +1660,7 @@ function ChannelsTab() {
                   color: "var(--pc-accent)",
                 }}
               >
-                <Radio className="h-5 w-5" />
+                <Radio className="size-5" />
               </div>
               <div className="min-w-0">
                 <EntityLink
@@ -1889,7 +1889,7 @@ export default function Dashboard() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 loading-ring"
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -1938,7 +1938,7 @@ export default function Dashboard() {
               }
             }}
           >
-            <Icon className="h-4 w-4" />
+            <Icon className="size-4" />
             {t(labelKey)}
           </button>
         ))}
@@ -1992,7 +1992,7 @@ function HealthTab({ status }: { status: StatusResponse }) {
   return (
     <div className="card p-5 animate-slide-in-up">
       <div className="flex items-center gap-2 mb-5">
-        <Activity className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
+        <Activity className="size-5" style={{ color: "var(--pc-accent)" }} />
         <h2
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: "var(--pc-text-primary)" }}
@@ -2134,7 +2134,7 @@ function CostTab({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="card p-5 animate-slide-in-up">
           <div className="flex items-center gap-2 mb-5">
-            <Bot className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
+            <Bot className="size-5" style={{ color: "var(--pc-accent)" }} />
             <h2
               className="text-sm font-semibold uppercase tracking-wider"
               style={{ color: "var(--pc-text-primary)" }}
@@ -2201,7 +2201,7 @@ function CostTab({
         <div className="card p-5 lg:col-span-2 animate-slide-in-up">
           <div className="flex items-center gap-2 mb-5">
             <DollarSign
-              className="h-5 w-5"
+              className="size-5"
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
@@ -2452,7 +2452,7 @@ function MemoriesTab() {
   return (
     <div className="card p-5 animate-slide-in-up space-y-4">
       <div className="flex items-center gap-2 flex-wrap">
-        <Brain className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
+        <Brain className="size-5" style={{ color: "var(--pc-accent)" }} />
         <h2
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: "var(--pc-text-primary)" }}
@@ -2488,14 +2488,14 @@ function MemoriesTab() {
           className="btn-electric text-xs ml-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg"
           title={t("dashboard.mem.add_title")}
         >
-          <Plus className="h-3 w-3" />
+          <Plus className="size-3" />
           {t("dashboard.add_memory")}
         </button>
 
         <div className="ml-auto flex items-center gap-2 flex-wrap">
           <div className="relative">
             <Search
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <input
@@ -2510,7 +2510,7 @@ function MemoriesTab() {
           </div>
           <div className="relative">
             <ArrowUpDown
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
@@ -2529,7 +2529,7 @@ function MemoriesTab() {
           </div>
           <div className="relative">
             <Bot
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
@@ -2548,7 +2548,7 @@ function MemoriesTab() {
           </div>
           <div className="relative">
             <Filter
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+              className="absolute left-2 top-1/2 -translate-y-1/2 size-3.5"
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
@@ -2572,7 +2572,7 @@ function MemoriesTab() {
       <div role="status" className="flex items-center justify-center h-48">
         <div className="flex items-center gap-3">
           <div
-            className="h-6 w-6 loading-ring"
+            className="size-6 loading-ring"
           />
           <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             {t("dashboard.mem.loading")}
@@ -2661,7 +2661,7 @@ function MemoriesTab() {
                 title={t("dashboard.mem.delete")}
                 style={{ color: "var(--color-status-error)" }}
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="size-4" />
               </button>
             </div>
           ))}
@@ -2691,7 +2691,7 @@ function MemoriesTab() {
                 className="p-1 rounded-lg hover:bg-[var(--pc-hover)]"
                 style={{ color: "var(--pc-text-muted)" }}
               >
-                <X className="h-4 w-4" />
+                <X className="size-4" />
               </button>
             </div>
             {formError && (
@@ -2923,28 +2923,28 @@ function DashboardMetrics({ agents }: { agents: AgentSummary[] }) {
             ? t("dash.metric.agents.none")
             : `${enabled} ${t("dash.metric.agents.enabled_sub")}`
         }
-        icon={<Bot className="h-5 w-5" />}
+        icon={<Bot className="size-5" />}
         tone="neutral"
       />
       <StatCard
         label={t("dash.metric.enabled")}
         value={`${enabled}/${total}`}
         sublabel={t("dash.metric.enabled.sub")}
-        icon={<Activity className="h-5 w-5" />}
+        icon={<Activity className="size-5" />}
         tone={enabled > 0 ? "ok" : "neutral"}
       />
       <StatCard
         label={t("dash.metric.sessions")}
         value={totalSessions.toLocaleString()}
         sublabel={t("dash.metric.sessions.sub")}
-        icon={<MessageSquare className="h-5 w-5" />}
+        icon={<MessageSquare className="size-5" />}
         tone="neutral"
       />
       <StatCard
         label={t("dash.metric.memories")}
         value={totalMemories.toLocaleString()}
         sublabel={t("dash.metric.memories.sub")}
-        icon={<Brain className="h-5 w-5" />}
+        icon={<Brain className="size-5" />}
         tone="neutral"
       />
       <StatCard
@@ -2955,7 +2955,7 @@ function DashboardMetrics({ agents }: { agents: AgentSummary[] }) {
             ? t("dash.metric.spend.untracked")
             : t("dash.metric.spend.sub")
         }
-        icon={<DollarSign className="h-5 w-5" />}
+        icon={<DollarSign className="size-5" />}
         tone="neutral"
       />
     </div>
@@ -3063,7 +3063,7 @@ function AgentsSection() {
             {hiddenCount > 0
               ? `${t("dash.view_all")} (${sortedAgents!.length})`
               : t("dash.view_all")}
-            <ChevronRight className="h-3 w-3" />
+            <ChevronRight className="size-3" />
           </Link>
         }
       />
@@ -3130,7 +3130,7 @@ function AgentsSection() {
             to="/quickstart"
             className="btn-electric inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="size-3.5" />
             {quickstartLabel}
           </Link>
         </div>
@@ -3153,7 +3153,7 @@ function AgentsSection() {
               {hiddenCount === 1
                 ? t("dashboard.more_agent")
                 : t("dashboard.more_agents")}
-              <ChevronRight className="h-3.5 w-3.5" />
+              <ChevronRight className="size-3.5" />
             </Link>
           )}
         </div>

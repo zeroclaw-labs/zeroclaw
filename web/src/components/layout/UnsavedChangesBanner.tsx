@@ -109,7 +109,7 @@ export default function UnsavedChangesBanner() {
             }}
             disabled={saving}
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="size-3.5" />
             {t('unsaved_banner.discard_all')}
           </Button>
           <Button
@@ -118,7 +118,7 @@ export default function UnsavedChangesBanner() {
             onClick={() => void onSave()}
             disabled={saving || invalidPath !== undefined}
           >
-            <Save className="h-3.5 w-3.5" />
+            <Save className="size-3.5" />
             {saving ? t('unsaved_banner.saving') : t('unsaved_banner.save_all')}
           </Button>
         </div>

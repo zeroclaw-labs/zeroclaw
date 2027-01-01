@@ -120,7 +120,7 @@ export default function Skills() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 loading-ring"
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -147,7 +147,7 @@ export default function Skills() {
 
           <div className="relative max-w-md flex-1">
             <Search
-              className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4"
+              className="absolute left-3 top-1/2 -translate-y-1/2 size-4"
               style={{ color: 'var(--pc-text-faint)' }}
             />
             <input
@@ -173,7 +173,7 @@ export default function Skills() {
       </div>
 
       <div className="flex items-center gap-2">
-        <BookOpen className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
+        <BookOpen className="size-5" style={{ color: 'var(--pc-accent)' }} />
         <span
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: 'var(--pc-text-primary)' }}

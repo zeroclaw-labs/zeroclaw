@@ -574,7 +574,7 @@ function PersonalityTab({ entry, active, dirty, onSelect }: TabProps) {
       }}
     >
       <span
-        className="h-1.5 w-1.5 rounded-full"
+        className="size-1.5 rounded-full"
         style={{
           background: entry.exists
             ? 'var(--color-status-success)'
@@ -585,7 +585,7 @@ function PersonalityTab({ entry, active, dirty, onSelect }: TabProps) {
       <span>{entry.filename}</span>
       {dirty && (
         <span
-          className="h-1.5 w-1.5 rounded-full"
+          className="size-1.5 rounded-full"
           style={{ background: 'var(--color-status-warn)' }}
           title={t('personality.unsaved_changes')}
         />

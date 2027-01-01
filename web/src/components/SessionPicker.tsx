@@ -279,9 +279,9 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
         title={t('agent.sessions')}
         className="flex items-center gap-2 px-3 h-7 max-w-full rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
-        <MessagesSquare className="h-3.5 w-3.5 shrink-0" />
+        <MessagesSquare className="size-3.5 shrink-0" />
         <span className="max-w-[160px] truncate">{activeLabel}</span>
-        <ChevronDown className="h-3 w-3 shrink-0" />
+        <ChevronDown className="size-3 shrink-0" />
       </button>
 
       {/* Breakpoint: see the AgentChat header comment. Below it the trigger
@@ -303,7 +303,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
               onClick={handleNew}
               className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-pc-text transition-colors hover:bg-[var(--pc-hover)]"
             >
-              <Plus className="h-3.5 w-3.5 text-pc-accent" />
+              <Plus className="size-3.5 text-pc-accent" />
               {t('agent.session_new')}
             </button>
           ) : (
@@ -369,7 +369,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                       aria-label={t('agent.session_rename_cancel')}
                       className="p-1 rounded-[var(--radius-md)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text"
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <X className="size-3.5" />
                     </button>
                     <button
                       type="button"
@@ -377,7 +377,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                       aria-label={t('agent.session_rename_save')}
                       className="p-1 rounded-[var(--radius-md)] text-pc-accent transition-colors hover:bg-[var(--pc-hover)]"
                     >
-                      <Check className="h-3.5 w-3.5" />
+                      <Check className="size-3.5" />
                     </button>
                   </div>
                 </div>
@@ -473,7 +473,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                       title={t('agent.session_rename')}
                       className="p-1 rounded-[var(--radius-md)] text-pc-text-muted opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-pc-text"
                     >
-                      <Pencil className="h-3.5 w-3.5" />
+                      <Pencil className="size-3.5" />
                     </button>
 
                     {/* Deleting a conversation another pane is live on would
@@ -492,7 +492,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                         takenElsewhere ? 'cursor-not-allowed' : 'hover:text-status-error'
                       }`}
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="size-3.5" />
                     </button>
                   </>
                 )}

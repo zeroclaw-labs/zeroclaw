@@ -373,7 +373,7 @@ export default function RouteUsage({
         aria-controls={open ? panelId : undefined}
         className="flex max-w-full items-center gap-1.5 px-2 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
-        <Gauge className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <Gauge className="size-3 shrink-0" aria-hidden="true" />
         <span className="truncate">{t('agent.route_usage')}</span>
       </button>
 

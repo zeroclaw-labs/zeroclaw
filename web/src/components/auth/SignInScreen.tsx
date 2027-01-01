@@ -131,7 +131,7 @@ export function PairingDialog({
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="pairing code"
-          className="input-electric w-full px-4 py-4 text-center text-xl tracking-widest font-medium mb-4"
+          className="input-electric w-full p-4 text-center text-xl tracking-widest font-medium mb-4"
           maxLength={128}
           autoCapitalize="none"
           autoCorrect="off"
@@ -154,7 +154,7 @@ export function PairingDialog({
         >
           {loading ? (
             <span className="flex items-center justify-center gap-2">
-              <span className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+              <span className="size-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               Pairing...
             </span>
           ) : (
@@ -178,7 +178,7 @@ function SignInFrame({ status, children }: { status: ReactNode; children: ReactN
           <img
             src={`${basePath}/_app/logo.png`}
             alt="ZeroClaw"
-            className="h-20 w-20 rounded-2xl object-cover mx-auto mb-4 animate-float"
+            className="size-20 rounded-2xl object-cover mx-auto mb-4 animate-float"
             onError={(e) => {
               e.currentTarget.style.display = "none";
             }}
@@ -332,7 +332,7 @@ function ProviderButtons({
           >
             {starting === provider.alias ? (
               <span className="flex items-center justify-center gap-2">
-                <span className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span className="size-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                 {t("auth.signin.redirecting")}
               </span>
             ) : (

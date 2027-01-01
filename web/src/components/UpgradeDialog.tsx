@@ -323,7 +323,7 @@ export function UpgradeDialog({
                 disabled={loading}
                 title={t('upgrade.recheck')}
                 aria-label={t('upgrade.recheck')}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-pc-text-muted hover:text-pc-text hover:bg-pc-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className="inline-flex size-6 items-center justify-center rounded-[var(--radius-sm)] text-pc-text-muted hover:text-pc-text hover:bg-pc-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               </button>
@@ -416,7 +416,7 @@ export function UpgradeDialog({
             return (
               <div className="flex flex-col gap-2.5">
                 <div className="text-xs text-pc-text flex items-center gap-2">
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <Loader2 className="size-3.5 shrink-0 animate-spin" />
                   {t('upgrade.upgrading')}
                 </div>
 
@@ -446,14 +446,14 @@ export function UpgradeDialog({
                       <li key={key} className="flex items-center gap-2">
                         {done ? (
                           <Check
-                            className="h-3.5 w-3.5 shrink-0"
+                            className="size-3.5 shrink-0"
                             style={{ color: 'var(--pc-accent)' }}
                           />
                         ) : active ? (
-                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-pc-text" />
+                          <Loader2 className="size-3.5 shrink-0 animate-spin text-pc-text" />
                         ) : (
                           <Loader2
-                            className="h-3.5 w-3.5 shrink-0 animate-spin text-pc-text-muted opacity-30"
+                            className="size-3.5 shrink-0 animate-spin text-pc-text-muted opacity-30"
                             aria-hidden="true"
                           />
                         )}
@@ -493,7 +493,7 @@ export function UpgradeDialog({
             return (
               <div className="flex flex-col items-center gap-3 py-6">
                 <Loader2
-                  className="h-10 w-10 animate-spin"
+                  className="size-10 animate-spin"
                   style={{ color: 'var(--pc-accent)' }}
                 />
                 <div className="text-sm font-medium text-pc-text text-center">
@@ -537,7 +537,7 @@ export function UpgradeDialog({
               </div>
               {reconciled && (
                 <div className="text-pc-text-muted flex items-center gap-1.5">
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Loader2 className="size-3 animate-spin" />
                   {t('upgrade.reloading')}
                 </div>
               )}
@@ -551,7 +551,7 @@ export function UpgradeDialog({
                   </div>
                   {baselineVersion && !pollTimedOut && (
                     <div className="flex items-center gap-1.5">
-                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <Loader2 className="size-3 animate-spin" />
                       {t('upgrade.waiting_for_restart')}
                     </div>
                   )}

@@ -68,7 +68,7 @@ function DetailGroup({
   return (
     <div className="flex flex-col gap-1.5">
       <span className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-pc-text-faint">
-        <Icon className="h-3 w-3 flex-shrink-0" />
+        <Icon className="size-3 flex-shrink-0" />
         {label}
       </span>
       <div className="flex flex-wrap items-center gap-1.5 text-sm text-pc-text-secondary">
@@ -148,13 +148,13 @@ export default function AgentDrawer({
       {/* Panel: full-screen on mobile, right-side drawer on >= sm. */}
       <div
         ref={panelRef}
-        className="relative h-full w-full sm:max-w-md flex flex-col bg-pc-base border-l border-pc-border shadow-[var(--pc-shadow-md)] animate-slide-in-right overflow-hidden"
+        className="relative size-full sm:max-w-md flex flex-col bg-pc-base border-l border-pc-border shadow-[var(--pc-shadow-md)] animate-slide-in-right overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-pc-border">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="h-10 w-10 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
-              <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="h-5 w-5 text-pc-accent" imageClassName="h-full w-full" />
+            <div className="size-10 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
+              <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="size-5 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             <div className="min-w-0">
               <EntityLink
@@ -187,9 +187,9 @@ export default function AgentDrawer({
             onClick={onClose}
             aria-label={t('agent.close')}
             title={t('agent.close')}
-            className="h-8 w-8 flex-shrink-0 rounded-[var(--radius-md)] flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-8 flex-shrink-0 rounded-[var(--radius-md)] flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </div>
 
@@ -208,7 +208,7 @@ export default function AgentDrawer({
               title={agent.enabled ? t('agent.disable') : t('agent.enable')}
             >
               <Badge tone={agent.enabled ? 'ok' : 'neutral'}>
-                <Power className="h-3 w-3" />
+                <Power className="size-3" />
                 {agent.enabled ? t('agent.enabled') : t('agent.disabled')}
               </Badge>
             </button>
@@ -257,7 +257,7 @@ export default function AgentDrawer({
               className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
               title={memoryBackendTitle}
             >
-              <Database className="h-3 w-3 flex-shrink-0" />
+              <Database className="size-3 flex-shrink-0" />
               {memoryBackend.label}
             </EntityLink>
             {agent.runtimeProfile && (
@@ -269,7 +269,7 @@ export default function AgentDrawer({
                   className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
                   title={t('agent.runtime_profile_title')}
                 >
-                  <Zap className="h-3 w-3 flex-shrink-0" />
+                  <Zap className="size-3 flex-shrink-0" />
                   {agent.runtimeProfile}
                 </EntityLink>
               </>
@@ -359,7 +359,7 @@ export default function AgentDrawer({
           <div className="grid grid-cols-3 gap-2 pt-4 border-t border-pc-border">
             <div className="min-w-0">
               <div className="flex items-center gap-1 text-[11px] text-pc-text-faint">
-                <MessageSquare className="h-3 w-3 flex-shrink-0" />
+                <MessageSquare className="size-3 flex-shrink-0" />
                 {t('agent.stat.sessions')}
               </div>
               <div className="mt-0.5 text-sm text-pc-text">
@@ -382,7 +382,7 @@ export default function AgentDrawer({
 
             <div className="min-w-0">
               <div className="flex items-center gap-1 text-[11px] text-pc-text-faint">
-                <Brain className="h-3 w-3 flex-shrink-0" />
+                <Brain className="size-3 flex-shrink-0" />
                 {t('agent.stat.memories')}
               </div>
               <div className="mt-0.5 text-sm text-pc-text">
@@ -409,7 +409,7 @@ export default function AgentDrawer({
               }
             >
               <div className="flex items-center gap-1 text-[11px] text-pc-text-faint">
-                <DollarSign className="h-3 w-3 flex-shrink-0" />
+                <DollarSign className="size-3 flex-shrink-0" />
                 {t('agent.stat.this_month')}
               </div>
               <div className="mt-0.5 text-sm text-pc-text">
@@ -426,14 +426,14 @@ export default function AgentDrawer({
             to={`/agent/${encodeURIComponent(agent.alias)}`}
             className={`${ACTION_BASE} flex-1 bg-pc-accent border-transparent text-[#0b1220] hover:bg-pc-accent-light active:brightness-95`}
           >
-            <MessageSquare className="h-4 w-4" />
+            <MessageSquare className="size-4" />
             {t('agent.open_chat')}
           </Link>
           <Link
             to={`/config/agents/${encodeURIComponent(agent.alias)}`}
             className={`${ACTION_BASE} bg-transparent border-pc-border text-pc-text-secondary hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong`}
           >
-            <Pencil className="h-4 w-4" />
+            <Pencil className="size-4" />
             {t('agent.edit')}
           </Link>
         </div>

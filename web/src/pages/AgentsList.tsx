@@ -39,7 +39,7 @@ function AvailableAgentsList() {
           data-agents-load-error=""
           className="mb-4 px-4 py-3 rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm"
         >
-          <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+          <AlertCircle className="size-4 flex-shrink-0 mt-0.5" />
           <span className="flex-1">{error || t('agents_list.load_failed')}</span>
           <Button size="sm" variant="ghost" onClick={retry} data-agents-retry="">
             {t('common.retry')}
@@ -53,8 +53,8 @@ function AvailableAgentsList() {
         </div>
       ) : error !== null ? null : agents.length === 0 ? (
         <div className="rounded-[var(--radius-lg)] border border-dashed border-pc-border bg-pc-surface p-12 text-center">
-          <div className="h-12 w-12 rounded-[var(--radius-lg)] mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
-            <Bot className="h-6 w-6 text-pc-accent" />
+          <div className="size-12 rounded-[var(--radius-lg)] mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
+            <Bot className="size-6 text-pc-accent" />
           </div>
           <p className="text-sm text-pc-text-muted">{t('agents_list.available_empty')}</p>
         </div>
@@ -63,14 +63,14 @@ function AvailableAgentsList() {
           {agents.map((agent) => {
             const identity = (
               <>
-                <div className="h-8 w-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
-                  <Bot className="h-4 w-4 text-pc-accent" />
+                <div className="size-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
+                  <Bot className="size-4 text-pc-accent" />
                 </div>
                 <span className="min-w-0 flex-1 text-sm font-semibold truncate text-pc-text">
                   {agent.alias}
                 </span>
                 <Badge tone={agent.enabled ? 'ok' : 'neutral'} className="flex-shrink-0">
-                  <Power className="h-3 w-3" />
+                  <Power className="size-3" />
                   {agent.enabled ? t('agent.enabled') : t('agent.disabled')}
                 </Badge>
               </>
@@ -87,7 +87,7 @@ function AvailableAgentsList() {
               >
                 {identity}
                 <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[var(--radius-md)] flex-shrink-0 text-xs font-medium bg-pc-accent/10 text-pc-accent">
-                  <MessageSquare className="h-3.5 w-3.5" />
+                  <MessageSquare className="size-3.5" />
                   <span className="hidden sm:inline">{t('agent.open_chat')}</span>
                 </span>
               </Link>
@@ -185,7 +185,7 @@ function OperatorAgentsList() {
         actions={
           <Link to="/config/agents">
             <Button variant="primary" size="md">
-              <Plus className="h-4 w-4" />
+              <Plus className="size-4" />
               {t('agents_list.new_agent')}
             </Button>
           </Link>
@@ -194,7 +194,7 @@ function OperatorAgentsList() {
 
       {state.error !== null && (
         <div className="mb-4 px-4 py-3 rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm">
-          <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+          <AlertCircle className="size-4 flex-shrink-0 mt-0.5" />
           <span role="alert" className="flex-1">{state.error.message}</span>
           {state.error.source === 'load' && (
             <Button size="sm" variant="ghost" onClick={refresh}>
@@ -236,8 +236,8 @@ function OperatorAgentsList() {
 function EmptyState() {
   return (
     <div className="rounded-[var(--radius-lg)] border border-dashed border-pc-border bg-pc-surface p-12 text-center">
-      <div className="h-12 w-12 rounded-[var(--radius-lg)] mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
-        <Bot className="h-6 w-6 text-pc-accent" />
+      <div className="size-12 rounded-[var(--radius-lg)] mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
+        <Bot className="size-6 text-pc-accent" />
       </div>
       <p className="text-base font-medium mb-1 text-pc-text">
         {t('agents_list.empty_title')}
@@ -247,7 +247,7 @@ function EmptyState() {
       </p>
       <Link to="/quickstart" className="inline-block">
         <Button variant="primary" size="md">
-          <Plus className="h-4 w-4" />
+          <Plus className="size-4" />
           {t('agents_list.start_quickstart')}
         </Button>
       </Link>

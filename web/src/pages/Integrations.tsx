@@ -98,7 +98,7 @@ export default function Integrations() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 loading-ring" />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -134,7 +134,7 @@ export default function Integrations() {
 
       {Object.keys(grouped).length === 0 ? (
         <Card className="p-10 text-center">
-          <Puzzle className="h-10 w-10 mx-auto mb-3 text-pc-text-faint" />
+          <Puzzle className="size-10 mx-auto mb-3 text-pc-text-faint" />
           <p className="text-sm text-pc-text-muted">{t('integrations.empty')}</p>
         </Card>
       ) : (
@@ -164,14 +164,14 @@ export default function Integrations() {
                         </p>
                       </div>
                       <Badge tone={badge.tone} className="flex-shrink-0">
-                        <BadgeIcon className="h-3 w-3" />
+                        <BadgeIcon className="size-3" />
                         {badge.label}
                       </Badge>
                     </div>
                     {href && (
                       <div className="flex items-center gap-1 text-[13px] font-medium text-pc-accent">
                         {ctaLabel}
-                        <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                        <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
                       </div>
                     )}
                   </>

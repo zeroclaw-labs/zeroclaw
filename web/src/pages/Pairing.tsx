@@ -105,7 +105,7 @@ export default function Pairing() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 loading-ring" />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -116,7 +116,7 @@ export default function Pairing() {
         title={t('pairing.title')}
         actions={
           <Button onClick={handleInitiatePairing}>
-            <Smartphone className="h-4 w-4" />
+            <Smartphone className="size-4" />
             {t('pairing.pair_new_device')}
           </Button>
         }
@@ -131,7 +131,7 @@ export default function Pairing() {
             className="flex-shrink-0 text-status-error/70 hover:text-status-error transition-colors"
             aria-label={t('pairing.dismiss')}
           >
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </Card>
       )}
@@ -211,7 +211,7 @@ export default function Pairing() {
                         onClick={() => setPendingRevoke(device)}
                         aria-label={t('pairing.actions')}
                       >
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="size-4" />
                       </Button>
                     </td>
                   </tr>

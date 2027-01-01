@@ -458,7 +458,7 @@ function RailLogo() {
         <img
           src={`${basePath}/_app/logo.png`}
           alt={t('sidebar.logo_alt')}
-          className="relative h-8 w-8 rounded-xl object-cover"
+          className="relative size-8 rounded-xl object-cover"
           onError={(e) => {
             e.currentTarget.style.display = 'none';
           }}
@@ -483,7 +483,7 @@ function DrawerLogo() {
         <img
           src={`${basePath}/_app/logo.png`}
           alt={t('sidebar.logo_alt')}
-          className="relative h-9 w-9 rounded-xl object-cover"
+          className="relative size-9 rounded-xl object-cover"
           onError={(e) => {
             e.currentTarget.style.display = 'none';
           }}
@@ -541,7 +541,7 @@ function RailFooter({ version, hasUpdate, onOpen }: FooterProps) {
           {hasUpdate && (
             <ArrowDownToLine
               aria-hidden="true"
-              className="h-3.5 w-3.5 animate-bounce-soft"
+              className="size-3.5 animate-bounce-soft"
               style={{ color: 'var(--pc-accent)' }}
             />
           )}
@@ -598,7 +598,7 @@ function DrawerFooter({ version, hasUpdate, onOpen }: FooterProps) {
         {hasUpdate && (
           <ArrowDownToLine
             aria-hidden="true"
-            className="h-3.5 w-3.5 animate-bounce-soft"
+            className="size-3.5 animate-bounce-soft"
           />
         )}
         <span>

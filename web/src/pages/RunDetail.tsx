@@ -153,7 +153,7 @@ export default function RunDetail() {
             to="/runs"
             className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-pc-text hover:bg-pc-elevated"
           >
-            <ArrowLeft className="h-4 w-4" aria-hidden /> {t('run_detail.back')}
+            <ArrowLeft className="size-4" aria-hidden /> {t('run_detail.back')}
           </Link>
         }
       />
@@ -192,9 +192,9 @@ export default function RunDetail() {
                     className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm font-medium text-[#0b1220] hover:opacity-90 disabled:opacity-40"
                   >
                     {deciding ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                      <Loader2 className="size-4 animate-spin" aria-hidden />
                     ) : (
-                      <Check className="h-4 w-4" aria-hidden />
+                      <Check className="size-4" aria-hidden />
                     )}
                     {t('sops.approve')}
                   </button>
@@ -204,7 +204,7 @@ export default function RunDetail() {
                     onClick={() => handleDecide(false)}
                     className="inline-flex items-center gap-1 rounded border border-pc-border px-3 py-1.5 text-sm text-status-error hover:bg-pc-elevated disabled:opacity-40"
                   >
-                    <X className="h-4 w-4" aria-hidden />
+                    <X className="size-4" aria-hidden />
                     {t('sops.deny')}
                   </button>
                 </>
@@ -217,9 +217,9 @@ export default function RunDetail() {
                   className="inline-flex items-center gap-1 rounded border border-status-error/25 bg-status-error/10 px-3 py-1.5 text-sm text-status-error hover:bg-status-error/15 disabled:opacity-40"
                 >
                   {cancelling || stopping ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                    <Loader2 className="size-4 animate-spin" aria-hidden />
                   ) : (
-                    <Square className="h-4 w-4" aria-hidden fill="currentColor" />
+                    <Square className="size-4" aria-hidden fill="currentColor" />
                   )}
                   {stopping ? t('sops.stopping') : t('sops.stop')}
                 </button>
@@ -235,7 +235,7 @@ export default function RunDetail() {
         </Card>
       ) : !error ? (
         <div className="flex items-center justify-center py-16">
-          <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
         </div>
       ) : null}
 

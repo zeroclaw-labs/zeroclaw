@@ -108,7 +108,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
   if (loading) {
     return (
       <div className="flex items-center gap-2 px-4 py-3 text-xs text-pc-text-muted">
-        <div className="h-4 w-4 loading-ring" />
+        <div className="size-4 loading-ring" />
         {t('cron.loading_run_history')}
       </div>
     );
@@ -122,7 +122,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
             {t('cron.load_run_history_error')}: {error}
           </span>
           <Button variant="ghost" size="sm" onClick={fetchRuns} aria-label={t('cron.refresh_runs')}>
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="size-3.5" />
           </Button>
         </div>
       </div>
@@ -134,7 +134,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
       <div className="px-4 py-3 flex items-center justify-between">
         <span className="text-xs text-pc-text-faint">{t('cron.no_runs')}</span>
         <Button variant="ghost" size="sm" onClick={fetchRuns} aria-label={t('cron.refresh_runs')}>
-          <RefreshCw className="h-3.5 w-3.5" />
+          <RefreshCw className="size-3.5" />
         </Button>
       </div>
     );
@@ -147,7 +147,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
           {t('cron.recent_runs')} ({runs.length})
         </span>
         <Button variant="ghost" size="sm" onClick={fetchRuns} aria-label={t('cron.refresh_runs')}>
-          <RefreshCw className="h-3.5 w-3.5" />
+          <RefreshCw className="size-3.5" />
         </Button>
       </div>
       <div className="space-y-1.5 max-h-60 overflow-y-auto">
@@ -159,9 +159,9 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
             <div className="flex items-center justify-between mb-1">
               <div className="flex items-center gap-2">
                 {run.status === 'ok' ? (
-                  <CheckCircle className="h-3.5 w-3.5 text-status-success" />
+                  <CheckCircle className="size-3.5 text-status-success" />
                 ) : (
-                  <XCircle className="h-3.5 w-3.5 text-status-error" />
+                  <XCircle className="size-3.5 text-status-error" />
                 )}
                 <span className="text-pc-text-secondary">{run.status}</span>
               </div>
@@ -580,12 +580,12 @@ export default function Cron() {
     switch (status.toLowerCase()) {
       case 'ok':
       case 'success':
-        return <CheckCircle className="h-4 w-4" style={{ color: 'var(--color-status-success)' }} />;
+        return <CheckCircle className="size-4" style={{ color: 'var(--color-status-success)' }} />;
       case 'error':
       case 'failed':
-        return <XCircle className="h-4 w-4" style={{ color: 'var(--color-status-error)' }} />;
+        return <XCircle className="size-4" style={{ color: 'var(--color-status-error)' }} />;
       default:
-        return <AlertCircle className="h-4 w-4" style={{ color: 'var(--color-status-warning)' }} />;
+        return <AlertCircle className="size-4" style={{ color: 'var(--color-status-warning)' }} />;
     }
   };
 
@@ -602,7 +602,7 @@ export default function Cron() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 loading-ring" />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -613,7 +613,7 @@ export default function Cron() {
         title={t('cron.scheduled_tasks')}
         actions={
           <Button variant="primary" size="md" onClick={openAddModal}>
-            <Plus className="h-4 w-4" />{t('cron.add_job')}
+            <Plus className="size-4" />{t('cron.add_job')}
           </Button>
         }
       />
@@ -658,7 +658,7 @@ export default function Cron() {
                 {isEditing ? t('cron.edit_modal_title') : t('cron.add_modal_title')}
               </h3>
               <Button variant="ghost" size="sm" onClick={closeModal} aria-label={t('cron.cancel')}>
-                <X className="h-4 w-4" />
+                <X className="size-4" />
               </Button>
             </div>
             {formError && (
@@ -1058,7 +1058,7 @@ export default function Cron() {
         <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{deleteError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setDeleteError(null)} aria-label={t('cron.dismiss')}>
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </Button>
         </div>
       )}
@@ -1068,7 +1068,7 @@ export default function Cron() {
         <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{triggerError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setTriggerError(null)} aria-label={t('cron.dismiss')}>
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </Button>
         </div>
       )}
@@ -1079,14 +1079,14 @@ export default function Cron() {
         <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{toggleError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setToggleError(null)} aria-label={t('cron.dismiss')}>
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </Button>
         </div>
       )}
 
       {jobs.length === 0 ? (
         <Card className="p-10 text-center">
-          <Clock className="h-10 w-10 mx-auto mb-3 text-pc-text-faint" />
+          <Clock className="size-10 mx-auto mb-3 text-pc-text-faint" />
           <p className="text-sm text-pc-text-muted">{t('cron.empty')}</p>
         </Card>
       ) : (
@@ -1178,9 +1178,9 @@ export default function Cron() {
                           disabled={triggering === job.id}
                         >
                           {triggering === job.id ? (
-                            <RefreshCw className="h-4 w-4 animate-spin" />
+                            <RefreshCw className="size-4 animate-spin" />
                           ) : (
-                            <Play className="h-4 w-4" />
+                            <Play className="size-4" />
                           )}
                         </Button>
                         <Button
@@ -1192,11 +1192,11 @@ export default function Cron() {
                           disabled={toggling === job.id}
                         >
                           {toggling === job.id ? (
-                            <RefreshCw className="h-4 w-4 animate-spin" />
+                            <RefreshCw className="size-4 animate-spin" />
                           ) : job.enabled ? (
-                            <Pause className="h-4 w-4" />
+                            <Pause className="size-4" />
                           ) : (
-                            <Power className="h-4 w-4" />
+                            <Power className="size-4" />
                           )}
                         </Button>
                         <Button
@@ -1206,7 +1206,7 @@ export default function Cron() {
                           title={t('cron.edit')}
                           aria-label={t('cron.edit')}
                         >
-                          <Pencil className="h-4 w-4" />
+                          <Pencil className="size-4" />
                         </Button>
                         {confirmDelete === job.id ? (
                           <div className="flex items-center justify-end gap-2">
@@ -1237,7 +1237,7 @@ export default function Cron() {
                             title={t('cron.delete')}
                             aria-label={t('cron.delete')}
                           >
-                            <Trash2 className="h-4 w-4" />
+                            <Trash2 className="size-4" />
                           </Button>
                         )}
                       </div>

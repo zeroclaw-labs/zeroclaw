@@ -98,9 +98,9 @@ function ThemePreviewCard({
       >
         {/* Title bar dots */}
         <div className="flex gap-1 px-2 py-1.5">
-          <span className="w-[6px] h-[6px] rounded-full" style={{ background: '#ff5f57' }} />
-          <span className="w-[6px] h-[6px] rounded-full" style={{ background: '#febc2e' }} />
-          <span className="w-[6px] h-[6px] rounded-full" style={{ background: '#28c840' }} />
+          <span className="size-[6px] rounded-full" style={{ background: '#ff5f57' }} />
+          <span className="size-[6px] rounded-full" style={{ background: '#febc2e' }} />
+          <span className="size-[6px] rounded-full" style={{ background: '#28c840' }} />
         </div>
         {/* Fake code lines */}
         <div className="px-2 pb-2 flex flex-col gap-[3px]">
@@ -230,7 +230,7 @@ export function SettingsModal({ open, onClose }: Props) {
             type="button"
             onClick={onClose}
             aria-label={t('common.close')}
-            className="h-11 w-11 -mr-2 rounded-[var(--radius-md)] flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-11 -mr-2 rounded-[var(--radius-md)] flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X size={16} />
           </button>
@@ -311,7 +311,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       aria-label={`${opt.value} ${t('settings.accent_suffix')}`}
                     >
                       <span
-                        className="flex h-7 w-7 items-center justify-center rounded-full transition-all"
+                        className="flex size-7 items-center justify-center rounded-full transition-all"
                         style={{
                           backgroundColor: opt.color,
                           border: accent === opt.value ? `2px solid ${opt.color}` : '2px solid transparent',

@@ -111,9 +111,9 @@ export default function CronFieldsInput({
         </div>
         <div className="mt-3 flex items-start gap-2 text-sm">
           {isValid && readback !== null ? (
-            <CheckCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-success" aria-hidden="true" />
+            <CheckCircle className="mt-0.5 size-4 shrink-0 text-status-success" aria-hidden="true" />
           ) : (
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-error" aria-hidden="true" />
+            <AlertCircle className="mt-0.5 size-4 shrink-0 text-status-error" aria-hidden="true" />
           )}
           <div>
             <div className="font-medium text-pc-text-secondary">{t('cron.schedule_readback')}</div>

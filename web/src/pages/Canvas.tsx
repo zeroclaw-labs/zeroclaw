@@ -292,7 +292,7 @@ export default function Canvas() {
       <PageHeader
         title={
           <span className="inline-flex items-center gap-2.5">
-            <Monitor className="h-5 w-5 text-pc-accent" />
+            <Monitor className="size-5 text-pc-accent" />
             {t('canvas.title')}
             <Badge tone={connected ? 'ok' : 'error'}>
               {connected ? t('canvas.connected') : t('canvas.disconnected')}
@@ -308,7 +308,7 @@ export default function Canvas() {
               title={t('canvas.toggle_history')}
               aria-pressed={showHistory}
             >
-              <History className="h-4 w-4" />
+              <History className="size-4" />
             </Button>
             <Button
               variant={clearArmed ? 'danger' : 'ghost'}
@@ -318,7 +318,7 @@ export default function Canvas() {
               title={clearArmed ? t('canvas.confirm_clear') : t('canvas.clear_canvas')}
               aria-label={clearArmed ? t('canvas.confirm_clear_canvas') : t('canvas.clear_canvas')}
             >
-              <Trash2 className="h-4 w-4" />
+              <Trash2 className="size-4" />
               {clearArmed && <span className="text-xs">{t('canvas.confirm_clear_prompt')}</span>}
             </Button>
             <Button
@@ -327,7 +327,7 @@ export default function Canvas() {
               onClick={handleReconnect}
               title={t('canvas.reconnect')}
             >
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className="size-4" />
             </Button>
           </>
         }
@@ -390,14 +390,14 @@ export default function Canvas() {
             <iframe
               sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
               srcDoc={srcdoc}
-              className="w-full h-full border-0"
+              className="size-full border-0"
               title={`${t('canvas.iframe_title_prefix')}${canvasId}`}
               style={{ background: 'var(--pc-bg-base)' }}
             />
           ) : (
             <div className="flex items-center justify-center h-full">
               <div className="text-center">
-                <Monitor className="h-12 w-12 mx-auto mb-3 text-pc-text-faint" />
+                <Monitor className="size-12 mx-auto mb-3 text-pc-text-faint" />
                 <p className="text-sm text-pc-text-muted">
                   {t('canvas.waiting_prefix')} <span className="font-mono text-pc-text-secondary">"{canvasId}"</span>
                 </p>

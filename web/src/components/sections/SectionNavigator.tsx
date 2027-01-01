@@ -383,7 +383,7 @@ export default function SectionNavigator({
     <aside className={`w-full md:w-[300px] flex-shrink-0 border-r border-pc-border flex flex-col min-h-0 ${className}`}>
       <div className="p-3 border-b border-pc-border">
         <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-pc-text-faint pointer-events-none" />
+          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-pc-text-faint pointer-events-none" />
           <input
             type="text"
             value={query}
@@ -503,9 +503,9 @@ export default function SectionNavigator({
                           className="flex-shrink-0 p-1.5 text-pc-text-muted hover:text-pc-text"
                         >
                           {isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
+                            <ChevronDown className="size-3.5" />
                           ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
+                            <ChevronRight className="size-3.5" />
                           )}
                         </button>
                       ) : (
@@ -549,7 +549,7 @@ export default function SectionNavigator({
                           // add affordance never appeared on mobile.
                           className="flex-shrink-0 p-1.5 mr-0.5 rounded-[var(--radius-sm)] text-pc-text-faint opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-pc-accent hover:bg-pc-accent/10 transition-opacity"
                         >
-                          <Plus className="h-3.5 w-3.5" />
+                          <Plus className="size-3.5" />
                         </button>
                       )}
                     </div>

@@ -91,7 +91,7 @@ export default function Plugins() {
       >
         <span
           aria-hidden="true"
-          className="h-8 w-8 loading-ring"
+          className="size-8 loading-ring"
         />
         <span>{t("plugins.loading")}</span>
       </div>
@@ -142,7 +142,7 @@ export default function Plugins() {
           <div className="mb-2 flex items-center gap-2 font-medium">
             <TriangleAlert
               aria-hidden="true"
-              className="h-4 w-4 text-status-warning"
+              className="size-4 text-status-warning"
             />
             {t("plugins.partial_title")}
           </div>
@@ -185,7 +185,7 @@ export default function Plugins() {
         <Card className="p-10 text-center">
           <Puzzle
             aria-hidden="true"
-            className="mx-auto mb-3 h-10 w-10 text-pc-text-faint"
+            className="mx-auto mb-3 size-10 text-pc-text-faint"
           />
           <p className="text-sm text-pc-text-muted">{t("plugins.empty")}</p>
         </Card>

@@ -184,7 +184,7 @@ function SingleResourceEditor({
           disabled={busy}
           className="btn-electric flex items-center gap-2 text-sm px-3 py-2 self-start"
         >
-          <Plus className="h-4 w-4" />
+          <Plus className="size-4" />
           {busy ? t('cost_rates.adding') : t('cost_rates.add_rates')}
         </button>
       </div>
@@ -359,7 +359,7 @@ function ResourceListEditor({
               disabled={adding || !newResource.trim()}
               className="btn-electric text-sm px-3 py-1.5 flex items-center gap-1"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="size-4" />
               {adding ? t('cost_rates.adding') : t('cost_rates.add')}
             </button>
           </div>
@@ -453,7 +453,7 @@ function ResourceRow({
             </code>
           </div>
           <ChevronRight
-            className="h-4 w-4 flex-shrink-0 transition-transform"
+            className="size-4 flex-shrink-0 transition-transform"
             style={{
               color: 'var(--pc-text-muted)',
               transform: isOpen ? 'rotate(90deg)' : 'none',
@@ -489,7 +489,7 @@ function ResourceRow({
           {armed ? (
             <span className="text-xs px-1">{t('common.confirm')}</span>
           ) : (
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="size-4" />
           )}
         </button>
       </div>
@@ -514,7 +514,7 @@ function InlineSpinner() {
   return (
     <div className="flex items-center justify-center py-8">
       <div
-        className="h-6 w-6 loading-ring"
+        className="size-6 loading-ring"
       />
     </div>
   );

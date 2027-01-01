@@ -395,7 +395,7 @@ export default function Logs() {
         <PageHeader
           title={
             <span className="flex items-center gap-2">
-              <Activity className="h-5 w-5 text-pc-accent" />
+              <Activity className="size-5 text-pc-accent" />
               {t('logs.title')}
             </span>
           }
@@ -429,11 +429,11 @@ export default function Logs() {
               >
                 {paused ? (
                   <>
-                    <Play className="h-3.5 w-3.5" /> {t('logs.resume')}
+                    <Play className="size-3.5" /> {t('logs.resume')}
                   </>
                 ) : (
                   <>
-                    <Pause className="h-3.5 w-3.5" /> {t('logs.pause')}
+                    <Pause className="size-3.5" /> {t('logs.pause')}
                   </>
                 )}
               </Button>
@@ -533,9 +533,9 @@ export default function Logs() {
           className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-[var(--radius-md)] border border-pc-border bg-pc-surface text-pc-text-muted transition-colors hover:bg-pc-elevated/60 hover:text-pc-text"
         >
           {filtersOpen ? (
-            <ChevronUp className="h-3 w-3" />
+            <ChevronUp className="size-3" />
           ) : (
-            <ChevronDown className="h-3 w-3" />
+            <ChevronDown className="size-3" />
           )}
           zeroclaw.* {activeFieldKeys.length > 0 && `(${activeFieldKeys.length})`}
         </button>
@@ -561,7 +561,7 @@ export default function Logs() {
                 className="text-pc-text-faint hover:text-pc-text transition-colors"
                 aria-label={`${t('logs.remove_filter_prefix')}${key}${t('logs.remove_filter_suffix')}`}
               >
-                <X className="h-3 w-3" />
+                <X className="size-3" />
               </button>
             </span>
           ))}
@@ -593,7 +593,7 @@ export default function Logs() {
               disabled={inactiveAttributionKeys.length === 0}
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-base text-[10px] text-pc-text-muted transition-colors hover:text-pc-text disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <Plus className="h-3 w-3" /> {t('logs.add_filter')}
+              <Plus className="size-3" /> {t('logs.add_filter')}
             </button>
           )}
           {activeFieldKeys.length > 0 && (
@@ -617,7 +617,7 @@ export default function Logs() {
       <div className="flex-1 overflow-y-auto p-4 space-y-1 min-h-0">
         {events.length === 0 && !loading ? (
           <div className="flex flex-col items-center justify-center h-full text-pc-text-muted">
-            <Activity className="h-10 w-10 mb-3 text-pc-text-faint" />
+            <Activity className="size-10 mb-3 text-pc-text-faint" />
             <p className="text-sm">{t('logs.no_events')}</p>
           </div>
         ) : (

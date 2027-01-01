@@ -39,7 +39,7 @@ function RowFact({
       className="flex items-center gap-1 text-xs text-pc-text-secondary tabular-nums"
       title={title}
     >
-      <Icon className="h-3.5 w-3.5 flex-shrink-0 text-pc-text-faint" />
+      <Icon className="size-3.5 flex-shrink-0 text-pc-text-faint" />
       <span className="font-medium text-pc-text">{value}</span>
       <span className="hidden lg:inline text-pc-text-muted">{label}</span>
     </span>
@@ -79,8 +79,8 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         .filter(Boolean)
         .join(' ')}
     >
-      <div className="h-8 w-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
-        <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
+      <div className="size-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
+        <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="size-4 text-pc-accent" imageClassName="h-full w-full" />
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 min-w-0">
@@ -88,7 +88,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
             {agent.alias}
           </span>
           <Badge tone={agent.enabled ? 'ok' : 'neutral'} className="flex-shrink-0">
-            <Power className="h-3 w-3" />
+            <Power className="size-3" />
             {agent.enabled ? t('agent.enabled') : t('agent.disabled')}
           </Badge>
         </div>
@@ -146,11 +146,11 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         }}
         className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[var(--radius-md)] flex-shrink-0 text-xs font-medium cursor-pointer bg-pc-accent/10 text-pc-accent hover:bg-pc-accent/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
-        <MessageSquare className="h-3.5 w-3.5" />
+        <MessageSquare className="size-3.5" />
         <span className="hidden sm:inline">{t('agent.open_chat')}</span>
       </span>
 
-      <ChevronRight className="h-4 w-4 flex-shrink-0 text-pc-text-faint transition-colors group-hover:text-pc-text-muted" />
+      <ChevronRight className="size-4 flex-shrink-0 text-pc-text-faint transition-colors group-hover:text-pc-text-muted" />
     </button>
   );
 }

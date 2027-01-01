@@ -40,7 +40,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
     <div className="flex items-start justify-between gap-2">
       <div className="flex items-center gap-2 min-w-0">
         <BookOpen
-          className="h-4 w-4 shrink-0"
+          className="size-4 shrink-0"
           style={{ color: 'var(--pc-accent)' }}
         />
         <h3
@@ -53,12 +53,12 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
       {canExpand &&
         (isExpanded ? (
           <ChevronDown
-            className="h-4 w-4 shrink-0"
+            className="size-4 shrink-0"
             style={{ color: 'var(--pc-accent)' }}
           />
         ) : (
           <ChevronRight
-            className="h-4 w-4 shrink-0"
+            className="size-4 shrink-0"
             style={{ color: 'var(--pc-text-faint)' }}
           />
         ))}
@@ -82,7 +82,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
       {canExpand ? (
         <button
           onClick={() => onExpand?.(skill)}
-          className="w-full text-left p-4 transition-all h-full flex flex-col"
+          className="size-full text-left p-4 transition-all flex flex-col"
           style={{ background: 'transparent' }}
           onMouseEnter={(e) => {
             e.currentTarget.style.background = 'var(--pc-hover)';
@@ -95,7 +95,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
           {description}
         </button>
       ) : (
-        <div className="w-full text-left p-4 h-full flex flex-col">
+        <div className="size-full text-left p-4 flex flex-col">
           {header}
           {description}
         </div>
@@ -130,7 +130,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
             aria-label={`${t('common.edit')} ${skill.name}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <Pencil className="h-3 w-3 shrink-0" />
+            <Pencil className="size-3 shrink-0" />
             {t('common.edit')}
           </Link>
         )}
@@ -162,7 +162,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
                 {t('skills.skill_md')}
               </p>
               <pre
-                className="text-xs rounded-xl p-3 overflow-x-auto max-h-64 overflow-y-auto font-mono whitespace-pre-wrap"
+                className="text-xs rounded-xl p-3 overflow-auto max-h-64 font-mono whitespace-pre-wrap"
                 style={{ background: 'var(--pc-bg-base)', color: 'var(--pc-text-secondary)' }}
               >
                 {skillDetail.body}

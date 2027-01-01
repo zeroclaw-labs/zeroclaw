@@ -81,7 +81,7 @@ export default function EntityEnabledToggle({
               : 'var(--pc-border)',
           }}
         >
-          <Power className="h-3.5 w-3.5" />
+          <Power className="size-3.5" />
           {enabled ? t('entity_toggle.enabled') : t('entity_toggle.disabled')}
         </button>
         {error && (

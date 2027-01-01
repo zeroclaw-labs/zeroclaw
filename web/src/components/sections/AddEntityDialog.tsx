@@ -138,7 +138,7 @@ export default function AddEntityDialog({
             aria-label={t("common.close")}
             className="btn-icon flex-shrink-0"
           >
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </div>
 
@@ -171,7 +171,7 @@ export default function AddEntityDialog({
                 }}
                 className="self-start flex items-center gap-1 text-xs text-pc-text-muted hover:text-pc-text"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
+                <ArrowLeft className="size-3.5" />
                 {t("add_entity.choose_different_type")} ({type})
               </button>
             )}

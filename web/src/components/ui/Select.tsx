@@ -124,7 +124,7 @@ export function Select({
         <span className={selected ? "truncate" : "truncate text-pc-text-faint"}>
           {selected ? selected.label : (placeholder ?? "")}
         </span>
-        <ChevronsUpDown className="h-4 w-4 shrink-0 text-pc-text-muted" />
+        <ChevronsUpDown className="size-4 shrink-0 text-pc-text-muted" />
       </button>
       {open && (
         <ul
