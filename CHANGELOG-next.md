@@ -1,6 +1,6 @@
 # ZeroClaw v0.9.2
 
-ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **622 commits** from **132 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
+ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **626 commits** from **133 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
 
 ## In brief
 
@@ -181,7 +181,7 @@ The config file format has not changed, but these setups need a change or a chec
 
 ### Documentation
 
-- New pages for [scheduled jobs](https://docs.zeroclaw.com/v0.9.2/en/agents/scheduled-jobs.html) (#13143), session prompts, Microsoft Teams, Zulip and XMPP.
+- New pages for [scheduled jobs](https://docs.zeroclaw.com/v0.9.2/en/agents/scheduled-jobs.html) (#13143), session prompts, Microsoft Teams, Zulip, XMPP and the [stability tier of each crate](https://docs.zeroclaw.com/v0.9.2/en/maintainers/stability-tiers.html) (#13882, closes #13881).
 - The comparison with OpenClaw and Hermes Agent is up to date (#13173), and now covers voice, hardware, sandboxes and built-in tools (#13639). Setup guides and generated CLI links are corrected (#12522).
 - Guides cover embedding query prefixes (#12735), WhatsApp voice notes (#11056), what Keenable keeps (#13156), a Tsubasa provider recipe (#11674), output budgets for custom providers (#13857, closes #13788) and settings that have no effect (#13144). MCP examples cover Health Vietnam (#13527) and Magic Hour (#13688).
 
@@ -232,7 +232,7 @@ The config file format has not changed, but these setups need a change or a chec
 | Tools | Tools return an error for an argument of the wrong type instead of ignoring it: `git_forge` (#13684), Pushover (#13681), Jira (#13682), git stash (#13680), A2A and `llm_task` (#13701), Composio (#13700), `ask_user` and escalation (#13697), LinkedIn (#13696), knowledge (#13690), Microsoft 365 (#13689), `http_request` (#13679) and `content_search` (#13726) |
 | Tools | `http_request` shows response header values again (#13704), and fetch limits count bytes (#13716) |
 | Tools | Web pages in GBK, Shift_JIS and other encodings are readable (#13839), and DuckDuckGo results show `&` and quotes as typed (#13812) |
-| Tools | `git_operations` reports real file paths and renames (#13806) and keeps `\|` in commit subjects (#13805). `file_edit` says when line endings are the problem (#13837) |
+| Tools | `git_operations` reports renames and real file paths (#13806), including names with spaces (#13807), and keeps `\|` in commit subjects (#13805). `file_edit` says when line endings are the problem (#13837) |
 | Tools | `sessions_history` finds dashboard chats (#13676), and `cron_add` accepts null optional fields (#13677) |
 | Tools | `.env` values keep working with a comment after them (#13631) |
 | Tools | The calculator reports overflow as an error (#13505), `image_info` reads WebP sizes (#13518), and snow forecasts are formatted (#13514) |
@@ -324,6 +324,7 @@ The config file format has not changed, but these setups need a change or a chec
 | SOP | `sop list` shows files that failed to load (#13601, closes #9786), and `sop validate` warns about unknown step keys (#12877, closes #9901) |
 | SOP | A rolled-back start is forgotten (#12343, closes #11944), and a full manifest needs no separate description (#13444) |
 | MCP | A failed remote connection is replaced (#12061, closes #10807), and notifications before a reply are skipped (#13450, closes #13426). A login that couldn't be removed is reported (#13783) |
+| Plugins | A plugin channel keeps its running instance when a typing update is interrupted, instead of being configured again (#13939) |
 | Plugins | WebSocket connections try at most eight addresses in total (#13808, closes #11953) |
 | Hardware | The Arduino sketch refuses invalid pin writes (#13773) and overlong commands (#13765). Reflash the board to get this |
 | Skills | The built-in guide reads your settings first (#13260) |
@@ -639,6 +640,7 @@ standard-distribution      81850152      82429320            -         -  not co
 - @Specstreamai
 - @stanGSA
 - @surferttt
+- @tammyztian
 - @theonlyhennygod
 - @tidux
 - @tmielika
