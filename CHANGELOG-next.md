@@ -1,6 +1,6 @@
 # ZeroClaw v0.9.2
 
-ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **621 commits** from **132 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
+ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **622 commits** from **132 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
 
 ## In brief
 
@@ -312,7 +312,7 @@ The config file format has not changed, but these setups need a change or a chec
 | Config | Migration reads `[channels_config]` in version 2 files (#13212, closes #13152) |
 | Config | `knowledge_bundles` warns that nothing uses it (#13220, closes #12035) |
 | CLI | `models set` doesn't keep the old model's context window (#12764), and A2A peers can be edited (#12846, closes #12606) |
-| CLI | Reports piped to `head` or `grep` end quietly (#13646), and a second daemon explains what is already running (#13656) |
+| CLI | Reports piped to `head` or `grep` end quietly (#13646), and a second daemon explains what is already running (#13656), in your language when a translation is available (#13908, closes #13896) |
 | CLI | Regional locales such as `fr_FR` use the language's translation (#11774, closes #11773) |
 | Quickstart | Only channels in your build are offered (#13691) |
 | Quickstart | ZeroCode lets you name a channel, so a second Telegram bot can be added (#13650) |
