@@ -31,6 +31,8 @@ test("Save all refreshes the saved baseline and preserves in-flight edits", asyn
   const domWindow = new Window();
   const container = domWindow.document.createElement("div");
   domWindow.document.body.appendChild(container);
+  const hasLoadingIndicator = () =>
+    container.querySelector(".loading-ring, .animate-spin") !== null;
   const globalKeys = [
     "window",
     "document",
@@ -285,8 +287,8 @@ test("Save all refreshes the saved baseline and preserves in-flight edits", asyn
       "background refresh should preserve field focus while loading",
     );
     assert.equal(
-      container.querySelector(".loading-ring, .animate-spin"),
-      null,
+      hasLoadingIndicator(),
+      false,
       "background refresh should not replace the form with a spinner",
     );
     await act(async () => {
@@ -532,7 +534,7 @@ test("Save all refreshes the saved baseline and preserves in-flight edits", asyn
     assert.equal(patches.length, 7);
     assert.ok(releasePendingList, "expected the group save reload to be pending");
     assert.ok(
-      container.querySelector(".loading-ring, .animate-spin"),
+      hasLoadingIndicator(),
       "the group save should show its foreground loading state before refresh replacement",
     );
 
@@ -553,8 +555,8 @@ test("Save all refreshes the saved baseline and preserves in-flight edits", asyn
       await flushEffects();
     });
     assert.equal(
-      container.querySelector(".loading-ring, .animate-spin"),
-      null,
+      hasLoadingIndicator(),
+      false,
       "the latest background refresh should clear an older foreground loading state",
     );
     assert.ok(

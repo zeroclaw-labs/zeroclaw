@@ -39,13 +39,11 @@ cargo web install       # npm ci --ignore-scripts in web/
 
 ## Shared styles
 
-Use the existing Tailwind theme tokens and shared controls before adding new
-styles. Reuse the `loading-ring` and `error-panel` utilities in
-`web/src/index.css` for themed loading rings and standard error panels; keep
-size, spacing, layout, and accessibility attributes with the calling component.
-Extract a shared utility when multiple components need the same styling rather
-than copying the declarations. Reserve inline styles for values that are
-actually dynamic.
+Before adding styles, look for existing UI components, CSS utilities, and
+Tailwind theme tokens. Reuse them when the behavior matches; keep
+component-specific size, spacing, layout, and accessibility local. Extract
+genuinely repeated styles into a shared utility, and reserve inline styles for
+dynamic values.
 
 ## Logic tests
 
