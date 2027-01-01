@@ -603,7 +603,7 @@ function TagsField({ tags, onTagsChange }: TagsFieldProps) {
             placeholder="add tag…"
             aria-label="Add tag"
             className="text-xs bg-transparent border rounded-md px-2 py-0.5 w-24"
-            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text)' }}
+            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text-primary)' }}
           />
         </div>
       </div>
@@ -815,7 +815,7 @@ function SlashOptionCard({
             onChange={(e) => onType(e.target.value)}
             aria-label={`Option ${index + 1} type`}
             className="rounded-md border bg-transparent px-2 py-1 text-sm"
-            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text)' }}
+            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text-primary)' }}
           >
             {kinds.map((k) => (
               <option

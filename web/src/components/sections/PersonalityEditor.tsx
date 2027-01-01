@@ -442,7 +442,7 @@ export default function PersonalityEditor({ agent }: Props) {
                 </span>
               )}
               {activeBuf?.truncated && (
-                <span style={{ color: 'var(--color-status-warn)' }}>
+                <span style={{ color: 'var(--color-status-warning)' }}>
                   {' '}— {t('personality.truncated_warning')}
                 </span>
               )}
@@ -586,7 +586,7 @@ function PersonalityTab({ entry, active, dirty, onSelect }: TabProps) {
       {dirty && (
         <span
           className="size-1.5 rounded-full"
-          style={{ background: 'var(--color-status-warn)' }}
+          style={{ background: 'var(--color-status-warning)' }}
           title={t('personality.unsaved_changes')}
         />
       )}

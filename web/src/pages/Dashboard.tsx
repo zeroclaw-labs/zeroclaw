@@ -1876,7 +1876,7 @@ export default function Dashboard() {
             style={
               activeTab === id
                 ? {
-                    background: "var(--pc-bg-primary)",
+                    background: "var(--pc-bg-base)",
                     color: "var(--pc-accent)",
                     boxShadow: "0 1px 3px rgba(0, 0, 0, 0.1)",
                   }
