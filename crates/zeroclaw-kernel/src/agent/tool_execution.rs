@@ -915,11 +915,34 @@ pub(crate) fn is_sensitive_session_prompt_tool(call_name: &str) -> bool {
 
 // ── Parallel / sequential decision ───────────────────────────────────────
 
+/// Whether this prepared call waits for a user response before the model can
+/// continue. A batch that contains one must stop there: executing later calls
+/// from the same reply would act before the user's answer is known.
+pub(crate) fn tool_call_waits_for_user_reply(name: &str, arguments: &serde_json::Value) -> bool {
+    match name {
+        "ask_user" => true,
+        "escalate_to_human" => arguments
+            .get("wait_for_response")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 pub fn should_execute_tools_in_parallel(
     tool_calls: &[ParsedToolCall],
     approval: Option<&ApprovalManager>,
 ) -> bool {
     if tool_calls.len() <= 1 {
+        return false;
+    }
+
+    // A question that waits for a user reply must be the last call of its
+    // batch. Keep sequential order so nothing runs alongside or after it.
+    if tool_calls
+        .iter()
+        .any(|call| tool_call_waits_for_user_reply(&call.name, &call.arguments))
+    {
         return false;
     }
 
@@ -3668,6 +3691,14 @@ mod tests {
         }
     }
 
+    fn parsed_tool_call_with_args(name: &str, arguments: serde_json::Value) -> ParsedToolCall {
+        ParsedToolCall {
+            name: name.to_string(),
+            arguments,
+            tool_call_id: None,
+        }
+    }
+
     fn supervised_risk_profile() -> RiskProfileConfig {
         RiskProfileConfig {
             level: AutonomyLevel::Supervised,
@@ -3709,6 +3740,40 @@ mod tests {
         assert!(
             !should_execute_tools_in_parallel(&calls, Some(&approval_mgr)),
             "tool_search in a mixed approval batch must still force sequential execution"
+        );
+    }
+
+    #[test]
+    fn waiting_question_in_batch_forces_serial() {
+        for calls in [
+            vec![parsed_tool_call("record"), parsed_tool_call("ask_user")],
+            vec![
+                parsed_tool_call("record"),
+                parsed_tool_call_with_args(
+                    "escalate_to_human",
+                    serde_json::json!({"summary": "help", "wait_for_response": true}),
+                ),
+            ],
+        ] {
+            assert!(
+                !should_execute_tools_in_parallel(&calls, None),
+                "a call that waits for a user response must run after the rest of its batch: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_only_escalation_stays_parallel_eligible() {
+        let calls = vec![
+            parsed_tool_call("record"),
+            parsed_tool_call_with_args(
+                "escalate_to_human",
+                serde_json::json!({"summary": "notify", "wait_for_response": false}),
+            ),
+        ];
+        assert!(
+            should_execute_tools_in_parallel(&calls, None),
+            "a notification-only escalation does not wait for a reply"
         );
     }
 

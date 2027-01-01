@@ -3922,6 +3922,11 @@ where
 mod tests {
     #[test]
     fn session_prompt_load_failure_uses_span_attribution() {
+        if crate::ran_capture_test_in_child(
+            "ws::tests::session_prompt_load_failure_uses_span_attribution",
+        ) {
+            return;
+        }
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
         let mut receiver = zeroclaw_log::subscribe_or_install();

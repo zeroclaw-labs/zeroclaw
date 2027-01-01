@@ -439,6 +439,11 @@ mod tests {
         assert!(enum_values.contains(&json!("bm25")));
         assert!(enum_values.contains(&json!("embedding")));
         assert!(enum_values.contains(&json!("hybrid")));
+        let description = search_mode["description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("configured embedding provider"),
+            "search_mode must warn that embedding or hybrid can send the query to the embedding provider: {description}"
+        );
     }
 
     #[tokio::test]

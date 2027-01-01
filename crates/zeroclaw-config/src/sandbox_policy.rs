@@ -103,6 +103,28 @@ impl EffectiveSandboxInputs {
     ///    guardrail entries per-entry (RFC 6996).
     #[must_use]
     pub fn from_profile(profile: &RiskProfileConfig) -> Self {
+        let inputs = Self::resolve(profile);
+        inputs.warn_relaxed_guardrails();
+        inputs
+    }
+
+    /// Say that this policy relaxes default write guardrails.
+    pub(crate) fn warn_relaxed_guardrails(&self) {
+        if !self.guardrail_exceptions.is_empty() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                "sandbox_policy: guardrail exception(s) active: default write-deny \
+                 guardrails are relaxed for the named paths only; operator deny_write \
+                 entries remain enforced"
+            );
+        }
+    }
+
+    /// [`Self::from_profile`] without the warning, for callers that compare a
+    /// policy instead of installing one.
+    pub(crate) fn resolve(profile: &RiskProfileConfig) -> Self {
         let sp = &profile.sandbox_policy;
         // Single decision point for the Full-autonomy rule (RFC 6996): at
         // `Full`, `workspace_only` is always treated as `false`, matching the
@@ -134,17 +156,6 @@ impl EffectiveSandboxInputs {
             && !legacy_allowed_roots(profile).is_empty();
         let allow_write = resolve_allow_write(sp, effective_workspace_only, profile);
         let deny_write = resolve_deny_write(sp);
-
-        if !sp.guardrail_exceptions.is_empty() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                "sandbox_policy: guardrail exception(s) active: default write-deny \
-                 guardrails are relaxed for the named paths only; operator deny_write \
-                 entries remain enforced"
-            );
-        }
 
         Self {
             deny_read,
@@ -393,11 +404,9 @@ pub(crate) fn resolve_paths(paths: &[String], workspace: &Path) -> Vec<PathBuf> 
 /// genuinely different files and the comparison stays exact. The guardrail
 /// boundary must not be looser than the filesystem beneath it.
 pub(crate) fn guardrail_entry_matches(entry: &str, resolved: &Path, workspace: &Path) -> bool {
-    let is_directory_entry = entry.ends_with('/');
-    let expanded = shellexpand::tilde(entry);
-    let anchored = expanded.starts_with('/') || expanded.starts_with('~');
+    let is_directory_entry = entry.ends_with(std::path::is_separator);
 
-    if anchored {
+    if guardrail_entry_is_anchored(entry) {
         let resolved_entry = resolve_path(entry, workspace);
         // Compare both sides in the same namespace: the production caller
         // passes a symlink-resolved target, while the entry spelling may
@@ -413,9 +422,9 @@ pub(crate) fn guardrail_entry_matches(entry: &str, resolved: &Path, workspace: &
     }
 
     let entry_components: Vec<String> = entry
-        .split('/')
+        .split(std::path::is_separator)
         .filter(|c| !c.is_empty() && *c != ".")
-        .map(|c| c.trim_end_matches('/').to_string())
+        .map(str::to_string)
         .collect();
     if entry_components.is_empty() {
         return false;
@@ -448,6 +457,16 @@ pub(crate) fn guardrail_entry_matches(entry: &str, resolved: &Path, workspace: &
             .zip(&entry_components)
             .all(|(t, e)| fs_name_eq(t, e))
     })
+}
+
+/// Whether a guardrail entry names one location (`~/...` or absolute) rather
+/// than a name matched at any depth. On Windows an expanded `~` starts with a
+/// drive letter, so a leading `/` alone does not identify an absolute path.
+pub(crate) fn guardrail_entry_is_anchored(entry: &str) -> bool {
+    let expanded = shellexpand::tilde(entry);
+    expanded.starts_with('/')
+        || expanded.starts_with('~')
+        || Path::new(expanded.as_ref()).is_absolute()
 }
 
 /// Filesystem name equivalence for a single path component. See
@@ -836,6 +855,33 @@ mod tests {
     }
 
     #[test]
+    fn guardrail_entry_is_anchored_by_home_or_absolute_path() {
+        for entry in ["~/.bashrc", "~", "/srv/app/.env"] {
+            assert!(guardrail_entry_is_anchored(entry), "{entry}");
+        }
+        for entry in [".bashrc", ".git/hooks/", "shared/skills/"] {
+            assert!(!guardrail_entry_is_anchored(entry), "{entry}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guardrail_entries_accept_windows_spellings() {
+        let target = Path::new(r"C:\zeroclaw-guardrail-test\repo\.git\hooks\pre-commit");
+        for entry in [
+            r"C:\zeroclaw-guardrail-test\repo",
+            "C:/zeroclaw-guardrail-test/repo/",
+            r".git\hooks\",
+            ".git/hooks/",
+        ] {
+            assert!(guardrail_entry_matches(entry, target, ws()), "{entry}");
+        }
+        for entry in [r"C:\zeroclaw-guardrail-test\other", r"hooks\.git\"] {
+            assert!(!guardrail_entry_matches(entry, target, ws()), "{entry}");
+        }
+    }
+
+    #[test]
     fn guardrail_anchored_entry_matches_symlinked_spelling() {
         // An exception spelled with the user-facing symlink must match the
         // canonical target: on macOS `/tmp` is a symlink to `/private/tmp`,
@@ -908,12 +954,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn tilde_expanded_in_deny_read() {
+    #[tokio::test]
+    async fn tilde_expanded_in_deny_read() {
+        // Keep HOME stable across both lookups while schema tests override it.
+        let _env_guard = crate::env_overrides::env_test_lock().await;
+        let user_dirs = directories::UserDirs::new().expect("test requires a home directory");
         let mut profile = RiskProfileConfig::default();
         profile.sandbox_policy.deny_read = Some(vec!["~/.ssh".to_string()]);
         let policy = SandboxPolicy::from_risk_profile(&profile, ws());
-        assert!(policy.deny_read.iter().all(|p| p.is_absolute()));
+        assert_eq!(policy.deny_read, [user_dirs.home_dir().join(".ssh")]);
     }
 
     #[test]
