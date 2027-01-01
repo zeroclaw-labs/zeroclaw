@@ -11125,7 +11125,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             })
             .build();
         let messages = [ChatMessage::user("hello")];
-        let outcome = crate::dispatch::ProviderDispatch::from_ref(&provider)
+        crate::dispatch::ProviderDispatch::from_ref(&provider)
             .chat_accounted_outcome(
                 ProviderChatRequest {
                     messages: &messages,
@@ -11136,8 +11136,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 "model-a",
                 None,
             )
-            .await;
-        outcome
+            .await
     }
 
     async fn abandoned_message_attempts(
