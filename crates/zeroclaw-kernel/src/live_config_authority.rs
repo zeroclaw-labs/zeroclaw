@@ -876,8 +876,9 @@ fn remedy_shell_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Append a shell-escaped path to a trusted command for an operator to paste.
 #[cfg(unix)]
-fn remedy_command(command: &str, path: &Path) -> String {
+pub fn remedy_command(command: &str, path: &Path) -> String {
     format!(
         "{command} {}",
         crate::util::shell_escape(remedy_shell_path(path).as_os_str())
@@ -962,6 +963,11 @@ fn validate_lock_file(_file: &File, _path: &Path) -> Result<()> {
 
 impl ConfigOwnershipGuard {
     pub fn acquire(data_dir: &Path) -> std::result::Result<Self, ConfigOwnershipError> {
+        // Daemon and standalone commands take ownership before loading config.
+        if let Some(install) = data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            zeroclaw_config::schema::create_owner_only_dir(install)
+                .with_context(|| format!("creating config directory {}", install.display()))?;
+        }
         zeroclaw_config::schema::create_owner_only_dir(data_dir)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
         let lock_dir = data_dir.join(LIFECYCLE_DIR);
@@ -2213,8 +2219,7 @@ mod tests {
             mode_of(&data_dir.join(LIFECYCLE_DIR).join(LIFECYCLE_LOCK_FILE)),
             0o600
         );
-        // Missing parents keep the default mode.
-        assert_eq!(mode_of(&install), 0o775);
+        assert_eq!(mode_of(&install), 0o700);
         drop(guard);
     }
 

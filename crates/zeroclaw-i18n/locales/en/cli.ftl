@@ -1853,6 +1853,13 @@ cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
 cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
 cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
 
+# ── local IPC endpoint ownership conflict ──
+# Reported when a second ZeroClaw process cannot take the endpoint lock because
+# a live daemon already owns the local IPC socket. The recorded pid clause is
+# empty when the lock file carries no readable pid.
+cli-local-endpoint-in-use = another ZeroClaw daemon is already running and owns the local IPC endpoint at {$path}.{$recorded_pid} A held lock means a live process still owns this endpoint; this is not a stale socket, so do not delete it. If ZeroCode is running, it supervises its daemon and restarts it when killed; quit ZeroCode to stop that daemon. Stop a standalone daemon with SIGTERM, or `zeroclaw service stop` if it runs as a managed service.
+cli-local-endpoint-in-use-recorded-pid = { " " }The lock file records pid {$pid} as the last owner.
+
 # ── gateway port change in a running daemon ──
 # Returned over RPC and HTTP when a config edit asks the gateway to move to a
 # port it cannot take. The daemon log has the cause, in English.

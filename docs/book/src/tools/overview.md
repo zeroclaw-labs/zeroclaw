@@ -611,8 +611,13 @@ Selected tools also retain these prerequisites:
 ## Sending files with send_via
 
 `send_via` sends an extra message to another channel during a turn (`target`
-plus `body`). In that immediate mode it also accepts `attachments`, a list of
-file paths:
+plus `body`). An immediate send leaves the ordinary reply’s modality unchanged.
+If the channel confirms that the same body already reached the same recipient
+and thread in the same form, ZeroClaw skips the duplicate reply. Telegram
+checks the Bot API result for text and voice messages. DingTalk checks its
+webhook result. Channels without confirmation still send the ordinary reply.
+
+Immediate mode also accepts `attachments`, a list of file paths:
 
 ```json
 {

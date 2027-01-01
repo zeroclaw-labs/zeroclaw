@@ -1041,19 +1041,20 @@ mod platform {
                     // endpoint. The recorded pid is only the last writer of
                     // the lock file, which can lag the current holder.
                     let recorded = read_owner_pid(&file)
-                        .map(|pid| format!(" The lock file records pid {pid} as the last owner."))
+                        .map(|pid| {
+                            let pid = pid.to_string();
+                            crate::i18n::get_required_cli_string_with_args(
+                                "cli-local-endpoint-in-use-recorded-pid",
+                                &[("pid", &pid)],
+                            )
+                        })
                         .unwrap_or_default();
+                    let path = path.display().to_string();
                     Err(std::io::Error::new(
                         ErrorKind::AddrInUse,
-                        format!(
-                            "another ZeroClaw daemon is already running and owns the \
-                             local IPC endpoint at {}.{recorded} A held lock means a live \
-                             process still owns this endpoint; this is not a stale socket, \
-                             so do not delete it. If ZeroCode is running, it supervises its \
-                             daemon and restarts it when killed; quit ZeroCode to stop that \
-                             daemon. Stop a standalone daemon with SIGTERM, or \
-                             `zeroclaw service stop` if it runs as a managed service.",
-                            path.display()
+                        crate::i18n::get_required_cli_string_with_args(
+                            "cli-local-endpoint-in-use",
+                            &[("path", &path), ("recorded_pid", &recorded)],
                         ),
                     )
                     .into())
