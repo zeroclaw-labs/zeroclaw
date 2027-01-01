@@ -72,18 +72,21 @@ printf "${DIM}Registry:  %d skills discovered${RESET}\n" "$SKILL_COUNT"
 info "=== Install (bare name → registry) ==="
 
 INSTALLED_SKILLS=""
+CREATED_SKILLS=""
 for skill in $REGISTRY_SKILLS; do
-  OUTPUT=$("$ZEROCLAW" skills install "$skill" 2>&1) || true
-  if printf '%s' "$OUTPUT" | grep -q "✓"; then
-    pass "install $skill"
-    INSTALLED_SKILLS="$INSTALLED_SKILLS $skill"
-  elif printf '%s' "$OUTPUT" | grep -q "already exists"; then
+  install_status=0
+  OUTPUT=$("$ZEROCLAW" skills install "$skill" 2>&1) || install_status=$?
+  if printf '%s' "$OUTPUT" | grep -q "already exists"; then
     warn "$skill already installed (skipped)"
-    INSTALLED_SKILLS="$INSTALLED_SKILLS $skill"
+  elif [ "$install_status" -eq 0 ] && printf '%s' "$OUTPUT" | grep -q "✓"; then
+    pass "install $skill"
+    CREATED_SKILLS="$CREATED_SKILLS $skill"
   else
     fail "install $skill"
     printf "      %s\n" "$(printf '%s' "$OUTPUT" | tail -2)"
+    continue
   fi
+  INSTALLED_SKILLS="$INSTALLED_SKILLS $skill"
 done
 
 # ══════════════════════════════════════════════════════════════════
@@ -196,7 +199,8 @@ fi
 # ══════════════════════════════════════════════════════════════════
 info "=== Cleanup ==="
 
-for skill in $INSTALLED_SKILLS; do
+# Existing skills participate in verification but belong to the user.
+for skill in $CREATED_SKILLS; do
   REMOVE_OUTPUT=$("$ZEROCLAW" skills remove "$skill" 2>&1) || true
   if printf '%s' "$REMOVE_OUTPUT" | grep -q "removed"; then
     pass "removed $skill"

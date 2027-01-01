@@ -37,6 +37,7 @@ libc = "0.2"
 [features]
 memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"]
 memory-mariadb = ["dep:mysql", "tokio/rt"]
+memory-mysql = ["dep:mysql", "tokio/rt"]
 
 [dev-dependencies]
 tempfile = "3.26"

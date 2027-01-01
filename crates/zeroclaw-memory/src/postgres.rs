@@ -1370,6 +1370,7 @@ impl PostgresMemory {
         until: Option<&str>,
         allowed_agent_ids: Option<Vec<String>>,
         category: Option<&str>,
+        prompt_only: bool,
     ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1517,8 +1518,11 @@ impl PostgresMemory {
                 until_owned.is_some(),
                 next_placeholder,
             );
-            let scope_clause =
+            let mut scope_clause =
                 recall_scope_clause(agent_placeholder, category_placeholder, &time_filter);
+            if prompt_only {
+                scope_clause.push_str(&prompt_key_filter());
+            }
             let keyword_sql = Self::build_keyword_recall_sql(
                 &qualified_table,
                 &qualified_agents,
@@ -1877,6 +1881,23 @@ pub(super) fn quote_identifier(value: &str) -> String {
     format!("\"{value}\"")
 }
 
+/// Match the autosave predicate before SQL LIMIT without LIKE's wildcard underscores.
+fn prompt_key_filter() -> String {
+    // Rust trim uses Unicode White_Space; btrim defaults to ASCII space.
+    let whitespace: String = [
+        9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199,
+        8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288,
+    ]
+    .into_iter()
+    .filter_map(char::from_u32)
+    .collect();
+    // ASCII-only case folding matches is_user_autosave_key in every DB locale.
+    let key = format!(
+        "translate(btrim(m.key, '{whitespace}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+    );
+    format!(" AND {key} != 'user_msg' AND left({key}, 9) != 'user_msg_'")
+}
+
 fn recall_time_filter(since: bool, until: bool, first_placeholder: usize) -> String {
     // Bind the string bounds as text and let PostgreSQL parse the timestamps.
     match (since, until) {
@@ -1961,8 +1982,43 @@ impl Memory for PostgresMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        self.recall_impl(query, limit, session_id, since, until, None, None)
+        self.recall_impl(query, limit, session_id, since, until, None, None, false)
             .await
+    }
+
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        self.recall_impl(query, limit, session_id, None, None, None, None, true)
+            .await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        if allowed_agent_ids.is_empty() {
+            return self.recall_for_prompt(query, limit, session_id).await;
+        }
+
+        let allowed: Vec<String> = allowed_agent_ids.iter().map(|s| (*s).to_string()).collect();
+        self.recall_impl(
+            query,
+            limit,
+            session_id,
+            None,
+            None,
+            Some(allowed),
+            None,
+            true,
+        )
+        .await
     }
 
     async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
@@ -2563,8 +2619,17 @@ impl Memory for PostgresMemory {
         }
 
         let allowed: Vec<String> = allowed_agent_ids.iter().map(|s| (*s).to_string()).collect();
-        self.recall_impl(query, limit, session_id, since, until, Some(allowed), None)
-            .await
+        self.recall_impl(
+            query,
+            limit,
+            session_id,
+            since,
+            until,
+            Some(allowed),
+            None,
+            false,
+        )
+        .await
     }
 
     async fn ensure_agent_uuid(&self, alias: &str) -> Result<String> {
@@ -3112,6 +3177,31 @@ mod tests {
             assert_eq!(memory.count().await.unwrap(), 0);
             assert!(!memory.forget("ci_key").await.unwrap());
         });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_prompt_key_filter_matches_rust_predicate() {
+        let mut client = Client::connect(&postgres_test_url(), NoTls).unwrap();
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM (SELECT $1::TEXT AS key) m WHERE TRUE{})",
+            prompt_key_filter()
+        );
+        for key in [
+            "user_msg",
+            "user_msg_",
+            "USER_MSG_abc",
+            "\tuser_msg_abc\n",
+            "\u{2003}USER_MSG_abc\u{a0}",
+            "userXmsg_abc",
+            "user_message",
+            "fact",
+            "assistant_resp_abc",
+            "üser_msg_abc",
+        ] {
+            let included: bool = client.query_one(&sql, &[&key]).unwrap().get(0);
+            assert_eq!(included, !crate::is_user_autosave_key(key), "{key:?}");
+        }
     }
 
     #[test]
@@ -4012,6 +4102,7 @@ mod tests {
                     None,
                     None,
                     Some("core"),
+                    false,
                 )
                 .await
                 .unwrap();
