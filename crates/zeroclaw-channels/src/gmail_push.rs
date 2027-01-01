@@ -599,6 +599,17 @@ impl GmailPushChannel {
             .await
     }
 
+    fn listener_error(reason: &'static str) -> anyhow::Error {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": reason})),
+            "Gmail push listener could not deliver a notification"
+        );
+        anyhow::Error::msg(reason)
+    }
+
     /// Attempt delivery using the currently running listener for this channel.
     pub async fn deliver_notification(&self, notification: GmailNotification) -> Result<()> {
         ::zeroclaw_log::record!(
@@ -615,21 +626,21 @@ impl GmailPushChannel {
             let listener = self.active_listener.lock().await;
             let inbox = listener
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Gmail push listener is unavailable"))?;
+                .ok_or_else(|| Self::listener_error("Gmail push listener is unavailable"))?;
             inbox
                 .try_send(GmailDeliveryRequest { notification, done })
                 .map_err(|error| match error {
                     mpsc::error::TrySendError::Full(_) => {
-                        anyhow::anyhow!("Gmail push listener is busy")
+                        Self::listener_error("Gmail push listener is busy")
                     }
                     mpsc::error::TrySendError::Closed(_) => {
-                        anyhow::anyhow!("Gmail push listener stopped")
+                        Self::listener_error("Gmail push listener stopped")
                     }
                 })?;
         }
         completion
             .await
-            .map_err(|_| anyhow::anyhow!("Gmail push listener stopped before delivery"))?
+            .map_err(|_| Self::listener_error("Gmail push listener stopped before delivery"))?
     }
 
     async fn deliver_history(
@@ -713,7 +724,7 @@ impl GmailPushChannel {
         };
         tx.send(channel_msg)
             .await
-            .map_err(|_| anyhow::anyhow!("Gmail push listener closed"))
+            .map_err(|_| Self::listener_error("Gmail push listener closed"))
     }
 }
 
@@ -861,7 +872,7 @@ impl Channel for GmailPushChannel {
                     let Some(request) = request else { return Ok(()) };
                     let outcome = tokio::select! {
                         biased;
-                        _ = tx.closed() => Err(anyhow::anyhow!("Gmail push receiver closed")),
+                        _ = tx.closed() => Err(Self::listener_error("Gmail push receiver closed")),
                         result = self.deliver_history(request.notification, &tx) => result,
                     };
                     let _ = request.done.send(outcome);
@@ -1086,7 +1097,7 @@ mod tests {
     ) {
         let (tx, rx) = mpsc::channel(8);
         let owner = Arc::clone(channel);
-        let handle = tokio::spawn(async move { owner.listen(tx).await });
+        let handle = zeroclaw_spawn::spawn!(async move { owner.listen(tx).await });
         tokio::time::timeout(Duration::from_secs(5), async {
             while channel.tx.lock().await.is_none() {
                 tokio::task::yield_now().await;

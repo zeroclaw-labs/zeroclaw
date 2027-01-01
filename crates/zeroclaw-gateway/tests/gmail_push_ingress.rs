@@ -181,7 +181,7 @@ async fn listener_with_settings(
     );
     let (send, recv) = mpsc::channel(2);
     let actual = Arc::clone(&channel);
-    let task = tokio::spawn(async move { actual.listen(send).await });
+    let task = zeroclaw_spawn::spawn!(async move { actual.listen(send).await });
     tokio::time::timeout(WAIT, async {
         while channel.tx.lock().await.is_none() {
             tokio::task::yield_now().await;
