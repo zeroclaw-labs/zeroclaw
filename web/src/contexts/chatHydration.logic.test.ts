@@ -188,6 +188,24 @@ test('known limit: an identical push with no baseline occurrence matches existin
   );
 });
 
+test('a late bubble with a distinct origin stays beside identical server history', () => {
+  const snapshot = [agent('Backup complete')];
+  const cron: HydrationBubble = { ...agent('Backup complete'), origin: 'cron_result' };
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, [], [cron]),
+    [...snapshot, cron],
+  );
+});
+
+test('a persisted late API push still deduplicates against identical earlier history', () => {
+  const snapshot = [agent('Backup complete'), agent('Backup complete')];
+  const expected = cloneBubbles(snapshot);
+  assert.deepEqual(
+    appendLateHydrationMessages(snapshot, [agent('Backup complete')], [agent('Backup complete')]),
+    expected,
+  );
+});
+
 test('late notices survive hydration with their extra fields', () => {
   const notice: HydrationBubble & { notice: true; ephemeral: true } = {
     role: 'agent',

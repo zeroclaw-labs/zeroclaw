@@ -101,6 +101,10 @@ export interface ChatMessage {
   ephemeral?: boolean;
   /** User-visible lifecycle notice, rendered distinctly from agent output. */
   notice?: boolean;
+  /** Client-only provenance for a live event that has no persisted row in this
+   *  conversation (for example a broadcast `cron_result`). Hydration keeps it
+   *  distinct from server history instead of deduplicating it by content. */
+  origin?: 'cron_result';
 }
 
 type ReplayedCompletion = { sessionId: string; content: string; thinking?: string; failure?: ChatMessage };
@@ -1406,6 +1410,7 @@ export function AgentProvider({
               role: 'agent' as const,
               content: cronOutput,
               markdown: true,
+              origin: 'cron_result' as const,
               timestamp: new Date(msg.timestamp ?? Date.now()),
             },
           ]);

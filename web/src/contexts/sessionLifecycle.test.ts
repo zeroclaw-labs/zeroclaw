@@ -1996,6 +1996,7 @@ for (const outcome of fallbackOutcomes) {
 }
 
 test('a cron result during history hydration is kept alongside stored history', async () => {
+  const content = 'Backup complete';
   const runtime = new FakeSessionRuntime();
   const bHydration = new Deferred<SessionMessagesResponse>();
   const mounted = await mountWithDeferredBHistory(runtime, bHydration);
@@ -2004,7 +2005,7 @@ test('a cron result during history hydration is kept alongside stored history', 
       type: 'cron_result',
       job_id: 'job-1',
       success: true,
-      output: 'cron output while loading',
+      output: content,
       timestamp: '2026-10-18T00:00:05Z',
     });
   });
@@ -2012,7 +2013,7 @@ test('a cron result during history hydration is kept alongside stored history', 
   assert.deepEqual(messageShapes(mounted.context().messages), [
     {
       role: 'agent',
-      content: 'cron output while loading',
+      content,
       local: false,
       fromHistory: false,
       markdown: true,
@@ -2025,12 +2026,17 @@ test('a cron result during history hydration is kept alongside stored history', 
   const cronMessage = mounted.context().messages[0];
   assert.ok(cronMessage);
   assert.ok(cronMessage.id.length > 0);
+  assert.equal(cronMessage.origin, 'cron_result');
   assert.equal(cronMessage.timestamp.toISOString(), '2026-10-18T00:00:05.000Z');
   await act(async () => {
     bHydration.resolve({
       session_id: 'B',
       session_persistence: true,
-      messages: assistantRows('from B'),
+      messages: [{
+        role: 'assistant',
+        content,
+        created_at: '2026-10-18T00:00:00Z',
+      }],
     });
   });
   await settle();
@@ -2040,12 +2046,15 @@ test('a cron result during history hydration is kept alongside stored history', 
   assert.ok(historyMessage);
   assert.ok(remappedCronMessage);
   assert.notEqual(historyMessage.id, cronMessage.id);
-  assert.equal(remappedCronMessage.id, cronMessage.id);
+  assert.equal(historyMessage.origin, undefined);
+  assert.equal(historyMessage.timestamp.toISOString(), '2026-10-18T00:00:00.000Z');
+  assertSameMessageIdentity(remappedCronMessage, cronMessage);
+  assert.equal(remappedCronMessage.origin, 'cron_result');
   assert.equal(remappedCronMessage.timestamp.toISOString(), '2026-10-18T00:00:05.000Z');
   assert.deepEqual(messageShapes(mounted.context().messages), [
     {
       role: 'agent',
-      content: 'from B',
+      content,
       local: false,
       fromHistory: true,
       markdown: true,
@@ -2056,7 +2065,7 @@ test('a cron result during history hydration is kept alongside stored history', 
     },
     {
       role: 'agent',
-      content: 'cron output while loading',
+      content,
       local: false,
       fromHistory: false,
       markdown: true,

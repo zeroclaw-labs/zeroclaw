@@ -12,6 +12,8 @@ export interface HydrationBubble {
   notice?: boolean;
   ephemeral?: boolean;
   markdown?: boolean;
+  /** Client-only provenance of a live event with no persisted row here. */
+  origin?: 'cron_result';
 }
 
 // The runtime prefixes every user turn it persists with
@@ -329,5 +331,6 @@ function hydrationKey(bubble: HydrationBubble): string {
   // The runtime only prefixes persisted user rows; an agent reply that starts
   // with the same bracket text is genuine content and must compare verbatim.
   const content = bubble.role === 'user' ? comparableContent(bubble) : bubble.content;
-  return `${bubble.role}\u0000${content}\u0000${JSON.stringify(bubble.toolCall ?? null)}`;
+  const origin = bubble.origin ?? '';
+  return `${bubble.role}\u0000${content}\u0000${JSON.stringify(bubble.toolCall ?? null)}\u0000${origin}`;
 }
