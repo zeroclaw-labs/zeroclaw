@@ -910,18 +910,29 @@ OS lock on `tls/ledger.db.refresh.lock`; do not remove or replace this file
 while a daemon is running. Certificate reads and revocations do not take that
 lock.
 
-A daemon older than the ledger it opens refuses to start rather than misread it.
-To go back from v4 to a release that expects schema version 2 or 3, stop the
-daemon and run:
+Schema version 5 adds the `refresh_provider_bindings` table and ties each refresh
+grant to the provider configuration it was issued under. Grants stored by
+version 3 or 4 carry no such record, so the upgrade discards them: those devices
+sign in again once their access token expires.
+
+An older release does not open a newer ledger. It refuses to start its secure
+(WSS) listener and to run the certificate commands, and the error names both
+versions; the rest of the daemon still starts. To go back from version 5 to a
+release that expects schema version 2, 3 or 4 (v0.9.1 expects 4), stop the
+daemon, back up `<data_dir>/tls/ledger.db`, and run:
 
 ```bash
-sqlite3 <data_dir>/tls/ledger.db \
-  "DROP TABLE refresh_grants; PRAGMA user_version = 2;"
+db="<data_dir>/tls/ledger.db"
+# Only a version 5 ledger is changed. All three steps happen together or not at all.
+if [ "$(sqlite3 -readonly "$db" 'PRAGMA user_version;')" = 5 ]; then
+  sqlite3 -bail "$db" "BEGIN IMMEDIATE; DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2; COMMIT;"
+else
+  echo "Not a version 5 ledger; nothing changed."
+fi
 ```
 
-A v3 build recreates an empty refresh-grant table on open. Dropping the table
-only ends device sign-in refresh: those devices sign in again once their access
-token expires. Every certificate and revocation is kept.
+The older release recreates the tables it needs on open. Dropping them only ends
+device sign-in refresh. Every certificate and revocation is kept.
 
 ### Undelivered certificates
 

@@ -39,6 +39,7 @@ libc = "0.2"
 memory-turso = ["dep:turso", "zeroclaw-config/memory-turso", "zeroclaw-providers/local-direct-embedding"]
 memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"]
 memory-mariadb = ["dep:mysql", "tokio/rt"]
+memory-mysql = ["dep:mysql", "tokio/rt"]
 
 [dev-dependencies]
 wiremock = "0.6"

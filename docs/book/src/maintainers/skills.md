@@ -1,12 +1,12 @@
-# Claude Code Skills
+# Repository Agent Skills
 
-The repo ships a set of [Claude Code skills](https://docs.claude.com/en/docs/agents/skills) under `.claude/skills/` that automate the heavier parts of the maintainer workflow: PR reviews, issue triage, squash-merging, changelog generation, and more.
+The repo ships [Agent Skills](https://agentskills.io/) under `.agents/skills/` for PR reviews, issue triage, squash-merging, changelog generation, and other maintainer workflows.
 
-Each skill lives in its own directory with a `SKILL.md` file. Claude Code loads them automatically when you open the repo; invoke them by describing what you want in plain language, or by explicit reference (e.g. `/squash-merge 1234`).
+Each skill lives in its own directory with a `SKILL.md` file. If your coding agent discovers `.agents/skills/` automatically, describe the task or use a skill command if your client supports it. Otherwise, ask it to read the matching `SKILL.md`, for example `.agents/skills/squash-merge/SKILL.md`.
 
 ## Available skills
 
-The [`.claude/skills/`](https://github.com/zeroclaw-labs/zeroclaw/tree/master/.claude/skills) directory is the current inventory: each subdirectory is one skill, and its `SKILL.md` explains when to use it. This page does not keep a second catalog. The sections below cover the workflows maintainers use most.
+The [`.agents/skills/`](https://github.com/zeroclaw-labs/zeroclaw/tree/master/.agents/skills) directory is the current inventory: each subdirectory is one skill, and its `SKILL.md` explains when to use it. This page does not keep a second catalog. The sections below cover the workflows maintainers use most.
 
 ## PR review workflow
 
@@ -108,6 +108,6 @@ The skill always confirms the generated subject and body before calling `gh pr m
 
 ## Editing the skills
 
-Skills are plain Markdown with YAML frontmatter. Their `description` field is what Claude Code uses to decide when to trigger them: be specific and include concrete trigger phrases (`"review 1234"`, `"triage issues"`, etc.). Use `skill-creator` to edit them; it enforces the structure and helps run evals to measure trigger accuracy.
+Skills are plain Markdown with YAML frontmatter. Coding agents use the `description` field to decide when to trigger them: be specific and include concrete trigger phrases (`"review 1234"`, `"triage issues"`, etc.). Use `skill-creator` to edit them; it enforces the structure and helps run evals to measure trigger accuracy. Its description optimization loop still requires the `claude` CLI.
 
 When a skill's behaviour diverges from what the docs describe (e.g. the reviewer playbook changes), update the skill **and** any docs referencing it. The skill's `SKILL.md` is canonical for the automation; the contributing docs are canonical for the humans.

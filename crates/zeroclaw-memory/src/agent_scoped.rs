@@ -129,6 +129,7 @@ impl AgentScopedMemory {
         query: &str,
         limit: usize,
         options: RecallOptions<'_>,
+        prompt_only: bool,
     ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -136,10 +137,22 @@ impl AgentScopedMemory {
 
         let mut fetch_limit = limit;
         loop {
-            let entries = self
-                .inner
-                .recall_with_options(query, fetch_limit, options)
-                .await?;
+            // Prompt recall drops raw autosaves before the backend limit; the
+            // agent allowlist is always set by the callers below.
+            let entries = if prompt_only {
+                self.inner
+                    .recall_for_prompt_for_agents(
+                        options.allowed_agent_ids.unwrap_or(&[]),
+                        query,
+                        fetch_limit,
+                        options.session_id,
+                    )
+                    .await?
+            } else {
+                self.inner
+                    .recall_with_options(query, fetch_limit, options)
+                    .await?
+            };
             let backend_may_have_more = entries.len() >= fetch_limit;
             let filtered = self.filter_entries(entries);
             if filtered.len() >= limit || !backend_may_have_more {
@@ -178,6 +191,18 @@ impl Memory for AgentScopedMemory {
     ) -> Result<()> {
         self.inner
             .store_for_principal(scope, key, content, category, session_id)
+            .await
+    }
+
+    async fn recall_for_prompt_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        self.inner
+            .recall_for_prompt_for_principal(scope, query, limit, session_id)
             .await
     }
 
@@ -391,6 +416,41 @@ impl Memory for AgentScopedMemory {
             .await
     }
 
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        let allowed = self.allowed_slice();
+        let options = RecallOptions::new(session_id, None, None).for_agents(&allowed);
+        self.recall_with_category_refill(query, limit, options, true)
+            .await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        caller_allowed: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        if caller_allowed.is_empty() {
+            return self.recall_for_prompt(query, limit, session_id).await;
+        }
+        let intersected: Vec<&str> = caller_allowed
+            .iter()
+            .copied()
+            .filter(|id| self.allowed_agent_ids.contains(*id))
+            .collect();
+        if intersected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let options = RecallOptions::new(session_id, None, None).for_agents(&intersected);
+        self.recall_with_category_refill(query, limit, options, true)
+            .await
+    }
+
     async fn recall(
         &self,
         query: &str,
@@ -433,7 +493,7 @@ impl Memory for AgentScopedMemory {
         if allowed.is_empty() {
             return Ok(Vec::new());
         }
-        self.recall_with_category_refill(query, limit, options.for_agents(&allowed))
+        self.recall_with_category_refill(query, limit, options.for_agents(&allowed), false)
             .await
     }
 

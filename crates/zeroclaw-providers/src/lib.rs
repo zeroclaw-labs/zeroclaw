@@ -34,7 +34,7 @@ pub mod openrouter;
 pub mod openrouter_catalog;
 pub mod pricing;
 mod qwen_video;
-pub use qwen_video::with_video_read_policy;
+pub use qwen_video::{strip_video_markers, with_video_read_policy};
 pub mod reliable;
 pub mod router;
 pub mod safeguard_notice;
@@ -843,6 +843,11 @@ pub struct ModelProviderRuntimeOptions {
     pub tool_result_image_policy: zeroclaw_config::schema::ToolResultImagePolicy,
 }
 
+/// Default HTTP timeout for provider families that usually point at a local
+/// inference server. Local inference is CPU/GPU-bound, so it gets more
+/// headroom than the 120 s default used for hosted APIs.
+pub(crate) const LOCAL_PROVIDER_TIMEOUT_SECS_DEFAULT: u64 = 600;
+
 fn is_ollama_provider_family(family: &str, options: &ModelProviderRuntimeOptions) -> bool {
     family == "ollama"
         || options
@@ -1319,57 +1324,39 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// effective bound is derived from this floor by [`stream_idle_timeout`].
 pub(crate) const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The streaming read-idle bound in effect on a provider connection, and
-/// whether a configuration knob can raise it.
+/// The streaming read-idle bound in effect on a provider connection.
+/// `timeout_secs` governs the bound, so idle-timeout errors also name the
+/// knob that raises it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamIdleBound {
-    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`: `timeout_secs` governs the
-    /// bound, so idle-timeout errors also name the knob that raises it.
-    Configurable(std::time::Duration),
-    /// A fixed client constant: no configuration knob moves it, so
-    /// idle-timeout errors name the bound without knob advice.
-    Fixed(std::time::Duration),
-}
+pub(crate) struct StreamIdleBound(std::time::Duration);
 
 impl StreamIdleBound {
-    /// The bound's duration, regardless of whether it is configurable.
+    /// The bound's duration.
     pub(crate) fn duration(self) -> std::time::Duration {
-        match self {
-            StreamIdleBound::Configurable(duration) | StreamIdleBound::Fixed(duration) => duration,
-        }
+        self.0
     }
 }
 
 /// Effective streaming idle bound for a provider configured with
 /// `timeout_secs`: the 300 s [`STREAM_IDLE_TIMEOUT`] floor, or `timeout_secs`
-/// when set higher, as a [`StreamIdleBound::Configurable`] bound. An unset or
-/// lower `timeout_secs` keeps the 300 s default, so the bound is never
-/// tightened below the floor.
+/// when set higher. An unset or lower `timeout_secs` keeps the 300 s default,
+/// so the bound is never tightened below the floor.
 pub(crate) fn stream_idle_timeout(timeout_secs: u64) -> StreamIdleBound {
-    StreamIdleBound::Configurable(
-        STREAM_IDLE_TIMEOUT.max(std::time::Duration::from_secs(timeout_secs)),
-    )
+    StreamIdleBound(STREAM_IDLE_TIMEOUT.max(std::time::Duration::from_secs(timeout_secs)))
 }
 
 /// Error text for a failed streaming read. A read/idle timeout names the bound
-/// that fired instead of reqwest's bare "operation timed out"; when
-/// `timeout_secs` governs the bound the message also says that raising it
-/// waits longer. Every other error, including connect failures, keeps the
-/// sanitized reqwest chain unchanged.
+/// that fired instead of reqwest's bare "operation timed out" and says that
+/// raising `timeout_secs` waits longer. Every other error, including connect
+/// failures, keeps the sanitized reqwest chain unchanged.
 pub(crate) fn stream_idle_error_message(
     error: &reqwest::Error,
     idle_timeout: StreamIdleBound,
 ) -> String {
     if error.is_timeout() && !error.is_connect() {
         let secs = idle_timeout.duration().as_secs();
-        let advice = match idle_timeout {
-            StreamIdleBound::Configurable(_) => {
-                format!("; raise timeout_secs above {secs}s to wait longer")
-            }
-            StreamIdleBound::Fixed(_) => String::new(),
-        };
         format!(
-            "no data from provider for {secs}s (stream idle timeout{advice}): {}",
+            "no data from provider for {secs}s (stream idle timeout; raise timeout_secs above {secs}s to wait longer): {}",
             format_error_chain(error)
         )
     } else {
@@ -2463,6 +2450,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("lowrefusal", "LowRefusal", false),
             ("hopscotch", "Hopscotch", false),
             ("obscurify", "Obscurify.ai", false),
+            ("aimlapi", "AI/ML API", false),
             ("inference_net", "Inference.net", false),
             ("sidehop", "Sidehop", false),
             ("martllm", "MartLLM", false),
@@ -2470,8 +2458,12 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("aigrow", "AIGROW", false),
             ("commentllm", "CommentLLM", false),
             ("droprouter", "DropRouter", false),
+            ("gutsverse", "Guts Verse", false),
+            ("anubisrouter", "Anubis Router", false),
             ("synap402", "Synap", false),
+            ("oaklm", "OakLM", false),
             ("gmicloud", "GMI Cloud", false),
+            ("aiapi_network", "AI API (aiapi.network)", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2930,6 +2922,97 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aimlapi_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("AIMLAPI_API_KEY", Some("  aimlapi-env-key  "));
+        assert!(resolve_model_provider_credential("aimlapi", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("aimlapi", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn aimlapi_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let aimlapi = providers
+            .iter()
+            .find(|provider| provider.name == "aimlapi")
+            .expect("AI/ML API provider should be listed");
+        assert_eq!(aimlapi.display_name, "AI/ML API");
+        assert!(!aimlapi.local);
+        assert!(
+            create_model_provider("aimlapi", Some("provider-test-credential")).is_ok(),
+            "AI/ML API should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    /// The AI/ML API key rides in `Authorization: Bearer` to the configured
+    /// endpoint only. A redirect to another origin must arrive without it.
+    #[tokio::test]
+    async fn aimlapi_bearer_key_is_not_forwarded_across_a_redirect() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let foreign = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&foreign)
+            .await;
+
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("{}/v1/chat/completions", foreign.uri()).as_str(),
+            ))
+            .mount(&origin)
+            .await;
+
+        let provider = create_model_provider_with_url(
+            "aimlapi",
+            Some("aimlapi-redirect-test-key"),
+            Some(&format!("{}/v1", origin.uri())),
+        )
+        .expect("AI/ML API provider builds with an explicit endpoint");
+        let _ = provider
+            .simple_chat("hi", "openai/gpt-5.6-luna", None)
+            .await;
+
+        let origin_requests = origin.received_requests().await.unwrap();
+        assert!(
+            origin_requests.iter().any(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("Bearer aimlapi-redirect-test-key")
+            }),
+            "the configured AI/ML API endpoint should receive the bearer key"
+        );
+        let foreign_requests = foreign.received_requests().await.unwrap();
+        assert!(
+            !foreign_requests.is_empty(),
+            "the redirect should have been followed to the foreign origin"
+        );
+        for request in foreign_requests {
+            assert!(
+                request.headers.get("authorization").is_none(),
+                "the AI/ML API key must not follow a redirect to another origin"
+            );
+        }
+    }
+
+    #[test]
     fn bf16_provider_is_listed_and_constructible() {
         let providers = list_model_providers();
         let bf16 = providers
@@ -3115,6 +3198,94 @@ model = "{MODEL}"
         );
     }
 
+    #[tokio::test]
+    async fn anubisrouter_provider_lists_models_and_chats_with_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "deepseek/deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "anubisrouter" && provider.display_name == "Anubis Router"
+        }));
+        assert_eq!(
+            default_model_provider_url("anubisrouter"),
+            Some("https://api.anubisrouter.com/v1")
+        );
+
+        let server = MockServer::start().await;
+        let base_url = format!("{}/v1", server.uri());
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.anubisrouter.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.anubisrouter["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let configured = create_model_provider_from_ref_with_model(&config, "anubisrouter.default")
+            .expect("Anubis Router should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![MODEL.to_owned()]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
+        );
+    }
+
+    #[test]
+    fn oaklm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let oaklm = providers
+            .iter()
+            .find(|provider| provider.name == "oaklm")
+            .expect("OakLM provider should be listed");
+        assert_eq!(oaklm.display_name, "OakLM");
+        assert_eq!(canonicalize_v2_model_provider_name("oaklm"), "oaklm");
+        assert_eq!(
+            default_model_provider_url("oaklm"),
+            Some("https://api.oaklm.com/v1")
+        );
+        assert!(
+            create_model_provider("oaklm", Some("provider-test-credential")).is_ok(),
+            "OakLM should construct through the OpenAI-compatible family factory"
+        );
+    }
+
     #[test]
     fn synap402_provider_is_listed_and_constructible() {
         let providers = list_model_providers();
@@ -3262,6 +3433,63 @@ model = "{MODEL}"
         );
     }
 
+    #[tokio::test]
+    async fn gutsverse_provider_lists_models_without_a_key_and_sends_the_configured_one() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "gutsverse" && provider.display_name == "Guts Verse"
+        }));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1", server.uri());
+        let keyless = create_model_provider_with_url("gutsverse", None, Some(&base_url))
+            .expect("listing Guts Verse models must work without a key");
+        assert_eq!(keyless.list_models().await.unwrap(), vec![MODEL.to_owned()]);
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.gutsverse.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        let configured = create_model_provider_from_ref_with_model(&config, "gutsverse.default")
+            .expect("Guts Verse should construct from its configured alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
+        );
+    }
+
     #[test]
     fn aigrow_provider_is_listed_and_constructible() {
         let providers = list_model_providers();
@@ -3274,6 +3502,65 @@ model = "{MODEL}"
         assert!(
             create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
             "AIGROW should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn aiapi_network_provider_sends_the_configured_key_to_models_and_chat() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "aiapi_network" && provider.display_name == "AI API (aiapi.network)"
+        }));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.aiapi_network.default]
+uri = "{}/v1"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#,
+            server.uri()
+        ))
+        .unwrap();
+        let configured =
+            create_model_provider_from_ref_with_model(&config, "aiapi_network.default")
+                .expect("AI API should construct from its configured alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![MODEL.to_owned()]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
         );
     }
 
@@ -4203,12 +4490,6 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_codex_dispatches_via_requires_openai_auth_flag() {
-        let options = ModelProviderRuntimeOptions::default();
-        assert!(create_model_provider_with_options("openai-codex", None, &options).is_ok());
-    }
-
-    #[test]
     fn factory_atomic_chat() {
         assert!(create_model_provider("atomic_chat", Some("key")).is_ok());
     }
@@ -5084,6 +5365,10 @@ model = "{MODEL}"
         assert_eq!(
             default_model_provider_url("bf16"),
             Some("https://api.bf16.ai/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("aimlapi"),
+            Some("https://api.aimlapi.com/v1")
         );
     }
 

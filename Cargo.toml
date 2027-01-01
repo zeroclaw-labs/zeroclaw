@@ -29,6 +29,7 @@ members = [
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
+  "crates/zeroclaw-skills",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
@@ -61,7 +62,7 @@ exclude = ["vendor/crossterm-0.29.0", "vendor/xmpp-parsers-0.23.0"]
 resolver = "2"
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zeroclaw-labs/zeroclaw"
@@ -76,41 +77,42 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # packageable — cargo refuses a path-only dependency when publishing, optional
 # or not — and the workspace version is what puts the client in the
 # coordinated release ahead of the channel that uses it.
-zeroclaw-gemini-live = { path = "crates/zeroclaw-gemini-live", version = "0.9.1" }
-zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.1" }
-zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.1" }
-zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.1" }
-zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.1" }
-zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.1" }
-zeroclaw-security = { path = "crates/zeroclaw-security", version = "0.9.1" }
-zeroclaw-service = { path = "crates/zeroclaw-service", version = "0.9.1" }
-zeroclaw-tunnel = { path = "crates/zeroclaw-tunnel", version = "0.9.1" }
-zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.1", default-features = false }
-zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.1" }
-zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.1" }
-zeroclaw-tls = { path = "crates/zeroclaw-tls", version = "0.9.1" }
-zeroclaw-relay-proto = { path = "crates/zeroclaw-relay-proto", version = "0.9.1" }
-zeroclaw-rpc-proto = { path = "crates/zeroclaw-rpc-proto", version = "0.9.1" }
-zeroclaw-rpc-client = { path = "crates/zeroclaw-rpc-client", version = "0.9.1" }
-zerorelay = { path = "apps/zerorelay", version = "0.9.1" }
-zeroclaw-spawn = { path = "crates/zeroclaw-spawn", version = "0.9.1" }
-zeroclaw-commands = { path = "crates/zeroclaw-commands", version = "0.9.1" }
-zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
-zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
-zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
-zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
-zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
-zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
-zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
-zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
-zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
-zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
-zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.1" }
-zeroclaw-goal = { path = "crates/zeroclaw-goal", version = "0.9.1" }
-zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.1" }
-zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.1" }
-zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.1" }
-zerocode = { path = "apps/zerocode", version = "0.9.1" }
+zeroclaw-gemini-live = { path = "crates/zeroclaw-gemini-live", version = "0.9.2" }
+zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.2" }
+zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.2" }
+zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.2" }
+zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.2" }
+zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.2" }
+zeroclaw-security = { path = "crates/zeroclaw-security", version = "0.9.2" }
+zeroclaw-service = { path = "crates/zeroclaw-service", version = "0.9.2" }
+zeroclaw-tunnel = { path = "crates/zeroclaw-tunnel", version = "0.9.2" }
+zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.2", default-features = false }
+zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.2" }
+zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.2" }
+zeroclaw-tls = { path = "crates/zeroclaw-tls", version = "0.9.2" }
+zeroclaw-relay-proto = { path = "crates/zeroclaw-relay-proto", version = "0.9.2" }
+zeroclaw-rpc-proto = { path = "crates/zeroclaw-rpc-proto", version = "0.9.2" }
+zeroclaw-rpc-client = { path = "crates/zeroclaw-rpc-client", version = "0.9.2" }
+zerorelay = { path = "apps/zerorelay", version = "0.9.2" }
+zeroclaw-spawn = { path = "crates/zeroclaw-spawn", version = "0.9.2" }
+zeroclaw-commands = { path = "crates/zeroclaw-commands", version = "0.9.2" }
+zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.2" }
+zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.2" }
+zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.2", default-features = false }
+zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.2" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.2" }
+zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.2", default-features = false }
+zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.2", default-features = false }
+zeroclaw-skills = { path = "crates/zeroclaw-skills", version = "0.9.2" }
+zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.2", default-features = false }
+zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.2" }
+zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.2" }
+zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.2" }
+zeroclaw-goal = { path = "crates/zeroclaw-goal", version = "0.9.2" }
+zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.2" }
+zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.2" }
+zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.2" }
+zerocode = { path = "apps/zerocode", version = "0.9.2" }
 directories = "6.0"
 sys-locale = "0.3"
 hmac = "0.12"
@@ -339,14 +341,16 @@ dist_extra_features = [
 # Features kept out of the container kitchen-sink (Selection::All) and the
 # generated all-features install presets. `voice-wake` needs system C libraries
 # or tooling the minimal static container image (StageX, no system package
-# manager) does not provide. `memory-mariadb` is config-driven for now and is
-# not exposed through release presets until fresh onboarding can collect a
-# `db_url` and verify the compiled feature. Both remain available via source
-# `--features`, a nix override, and the `ci-all` build. Not derivable from the
-# feature graph, so the list lives in the canonical registry.
+# manager) does not provide. `memory-mariadb` and `memory-mysql` are
+# config-driven for now and are not exposed through release presets until
+# fresh onboarding can collect a `db_url` and verify the compiled feature.
+# Both remain available via source `--features`, a nix override, and the
+# `ci-all` build. Not derivable from the feature graph, so the list lives in
+# the canonical registry.
 container_excluded_features = [
     "voice-wake",
     "memory-mariadb",
+    "memory-mysql",
 ]
 
 # Features left out of the CLI-only build: the same features as the standard
@@ -521,6 +525,7 @@ voice-wake = ["zeroclaw-channels/voice-wake"]
 memory-turso = ["zeroclaw-memory/memory-turso"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
 memory-mariadb = ["zeroclaw-memory/memory-mariadb"]
+memory-mysql = ["zeroclaw-memory/memory-mysql"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
@@ -600,13 +605,21 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres", "memory-mariadb", "memory-turso",
+    "webauthn", "memory-postgres", "memory-mariadb", "memory-mysql", "memory-turso",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 
 [profile.dev]
 incremental = true
 opt-level = 0
+
+# Exercise the real password work factors without running the inner loops
+# of the password hash in unoptimized debug code.
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"      # Optimize for size

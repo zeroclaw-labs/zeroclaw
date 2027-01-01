@@ -1,13 +1,17 @@
 use crate::helpers::domain_guard;
 use crate::helpers::link_provenance;
 use async_trait::async_trait;
+use reqwest::header::HeaderValue;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::link_provenance::LinkProvenance;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::policy::SecurityPolicy;
-use zeroclaw_config::schema::{FirecrawlConfig, ProxyConfig, ProxyScope, WebFetchProvenanceMode};
+use zeroclaw_config::schema::{
+    FirecrawlConfig, ProxyConfig, ProxyScope, WebFetchConfig, WebFetchProvenanceMode,
+};
 
 /// Minimum body length to consider a standard fetch successful.
 /// Bodies shorter than this are treated as JS-only pages that need Firecrawl.
@@ -25,6 +29,20 @@ const WEB_FETCH_PROXY_PINNING_ERROR: &str = "web_fetch requires direct transport
      proxy.scope = \"services\" and omit tool.* from proxy.services, or disable the proxy; \
      proxy.scope = \"environment\" is incompatible with the pinned standard fetch";
 
+enum UserAgent {
+    Fixed(HeaderValue),
+    Live(LiveConfigHandle),
+}
+
+impl UserAgent {
+    fn resolve(&self) -> anyhow::Result<HeaderValue> {
+        match self {
+            Self::Fixed(header) => Ok(header.clone()),
+            Self::Live(live) => live.read().web_fetch.user_agent_header(),
+        }
+    }
+}
+
 pub struct WebFetchTool {
     security: Arc<SecurityPolicy>,
     allowed_domains: Vec<String>,
@@ -36,6 +54,7 @@ pub struct WebFetchTool {
     nat64_prefixes: Vec<domain_guard::Nat64Prefix>,
     max_response_size: usize,
     timeout_secs: u64,
+    user_agent: UserAgent,
     firecrawl: FirecrawlConfig,
     provenance: WebFetchProvenanceMode,
     known_hosts_file: Option<std::path::PathBuf>,
@@ -72,10 +91,24 @@ impl WebFetchTool {
             )?,
             max_response_size,
             timeout_secs,
+            user_agent: UserAgent::Fixed(WebFetchConfig::default_user_agent()),
             firecrawl,
             provenance: WebFetchProvenanceMode::Off,
             known_hosts_file: None,
         })
+    }
+
+    /// Use the current operator setting whenever the registry has a live handle.
+    pub fn with_user_agent_config(
+        mut self,
+        config: &WebFetchConfig,
+        live: Option<LiveConfigHandle>,
+    ) -> anyhow::Result<Self> {
+        self.user_agent = match live {
+            Some(handle) => UserAgent::Live(handle),
+            None => UserAgent::Fixed(config.user_agent_header()?),
+        };
+        Ok(self)
     }
 
     /// Apply the provenance rule (`web_fetch.provenance`) with the operator's
@@ -292,6 +325,7 @@ impl WebFetchTool {
         &self,
         target: &ResolvedWebFetchTarget,
         timeout: Duration,
+        user_agent: &HeaderValue,
     ) -> reqwest::Result<reqwest::Client> {
         // Negotiate the encodings `http_decode` can decode. reqwest's own
         // compression features are intentionally disabled (they'd unify across
@@ -306,7 +340,7 @@ impl WebFetchTool {
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("ZeroClaw/0.1 (web_fetch)")
+            .user_agent(user_agent.clone())
             .default_headers(default_headers);
         pin_resolved_host(builder, target).build()
     }
@@ -330,8 +364,9 @@ impl WebFetchTool {
         &self,
         first: ResolvedWebFetchTarget,
         timeout_secs: u64,
+        user_agent: HeaderValue,
     ) -> RedirectedFetch {
-        self.fetch_following_redirects_with(first, timeout_secs, |url| async move {
+        self.fetch_following_redirects_with(first, timeout_secs, user_agent, |url| async move {
             self.resolve_target(&url).await
         })
         .await
@@ -347,6 +382,7 @@ impl WebFetchTool {
         &self,
         first: ResolvedWebFetchTarget,
         timeout_secs: u64,
+        user_agent: HeaderValue,
         resolve: R,
     ) -> RedirectedFetch
     where
@@ -365,7 +401,7 @@ impl WebFetchTool {
             if remaining.is_zero() {
                 return timed_out();
             }
-            let client = match self.build_pinned_client(&target, remaining) {
+            let client = match self.build_pinned_client(&target, remaining, &user_agent) {
                 Ok(client) => client,
                 Err(e) => {
                     return RedirectedFetch::failed(format!("Failed to build HTTP client: {e}"));
@@ -735,6 +771,12 @@ impl Tool for WebFetchTool {
             });
         }
 
+        // Resolve once before DNS. A bad live update must not contact the site
+        // or trigger Firecrawl, and redirects must keep the same identity.
+        let user_agent = match self.user_agent.resolve() {
+            Ok(header) => header,
+            Err(error) => return Ok(ToolResult::err(error.to_string())),
+        };
         let target = match self.resolve_target(url).await {
             Ok(v) => v,
             Err(e) => {
@@ -764,7 +806,9 @@ impl Tool for WebFetchTool {
             result: mut standard_result,
             page_url,
             redirect_refused,
-        } = self.fetch_following_redirects(target, timeout_secs).await;
+        } = self
+            .fetch_following_redirects(target, timeout_secs, user_agent)
+            .await;
         if let Some(variable) = ignored_environment_proxy
             && !standard_result.success
         {
@@ -1787,6 +1831,7 @@ mod tests {
         assert!(result.success, "error={:?}", result.error);
 
         let seen = server.received_requests().await.unwrap();
+        assert_eq!(seen[0].headers["user-agent"], "ZeroClaw/0.1 (web_fetch)");
         let negotiated: Vec<String> = seen
             .iter()
             .flat_map(|request| request.headers.get_all("accept-encoding"))
@@ -2364,6 +2409,10 @@ mod tests {
         .unwrap()
     }
 
+    fn user_agent() -> HeaderValue {
+        WebFetchConfig::default_user_agent()
+    }
+
     fn pinned_target(server: &CountingServer) -> ResolvedWebFetchTarget {
         ResolvedWebFetchTarget {
             url: format!("http://pinned.invalid:{}/", server.addr.port()),
@@ -2415,7 +2464,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(pinned_target(&server_a), 5)
+            .fetch_following_redirects(pinned_target(&server_a), 5, user_agent())
             .await;
 
         assert!(fetch.result.success, "error={:?}", fetch.result.error);
@@ -2439,7 +2488,7 @@ mod tests {
         // No private hosts allowed: the loopback target must be refused.
         let tool = redirect_test_tool(vec![]);
         let fetch = tool
-            .fetch_following_redirects(pinned_target(&server_a), 5)
+            .fetch_following_redirects(pinned_target(&server_a), 5, user_agent())
             .await;
 
         assert_eq!(server_a.hits(), 1);
@@ -2469,7 +2518,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec![]);
         let fetch = tool
-            .fetch_following_redirects(pinned_target(&server), 5)
+            .fetch_following_redirects(pinned_target(&server), 5, user_agent())
             .await;
 
         assert!(fetch.redirect_refused);
@@ -2501,7 +2550,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(loopback_target(&server), 5)
+            .fetch_following_redirects(loopback_target(&server), 5, user_agent())
             .await;
 
         assert!(fetch.result.success, "error={:?}", fetch.result.error);
@@ -2518,7 +2567,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(loopback_target(&server), 5)
+            .fetch_following_redirects(loopback_target(&server), 5, user_agent())
             .await;
 
         assert!(fetch.redirect_refused);
@@ -2547,7 +2596,7 @@ mod tests {
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let started = std::time::Instant::now();
         let fetch = tool
-            .fetch_following_redirects_with(pinned_target(&server_a), 1, |url| {
+            .fetch_following_redirects_with(pinned_target(&server_a), 1, user_agent(), |url| {
                 let lookups = Arc::clone(&lookups);
                 async move {
                     lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2588,7 +2637,7 @@ mod tests {
 
         let tool = redirect_test_tool(vec!["127.0.0.1"]);
         let fetch = tool
-            .fetch_following_redirects(loopback_target(&server), 0)
+            .fetch_following_redirects(loopback_target(&server), 0, user_agent())
             .await;
 
         assert!(!fetch.result.success);
@@ -2691,11 +2740,16 @@ mod tests {
         let fetch = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
             .scope(
                 Some(Arc::new(LinkProvenance::new())),
-                tool.fetch_following_redirects_with(pinned_target(&server_a), 5, |url| {
-                    lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let tool = &tool;
-                    async move { tool.resolve_target(&url).await }
-                }),
+                tool.fetch_following_redirects_with(
+                    pinned_target(&server_a),
+                    5,
+                    user_agent(),
+                    |url| {
+                        lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let tool = &tool;
+                        async move { tool.resolve_target(&url).await }
+                    },
+                ),
             )
             .await;
         assert_eq!(server_a.hits(), 1);
@@ -2744,7 +2798,7 @@ mod tests {
         let fetch = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
             .scope(
                 Some(Arc::new(LinkProvenance::new())),
-                tool.fetch_following_redirects(loopback_target(&server), 5),
+                tool.fetch_following_redirects(loopback_target(&server), 5, user_agent()),
             )
             .await;
         assert!(fetch.result.success, "{:?}", fetch.result.error);
@@ -2773,7 +2827,9 @@ mod tests {
 
         zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
             .scope(Some(Arc::clone(&store)), async {
-                let fetch = tool.fetch_following_redirects(requested, 5).await;
+                let fetch = tool
+                    .fetch_following_redirects(requested, 5, user_agent())
+                    .await;
                 assert!(fetch.result.success, "{:?}", fetch.result.error);
                 let page_url = fetch.page_url.expect("a page was served");
                 assert_eq!(page_url, page);
@@ -3113,164 +3169,146 @@ mod tests {
         );
     }
 
-    // ── Item 2: double-failure returns original standard result ───────
+    async fn mock_firecrawl(
+        server: &wiremock::MockServer,
+        url: &str,
+        response: wiremock::ResponseTemplate,
+    ) -> FirecrawlConfig {
+        use wiremock::Mock;
+        use wiremock::matchers::{body_partial_json, method, path};
+
+        Mock::given(method("POST"))
+            .and(path("/scrape"))
+            .and(body_partial_json(json!({ "url": url })))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+
+        FirecrawlConfig {
+            enabled: true,
+            // Cargo supplies a non-secret value without mutating the process environment.
+            api_key_env: "CARGO_PKG_NAME".into(),
+            api_url: server.uri(),
+            ..FirecrawlConfig::default()
+        }
+    }
 
     #[tokio::test]
     async fn execute_double_failure_returns_original_result() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let addr = server.address();
-
-        // Standard fetch returns 403 (failure)
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&server)
-            .await;
-
-        // Ensure Firecrawl API key env is missing so fallback also fails
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::remove_var("FIRECRAWL_DOUBLE_FAIL_KEY") };
-
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let tool = WebFetchTool::new(
-            security,
-            vec!["*".into()],
-            vec![],
-            500_000,
-            30,
-            FirecrawlConfig {
-                enabled: true,
-                api_key_env: "FIRECRAWL_DOUBLE_FAIL_KEY".into(),
-                api_url: format!("http://{addr}"),
-                ..FirecrawlConfig::default()
-            },
-            vec![],
-            vec![],
-        )
-        .unwrap();
-
-        // Bypass SSRF-guarded execute() — call standard_fetch + fallback
-        // logic directly so wiremock on 127.0.0.1 is reachable.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = format!("http://{addr}/page");
-        let standard_result = tool.standard_fetch(&client, &url).await;
-
-        // standard_fetch should fail with 403
-        assert!(!standard_result.success);
-        assert!(tool.should_fallback_to_firecrawl(&standard_result, false));
-
-        // Firecrawl fallback should also fail (missing API key)
-        let firecrawl_result = Box::pin(tool.fetch_via_firecrawl(&url)).await;
-        assert!(
-            firecrawl_result.is_err() || !firecrawl_result.as_ref().unwrap().success,
-            "Expected Firecrawl fallback to fail without API key"
-        );
-
-        // The orchestration should return the original 403 error
-        assert!(
-            standard_result
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("403"),
-            "Expected original HTTP 403 error, got: {:?}",
-            standard_result.error
-        );
-    }
-
-    // ── Item 3: end-to-end fallback orchestration in execute() ───────
-
-    #[tokio::test]
-    async fn execute_falls_back_to_firecrawl_on_short_body() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // Standard-fetch server: returns a very short body (JS-only placeholder)
-        let standard_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("<html><body>Loading...</body></html>")
-                    .insert_header("content-type", "text/html"),
-            )
-            .mount(&standard_server)
-            .await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        // Both an unsuccessful Firecrawl result and a response parsing error
+        // must leave the original HTTP failure intact.
+        for fallback in [
+            ResponseTemplate::new(502),
+            ResponseTemplate::new(200).set_body_string("invalid JSON"),
+        ] {
+            let server = MockServer::start().await;
+            let url = format!("{}/page", server.uri());
+            Mock::given(method("GET"))
+                .and(path("/page"))
+                .respond_with(ResponseTemplate::new(403))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        // Firecrawl server: returns rich markdown content
-        let firecrawl_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/scrape"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "success": true,
-                "data": {
-                    "markdown": "# Real Content\n\nThis is the full page content extracted by Firecrawl, with enough text to be clearly above the minimum body length threshold."
-                }
-            })))
-            .mount(&firecrawl_server)
-            .await;
+            let mut tool =
+                test_tool_with_private_hosts(vec!["127.0.0.1"], vec![], vec!["127.0.0.1"]);
+            tool.firecrawl = mock_firecrawl(&server, &url, fallback).await;
+            let result = tool.execute(json!({ "url": url })).await.unwrap();
 
-        // Set up API key env var for this test
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::set_var("FIRECRAWL_E2E_TEST_KEY", "test-key-12345") };
+            assert!(!result.success);
+            assert!(result.output.is_empty());
+            let error = result.error.expect("original HTTP error");
+            assert!(error.starts_with("HTTP 403 Forbidden"), "{error}");
+        }
+    }
 
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let standard_addr = standard_server.address();
-        let firecrawl_addr = firecrawl_server.address();
-        let tool = WebFetchTool::new(
-            security,
-            vec!["*".into()],
-            vec![],
-            500_000,
-            30,
-            FirecrawlConfig {
-                enabled: true,
-                api_key_env: "FIRECRAWL_E2E_TEST_KEY".into(),
-                api_url: format!("http://{firecrawl_addr}"),
-                ..FirecrawlConfig::default()
-            },
-            vec![],
-            vec![],
-        )
-        .unwrap();
-
-        // Bypass SSRF-guarded execute() — call standard_fetch + fallback
-        // logic directly so wiremock on 127.0.0.1 is reachable.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = format!("http://{standard_addr}/page");
-        let standard_result = tool.standard_fetch(&client, &url).await;
-
-        // Standard fetch returns short body, should trigger fallback
-        assert!(tool.should_fallback_to_firecrawl(&standard_result, false));
-
-        // Firecrawl fallback should succeed with rich content
-        let result = Box::pin(tool.fetch_via_firecrawl(&url)).await.unwrap();
-
-        assert!(result.success, "Expected successful Firecrawl fallback");
+    #[tokio::test]
+    async fn invalid_user_agent_cannot_trigger_a_request_or_firecrawl() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let site = wiremock::MockServer::start().await;
+        let fallback = wiremock::MockServer::start().await;
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.web_fetch.user_agent = Some("invalid\r\nX-Extra: private-value".into());
         assert!(
-            result.output.contains("Real Content"),
-            "Expected Firecrawl markdown content, got: {}",
-            result.output
+            redirect_test_tool(vec!["127.0.0.1"])
+                .with_user_agent_config(&config.web_fetch, None)
+                .is_err()
         );
 
-        // Clean up env var
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::remove_var("FIRECRAWL_E2E_TEST_KEY") };
+        let live = zeroclaw_config::live::LiveConfig::new(Default::default());
+        let mut tool = redirect_test_tool(vec!["127.0.0.1"])
+            .with_user_agent_config(&config.web_fetch, Some(live.handle()))
+            .unwrap();
+        tool.firecrawl.api_url = fallback.uri();
+        tool.firecrawl.api_key_env = "CARGO_PKG_NAME".into();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        let result = tool.execute(json!({"url": site.uri()})).await.unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("web_fetch.user_agent"));
+        assert!(!error.contains("private-value"));
+        assert!(site.received_requests().await.unwrap().is_empty());
+        assert!(fallback.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_falls_back_to_firecrawl_on_short_body() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = MockServer::start().await;
+        let url = format!("{}/page", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .and(header("user-agent", "DocsBot/2.0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("<html><body>Loading...</body></html>", "text/html"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        // An HTTP error also triggers fallback. First prove that the same
+        // page succeeds with only a short placeholder when Firecrawl is off.
+        let mut tool = test_tool_with_private_hosts(vec!["127.0.0.1"], vec![], vec!["127.0.0.1"])
+            .with_user_agent_config(
+                &WebFetchConfig {
+                    user_agent: Some("DocsBot/2.0".into()),
+                    ..WebFetchConfig::default()
+                },
+                None,
+            )
+            .unwrap();
+        let standard = tool.execute(json!({ "url": url })).await.unwrap();
+        assert!(standard.success, "error={:?}", standard.error);
+        assert_eq!(standard.output.trim(), "Loading...");
+
+        let markdown = "# Real Content\n\nThe rendered page.";
+        tool.firecrawl = mock_firecrawl(
+            &server,
+            &url,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "data": { "markdown": markdown }
+            })),
+        )
+        .await;
+        let result = tool.execute(json!({ "url": url })).await.unwrap();
+
+        assert!(result.success, "error={:?}", result.error);
+        assert_eq!(result.output, markdown);
+        assert!(result.error.is_none());
+
+        let requests = server.received_requests().await.unwrap();
+        let scrape = requests.iter().find(|r| r.url.path() == "/scrape").unwrap();
+        assert!(!scrape.headers.contains_key("user-agent"));
     }
 
     // ── Allowed private hosts ─────────────────────────────────────
