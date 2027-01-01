@@ -2459,7 +2459,9 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("commentllm", "CommentLLM", false),
             ("droprouter", "DropRouter", false),
             ("gutsverse", "Guts Verse", false),
+            ("anubisrouter", "Anubis Router", false),
             ("synap402", "Synap", false),
+            ("oaklm", "OakLM", false),
             ("gmicloud", "GMI Cloud", false),
             ("aiapi_network", "AI API (aiapi.network)", false),
             ("moonshot", "Moonshot", false),
@@ -3193,6 +3195,94 @@ model = "{MODEL}"
         assert!(
             create_model_provider("inference_net", Some("provider-test-credential")).is_ok(),
             "Inference.net should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn anubisrouter_provider_lists_models_and_chats_with_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "deepseek/deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "anubisrouter" && provider.display_name == "Anubis Router"
+        }));
+        assert_eq!(
+            default_model_provider_url("anubisrouter"),
+            Some("https://api.anubisrouter.com/v1")
+        );
+
+        let server = MockServer::start().await;
+        let base_url = format!("{}/v1", server.uri());
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.anubisrouter.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.anubisrouter["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let configured = create_model_provider_from_ref_with_model(&config, "anubisrouter.default")
+            .expect("Anubis Router should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![MODEL.to_owned()]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
+        );
+    }
+
+    #[test]
+    fn oaklm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let oaklm = providers
+            .iter()
+            .find(|provider| provider.name == "oaklm")
+            .expect("OakLM provider should be listed");
+        assert_eq!(oaklm.display_name, "OakLM");
+        assert_eq!(canonicalize_v2_model_provider_name("oaklm"), "oaklm");
+        assert_eq!(
+            default_model_provider_url("oaklm"),
+            Some("https://api.oaklm.com/v1")
+        );
+        assert!(
+            create_model_provider("oaklm", Some("provider-test-credential")).is_ok(),
+            "OakLM should construct through the OpenAI-compatible family factory"
         );
     }
 

@@ -14371,6 +14371,7 @@ dependencies = [
  "zeroclaw-providers",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-tools",
  "zerocode",
 ]
 
@@ -15673,6 +15674,7 @@ dependencies = [
  "glob",
  "hex",
  "hpke",
+ "html5ever 0.40.1",
  "image",
  "infer 0.19.0",
  "libc",

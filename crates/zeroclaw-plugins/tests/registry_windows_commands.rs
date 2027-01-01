@@ -38,17 +38,17 @@ impl Fixture {
         // compiler invocation and no batch-file approximation of native argv.
         let fixture = std::env::var_os("ZEROCLAW_REGISTRY_ARGV_FIXTURE")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
+            .or_else(|| {
+                // How deep the test program sits below `target/debug`, where
+                // `examples` is, depends on the Cargo version.
                 std::env::current_exe()
                     .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("examples/registry_argv_fixture.exe")
-            });
-        let fixture = std::fs::canonicalize(fixture)
+                    .ancestors()
+                    .map(|dir| dir.join("examples/registry_argv_fixture.exe"))
+                    .find(|path| path.is_file())
+            })
             .expect("build registry_argv_fixture example before native shell tests");
+        let fixture = std::fs::canonicalize(fixture).unwrap();
         assert_eq!(
             fixture.extension().and_then(|ext| ext.to_str()),
             Some("exe")

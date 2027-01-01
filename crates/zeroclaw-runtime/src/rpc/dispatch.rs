@@ -49770,7 +49770,9 @@ mod tests {
             }
         }
 
-        let after = dispatcher.ctx.config.read().clone();
+        // Borrow the live config so each new provider slot does not grow a second
+        // full Config on the test stack. No await follows this read.
+        let after = dispatcher.ctx.config.read();
         for ((path, _), before) in RPC_REPLAY_SECRETS.iter().zip(&before) {
             assert!(
                 stored_config_value(&after, path) == *before,

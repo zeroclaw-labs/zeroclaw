@@ -698,6 +698,10 @@ impl SopPane {
         self.request_list_refresh(false);
     }
 
+    pub(crate) fn finish_pan(&mut self) {
+        self.pan_drag = None;
+    }
+
     pub(crate) fn on_pane_blur(&mut self) {
         if self.list_refresh_rx.is_some() {
             self.list_refresh_stale_on_refocus = true;
@@ -1047,7 +1051,7 @@ impl SopPane {
                     self.pan_y = (base_y as i32 - dy).clamp(0, u16::MAX as i32) as u16;
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) => self.pan_drag = None,
+            MouseEventKind::Up(MouseButton::Left) => self.finish_pan(),
             MouseEventKind::ScrollUp => self.select_prev(),
             MouseEventKind::ScrollDown => self.select_next(),
             _ => {}
