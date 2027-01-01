@@ -32672,6 +32672,14 @@ impl Config {
     ) -> Result<Option<crate::api_error::ConfigApiError>> {
         let mut candidate = self.clone();
         candidate.set_prop_persistent(name, value_str)?;
+        // An incomplete channel can stop whole-config validation before it
+        // reaches this field, and the staged-write probe may not clear it.
+        if name == "web_fetch.user_agent" {
+            candidate
+                .web_fetch
+                .user_agent_header()
+                .map_err(crate::api_error::ConfigApiError::from_validation)?;
+        }
         // Check edited channel references even when an incomplete agent or an
         // unrelated earlier error would prevent validate_agent from reaching them.
         if let Some(alias) = name
@@ -69805,6 +69813,63 @@ model_provider = \"ollama.default\"
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains(key), "{error}");
         }
+    }
+
+    #[test]
+    async fn web_fetch_user_agent_rejects_invalid_edit_with_incomplete_telegram_alias() {
+        let raw = b"schema_version = 4\n[channels.telegram.default]\nenabled = true\n[web_fetch]\nuser_agent = \"DocsBot/1.0\"\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw).await;
+        let pre_existing =
+            crate::api_error::ConfigApiError::from_validation(config.validate().unwrap_err());
+        assert_eq!(
+            pre_existing.path.as_deref(),
+            Some("channels.telegram.default.bot_token")
+        );
+        let dirty_before = config.dirty_paths.clone();
+
+        let key = "web_fetch.user_agent";
+        let error = config
+            .set_prop_persistent_validated(key, "bad\nsynthetic-header-value")
+            .expect_err("an incomplete Telegram alias cannot mask an invalid header");
+        let api_error = error
+            .downcast_ref::<crate::api_error::ConfigApiError>()
+            .unwrap();
+        assert_eq!(
+            api_error.code,
+            crate::api_error::ConfigApiCode::InvalidFormat
+        );
+        assert_eq!(api_error.path.as_deref(), Some(key));
+        assert!(!error.to_string().contains("synthetic-header-value"));
+        assert_eq!(config.web_fetch.user_agent.as_deref(), Some("DocsBot/1.0"));
+        assert_eq!(config.dirty_paths, dirty_before);
+
+        config.save_dirty().await.unwrap();
+        assert_eq!(fs::read(path).await.unwrap(), raw);
+    }
+
+    #[test]
+    async fn web_fetch_user_agent_accepts_valid_edit_with_incomplete_telegram_alias() {
+        let raw = b"schema_version = 4\n[channels.telegram.default]\nenabled = true\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw).await;
+        let warning = config
+            .set_prop_persistent_validated("web_fetch.user_agent", "DocsBot/2.0")
+            .expect("the valid write must succeed")
+            .expect("the pre-existing Telegram problem must be reported");
+        assert_eq!(
+            warning.path.as_deref(),
+            Some("channels.telegram.default.bot_token")
+        );
+        config.save_dirty().await.unwrap();
+
+        let saved: Config = toml::from_str(&fs::read_to_string(path).await.unwrap()).unwrap();
+        assert_eq!(saved.web_fetch.user_agent_header().unwrap(), "DocsBot/2.0");
+        assert!(saved.channels.telegram["default"].enabled);
+
+        let warning = config
+            .set_prop_persistent_validated("channels.telegram.default.enabled", "false")
+            .expect("disabling the incomplete alias must remain possible");
+        assert!(warning.is_none());
+        config.validate().unwrap();
     }
 
     #[test]

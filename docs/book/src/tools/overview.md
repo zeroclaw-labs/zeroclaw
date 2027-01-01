@@ -228,6 +228,8 @@ Search providers and the optional Firecrawl fallback use separate clients.
 The tool still takes just a URL. A published change takes effect on the next
 fetch. Reload after editing the file directly.
 
+`zeroclaw config set web_fetch.user_agent` rejects an invalid value without changing the saved setting, even if an unrelated config section is already incomplete.
+
 ### DuckDuckGo HTML and Lite
 
 On builds with `tools-external`, the default `duckduckgo` provider sends
