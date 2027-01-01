@@ -321,8 +321,7 @@ fn unpriced_tokens_for_usage(
     unpriced_usage(rates, input_tokens, cached_input_tokens, 0, output_tokens).tokens
 }
 
-/// A model with token usage whose ledger records explicitly report that one
-/// or more token-bearing pricing dimensions were unavailable.
+/// A model label and the number of tokens whose cost could not be determined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnpricedModel {
     pub model: String,

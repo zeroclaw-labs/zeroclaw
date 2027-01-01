@@ -324,10 +324,12 @@ request.
 **`zeroclaw status` says pricing is unavailable even though some rates are configured.**
 Pricing is resolved per token-bearing dimension. For example, an input rate
 does not price output tokens, and a cached-input rate does not price uncached
-input. Add the dimensions named by the runtime warning. A configured `0.0`
-input or output rate is a valid free rate and does not trigger the status
-warning; a configured `0.0` cached-input rate bills cached tokens at the
-standard input rate and does not trigger it either.
+input. If the runtime logs a `missing_pricing` warning, add the rate dimensions
+it names. Usage with an unidentified model or unknown chargeability produces
+no `missing_pricing` warning and stays unpriced even with rates configured.
+A configured `0.0` input or output rate is a valid free rate and does not
+trigger the status warning. A configured `0.0` cached-input rate falls back to
+the standard input rate.
 
 **Drift detected against `cost.rates.*` paths after save.** A pre
 v0.8.0 daemon mangled hyphenated HashMap keys in the dirty-save path,
