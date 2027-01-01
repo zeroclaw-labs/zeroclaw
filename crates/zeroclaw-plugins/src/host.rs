@@ -979,8 +979,7 @@ impl PluginHost {
                     return Ok(Vec::new());
                 }
                 Err(error) => {
-                    let _ = held.finish(root);
-                    return Err(error);
+                    return Err(finish_refused_remove(&self.plugins_dir, root, held, error));
                 }
             }
             #[cfg(test)]
@@ -992,10 +991,7 @@ impl PluginHost {
                 // `name`, not where it came from, and refuses while something
                 // occupies `name`.
                 return Err(match held.publish(root, &entry) {
-                    Ok(()) => {
-                        let _ = held.finish(root);
-                        error
-                    }
+                    Ok(()) => finish_refused_remove(&self.plugins_dir, root, held, error),
                     Err(restore) => {
                         self.loaded.remove(name);
                         PluginError::RecoveryRetained {
@@ -3302,6 +3298,28 @@ fn finish_naming_entry(
             ),
         },
     })
+}
+
+/// Finish `tx` after refusing a remove, preserving the original refusal when
+/// the transaction entry was cleaned up, and naming the entry when cleanup
+/// failed. A namespace change still refuses as one.
+fn finish_refused_remove(
+    plugins_dir: &Path,
+    root: &recovery::Root,
+    tx: recovery::Transaction,
+    refusal: PluginError,
+) -> PluginError {
+    let entry = plugins_dir.join(&tx.entry).display().to_string();
+    match tx.finish(root) {
+        Ok(()) => refusal,
+        Err(error @ PluginError::NamespaceChanged(_)) => error,
+        Err(error) => PluginError::RecoveryRetained {
+            path: entry,
+            reason: format!(
+                "{refusal}; only the transaction entry is left, and it could not be removed: {error}"
+            ),
+        },
+    }
 }
 
 /// The directory a manifest path names its package in: its parent, or the

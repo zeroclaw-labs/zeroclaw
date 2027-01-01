@@ -960,6 +960,99 @@ fn a_refusal_that_put_the_package_back_but_could_not_finish_names_the_entry() {
     assert!(root.path().join("race/manifest.toml").is_file());
 }
 
+/// A loaded remove whose claim fails refuses before the package moves. If the
+/// transaction entry cannot be cleared afterwards, the refusal names that
+/// entry and keeps the original claim error in the reason.
+#[test]
+fn a_loaded_remove_whose_claim_fails_and_cannot_finish_names_the_entry() {
+    let root = tempfile::tempdir().unwrap();
+    loaded_elsewhere(root.path());
+    let paused = Paused::start(root.path(), "rename-before-move", "remove");
+    let claim = tests::dir_entries(root.path())
+        .into_iter()
+        .find(|p| p.contains("recovering-v1"))
+        .unwrap();
+    std::fs::write(root.path().join(&claim).join("package"), b"occupied").unwrap();
+    let output = paused.resume();
+    assert!(
+        output.contains("RecoveryRetained") && output.contains(&claim),
+        "{output}"
+    );
+    assert!(
+        output.contains("only the transaction entry is left")
+            && output.to_ascii_lowercase().contains("exist"),
+        "{output}"
+    );
+    assert!(root.path().join("legacy-dir/plugin.wasm").is_file());
+    assert_eq!(
+        std::fs::read(root.path().join(&claim).join("package")).unwrap(),
+        b"occupied"
+    );
+}
+
+/// A loaded remove stopped after its claim finds a changed generation, puts it
+/// back, then cannot clear the transaction entry. The refusal names the entry
+/// and still carries the original namespace-change reason.
+#[test]
+fn a_loaded_remove_whose_put_back_cannot_finish_names_the_entry() {
+    let root = tempfile::tempdir().unwrap();
+    loaded_elsewhere(root.path());
+    let paused = Paused::start(root.path(), "loaded-after-claim", "remove");
+    let claim = tests::dir_entries(root.path())
+        .into_iter()
+        .find(|p| p.contains("recovering-v1"))
+        .unwrap();
+    std::fs::write(
+        root.path().join(&claim).join("package/plugin.wasm"),
+        b"\0asm changed",
+    )
+    .unwrap();
+    std::fs::write(root.path().join(&claim).join("stray"), b"stray").unwrap();
+    let output = paused.resume();
+    assert!(
+        output.contains("RecoveryRetained") && output.contains(&claim),
+        "{output}"
+    );
+    assert!(
+        output.contains("changed after this host loaded it"),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("legacy-dir/plugin.wasm")).unwrap(),
+        b"\0asm changed"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join(&claim).join("stray")).unwrap(),
+        b"stray"
+    );
+}
+
+/// A namespace change while finishing a refusal still reports
+/// `NamespaceChanged` instead of being folded into `RecoveryRetained`.
+#[cfg(unix)]
+#[test]
+fn a_namespace_change_while_finishing_a_refusal_stays_namespace_changed() {
+    let outer = tempfile::tempdir().unwrap();
+    let plugins = outer.path().join("plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    let root = recovery::Root::open(&plugins).unwrap();
+    let _guard = root.lock().unwrap();
+    let tx = root.transaction("race", "recovering").unwrap();
+    std::fs::rename(&plugins, outer.path().join("moved")).unwrap();
+    std::fs::create_dir(&plugins).unwrap();
+
+    let verdict = finish_refused_remove(
+        &plugins,
+        &root,
+        tx,
+        PluginError::NamespaceChanged("original".into()),
+    );
+    assert!(
+        matches!(verdict, PluginError::NamespaceChanged(_)),
+        "{verdict:?}"
+    );
+}
+
 /// An install that published its package but could not clear its stage has
 /// still installed it: only the stage's entry is left, for the stage sweep.
 #[test]
