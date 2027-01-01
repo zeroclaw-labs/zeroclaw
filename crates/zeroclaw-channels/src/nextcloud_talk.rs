@@ -838,9 +838,9 @@ fn render_rich_message(message: &str, parameters: Option<&serde_json::Value>) ->
         let resolved = after
             .find(['{', '}'])
             .and_then(|end| {
-                after[end..]
-                    .strip_prefix('}')
-                    .map(|tail| (&after[..end], tail))
+                let key = after.get(..end)?;
+                let tail = after.get(end..)?.strip_prefix('}')?;
+                Some((key, tail))
             })
             .and_then(|(key, tail)| {
                 let name = parameters
