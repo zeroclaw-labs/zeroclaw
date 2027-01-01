@@ -8837,11 +8837,11 @@ mod tests {
     #[tokio::test]
     async fn git_diff_decodes_quoted_file_names() {
         let tmp = TempDir::new().unwrap();
-        bootstrap_repo(tmp.path(), &["notes.txt", "r\u{e9}sum\u{e9} \"v2\".txt"]).await;
+        bootstrap_repo(tmp.path(), &["notes.txt", "r\u{e9}sum\u{e9} v2.txt"]).await;
         let root = tmp.path().canonicalize().unwrap();
         run_git(&root, &["config", "core.quotePath", "true"]);
         std::fs::write(root.join("notes.txt"), "changed").unwrap();
-        std::fs::write(root.join("r\u{e9}sum\u{e9} \"v2\".txt"), "changed").unwrap();
+        std::fs::write(root.join("r\u{e9}sum\u{e9} v2.txt"), "changed").unwrap();
 
         let tool = test_tool(&root);
         let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
@@ -8855,11 +8855,41 @@ mod tests {
             .map(|hunk| hunk["file"].as_str().unwrap())
             .collect();
         files.dedup();
-        assert_eq!(
-            files,
-            ["notes.txt", "r\u{e9}sum\u{e9} \"v2\".txt"],
-            "{parsed}"
-        );
+        assert_eq!(files, ["notes.txt", "r\u{e9}sum\u{e9} v2.txt"], "{parsed}");
+    }
+
+    // Names with a literal `"` can't be created on Windows, so the escaped
+    // quote and control-character cases are checked against the header
+    // parser directly instead of through a real repository.
+    #[test]
+    fn diff_git_header_path_decodes_escaped_quotes_and_controls() {
+        let cases = [
+            (
+                r#"diff --git "a/say \"hi\".txt" "b/say \"hi\".txt""#,
+                "say \"hi\".txt",
+            ),
+            (
+                r#"diff --git "a/r\303\251sum\303\251 \"v2\".txt" "b/r\303\251sum\303\251 \"v2\".txt""#,
+                "r\u{e9}sum\u{e9} \"v2\".txt",
+            ),
+            (r#"diff --git "a/tab\there" "b/tab\there""#, "tab\there"),
+            (
+                r#"diff --git "a/back\\slash" "b/back\\slash""#,
+                "back\\slash",
+            ),
+            (
+                r#"diff --git a/plain.txt "b/re\"named\".txt""#,
+                "re\"named\".txt",
+            ),
+            (r#"diff --git "a/was\"quoted\"" b/plain.txt"#, "plain.txt"),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                GitOperationsTool::diff_git_header_path(line).as_deref(),
+                Some(expected),
+                "{line}"
+            );
+        }
     }
 
     #[tokio::test]
