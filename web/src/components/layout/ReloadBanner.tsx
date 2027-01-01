@@ -36,7 +36,7 @@ export default function ReloadBanner() {
   const location = useLocation();
   // Whether the in-UI reload action can actually succeed from this origin.
   // When false (remote host, pairing off) we drop the dead button and reword
-  // the notice to point the operator at the CLI / a loopback session.
+  // the notice to point the operator at a daemon restart / a loopback session.
   const reloadAvailable = useReloadAvailable();
 
   // Poll only while the tab is visible (no background churn); re-arm on reload.
@@ -122,7 +122,7 @@ export default function ReloadBanner() {
         {!reloadAvailable && (
           <p className="text-xs mt-1 text-pc-text-muted">
             {t('reload_banner.remote_note_prefix')}{' '}
-            <code className="font-mono">zeroclaw reload</code>
+            <code className="font-mono">zeroclaw service restart</code>
             {t('reload_banner.remote_note_suffix')}
           </p>
         )}
