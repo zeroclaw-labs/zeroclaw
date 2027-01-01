@@ -62,6 +62,13 @@ zc-app-reload-bullet-provider = { "  " }• Provider clients pick up new API key
 zc-app-reload-socket-note = The RPC socket will briefly drop. The TUI will reconnect.
 zc-app-quit-prompt = Quit zerocode?
 zc-app-quit-explainer = The TUI closes. The daemon keeps running; reconnect anytime.
+zc-app-relogin-title = OIDC session ended
+zc-app-relogin-body = The daemon requires authentication again ({ $reason }). Log in again to reconnect, or exit zerocode.
+zc-app-relogin-login = { $chords } = log in again
+zc-app-relogin-exit = { $chords } = exit
+zc-app-relogin-retry = Sign-in or reconnect failed. Your drafts and queued messages are still here. Try again or exit.
+zc-app-relogin-status = Authentication required
+zc-app-auth-required-status = Daemon unavailable — restart required ({ $reason })
 zc-app-reload-status-signalled = Daemon reload signalled — reconnecting…
 zc-app-reload-confirm-row = { $confirm_chord } = reload   { $cancel_chord } = cancel
 zc-error-daemon-version-mismatch = Version mismatch: zerocode is { $client_version } but the daemon is { $server_version }. Rebuild and restart the daemon from the same checkout as zerocode.

@@ -900,6 +900,12 @@ struct DrainHandle {
     output: Arc<std::sync::Mutex<DrainOutput>>,
 }
 
+impl Drop for DrainHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[derive(Clone, Default)]
 struct DrainOutput {
     bytes: Vec<u8>,
@@ -941,7 +947,7 @@ async fn finish_drain(mut drain: DrainHandle) -> DrainOutput {
         .is_err()
     {
         drain.task.abort();
-        let _ = drain.task.await;
+        let _ = (&mut drain.task).await;
     }
 
     drain
@@ -4243,5 +4249,24 @@ mod shell_grammar_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_drain_handle_aborts_reader_task() {
+        let (_writer, reader) = tokio::io::duplex(64);
+        let handle = spawn_drain(Some(reader), 1024);
+        let abort_handle = handle.task.abort_handle();
+        assert!(!abort_handle.is_finished());
+        drop(handle);
+        for _ in 0..20 {
+            if abort_handle.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            abort_handle.is_finished(),
+            "dropping DrainHandle must abort its background reader task"
+        );
     }
 }

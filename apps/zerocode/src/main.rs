@@ -987,7 +987,14 @@ async fn run() -> anyhow::Result<()> {
         .logins
         .contains_key(selected_uri.as_deref().unwrap_or(""))
     {
-        login::renew_expired(&local_config_dir, &mut loaded_config, false, &cli).await?;
+        login::renew_expired(
+            &local_config_dir,
+            &mut loaded_config,
+            selected_uri.as_deref(),
+            false,
+            &cli,
+        )
+        .await?;
     }
     let credential_config_dir = selected_uri
         .as_deref()
@@ -1344,7 +1351,14 @@ async fn run() -> anyhow::Result<()> {
                     // refuse daemon-held refresh. A structured auth refusal
                     // permits one interactive sign-in, not a retry loop and
                     // never a TLS/transport downgrade.
-                    login::renew_expired(&local_config_dir, &mut loaded_config, true, &cli).await?;
+                    login::renew_expired(
+                        &local_config_dir,
+                        &mut loaded_config,
+                        selected_uri.as_deref(),
+                        true,
+                        &cli,
+                    )
+                    .await?;
                     let renewed_expires_at = selected_uri
                         .as_deref()
                         .and_then(|uri| loaded_config.connection.logins.get(uri))
@@ -1394,20 +1408,56 @@ async fn run() -> anyhow::Result<()> {
         enroll::maybe_renew(&rpc, &active_credentials).await;
     }
 
+    let relogin_available = selected_uri
+        .as_deref()
+        .is_some_and(|uri| loaded_config.connection.logins.contains_key(uri))
+        && matches!(&target, ConnectTarget::Wss(route)
+        if route.auth.can_refresh(
+            route.tls.client_cert_path.is_some() && route.tls.client_key_path.is_some()
+        ));
+    let open_sessions =
+        app::OpenSessionsLaunch::new(loaded_config.sidebar.restore_sessions, cli.fresh);
     let mut term = config_manager::init_terminal()?;
     TERMINAL_ACTIVE.store(true, Ordering::Relaxed);
 
-    let open_sessions =
-        app::OpenSessionsLaunch::new(loaded_config.sidebar.restore_sessions, cli.fresh);
     let result = run_until_exit(
         Arc::new(rpc),
         &mut term,
-        &target,
+        &mut target,
+        app::AppReconnectOptions {
+            state: cli.initial_reconnect_state(),
+            relogin_available,
+        },
         &local_config_dir,
         owned_daemon_pid,
         initial_leg,
         open_sessions,
-        cli.initial_reconnect_state(),
+        async |target: &mut ConnectTarget, prev_id: Option<&str>, prev_sig: Option<&str>| {
+            let ConnectTarget::Wss(route) = target else {
+                anyhow::bail!("interactive re-login requires a WSS route");
+            };
+            login::renew_expired(
+                &local_config_dir,
+                &mut loaded_config,
+                selected_uri.as_deref(),
+                true,
+                &cli,
+            )
+            .await?;
+            let renewed_expires_at = selected_uri
+                .as_deref()
+                .and_then(|uri| loaded_config.connection.logins.get(uri))
+                .and_then(|login| login.expires_at);
+            route.auth.replace_credentials(
+                loaded_config.connection.wss.auth_token.clone(),
+                loaded_config.connection.wss.auth_provider.clone(),
+                renewed_expires_at,
+                None,
+                false,
+            );
+            route.tls = login::tls_from(&loaded_config.connection.wss.tls);
+            route.connect_preferred(prev_id, prev_sig).await
+        },
         #[cfg(unix)]
         shutdown_signals
             .as_mut()
@@ -1415,53 +1465,48 @@ async fn run() -> anyhow::Result<()> {
     )
     .await;
 
-    TERMINAL_ACTIVE.store(false, Ordering::Relaxed);
-    config_manager::restore_terminal(&mut term)?;
+    if TERMINAL_ACTIVE.swap(false, Ordering::Relaxed) {
+        config_manager::restore_terminal(&mut term)?;
+    }
     result
 }
 
-/// Runs the TUI under Unix shutdown handlers so the terminal is restored on
-/// SIGINT, SIGTERM, SIGHUP, or SIGQUIT instead of dying mid-draw. `app::run` owns the full session
-/// lifecycle — including in-loop reconnection and recovery — and returns
-/// only when the user quits.
+/// Runs the session lifecycle under Unix shutdown handlers, including when
+/// re-login temporarily releases the terminal for the device/browser flow.
 async fn run_until_exit(
     rpc: Arc<client::RpcClient>,
     term: &mut config_manager::Term,
-    target: &ConnectTarget,
+    target: &mut ConnectTarget,
+    reconnect_options: app::AppReconnectOptions,
     config_dir: &std::path::Path,
     owned_daemon_pid: Option<u32>,
     initial_leg: ActiveLeg,
     open_sessions: app::OpenSessionsLaunch,
-    reconnect_state: app::SharedReconnectState,
+    renew_login: impl AsyncFnMut(
+        &mut ConnectTarget,
+        Option<&str>,
+        Option<&str>,
+    ) -> anyhow::Result<(client::RpcClient, ActiveLeg)>,
     #[cfg(unix)] shutdown_signals: &mut ShutdownSignals,
 ) -> anyhow::Result<()> {
-    let label = target.label();
-    let insecure_tls = target.insecure_tls();
-
+    let app = app::run(
+        rpc,
+        term,
+        reconnect_options,
+        config_dir,
+        target,
+        owned_daemon_pid,
+        initial_leg,
+        open_sessions,
+        renew_login,
+    );
     #[cfg(unix)]
-    {
-        tokio::select! {
-            r = app::run(rpc, term, &label, insecure_tls, reconnect_state, config_dir, target, owned_daemon_pid, initial_leg, open_sessions) => r.map(|_| ()),
-            _ = shutdown_signals.recv() => Ok(()),
-        }
-    }
+    return tokio::select! {
+        result = app => result,
+        _ = shutdown_signals.recv() => Ok(()),
+    };
     #[cfg(not(unix))]
-    {
-        app::run(
-            rpc,
-            term,
-            &label,
-            insecure_tls,
-            reconnect_state,
-            config_dir,
-            target,
-            owned_daemon_pid,
-            initial_leg,
-            open_sessions,
-        )
-        .await
-        .map(|_| ())
-    }
+    app.await
 }
 
 pub(crate) fn spawn_owned_ephemeral_daemon(

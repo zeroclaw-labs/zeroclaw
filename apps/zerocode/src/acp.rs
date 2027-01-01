@@ -50,6 +50,14 @@ impl Acp {
         self.inner.resume_entries()
     }
 
+    pub(crate) fn prepare_session_handoff(&mut self) {
+        self.inner.prepare_session_handoff();
+    }
+
+    pub(crate) fn adopt_session_handoff(&mut self) {
+        self.inner.adopt_session_handoff();
+    }
+
     pub(crate) fn commit_reconnect_handoff(&mut self) {
         self.inner.commit_reconnect_handoff();
     }

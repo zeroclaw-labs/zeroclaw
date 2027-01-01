@@ -437,6 +437,13 @@ keyactions! {
 }
 
 keyactions! {
+    pub enum ReloginAction ("relogin") {
+        LogInAgain [Chord::key(KeyCode::Enter), Chord::char('l'), Chord::char('L')] => "log in again",
+        Exit       [Chord::key(KeyCode::Esc), Chord::char('q'), Chord::char('Q')] => "exit",
+    }
+}
+
+keyactions! {
     pub enum FileExplorerAction ("file_explorer") {
         Up           [Chord::char('k'), Chord::key(KeyCode::Up)] => "prev",
         Down         [Chord::char('j'), Chord::key(KeyCode::Down)] => "next",
@@ -560,6 +567,7 @@ mod tests {
         assert_distinct_defaults::<GlobalAction>();
         assert_distinct_defaults::<ChatTabAction>();
         assert_distinct_defaults::<InputBarAction>();
+        assert_distinct_defaults::<ReloginAction>();
     }
 
     #[cfg(target_os = "macos")]

@@ -8,7 +8,8 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_tools::coding_cli::{
-    CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, host_native_program_for_command,
+    CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, capture_coding_cli_output,
+    host_native_program_for_command,
 };
 
 pub(crate) struct RuntimeCodingCliExecutor {
@@ -80,12 +81,7 @@ impl CodingCliExecutor for RuntimeCodingCliExecutor {
         for (key, value) in command.env {
             process.env(key, value);
         }
-        process.kill_on_drop(true);
-
-        tokio::time::timeout(Duration::from_secs(timeout_secs), process.output())
-            .await
-            .map_err(|_| CodingCliExecutionError::Timeout)?
-            .map_err(CodingCliExecutionError::Io)
+        capture_coding_cli_output(process, Duration::from_secs(timeout_secs)).await
     }
 }
 
@@ -406,6 +402,21 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).trim(),
             "hello; exit 7 sandboxed"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn runtime_executor_reaps_leader_even_with_descendant_holding_output() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(FakeRuntime {
+            seen_command: Arc::new(Mutex::new(None)),
+        });
+        let executor = RuntimeCodingCliExecutor::shared(runtime, Arc::new(NoopSandbox), true);
+        let mut command = CodingCliCommand::new("/bin/sh", workspace.path().to_path_buf(), 5);
+        command.args(["-c", "printf output; /bin/sleep 60 & exit 7"]);
+        let output = executor.output(command).await.unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"output");
     }
 
     #[tokio::test]

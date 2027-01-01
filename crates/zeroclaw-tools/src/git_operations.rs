@@ -1127,7 +1127,8 @@ impl GitOperationsTool {
         command
             .args(READ_GIT_CONFIG_OVERRIDES)
             .current_dir(Self::git_subprocess_current_dir(working_dir))
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
         Self::disable_filter_drivers(command.as_std_mut(), &filter_drivers);
         command.args(args);
         self.configure_git_environment(command.as_std_mut(), working_dir, false)?;
@@ -1578,7 +1579,8 @@ impl GitOperationsTool {
         command
             .args(["config", "--null", "--includes", "--get", key])
             .current_dir(Self::git_subprocess_current_dir(working_dir))
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
         self.configure_git_environment(command.as_std_mut(), working_dir, false)?;
         let output = command.output().await?;
         if !output.status.success() {
