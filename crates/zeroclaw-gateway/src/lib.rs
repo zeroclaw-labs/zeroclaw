@@ -787,7 +787,7 @@ pub struct AppState {
     /// Nextcloud Talk webhook secrets keyed by alias for signature verification.
     #[cfg(feature = "channel-nextcloud")]
     pub nextcloud_talk_webhook_secret: HashMap<String, Arc<str>>,
-    /// Gmail Pub/Sub push notification channel
+    /// Optional listener-backed Gmail channel supplied by an embedding host.
     #[cfg(feature = "channel-email")]
     pub gmail_push: Option<Arc<GmailPushChannel>>,
     /// Observability backend for metrics scraping
@@ -887,6 +887,8 @@ pub struct GatewaySupervision {
     /// register resumed headless drivers here so a reload drains them with the
     /// generation that owns them. `None` standalone, where no generation exists.
     sop_driver_handles: Option<zeroclaw_runtime::sop::SopDriverHandles>,
+    #[cfg(feature = "channel-email")]
+    gmail_directory: zeroclaw_channels::gmail_push::GmailPushDirectory,
     /// Where the relay bridge hands over the browser connections of a
     /// relay-served dashboard (`[relay.dashboard]`). `None` serves none.
     dashboard_ingress: Option<zeroclaw_runtime::relay_dashboard::DashboardIngress>,
@@ -909,6 +911,8 @@ impl GatewaySupervision {
             sop_driver_handles,
             dashboard_ingress: None,
             session_coordination: None,
+            #[cfg(feature = "channel-email")]
+            gmail_directory: Default::default(),
         }
     }
 
@@ -926,6 +930,16 @@ impl GatewaySupervision {
         coordination: Option<GatewaySessionCoordination>,
     ) -> Self {
         self.session_coordination = coordination;
+        self
+    }
+
+    #[cfg(feature = "channel-email")]
+    #[must_use]
+    pub fn with_gmail_directory(
+        mut self,
+        directory: zeroclaw_channels::gmail_push::GmailPushDirectory,
+    ) -> Self {
+        self.gmail_directory = directory;
         self
     }
 
@@ -1550,6 +1564,8 @@ pub async fn run_gateway_with_plugin_webhooks(
         authority,
         sop_driver_handles,
         dashboard_ingress,
+        #[cfg(feature = "channel-email")]
+        gmail_directory,
     } = supervision;
     let session_coordination =
         session_coordination.unwrap_or_else(GatewaySessionCoordination::for_gateway);
@@ -2289,31 +2305,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         })
         .collect();
 
-    // Gmail Push channel (if configured and referenced by an enabled agent)
-    #[cfg(feature = "channel-email")]
-    let gmail_push_channel: Option<Arc<GmailPushChannel>> = {
-        let active: std::collections::HashSet<String> = config
-            .agents
-            .values()
-            .filter(|a| a.enabled)
-            .flat_map(|a| a.channels.iter().map(|c| c.as_str().to_string()))
-            .collect();
-        config
-            .channels
-            .gmail_push
-            .iter()
-            .find(|(alias, _)| active.contains(&format!("gmail_push.{alias}")))
-            .map(|(alias, gp)| {
-                let alias = alias.clone();
-                let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-                    let cfg_arc = config_state.clone();
-                    let alias = alias.clone();
-                    Arc::new(move || cfg_arc.read().channel_external_peers("gmail_push", &alias))
-                };
-                Arc::new(GmailPushChannel::new(gp.clone(), alias, peer_resolver))
-            })
-    };
-
     let session_backend: Option<Arc<dyn SessionBackend>> = if config.gateway.session_persistence {
         match zeroclaw_infra::make_session_backend(
             &config.data_dir,
@@ -2787,7 +2778,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         #[cfg(feature = "channel-nextcloud")]
         nextcloud_talk_webhook_secret,
         #[cfg(feature = "channel-email")]
-        gmail_push: gmail_push_channel,
+        gmail_push: None,
         observer: state_observer,
         tools_registry,
         tools_registry_by_agent,
@@ -2885,6 +2876,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         )))
     });
 
+    let channel_routes = optional_channel_routes();
+    #[cfg(feature = "channel-email")]
+    let channel_routes = channel_routes.layer(axum::Extension(gmail_directory));
     // Build router with middleware
     let inner = Router::new()
         .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
@@ -2910,7 +2904,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         )
         .route("/pair/code", get(handle_pair_code))
         .merge(sop_webhook_routes())
-        .merge(optional_channel_routes())
+        .merge(channel_routes)
         .merge(optional_tool_routes())
         // ── Web Dashboard API routes ──
         .route("/api/status", get(dashboard_core::status))
@@ -4227,7 +4221,12 @@ fn optional_channel_routes() -> Router<AppState> {
             post(handle_nextcloud_talk_webhook_alias),
         );
     #[cfg(feature = "channel-email")]
-    let router = router.route("/webhook/gmail", post(handle_gmail_push_webhook));
+    let router = router
+        .route("/webhook/gmail", post(handle_gmail_push_webhook))
+        .route(
+            "/webhook/gmail/{alias}",
+            post(handle_gmail_push_webhook_alias),
+        );
     router
 }
 
@@ -6056,83 +6055,139 @@ struct GmailWebhookQuery {
 #[cfg(feature = "channel-email")]
 async fn handle_gmail_push_webhook(
     State(state): State<AppState>,
+    axum::Extension(directory): axum::Extension<zeroclaw_channels::gmail_push::GmailPushDirectory>,
     headers: HeaderMap,
     Query(query): Query<GmailWebhookQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Some(ref gmail_push) = state.gmail_push else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Gmail push not configured"})),
-        );
-    };
+    handle_gmail_push_for_alias(state, directory, None, headers, query, body).await
+}
 
-    // Enforce body size limit.
+#[cfg(feature = "channel-email")]
+async fn handle_gmail_push_webhook_alias(
+    State(state): State<AppState>,
+    axum::Extension(directory): axum::Extension<zeroclaw_channels::gmail_push::GmailPushDirectory>,
+    axum::extract::Path(alias): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<GmailWebhookQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    handle_gmail_push_for_alias(state, directory, Some(&alias), headers, query, body).await
+}
+
+#[cfg(feature = "channel-email")]
+async fn handle_gmail_push_for_alias(
+    state: AppState,
+    directory: zeroclaw_channels::gmail_push::GmailPushDirectory,
+    requested: Option<&str>,
+    headers: HeaderMap,
+    query: GmailWebhookQuery,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let error =
+        |status, message: &'static str| (status, Json(serde_json::json!({"error":message})));
     if body.len() > GMAIL_WEBHOOK_MAX_BODY {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({"error": "Request body too large"})),
-        );
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
     }
-
-    // Authenticate the webhook request using a shared secret (fail closed when unconfigured).
-    if let Err(err_msg) = gmail_webhook_authorized(
-        &gmail_push.config.webhook_secret,
-        &headers,
-        query.token.as_deref(),
-    ) {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": err_msg})),
-            "webhook: rejected gmail push request"
-        );
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": err_msg})),
-        );
-    }
-
-    let body_str = String::from_utf8_lossy(&body);
-    let envelope: zeroclaw_channels::gmail_push::PubSubEnvelope =
-        match serde_json::from_str(&body_str) {
-            Ok(e) => e,
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(
-                        ::serde_json::json!({"error": format!("{}", e), "channel": "gmail_push"})
-                    ),
-                "webhook: invalid payload"
-            );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "Invalid Pub/Sub envelope"})),
-                );
+    let channel = {
+        let config = state.config.read();
+        let mut eligible = config.channels.gmail_push.iter().filter_map(|(alias, gp)| {
+            if !gp.enabled || requested.is_some_and(|name| name != alias.as_str()) {
+                return None;
             }
+            let owner = config.agent_for_channel(&format!("gmail_push.{alias}"))?;
+            Some((alias, gp, owner))
+        });
+        let Some((alias, gp, owner)) = eligible.next() else {
+            return error(StatusCode::NOT_FOUND, "Gmail push alias is not configured");
         };
-
-    // Process the notification asynchronously (non-blocking for the webhook response)
-    let channel = Arc::clone(gmail_push);
-    zeroclaw_spawn::spawn!(async move {
-        if let Err(e) = channel.handle_notification(&envelope).await {
+        if eligible.next().is_some() {
+            return error(
+                StatusCode::CONFLICT,
+                "Select a Gmail push alias in the webhook URL",
+            );
+        }
+        if let Err(reason) =
+            gmail_webhook_authorized(&gp.webhook_secret, &headers, query.token.as_deref())
+        {
             ::zeroclaw_log::record!(
-                ERROR,
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"channel":"gmail_push","reason":reason})),
+                "webhook: rejected gmail push request"
+            );
+            return error(StatusCode::UNAUTHORIZED, reason);
+        }
+        let channel = directory.get(alias).or_else(|| {
+            state
+                .gmail_push
+                .as_ref()
+                .filter(|ch| &ch.alias == alias)
+                .cloned()
+        });
+        let Some(channel) = channel else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Gmail push listener is unavailable",
+            );
+        };
+        // The channel supervisor routes by its startup binding until it is replaced.
+        if channel.registered_owner() != Some(owner) {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Gmail push listener binding is changing",
+            );
+        }
+        // A newly configured credential must not drive a retired mailbox during reload.
+        if !gmail_bearer_matches(
+            gp.webhook_secret.trim(),
+            channel.config.webhook_secret.trim(),
+        ) || !gmail_bearer_matches(&gp.oauth_token, &channel.config.oauth_token)
+            || gp.topic != channel.config.topic
+            || gp.label_filter != channel.config.label_filter
+            || gp.webhook_url != channel.config.webhook_url
+        {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Gmail push listener configuration is changing",
+            );
+        }
+        channel
+    };
+    let Ok(envelope) =
+        serde_json::from_slice::<zeroclaw_channels::gmail_push::PubSubEnvelope>(&body)
+    else {
+        return error(StatusCode::BAD_REQUEST, "Invalid Pub/Sub envelope");
+    };
+    let Ok(notification) = zeroclaw_channels::gmail_push::parse_notification(&envelope.message)
+    else {
+        return error(StatusCode::BAD_REQUEST, "Invalid Gmail notification");
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        channel.deliver_notification(notification),
+    )
+    .await
+    {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({"status":"ok"}))),
+        Ok(Err(_)) => {
+            ::zeroclaw_log::record!(
+                WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                     .with_attrs(
-                        ::serde_json::json!({"channel": "gmail_push", "error": format!("{}", e)})
+                        ::serde_json::json!({"channel":"gmail_push","alias":channel.alias})
                     ),
-                "push notification processing failed"
+                "Gmail push handoff failed"
             );
+            error(StatusCode::SERVICE_UNAVAILABLE, "Gmail push handoff failed")
         }
-    });
-
-    // Acknowledge immediately — Google Pub/Sub requires a 2xx within ~10s
-    (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Gmail push handoff timed out",
+        ),
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

@@ -11694,6 +11694,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // terminal write too; see `SopDriverTeardown::unsettled_runs`.
             let mut carried_unsettled_sop_runs: Vec<String> = Vec::new();
             let mut carried_sop_settlements = None;
+            #[cfg(all(feature = "gateway", feature = "channel-email"))]
+            let mut gmail_directory = zeroclaw_channels::gmail_push::GmailPushDirectory::default();
             loop {
                 if startup_feedback_enabled && daemon::stderr_is_interactive_foreground() {
                     let mut stderr = std::io::stderr().lock();
@@ -11734,6 +11736,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                     anyhow::Error::msg("daemon config ownership was not held for this generation")
                 })?;
+                #[cfg(all(feature = "gateway", feature = "channel-email"))]
+                {
+                    gmail_directory = gmail_directory.for_reload(&iteration_config);
+                }
                 let authority = zeroclaw_runtime::LiveConfigAuthority::new_with_ownership(
                     iteration_config,
                     ownership,
@@ -11872,6 +11878,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         .as_ref()
                         .map(|supervisor| supervisor.drivers.clone());
                     let plugin_webhooks = Arc::clone(&plugin_webhooks);
+                    #[cfg(feature = "channel-email")]
+                    let gmail_directory = gmail_directory.clone();
                     move |host,
                           port,
                           config,
@@ -11887,6 +11895,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         let sop_audit = sop_a.clone();
                         let sop_driver_handles = sop_dh.clone();
                         let plugin_webhooks = Arc::clone(&plugin_webhooks);
+                        #[cfg(feature = "channel-email")]
+                        let gmail_directory = gmail_directory.clone();
                         // Only a generation whose config serves the dashboard
                         // through the relay takes its connections.
                         let dashboard_ingress = config
@@ -11903,6 +11913,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             )
                             .with_pinned_port(port_override.is_some())
                             .with_session_coordination(gateway_sessions);
+                            #[cfg(feature = "channel-email")]
+                            let supervision = supervision.with_gmail_directory(gmail_directory);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
                                 None => supervision,
@@ -11929,22 +11941,26 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     let sop_e = sop_engine.clone();
                     let sop_a = sop_audit.clone();
                     let sop_ds = sop_driver_sink.clone();
-                    let plugin_webhooks = channel_plugin_webhooks.clone();
+                    let services = zeroclaw_channels::orchestrator::ChannelWebhookServices::new(
+                        channel_plugin_webhooks.clone(),
+                    );
+                    #[cfg(all(feature = "gateway", feature = "channel-email"))]
+                    let services = services.with_gmail(gmail_directory.clone());
                     move |authority, cancel| {
                         let canvas_store = canvas_store_for_channels.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
                         let sop_driver_sink = sop_ds.clone();
-                        let plugin_webhooks = plugin_webhooks.clone();
+                        let services = services.clone();
                         Box::pin(async move {
                             Box::pin(
-                                zeroclaw_channels::orchestrator::start_channels_with_authority_and_plugin_webhooks(
+                                zeroclaw_channels::orchestrator::start_channels_with_webhook_services(
                                     authority,
                                     Some(canvas_store),
                                     cancel,
                                     sop_engine,
                                     sop_audit,
-                                    plugin_webhooks,
+                                    services,
                                     sop_driver_sink,
                                 ),
                             )

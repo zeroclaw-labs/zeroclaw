@@ -139,8 +139,25 @@ prefix, or store an existing one in 1Password and set `webhook_secret` to its
    (or send `Authorization: Bearer <webhook_secret>` from an authenticating proxy).
    Requests to `/webhook/gmail` fail closed with HTTP `401` when `webhook_secret`
    is empty.
-4. Authorize the agent's Gmail access and store the resulting token via the secret path above
-5. The agent watches for new-mail notifications and routes them to the bound agent
+   For multiple mailboxes, give each mailbox its own topic and push subscription.
+   Set each alias's `topic` to that mailbox's topic. Point its subscription at
+   `/webhook/gmail/<alias>` and supply that alias's webhook credential.
+   Subscriptions on one topic each receive a copy of every notification.
+   The bare path returns HTTP 409 when it cannot select a single mailbox.
+4. Authorize the agent's Gmail access and store the resulting token via the secret path above.
+5. For ZeroClaw to register the Gmail watch at startup, set `webhook_url` to the
+   gateway URL for that alias, without the secret. Configure the push destination
+   separately in Pub/Sub. With an empty `webhook_url`, arrange the initial watch
+   before expecting notifications.
+6. Start the channel listener. The gateway returns HTTP 503 when the listener is
+   unavailable, busy, or takes longer than eight seconds to confirm delivery.
+   The listener continues accepted work after this deadline. Pub/Sub can retry.
+
+The daemon keeps the Gmail history ID in memory when you rotate only the
+webhook secret. Restarting the process, disabling the mailbox, or changing the
+alias, owning agent, OAuth token, topic, or label filter starts a new history.
+Without an initial watch response, the first notification sets the starting
+history ID. ZeroClaw does not fetch earlier mail from that notification.
 
 Gmail Push sends through the Gmail API using its own `oauth_token`, independently
 of SMTP. Omitting `smtp_host` and `from_address` disables sending only for an
