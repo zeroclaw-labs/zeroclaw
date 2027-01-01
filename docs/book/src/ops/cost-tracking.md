@@ -92,6 +92,11 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    that dimension carries tokens. The one-shot runtime warning identifies the
    incomplete dimensions. A partially priced call therefore records its known
    cost and separately records only the token subset that could not be priced.
+   When the provider reports a valid total for such a call (for example
+   OpenRouter's `usage.cost`), that total replaces the partial estimate,
+   clears `unpriced_tokens` for the call, and suppresses the missing-pricing
+   warning for it — so a priced row can appear even while the rate sheet is
+   still incomplete.
 
 4. **CostTracker is a process-global singleton** (`OnceLock` in
    `crates/zeroclaw-config/src/cost/tracker.rs`). Reload applies the
