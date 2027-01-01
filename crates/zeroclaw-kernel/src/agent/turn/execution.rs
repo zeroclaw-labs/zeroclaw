@@ -455,20 +455,7 @@ mod run_model_query_tests {
         Arc<crate::cost::CostTracker>,
         ToolLoopCostTrackingContext,
     ) {
-        use wiremock::{Mock, ResponseTemplate, matchers::method, matchers::path};
-
-        let server = wiremock::MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = zeroclaw_providers::anthropic::AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
+        let (server, provider) = crate::agent::turn::anthropic_messages_fixture(body).await;
         let workspace = tempfile::TempDir::new().unwrap();
         let tracker = Arc::new(crate::cost::CostTracker::new(config, workspace.path()).unwrap());
         let ctx = ToolLoopCostTrackingContext::new(

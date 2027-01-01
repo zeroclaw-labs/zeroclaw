@@ -7894,6 +7894,30 @@ mod trim_budget_tests {
 }
 
 #[cfg(test)]
+async fn anthropic_messages_fixture(
+    body: serde_json::Value,
+) -> (
+    wiremock::MockServer,
+    zeroclaw_providers::anthropic::AnthropicModelProvider,
+) {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = zeroclaw_providers::anthropic::AnthropicModelProvider::builder("test")
+        .credential(Some("test-key"))
+        .base_url(&server.uri())
+        .server_fallback_models(vec!["model-b".into()])
+        .build();
+    (server, provider)
+}
+
+#[cfg(test)]
 fn read_required_cost_records(
     workspace: &std::path::Path,
 ) -> Vec<zeroclaw_config::cost::types::CostRecord> {
@@ -8526,30 +8550,17 @@ vision_model_provider = "custom.vision"
     }
     #[tokio::test]
     async fn unknown_fallback_chargeability_emits_usage_without_cost() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_api::model_provider::ChatRequest;
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
         use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        let (_server, provider) = super::anthropic_messages_fixture(serde_json::json!({
                 "model": "model-b", "stop_reason": "end_turn",
                 "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}}, {"type": "text", "text": "done"}],
                 "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
                     {"type": "message", "model": "model-a", "input_tokens": 10, "output_tokens": 0},
                     {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
                 ]}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
+            })).await;
         let messages = [ChatMessage::user("hello")];
         let scope = AccountedChatScope::new();
         let result = scope
