@@ -1,0 +1,610 @@
+// Chat web app — plain vanilla JS, no dependencies, no build step.
+//
+// States: not-paired (pairing form) and chat (message list + composer).
+// All user-facing text lives in STRINGS below so the app can be localised
+// later. Message bodies are only ever inserted via textContent.
+//
+// Every URL is relative ("api/me", not "/api/me"), so the app works both at
+// the root of its own host and under a reverse-proxy prefix such as /nick/.
+
+(() => {
+// Everything lives inside this function: a top-level `function postMessage`
+// replaced window.postMessage, which browser extensions call.
+"use strict";
+
+const STRINGS = {
+  appTitle: "Chat",
+  pairHeading: "Pair this device",
+  pairSub: "Run `zeroclaw channel webapp-pair` on the host to get a code.",
+  codeLabel: "Pairing code",
+  nameLabel: "Device name",
+  pairButton: "Pair",
+  pairingFailed: "That code is not valid (expired, used, or wrong).",
+  rateLimited: "Too many attempts. Wait a few minutes and try again.",
+  unexpectedError: "Something went wrong. Try again.",
+  sendButton: "Send",
+  messagePlaceholder: "Message",
+  signOut: "Sign out this device",
+  retry: "Retry",
+  tooLong: "Message is longer than the server allows. Shorten it and try again.",
+  sending: "Sending…",
+  statusHeading: "Status",
+  statusSignedIn: "Signed in as",
+  statusLive: "Live updates",
+  liveConnected: "connected",
+  liveReconnecting: "reconnecting…",
+  liveStopped: "stopped",
+};
+
+// Two instances mounted under different paths on one origin must not share
+// a saved session, so the keys carry the mount path.
+const NS = location.pathname.split("/").filter(Boolean).join(".") || "root";
+const KEYS = {
+  token: `webapp.${NS}.token`,
+  user: `webapp.${NS}.user`,
+  deviceId: `webapp.${NS}.deviceId`,
+};
+
+// ── session state ────────────────────────────────────────────────
+
+let token = localStorage.getItem(KEYS.token);
+let user = localStorage.getItem(KEYS.user);
+let deviceId = localStorage.getItem(KEYS.deviceId);
+
+function saveSession(data) {
+  token = data.token;
+  user = data.user;
+  deviceId = data.device_id;
+  localStorage.setItem(KEYS.token, token);
+  localStorage.setItem(KEYS.user, user);
+  localStorage.setItem(KEYS.deviceId, deviceId);
+}
+
+function clearSession() {
+  token = null;
+  user = null;
+  deviceId = null;
+  localStorage.removeItem(KEYS.token);
+  localStorage.removeItem(KEYS.user);
+  localStorage.removeItem(KEYS.deviceId);
+}
+
+// ── API helper ───────────────────────────────────────────────────
+
+async function api(path, options = {}) {
+  const gen = sessionGeneration;
+  const init = { method: options.method || "GET", headers: {} };
+  if (token) init.headers["Authorization"] = "Bearer " + token;
+  Object.assign(init.headers, options.headers || {});
+  if (options.body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  const res = await fetch(path, init);
+  if (res.status === 401) {
+    // Token revoked or user removed from the allowlist: back to pairing.
+    // A late 401 from an old session must not tear down a new one.
+    if (gen === sessionGeneration) {
+      clearSession();
+      stopStream();
+      renderPairing();
+    }
+    throw new Error("unauthorized");
+  }
+  return res;
+}
+
+// ── DOM helpers ──────────────────────────────────────────────────
+
+const app = document.getElementById("app");
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// ── pairing state ────────────────────────────────────────────────
+
+function renderPairing() {
+  app.replaceChildren();
+  const wrap = el("div", "pair-wrap");
+  const card = el("div", "pair-card");
+  card.append(el("h1", null, STRINGS.pairHeading));
+  card.append(el("p", "sub", STRINGS.pairSub));
+
+  // A link like https://host/#pair=CODE prefills the code and never
+  // reaches server logs (fragments stay client-side).
+  let prefilled = "";
+  if (location.hash.startsWith("#pair=")) {
+    prefilled = decodeURIComponent(location.hash.slice(6)).trim().toUpperCase();
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+
+  const codeLabel = el("label", null, STRINGS.codeLabel);
+  const codeInput = el("input", "code");
+  codeInput.type = "text";
+  codeInput.autocapitalize = "characters";
+  codeInput.autocomplete = "one-time-code";
+  codeInput.value = prefilled;
+  codeLabel.append(codeInput);
+
+  const nameLabel = el("label", null, STRINGS.nameLabel);
+  const nameInput = el("input");
+  nameInput.type = "text";
+  nameInput.maxLength = 64;
+  nameInput.value = (navigator.userAgent || "").slice(0, 64);
+  nameLabel.append(nameInput);
+
+  const button = el("button", "primary", STRINGS.pairButton);
+  const error = el("div", "error");
+
+  async function submit() {
+    const code = codeInput.value.trim().toUpperCase();
+    if (!code) return;
+    button.disabled = true;
+    error.textContent = "";
+    try {
+      const res = await fetch("api/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: code, device_name: nameInput.value.trim() }),
+      });
+      if (res.ok) {
+        saveSession(await res.json());
+        startChat();
+        return;
+      }
+      error.textContent =
+        res.status === 429 ? STRINGS.rateLimited : STRINGS.pairingFailed;
+    } catch {
+      error.textContent = STRINGS.unexpectedError;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  button.addEventListener("click", submit);
+  codeInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submit();
+  });
+
+  card.append(codeLabel, nameLabel, button, error);
+  wrap.append(card);
+  app.append(wrap);
+  codeInput.focus();
+}
+
+// ── chat state ───────────────────────────────────────────────────
+
+/** message id -> {id, direction, body, reaction, created_at, ...} */
+const messages = new Map();
+let latestSeq = 0;
+let streamController = null;
+let streamBackoffMs = 1000;
+let streamStopped = true;
+/** Bumped by every start/stop, so a loop left over from before a restart
+ * notices and exits instead of running alongside the new one. */
+let streamGeneration = 0;
+/** Server-authoritative send limit from api/me; 0 until known. */
+let maxTextChars = 0;
+
+async function refreshLimit() {
+  try {
+    const res = await api("api/me");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (typeof data.max_text_chars === "number") maxTextChars = data.max_text_chars;
+  } catch {
+    // Unknown limit: the server check still applies.
+  }
+}
+/** Bumped on sign-out and on every chat render, so work started by an
+ * older session notices it is stale and exits instead of touching the
+ * new session's list or token. */
+let sessionGeneration = 0;
+/** Set when the user sends: their own message should pull the view down
+ * even if they were reading history. */
+let stickToBottom = false;
+/** When the stream last received anything (data or a ping). */
+let streamLastActivity = 0;
+/** "connected" | "reconnecting" | "stopped", shown in the menu. */
+let streamState = "stopped";
+
+/** The server pings every 25 s. A connection silent for longer than this is
+ * presumed dead (common after a phone sleeps) and is reopened. */
+const STREAM_SILENCE_MS = 60000;
+
+function formatTime(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function applyEvent(event) {
+  const m = event.message;
+  if (!m || typeof m.id !== "number") return;
+  const existing = messages.get(m.id);
+  if (existing) {
+    // Events for one message may repeat; the latest state wins.
+    existing.body = m.body;
+    existing.reaction = m.reaction;
+    existing.direction = m.direction;
+  } else {
+    messages.set(m.id, {
+      id: m.id,
+      direction: m.direction,
+      body: m.body,
+      reaction: m.reaction,
+      created_at: m.created_at,
+    });
+  }
+  if (typeof event.seq === "number" && event.seq > latestSeq) latestSeq = event.seq;
+}
+
+function retryButton(m, list) {
+  const retry = el("button", "retry-btn", STRINGS.retry);
+  retry.addEventListener("click", () => {
+    // Retry reuses the same client_msg_id: the server dedupes on it.
+    const body = m.body;
+    const createdAt = m.created_at;
+    messages.delete(m.id);
+    void sendChatMessage(body, m.clientMsgId, list, createdAt);
+  });
+  return retry;
+}
+
+/** Server messages in id order (ids grow with time across both directions),
+ * then messages not yet accepted by the server, in the order typed. */
+function orderedMessages() {
+  const all = Array.from(messages.values());
+  const sent = all.filter((m) => typeof m.id === "number").sort((a, b) => a.id - b.id);
+  const unsent = all.filter((m) => typeof m.id !== "number");
+  return sent.concat(unsent);
+}
+
+function renderMessages(list) {
+  // Only follow the bottom when the reader was already there: a live update
+  // must not yank someone reading older messages back to the newest one.
+  const gap = list.scrollHeight - list.scrollTop - list.clientHeight;
+  const atBottom = gap < 40;
+  const prevTop = list.scrollTop;
+  list.replaceChildren();
+  for (const m of orderedMessages()) {
+    const row = el("div", "msg " + (m.direction === "in" ? "in" : "out"));
+    const bubble = el("div", "bubble", m.body);
+    row.append(bubble);
+    if (m.pending) {
+      row.append(el("div", "meta pending-mark", STRINGS.sending));
+    } else {
+      row.append(el("div", "meta", formatTime(m.created_at)));
+      if (m.reaction) row.append(el("div", "reaction", m.reaction));
+      if (m.failed) row.append(retryButton(m, list));
+    }
+    list.append(row);
+  }
+  if (atBottom || stickToBottom) {
+    list.scrollTop = list.scrollHeight;
+    stickToBottom = false;
+  } else {
+    // replaceChildren collapsed the scroller; put the reader back where they
+    // were instead of snapping to the top.
+    list.scrollTop = prevTop;
+  }
+}
+
+async function syncAll(list, live) {
+  // Page from the beginning until the server has nothing more.
+  for (;;) {
+    if (live && !live()) return;
+    const res = await api("api/sync?after=" + latestSeq + "&limit=500");
+    // A page that resolves after a sign-out belongs to the old peer: drop
+    // it before it can write history or move the shared cursor.
+    if (live && !live()) return;
+    if (!res.ok) throw new Error("sync failed");
+    const data = await res.json();
+    // The session can also turn over while the body reads: check again
+    // before any event touches the shared map or cursor.
+    if (live && !live()) return;
+    const events = data.events || [];
+    for (const event of events) applyEvent(event);
+    // Advance only through what was applied: `latest` is the user's highest
+    // seq, and jumping to it would skip everything past the first page.
+    if (events.length > 0 && events[events.length - 1].seq > latestSeq) {
+      latestSeq = events[events.length - 1].seq;
+    }
+    if (events.length < 500) break;
+  }
+  renderMessages(list);
+}
+
+function stopStream() {
+  streamStopped = true;
+  streamGeneration++;
+  streamState = "stopped";
+  if (streamController) {
+    streamController.abort();
+    streamController = null;
+  }
+}
+
+function startStream(list) {
+  streamStopped = false;
+  streamBackoffMs = 1000;
+  const generation = ++streamGeneration;
+  const current = () => !streamStopped && generation === streamGeneration;
+
+  async function connect() {
+    const gen = sessionGeneration;
+    while (current()) {
+      streamState = "reconnecting";
+      streamController = new AbortController();
+      try {
+        const res = await fetch("api/stream?after=" + latestSeq, {
+          headers: { Authorization: "Bearer " + token },
+          signal: streamController.signal,
+        });
+        if (res.status === 401) {
+          // A late 401 from an old session must not tear down a new one.
+          if (gen === sessionGeneration) {
+            clearSession();
+            stopStream();
+            renderPairing();
+          }
+          return;
+        }
+        if (!res.ok || !res.body) throw new Error("stream failed");
+        streamBackoffMs = 1000; // a healthy connection resets the backoff
+        streamState = "connected";
+        streamLastActivity = Date.now();
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const controller = streamController;
+        let watchdog = setTimeout(() => controller.abort(), STREAM_SILENCE_MS);
+        for (;;) {
+          const { done, value } = await reader.read();
+          clearTimeout(watchdog);
+          if (done || !current()) break;
+          streamLastActivity = Date.now();
+          watchdog = setTimeout(() => controller.abort(), STREAM_SILENCE_MS);
+          buffer += decoder.decode(value, { stream: true });
+          let sep;
+          while ((sep = buffer.indexOf("\n\n")) !== -1) {
+            const block = buffer.slice(0, sep);
+            buffer = buffer.slice(sep + 2);
+            // SSE comments (": ping") keep the connection alive; ignore them.
+            const dataLines = block
+              .split("\n")
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trim());
+            if (dataLines.length === 0) continue;
+            try {
+              applyEvent(JSON.parse(dataLines.join("\n")));
+              renderMessages(list);
+            } catch {
+              // Malformed frame: skip it; the next sync fixes any gap.
+            }
+          }
+        }
+      } catch (err) {
+        // Aborted (reconnect/logout) or network error: retry with backoff.
+        if (current()) console.warn("live updates: connection lost", err);
+      }
+      if (!current()) return;
+      streamState = "reconnecting";
+      await new Promise((resolve) => setTimeout(resolve, streamBackoffMs));
+      streamBackoffMs = Math.min(streamBackoffMs * 2, 30000);
+    }
+  }
+
+  connect();
+}
+
+/**
+ * POST one message with its idempotency key. Optimistic "sending" row
+ * first; on success swap in the server id, on failure keep the row with a
+ * retry button that reuses the same client_msg_id.
+ */
+async function sendChatMessage(text, clientMsgId, list, createdAt) {
+  const pendingId = "pending-" + clientMsgId;
+  const gen = sessionGeneration;
+  messages.set(pendingId, {
+    id: pendingId,
+    direction: "in",
+    body: text,
+    reaction: null,
+    created_at: createdAt || Date.now(),
+    pending: true,
+    failed: false,
+    clientMsgId: clientMsgId,
+  });
+  renderMessages(list);
+  try {
+    const res = await api("api/messages", {
+      method: "POST",
+      body: { client_msg_id: clientMsgId, text: text },
+    });
+    // A session replacement cleared the shared map; the new chat renders
+    // from its own sync, so this continuation has nothing left to update.
+    if (gen !== sessionGeneration) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (gen !== sessionGeneration) return;
+      messages.delete(pendingId);
+      // Render now instead of waiting for the server echo; if the stream
+      // already delivered it (with a reaction, say), keep that copy.
+      if (!messages.has(data.id)) messages.set(data.id, {
+        id: data.id,
+        direction: "in",
+        body: text,
+        reaction: null,
+        created_at: createdAt || Date.now(),
+      });
+      renderMessages(list);
+    } else {
+      markFailed(pendingId, list);
+    }
+  } catch {
+    if (gen === sessionGeneration) markFailed(pendingId, list);
+  }
+}
+
+function markFailed(pendingId, list) {
+  const pending = messages.get(pendingId);
+  if (pending) {
+    pending.pending = false;
+    pending.failed = true;
+  }
+  renderMessages(list);
+}
+
+function renderChat() {
+  const session = ++sessionGeneration;
+  const live = () => session === sessionGeneration;
+
+  app.replaceChildren();
+  const chat = el("div", "chat");
+
+  // Header with a small menu (sign out this device).
+  const header = el("div", "chat-header");
+  header.append(el("div", "title", STRINGS.appTitle));
+  const menuBtn = el("button", "menu-btn", "⋯");
+  header.append(menuBtn);
+  chat.append(header);
+
+  let menu = null;
+  menuBtn.addEventListener("click", () => {
+    if (menu) {
+      menu.remove();
+      menu = null;
+      return;
+    }
+    menu = el("div", "menu");
+    // Status block: who this device is and whether live updates work — the
+    // first thing to check when something seems off.
+    const status = el("div", "status");
+    const liveText = {
+      connected: STRINGS.liveConnected,
+      reconnecting: STRINGS.liveReconnecting,
+      stopped: STRINGS.liveStopped,
+    };
+    status.append(
+      el("div", "status-heading", STRINGS.statusHeading),
+      el("div", null, STRINGS.statusSignedIn + " " + (user || "?")),
+      el("div", null, STRINGS.statusLive + ": " + (liveText[streamState] || streamState))
+    );
+    menu.append(status);
+    const signOut = el("button", null, STRINGS.signOut);
+
+    signOut.addEventListener("click", async () => {
+      menu.remove();
+      menu = null;
+      sessionGeneration++;
+      stopStream();
+      try {
+        await api("api/logout", { method: "POST" });
+      } catch {
+        // Even if the revoke call fails, local sign-out must succeed.
+      }
+      clearSession();
+      messages.clear();
+      latestSeq = 0;
+      renderPairing();
+    });
+    menu.append(signOut);
+    chat.append(menu);
+  });
+
+  const list = el("div", "messages");
+  chat.append(list);
+
+  // Composer: textarea, send button (touch); Enter sends on desktop.
+  const composer = el("div", "composer");
+  const input = el("textarea");
+  input.placeholder = STRINGS.messagePlaceholder;
+  input.rows = 1;
+  const sendBtn = el("button", "send primary", STRINGS.sendButton);
+
+  // randomUUID is secure-context only; plain-HTTP access (LAN or WireGuard,
+  // which the docs support) needs a getRandomValues fallback.
+  function newClientMsgId() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function submit() {
+    const text = input.value.trim();
+    if (!text) return;
+    stickToBottom = true;
+    if (maxTextChars > 0 && [...text].length > maxTextChars) {
+      // The server rejects longer sends (limit served via api/me); keep the
+      // draft so the user can edit it instead of bouncing a doomed retry.
+      input.setCustomValidity(STRINGS.tooLong);
+      input.reportValidity();
+      window.setTimeout(() => input.setCustomValidity(""), 4000);
+      return;
+    }
+    const clientMsgId = newClientMsgId();
+    input.value = "";
+    input.style.height = "";
+    void sendChatMessage(text, clientMsgId, list);
+  }
+
+  sendBtn.addEventListener("click", submit);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  });
+  input.addEventListener("input", () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 120) + "px";
+  });
+
+  composer.append(input, sendBtn);
+  chat.append(composer);
+
+  app.append(chat);
+
+  refreshLimit();
+  void (async () => {
+    try {
+      await syncAll(list, live);
+    } catch {
+      // Offline at start: the stream reconnect will fill the gap.
+    }
+    if (!live()) return;
+    startStream(list);
+  })();
+
+  chatList = list;
+}
+
+/** The current chat's message list, for the visibility handler below. */
+let chatList = null;
+
+// Coming back to the app (unlocking the phone, switching back): the stream
+// may have died silently while hidden, so reopen it now rather than waiting
+// for the watchdog. It resumes from the last seq, so nothing is missed.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !token || !chatList) return;
+  // A live stream pings every 25 s; quiet for longer means it likely died
+  // while hidden (phones sleep). A healthy one is left alone.
+  if (streamState === "connected" && Date.now() - streamLastActivity < 30000) return;
+  stopStream();
+  startStream(chatList);
+});
+
+function startChat() {
+  messages.clear();
+  latestSeq = 0;
+  renderChat();
+}
+
+// ── boot ─────────────────────────────────────────────────────────
+
+if (token) startChat();
+else renderPairing();
+})();
