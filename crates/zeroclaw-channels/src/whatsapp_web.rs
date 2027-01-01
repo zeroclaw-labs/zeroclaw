@@ -75,12 +75,16 @@ struct CachedQuoteTarget {
 }
 
 /// Quote context for recently received inbound messages, keyed by
-/// `(channel alias, WhatsApp message id)`. `send()` only receives the inbound
-/// id through `SendMessage.in_reply_to`, so the quoted content and author stay
-/// in this bounded process cache until the reply is sent or the entry expires.
+/// `(channel alias, originating chat JID, WhatsApp message id)`. `send()` only
+/// receives the inbound id through `SendMessage.in_reply_to`, so the quoted
+/// content and author stay in this bounded process cache until the reply is
+/// sent or the entry expires. The chat JID keeps an id collision between two
+/// chats on one account, or an inbound hook that reroutes the reply, from
+/// quoting content into the wrong destination.
 #[cfg(feature = "whatsapp-web")]
-type QuoteTargets =
-    std::sync::LazyLock<Mutex<std::collections::HashMap<(String, String), CachedQuoteTarget>>>;
+type QuoteTargets = std::sync::LazyLock<
+    Mutex<std::collections::HashMap<(String, String, String), CachedQuoteTarget>>,
+>;
 
 #[cfg(feature = "whatsapp-web")]
 static QUOTE_TARGETS: QuoteTargets =
@@ -1455,7 +1459,12 @@ impl WhatsAppWebChannel {
 
         if context.quote_replies && !info.id.is_empty() {
             let quote_context = Self::quote_context_for_inbound(info, msg);
-            Self::remember_quote_target(&context.alias, &info.id, quote_context);
+            Self::remember_quote_target(
+                &context.alias,
+                &info.source.chat.to_non_ad_string(),
+                &info.id,
+                quote_context,
+            );
         }
 
         Self::send_inbound_channel_message(
@@ -3017,10 +3026,11 @@ impl WhatsAppWebChannel {
     #[cfg(feature = "whatsapp-web")]
     fn remember_quote_target(
         alias: &str,
+        origin_chat: &str,
         message_id: &str,
         context: waproto::whatsapp::ContextInfo,
     ) {
-        if message_id.is_empty() {
+        if origin_chat.is_empty() || message_id.is_empty() {
             return;
         }
         let now = std::time::Instant::now();
@@ -3037,7 +3047,11 @@ impl WhatsAppWebChannel {
             targets.remove(&oldest);
         }
         targets.insert(
-            (alias.to_string(), message_id.to_string()),
+            (
+                alias.to_string(),
+                origin_chat.to_string(),
+                message_id.to_string(),
+            ),
             CachedQuoteTarget {
                 recorded_at: now,
                 context,
@@ -3048,11 +3062,19 @@ impl WhatsAppWebChannel {
     #[cfg(feature = "whatsapp-web")]
     fn quote_context_for_reply(
         alias: &str,
+        destination_chat: &str,
         message_id: Option<&str>,
     ) -> Option<waproto::whatsapp::ContextInfo> {
         let message_id = message_id.filter(|id| !id.is_empty())?;
+        if destination_chat.is_empty() {
+            return None;
+        }
         let now = std::time::Instant::now();
-        let key = (alias.to_string(), message_id.to_string());
+        let key = (
+            alias.to_string(),
+            destination_chat.to_string(),
+            message_id.to_string(),
+        );
         let mut targets = QUOTE_TARGETS.lock();
         if targets.get(&key).is_some_and(|target| {
             now.saturating_duration_since(target.recorded_at) >= QUOTE_TARGET_TTL
@@ -5116,8 +5138,13 @@ impl Channel for WhatsAppWebChannel {
         let deliverable_recipient = Self::resolve_outbound_recipient(&message.recipient);
         let to = self.recipient_to_jid(&deliverable_recipient)?;
         let (mut text_content, markers) = split_outbound_markers(message);
+        let destination_chat = to.to_non_ad_string();
         let quote_context = if self.quote_replies {
-            Self::quote_context_for_reply(&self.alias, message.in_reply_to.as_deref())
+            Self::quote_context_for_reply(
+                &self.alias,
+                &destination_chat,
+                message.in_reply_to.as_deref(),
+            )
         } else {
             None
         };
@@ -14813,30 +14840,41 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn quote_targets_are_scoped_by_alias_and_message_id() {
+    fn quote_targets_are_scoped_by_alias_chat_and_message_id() {
         let alias = "quote-target-test-alias";
-        let key = (alias.to_string(), "wamid-1".to_string());
+        let chat_a = Jid::group("120363000000000001").to_non_ad_string();
+        let chat_b = Jid::group("120363000000000002").to_non_ad_string();
+        let key = (alias.to_string(), chat_a.clone(), "wamid-1".to_string());
         let context = waproto::whatsapp::ContextInfo {
             stanza_id: Some("wamid-1".to_string()),
             ..Default::default()
         };
-        WhatsAppWebChannel::remember_quote_target(alias, "wamid-1", context);
+        WhatsAppWebChannel::remember_quote_target(alias, &chat_a, "wamid-1", context);
 
         assert!(
-            WhatsAppWebChannel::quote_context_for_reply(alias, Some("wamid-1")).is_some(),
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, Some("wamid-1")).is_some(),
             "the inbound message id resolves the quote context"
         );
         assert!(
-            WhatsAppWebChannel::quote_context_for_reply("other-alias", Some("wamid-1")).is_none(),
+            WhatsAppWebChannel::quote_context_for_reply("other-alias", &chat_a, Some("wamid-1"))
+                .is_none(),
             "another channel alias cannot quote this message"
         );
         assert!(
-            WhatsAppWebChannel::quote_context_for_reply(alias, None).is_none(),
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_b, Some("wamid-1")).is_none(),
+            "another chat cannot quote this message"
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, None).is_none(),
             "messages without an in_reply_to stay standalone"
         );
         QUOTE_TARGETS.lock().remove(&key);
 
-        let expired_key = (alias.to_string(), "wamid-expired".to_string());
+        let expired_key = (
+            alias.to_string(),
+            chat_a.clone(),
+            "wamid-expired".to_string(),
+        );
         QUOTE_TARGETS.lock().insert(
             expired_key.clone(),
             CachedQuoteTarget {
@@ -14850,12 +14888,75 @@ mod tests {
             },
         );
         assert!(
-            WhatsAppWebChannel::quote_context_for_reply(alias, Some("wamid-expired")).is_none()
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, Some("wamid-expired"))
+                .is_none()
         );
         assert!(
             !QUOTE_TARGETS.lock().contains_key(&expired_key),
             "an expired quote target is dropped"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn duplicate_message_ids_in_different_chats_do_not_cross_quote() {
+        let alias = "quote-target-chat-collision-alias";
+        let chat_a = Jid::group("120363000000000011").to_non_ad_string();
+        let chat_b = Jid::group("120363000000000012").to_non_ad_string();
+        let chat_c = Jid::group("120363000000000013").to_non_ad_string();
+        let message_id = "wamid-collision";
+        let key_a = (alias.to_string(), chat_a.clone(), message_id.to_string());
+        let key_b = (alias.to_string(), chat_b.clone(), message_id.to_string());
+
+        let context_a = waproto::whatsapp::ContextInfo {
+            stanza_id: Some(message_id.to_string()),
+            quoted_message: waproto::whatsapp::Message {
+                conversation: Some("from chat a".to_string()),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        let context_b = waproto::whatsapp::ContextInfo {
+            stanza_id: Some(message_id.to_string()),
+            quoted_message: waproto::whatsapp::Message {
+                conversation: Some("from chat b".to_string()),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        WhatsAppWebChannel::remember_quote_target(alias, &chat_a, message_id, context_a);
+        WhatsAppWebChannel::remember_quote_target(alias, &chat_b, message_id, context_b);
+
+        let quoted_in_a =
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, Some(message_id))
+                .expect("chat a should resolve its own quote");
+        assert_eq!(
+            quoted_in_a
+                .quoted_message
+                .as_option()
+                .and_then(|message| message.conversation.as_deref()),
+            Some("from chat a")
+        );
+        let quoted_in_b =
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_b, Some(message_id))
+                .expect("chat b should resolve its own quote");
+        assert_eq!(
+            quoted_in_b
+                .quoted_message
+                .as_option()
+                .and_then(|message| message.conversation.as_deref()),
+            Some("from chat b")
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_c, Some(message_id)).is_none(),
+            "a third chat in the same account cannot quote either chat's message"
+        );
+
+        let mut targets = QUOTE_TARGETS.lock();
+        targets.remove(&key_a);
+        targets.remove(&key_b);
     }
 
     #[tokio::test]
