@@ -970,8 +970,7 @@ function AliasListView({
             </div>
             {aliasError && (
               <p
-                className="text-xs"
-                style={{ color: "var(--color-status-error)" }}
+                className="text-xs text-status-error"
               >
                 {aliasError}
               </p>
@@ -1257,7 +1256,7 @@ function AgentPeerGroupsTab({
 
   if (loading) {
     return (
-      <p className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+      <p className="text-sm text-pc-text-muted">
         {t("config.loading_peer_groups")}
       </p>
     );
@@ -1282,7 +1281,7 @@ function AgentPeerGroupsTab({
         className="flex items-center gap-2 rounded-xl p-3"
         style={{ background: "var(--pc-bg-elevated)" }}
       >
-        <span className="text-xs" style={{ color: "var(--pc-text-muted)" }}>
+        <span className="text-xs text-pc-text-muted">
           {t("config.add_agent_to")}
         </span>
         <select

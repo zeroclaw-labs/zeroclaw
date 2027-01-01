@@ -78,10 +78,10 @@ export function AccountMenu({
           }}
         >
           <div className="mb-3">
-            <div className="text-sm font-semibold truncate" style={{ color: 'var(--pc-text-primary)' }}>
+            <div className="text-sm font-semibold truncate text-pc-text">
               {name}
             </div>
-            <div className="mt-0.5" style={{ color: 'var(--pc-text-muted)' }}>
+            <div className="mt-0.5 text-pc-text-muted">
               {t('auth.account.signed_in_with').replace('{provider}', provider)}
               {session.admin && <> · {t('auth.account.admin')}</>}
             </div>
@@ -95,11 +95,11 @@ export function AccountMenu({
             <LogOut className="size-[18px] shrink-0" />
             {t('auth.sign_out')}
           </Button>
-          <p className="mt-2 leading-relaxed" style={{ color: 'var(--pc-text-muted)' }}>
+          <p className="mt-2 leading-relaxed text-pc-text-muted">
             {t('auth.account.sign_out_note').replace('{provider}', provider)}
           </p>
           {error && (
-            <p role="alert" className="mt-2 leading-relaxed" style={{ color: 'var(--color-status-error)' }}>
+            <p role="alert" className="mt-2 leading-relaxed text-status-error">
               {t('auth.sign_out_failed')}
             </p>
           )}

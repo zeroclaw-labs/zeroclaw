@@ -44,8 +44,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
           style={{ color: 'var(--pc-accent)' }}
         />
         <h3
-          className="text-sm font-semibold truncate"
-          style={{ color: 'var(--pc-text-primary)' }}
+          className="text-sm font-semibold truncate text-pc-text"
         >
           {skill.name}
         </h3>
@@ -67,8 +66,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
 
   const description = skill.description && (
     <p
-      className="text-sm mt-2 line-clamp-2"
-      style={{ color: 'var(--pc-text-muted)' }}
+      className="text-sm mt-2 line-clamp-2 text-pc-text-muted"
     >
       {skill.description}
     </p>
@@ -106,8 +104,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
         style={{ borderColor: 'var(--pc-border)' }}
       >
         <span
-          className="text-[10px] font-mono truncate"
-          style={{ color: 'var(--pc-text-faint)' }}
+          className="text-[10px] font-mono truncate text-pc-text-faint"
         >
           {originLabel(skill)}
         </span>
@@ -143,21 +140,20 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
           style={{ borderColor: 'var(--pc-border)' }}
         >
           {skillDetail?.frontmatter.version && (
-            <div className="flex gap-2 text-xs" style={{ color: 'var(--pc-text-muted)' }}>
-              <span className="font-semibold" style={{ color: 'var(--pc-text-secondary)' }}>v</span>
+            <div className="flex gap-2 text-xs text-pc-text-muted">
+              <span className="font-semibold text-pc-text-secondary">v</span>
               {skillDetail.frontmatter.version}
             </div>
           )}
           {skillDetail?.frontmatter.author && (
-            <div className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+            <div className="text-xs text-pc-text-muted">
               {skillDetail.frontmatter.author}
             </div>
           )}
           {skillDetail?.body && (
             <div>
               <p
-                className="text-[10px] font-semibold uppercase tracking-wider mb-2"
-                style={{ color: 'var(--pc-text-muted)' }}
+                className="text-[10px] font-semibold uppercase tracking-wider mb-2 text-pc-text-muted"
               >
                 {t('skills.skill_md')}
               </p>

@@ -304,8 +304,7 @@ function DrawerGroup({ group, index, activePath, onClick }: {
     <div role="group" aria-labelledby={headingId} className="space-y-0.5">
       <h2
         id={headingId}
-        className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider select-none"
-        style={{ color: 'var(--pc-text-faint)' }}
+        className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider select-none text-pc-text-faint"
       >
         {heading}
       </h2>
@@ -490,8 +489,7 @@ function DrawerLogo() {
         />
       </div>
       <span
-        className="text-sm font-semibold tracking-wide whitespace-nowrap"
-        style={{ color: 'var(--pc-text-primary)' }}
+        className="text-sm font-semibold tracking-wide whitespace-nowrap text-pc-text"
       >
         {t('sidebar.brand')}
       </span>

@@ -81,14 +81,12 @@ export class ErrorBoundary extends Component<
             style={{ borderColor: "var(--color-status-error-alpha-30)" }}
           >
             <h2
-              className="text-lg font-semibold mb-2"
-              style={{ color: "var(--color-status-error)" }}
+              className="text-lg font-semibold mb-2 text-status-error"
             >
               Something went wrong
             </h2>
             <p
-              className="text-sm mb-4"
-              style={{ color: "var(--pc-text-muted)" }}
+              className="text-sm mb-4 text-pc-text-muted"
             >
               A render error occurred. Check the browser console for details.
             </p>
@@ -161,7 +159,7 @@ function AppContent() {
           <div
             className="size-10 loading-ring"
           />
-          <p className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+          <p className="text-sm text-pc-text-muted">
             Connecting...
           </p>
         </div>

@@ -175,8 +175,7 @@ export default function Skills() {
       <div className="flex items-center gap-2">
         <BookOpen className="size-5" style={{ color: 'var(--pc-accent)' }} />
         <span
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: 'var(--pc-text-primary)' }}
+          className="text-sm font-semibold uppercase tracking-wider text-pc-text"
         >
           {t('skills.title')} ({filtered.length})
         </span>
@@ -198,8 +197,7 @@ export default function Skills() {
             {dropped.map((d) => (
               <li
                 key={`${d.origin}/${d.name}`}
-                className="text-xs"
-                style={{ color: 'var(--pc-text-muted)' }}
+                className="text-xs text-pc-text-muted"
               >
                 <span className="font-mono">{d.name}</span> ({d.origin}) — {d.reason}
               </li>
@@ -211,7 +209,7 @@ export default function Skills() {
       {/* Empty state — only when there are no skills AND nothing was dropped;
           the dropped banner above already explains the "all skipped" case. */}
       {filtered.length === 0 && dropped.length === 0 && (
-        <p className="text-sm" style={{ color: 'var(--pc-text-muted)' }}>
+        <p className="text-sm text-pc-text-muted">
           {t('skills.empty')}
         </p>
       )}

@@ -232,19 +232,17 @@ function ProcessRamCard({ process }: { process?: ProcessStats }) {
           <MemoryStick className="size-5" />
         </div>
         <span
-          className="text-xs uppercase tracking-wider font-medium"
-          style={{ color: "var(--pc-text-muted)" }}
+          className="text-xs uppercase tracking-wider font-medium text-pc-text-muted"
         >
           {t("dashboard.ram.label")}
         </span>
       </div>
       <p
-        className="text-lg font-semibold truncate"
-        style={{ color: "var(--pc-text-primary)" }}
+        className="text-lg font-semibold truncate text-pc-text"
       >
         {supported ? formatBytes(process!.rss_bytes) : "—"}
       </p>
-      <p className="text-sm truncate" style={{ color: "var(--pc-text-muted)" }}>
+      <p className="text-sm truncate text-pc-text-muted">
         {pct !== null
           ? `${pct.toFixed(pct < 1 ? 2 : 1)}% ${t("dashboard.ram.of")} ${formatBytes(process!.system_ram_total_bytes)}`
           : supported
@@ -272,19 +270,17 @@ function ProcessCpuCard({ process }: { process?: ProcessStats }) {
           <Cpu className="size-5" />
         </div>
         <span
-          className="text-xs uppercase tracking-wider font-medium"
-          style={{ color: "var(--pc-text-muted)" }}
+          className="text-xs uppercase tracking-wider font-medium text-pc-text-muted"
         >
           {t("dashboard.cpu.label")}
         </span>
       </div>
       <p
-        className="text-lg font-semibold truncate"
-        style={{ color: "var(--pc-text-primary)" }}
+        className="text-lg font-semibold truncate text-pc-text"
       >
         {supported ? `${pct.toFixed(1)}%` : "—"}
       </p>
-      <p className="text-sm truncate" style={{ color: "var(--pc-text-muted)" }}>
+      <p className="text-sm truncate text-pc-text-muted">
         {supported
           ? ncpu > 0
             ? `${ncpu} ${t("dashboard.cpu.cores")} · ${(pct / ncpu).toFixed(1)}% ${t("dashboard.cpu.normalized")}`
@@ -313,8 +309,7 @@ function OpenRouterCreditsCard({
           <WalletCards className="size-5" />
         </div>
         <span
-          className="text-xs uppercase tracking-wider font-medium"
-          style={{ color: "var(--pc-text-muted)" }}
+          className="text-xs uppercase tracking-wider font-medium text-pc-text-muted"
         >
           {t("dashboard.openrouter_balance")}
           {credits.provider_alias && (
@@ -325,12 +320,11 @@ function OpenRouterCreditsCard({
         </span>
       </div>
       <p
-        className="text-lg font-semibold truncate font-mono"
-        style={{ color: "var(--pc-text-primary)" }}
+        className="text-lg font-semibold truncate font-mono text-pc-text"
       >
         {formatUSD(credits.remaining_credits)}
       </p>
-      <p className="text-sm truncate" style={{ color: "var(--pc-text-muted)" }}>
+      <p className="text-sm truncate text-pc-text-muted">
         {formatUSD(credits.total_usage)} {t("dashboard.openrouter_used_of")} {formatUSD(credits.total_credits)}
       </p>
     </div>
@@ -522,21 +516,18 @@ function OverviewTab({
                   <Icon className="size-5" />
                 </div>
                 <span
-                  className="text-xs uppercase tracking-wider font-medium"
-                  style={{ color: "var(--pc-text-muted)" }}
+                  className="text-xs uppercase tracking-wider font-medium text-pc-text-muted"
                 >
                   {t(labelKey)}
                 </span>
               </div>
               <p
-                className="text-lg font-semibold truncate"
-                style={{ color: "var(--pc-text-primary)" }}
+                className="text-lg font-semibold truncate text-pc-text"
               >
                 {getValue(status)}
               </p>
               <p
-                className="text-sm truncate"
-                style={{ color: "var(--pc-text-muted)" }}
+                className="text-sm truncate text-pc-text-muted"
               >
                 {getSub(status)}
               </p>
@@ -558,8 +549,7 @@ function OverviewTab({
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
-              className="text-sm font-semibold uppercase tracking-wider"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold uppercase tracking-wider text-pc-text"
             >
               {t("dashboard.cost_overview")}
             </h2>
@@ -583,14 +573,13 @@ function OverviewTab({
             ].map(({ label, value, color, bar, resets }) => (
               <div key={label}>
                 <div className="flex justify-between text-sm mb-1.5">
-                  <span style={{ color: "var(--pc-text-muted)" }}>{label}</span>
+                  <span className="text-pc-text-muted">{label}</span>
                   <span
-                    className="font-medium font-mono"
-                    style={{ color: "var(--pc-text-primary)" }}
+                    className="font-medium font-mono text-pc-text"
                   >
                     {formatUSD(value)}
                     {bar && (
-                      <span style={{ color: "var(--pc-text-muted)" }}>
+                      <span className="text-pc-text-muted">
                         {" / "}
                         {formatUSD(bar.limitUsd)}
                       </span>
@@ -618,8 +607,7 @@ function OverviewTab({
                 )}
                 {budget?.tracking && (
                   <div
-                    className="mt-1 text-[11px]"
-                    style={{ color: "var(--pc-text-faint)" }}
+                    className="mt-1 text-[11px] text-pc-text-faint"
                   >
                     {resets}
                   </div>
@@ -631,23 +619,21 @@ function OverviewTab({
             className="mt-5 pt-4 border-t flex justify-between text-sm"
             style={{ borderColor: "var(--pc-border)" }}
           >
-            <span style={{ color: "var(--pc-text-muted)" }}>
+            <span className="text-pc-text-muted">
               {t("dashboard.total_tokens_label")}
             </span>
             <span
-              className="font-mono"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="font-mono text-pc-text"
             >
               {cost.total_tokens.toLocaleString()}
             </span>
           </div>
           <div className="flex justify-between text-sm mt-1">
-            <span style={{ color: "var(--pc-text-muted)" }}>
+            <span className="text-pc-text-muted">
               {t("dashboard.requests_label")}
             </span>
             <span
-              className="font-mono"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="font-mono text-pc-text"
             >
               {cost.request_count.toLocaleString()}
             </span>
@@ -658,8 +644,7 @@ function OverviewTab({
           <div className="flex items-center gap-2 mb-5">
             <Radio className="size-5" style={{ color: "var(--pc-accent)" }} />
             <h2
-              className="text-sm font-semibold uppercase tracking-wider"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold uppercase tracking-wider text-pc-text"
             >
               {t("dashboard.channels")}
             </h2>
@@ -696,7 +681,7 @@ function OverviewTab({
               stacked on narrow screens it keeps the fixed cap. */}
           <div className="space-y-2 overflow-y-auto max-h-48 pr-1 lg:flex-1 lg:min-h-48 lg:max-h-none lg:[contain:size]">
             {Object.entries(status.channels).length === 0 ? (
-              <p className="text-sm" style={{ color: "var(--pc-text-faint)" }}>
+              <p className="text-sm text-pc-text-faint">
                 {t("dashboard.no_channels")}
               </p>
             ) : (
@@ -707,8 +692,7 @@ function OverviewTab({
                 if (entries.length === 0) {
                   return (
                     <p
-                      className="text-sm"
-                      style={{ color: "var(--pc-text-faint)" }}
+                      className="text-sm text-pc-text-faint"
                     >
                       {t("dashboard.no_active_channels")}
                     </p>
@@ -724,8 +708,7 @@ function OverviewTab({
                     title={`${t("dashboard.open_config_prefix")}channels.${name}${t("dashboard.open_config_suffix")}`}
                   >
                     <span
-                      className="text-sm font-mono font-medium"
-                      style={{ color: "var(--pc-text-primary)" }}
+                      className="text-sm font-mono font-medium text-pc-text"
                     >
                       {name}
                     </span>
@@ -743,8 +726,7 @@ function OverviewTab({
                         }
                       />
                       <span
-                        className="text-xs"
-                        style={{ color: "var(--pc-text-muted)" }}
+                        className="text-xs text-pc-text-muted"
                       >
                         {active
                           ? t("dashboard.active")
@@ -765,8 +747,7 @@ function OverviewTab({
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
-              className="text-sm font-semibold uppercase tracking-wider"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold uppercase tracking-wider text-pc-text"
             >
               {t("dashboard.component_health")}
             </h2>
@@ -783,8 +764,7 @@ function OverviewTab({
             if (entries.length === 0) {
               return (
                 <p
-                  className="text-sm"
-                  style={{ color: "var(--pc-text-faint)" }}
+                  className="text-sm text-pc-text-faint"
                 >
                   {t("dashboard.no_components")}
                 </p>
@@ -817,8 +797,7 @@ function OverviewTab({
                           }}
                         />
                         <span
-                          className="text-sm font-medium font-mono break-all"
-                          style={{ color: "var(--pc-text-primary)" }}
+                          className="text-sm font-medium font-mono break-all text-pc-text"
                         >
                           {display}
                         </span>
@@ -841,8 +820,7 @@ function OverviewTab({
                           return (
                             <div className="mt-1 flex items-start gap-2">
                               <p
-                                className="flex-1 text-[11px] font-mono break-words"
-                                style={{ color: "var(--color-status-error)" }}
+                                className="flex-1 text-[11px] font-mono break-words text-status-error"
                                 title={lastErr}
                               >
                                 ⚠{" "}
@@ -865,8 +843,7 @@ function OverviewTab({
                         })()
                       ) : null}
                       <div
-                        className="flex items-center gap-3 text-[11px] mt-0.5"
-                        style={{ color: "var(--pc-text-muted)" }}
+                        className="flex items-center gap-3 text-[11px] mt-0.5 text-pc-text-muted"
                       >
                         {lastOk && (
                           <span title={`${t("dashboard.last_ok_title")} ${lastOk}`}>
@@ -875,7 +852,7 @@ function OverviewTab({
                         )}
                         {comp.restart_count > 0 && (
                           <span
-                            style={{ color: "var(--color-status-warning)" }}
+                            className="text-status-warning"
                           >
                             {t("dashboard.restarts")}: {comp.restart_count}
                           </span>
@@ -898,8 +875,7 @@ function OverviewTab({
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
-              className="text-sm font-semibold uppercase tracking-wider"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold uppercase tracking-wider text-pc-text"
             >
               {t("dashboard.connected_tuis")}
             </h2>
@@ -929,8 +905,7 @@ function OverviewTab({
                     }}
                   />
                   <span
-                    className="text-sm font-mono font-medium"
-                    style={{ color: "var(--pc-text-primary)" }}
+                    className="text-sm font-mono font-medium text-pc-text"
                   >
                     {tui.tui_id}
                   </span>
@@ -945,8 +920,7 @@ function OverviewTab({
                   </span>
                 </div>
                 <span
-                  className="text-xs"
-                  style={{ color: "var(--pc-text-muted)" }}
+                  className="text-xs text-pc-text-muted"
                   title={tui.connected_at}
                 >
                   {formatRelative(tui.connected_at)}
@@ -1171,7 +1145,7 @@ function SessionsTab() {
           <div
             className="size-6 loading-ring"
           />
-          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+          <span className="text-sm text-pc-text-muted">
             {t("dashboard.loading_sessions")}
           </span>
         </div>
@@ -1199,8 +1173,7 @@ function SessionsTab() {
       <div className="flex items-center gap-2 flex-wrap">
         <Users className="size-5" style={{ color: "var(--pc-accent)" }} />
         <h2
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: "var(--pc-text-primary)" }}
+          className="text-sm font-semibold uppercase tracking-wider text-pc-text"
         >
           {t("dashboard.sessions_title")}
         </h2>
@@ -1293,8 +1266,7 @@ function SessionsTab() {
 
       {visible.length === 0 ? (
         <p
-          className="text-sm py-8 text-center"
-          style={{ color: "var(--pc-text-faint)" }}
+          className="text-sm py-8 text-center text-pc-text-faint"
         >
           {sessions.length === 0
             ? t("dashboard.no_sessions")
@@ -1314,8 +1286,7 @@ function SessionsTab() {
               <div className="flex-1 min-w-0">
                 <div className="flex items-start gap-2 mb-1 flex-wrap">
                   <span
-                    className="text-sm font-medium font-mono break-all"
-                    style={{ color: "var(--pc-text-primary)" }}
+                    className="text-sm font-medium font-mono break-all text-pc-text"
                   >
                     {session.session_id}
                   </span>
@@ -1349,8 +1320,7 @@ function SessionsTab() {
                   )}
                 </div>
                 <div
-                  className="flex items-center gap-3 text-xs"
-                  style={{ color: "var(--pc-text-muted)" }}
+                  className="flex items-center gap-3 text-xs text-pc-text-muted"
                 >
                   <span className="flex items-center gap-1">
                     <MessageSquare className="size-3" />
@@ -1401,14 +1371,12 @@ function SessionsTab() {
             <div className="flex items-start justify-between mb-4 gap-3">
               <div className="min-w-0">
                 <p
-                  className="text-xs uppercase tracking-wider mb-1"
-                  style={{ color: "var(--pc-text-faint)" }}
+                  className="text-xs uppercase tracking-wider mb-1 text-pc-text-faint"
                 >
                   {t("dashboard.session_label")}
                 </p>
                 <p
-                  className="text-sm font-mono break-all"
-                  style={{ color: "var(--pc-text-primary)" }}
+                  className="text-sm font-mono break-all text-pc-text"
                 >
                   {inspect.session.session_id}
                 </p>
@@ -1472,22 +1440,19 @@ function SessionsTab() {
             <div className="flex-1 overflow-y-auto space-y-3 pr-1">
               {inspect.error ? (
                 <p
-                  className="text-sm"
-                  style={{ color: "var(--color-status-error)" }}
+                  className="text-sm text-status-error"
                 >
                   {inspect.error}
                 </p>
               ) : inspect.messages === null ? (
                 <p
-                  className="text-sm"
-                  style={{ color: "var(--pc-text-muted)" }}
+                  className="text-sm text-pc-text-muted"
                 >
                   {t("dashboard.loading_transcript")}
                 </p>
               ) : inspect.messages.length === 0 ? (
                 <p
-                  className="text-sm"
-                  style={{ color: "var(--pc-text-faint)" }}
+                  className="text-sm text-pc-text-faint"
                 >
                   {t("dashboard.no_persisted_messages")}
                 </p>
@@ -1503,15 +1468,13 @@ function SessionsTab() {
                   >
                     <div className="flex items-baseline justify-between gap-3 mb-1">
                       <p
-                        className="text-[10px] uppercase tracking-wider font-mono"
-                        style={{ color: "var(--pc-text-faint)" }}
+                        className="text-[10px] uppercase tracking-wider font-mono text-pc-text-faint"
                       >
                         {m.role}
                       </p>
                       {m.created_at && (
                         <p
-                          className="text-[10px] font-mono whitespace-nowrap"
-                          style={{ color: "var(--pc-text-faint)" }}
+                          className="text-[10px] font-mono whitespace-nowrap text-pc-text-faint"
                           title={m.created_at}
                         >
                           {formatLocalDateTime(m.created_at)}
@@ -1519,8 +1482,7 @@ function SessionsTab() {
                       )}
                     </div>
                     <p
-                      className="text-sm whitespace-pre-wrap break-words"
-                      style={{ color: "var(--pc-text-primary)" }}
+                      className="text-sm whitespace-pre-wrap break-words text-pc-text"
                     >
                       {m.content}
                     </p>
@@ -1596,7 +1558,7 @@ function ChannelsTab() {
           <div
             className="size-6 loading-ring"
           />
-          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+          <span className="text-sm text-pc-text-muted">
             {t("dashboard.loading_channels")}
           </span>
         </div>
@@ -1623,8 +1585,7 @@ function ChannelsTab() {
     return (
       <div className="card p-5 animate-slide-in-up">
         <p
-          className="text-sm py-8 text-center"
-          style={{ color: "var(--pc-text-faint)" }}
+          className="text-sm py-8 text-center text-pc-text-faint"
         >
           {t("dashboard.no_channels_detail")}
         </p>
@@ -1669,13 +1630,12 @@ function ChannelsTab() {
                   className="text-sm font-semibold font-mono break-all hover:underline"
                   title={`${t("dashboard.open_config_prefix")}channels.${channel.name}${t("dashboard.open_config_suffix")}`}
                 >
-                  <span style={{ color: "var(--pc-text-primary)" }}>
+                  <span className="text-pc-text">
                     {channel.name}
                   </span>
                 </EntityLink>
                 <span
-                  className="text-xs block"
-                  style={{ color: "var(--pc-text-muted)" }}
+                  className="text-xs block text-pc-text-muted"
                 >
                   {channel.owning_agent ? (
                     <>
@@ -1726,7 +1686,7 @@ function ChannelsTab() {
                   const value = channel.readiness?.[key];
                   return value ? (
                     <div key={key} className="flex justify-between gap-3 text-xs">
-                      <span style={{ color: "var(--pc-text-muted)" }}>{t(labelKey)}</span>
+                      <span className="text-pc-text-muted">{t(labelKey)}</span>
                       <span style={{ color: readinessColor(value) }}>
                         {readinessLabel(value)}
                       </span>
@@ -1736,7 +1696,7 @@ function ChannelsTab() {
               </>
             ) : null}
             <div className="flex justify-between text-xs">
-              <span style={{ color: "var(--pc-text-muted)" }}>
+              <span className="text-pc-text-muted">
                 {t("dashboard.health")}
               </span>
               <span style={{ color: healthColor(channel.health) }}>
@@ -1748,8 +1708,7 @@ function ChannelsTab() {
                 {channel.readiness.requirements.map((requirement) => (
                   <p
                     key={requirement}
-                    className="text-xs leading-snug"
-                    style={{ color: "var(--color-status-warning)" }}
+                    className="text-xs leading-snug text-status-warning"
                   >
                     {requirement}
                   </p>
@@ -1761,8 +1720,7 @@ function ChannelsTab() {
                 {channel.readiness.notes.map((note) => (
                   <p
                     key={note}
-                    className="text-xs leading-snug"
-                    style={{ color: "var(--pc-text-muted)" }}
+                    className="text-xs leading-snug text-pc-text-muted"
                   >
                     {note}
                   </p>
@@ -1982,7 +1940,7 @@ function HealthTab({ status }: { status: StatusResponse }) {
   if (entries.length === 0) {
     return (
       <div className="card p-5 animate-slide-in-up">
-        <p className="text-sm" style={{ color: "var(--pc-text-faint)" }}>
+        <p className="text-sm text-pc-text-faint">
           {t("dashboard.no_components")}
         </p>
       </div>
@@ -1994,8 +1952,7 @@ function HealthTab({ status }: { status: StatusResponse }) {
       <div className="flex items-center gap-2 mb-5">
         <Activity className="size-5" style={{ color: "var(--pc-accent)" }} />
         <h2
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: "var(--pc-text-primary)" }}
+          className="text-sm font-semibold uppercase tracking-wider text-pc-text"
         >
           {t("dashboard.component_health")}
         </h2>
@@ -2022,8 +1979,7 @@ function HealthTab({ status }: { status: StatusResponse }) {
                   }}
                 />
                 <span
-                  className="text-sm font-medium font-mono break-all"
-                  style={{ color: "var(--pc-text-primary)" }}
+                  className="text-sm font-medium font-mono break-all text-pc-text"
                 >
                   {name}
                 </span>
@@ -2040,16 +1996,14 @@ function HealthTab({ status }: { status: StatusResponse }) {
               </div>
               {lastErr && (
                 <p
-                  className="text-[11px] mt-1 font-mono break-words"
-                  style={{ color: "var(--color-status-error)" }}
+                  className="text-[11px] mt-1 font-mono break-words text-status-error"
                   title={lastErr}
                 >
                   ⚠ {lastErr}
                 </p>
               )}
               <div
-                className="flex items-center gap-3 text-[11px] mt-0.5"
-                style={{ color: "var(--pc-text-muted)" }}
+                className="flex items-center gap-3 text-[11px] mt-0.5 text-pc-text-muted"
               >
                 {lastOk && (
                   <span title={`${t("dashboard.last_ok_title")} ${lastOk}`}>
@@ -2057,7 +2011,7 @@ function HealthTab({ status }: { status: StatusResponse }) {
                   </span>
                 )}
                 {comp.restart_count > 0 && (
-                  <span style={{ color: "var(--color-status-warning)" }}>
+                  <span className="text-status-warning">
                     {t("dashboard.restarts")}: {comp.restart_count}
                   </span>
                 )}
@@ -2114,8 +2068,7 @@ function CostTab({
     <div className="flex flex-col gap-6">
       <div className="flex items-center gap-2">
         <label
-          className="text-xs uppercase tracking-wider"
-          style={{ color: "var(--pc-text-secondary)" }}
+          className="text-xs uppercase tracking-wider text-pc-text-secondary"
         >
           {t("dashboard.cost.window")}
         </label>
@@ -2136,14 +2089,13 @@ function CostTab({
           <div className="flex items-center gap-2 mb-5">
             <Bot className="size-5" style={{ color: "var(--pc-accent)" }} />
             <h2
-              className="text-sm font-semibold uppercase tracking-wider"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold uppercase tracking-wider text-pc-text"
             >
               {t("dashboard.cost.spend_by_agent")} · {windowLabel}
             </h2>
           </div>
           {byAgent.length === 0 ? (
-            <p className="text-sm" style={{ color: "var(--pc-text-faint)" }}>
+            <p className="text-sm text-pc-text-faint">
               {t("dashboard.cost.no_per_agent_pre")}{" "}
               <code>[cost].track_per_agent</code>
               {t("dashboard.cost.no_per_agent_post")}
@@ -2169,15 +2121,13 @@ function CostTab({
                         agents.{row.agent_alias}
                       </EntityLink>
                       <span
-                        className="font-mono"
-                        style={{ color: "var(--pc-text-primary)" }}
+                        className="font-mono text-pc-text"
                       >
                         {formatUSD(row.cost_usd)}
                       </span>
                     </div>
                     <div
-                      className="flex items-center gap-3 text-xs flex-wrap"
-                      style={{ color: "var(--pc-text-muted)" }}
+                      className="flex items-center gap-3 text-xs flex-wrap text-pc-text-muted"
                     >
                       <span>{row.request_count} {t("dashboard.cost.exchanges")}</span>
                       <span>
@@ -2205,14 +2155,13 @@ function CostTab({
               style={{ color: "var(--pc-accent)" }}
             />
             <h2
-              className="text-sm font-semibold uppercase tracking-wider"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold uppercase tracking-wider text-pc-text"
             >
               {t("dashboard.cost.spend_by_model")} · {windowLabel}
             </h2>
           </div>
           {byModel.length === 0 ? (
-            <p className="text-sm" style={{ color: "var(--pc-text-faint)" }}>
+            <p className="text-sm text-pc-text-faint">
               {t("dashboard.cost.no_model_usage")}
             </p>
           ) : (
@@ -2240,15 +2189,13 @@ function CostTab({
                         {row.model}
                       </button>
                       <span
-                        className="font-mono"
-                        style={{ color: "var(--pc-text-primary)" }}
+                        className="font-mono text-pc-text"
                       >
                         {formatUSD(row.cost_usd)}
                       </span>
                     </div>
                     <div
-                      className="flex items-center gap-3 text-xs flex-wrap"
-                      style={{ color: "var(--pc-text-muted)" }}
+                      className="flex items-center gap-3 text-xs flex-wrap text-pc-text-muted"
                     >
                       <span>{row.request_count} {t("dashboard.cost.exchanges")}</span>
                       <span>
@@ -2454,8 +2401,7 @@ function MemoriesTab() {
       <div className="flex items-center gap-2 flex-wrap">
         <Brain className="size-5" style={{ color: "var(--pc-accent)" }} />
         <h2
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: "var(--pc-text-primary)" }}
+          className="text-sm font-semibold uppercase tracking-wider text-pc-text"
         >
           {t("dashboard.mem.heading")}
         </h2>
@@ -2574,7 +2520,7 @@ function MemoriesTab() {
           <div
             className="size-6 loading-ring"
           />
-          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+          <span className="text-sm text-pc-text-muted">
             {t("dashboard.mem.loading")}
           </span>
         </div>
@@ -2593,8 +2539,7 @@ function MemoriesTab() {
       </div>
       ) : visibleEntries.length === 0 ? (
         <p
-          className="text-sm py-8 text-center"
-          style={{ color: "var(--pc-text-faint)" }}
+          className="text-sm py-8 text-center text-pc-text-faint"
         >
           {t("dashboard.mem.no_match")}
         </p>
@@ -2609,8 +2554,7 @@ function MemoriesTab() {
               <div className="flex-1 min-w-0">
                 <div className="flex items-start gap-2 mb-1 flex-wrap">
                   <span
-                    className="text-sm font-medium font-mono break-all"
-                    style={{ color: "var(--pc-text-primary)" }}
+                    className="text-sm font-medium font-mono break-all text-pc-text"
                   >
                     {entry.key}
                   </span>
@@ -2646,8 +2590,7 @@ function MemoriesTab() {
                   onToggle={() => toggleExpanded(entry.id)}
                 />
                 <p
-                  className="text-[10px] font-mono mt-1"
-                  style={{ color: "var(--pc-text-faint)" }}
+                  className="text-[10px] font-mono mt-1 text-pc-text-faint"
                   title={entry.timestamp}
                 >
                   {formatLocalDateTime(entry.timestamp)}
@@ -2680,8 +2623,7 @@ function MemoriesTab() {
           >
             <div className="flex items-center justify-between mb-4">
               <h3
-                className="text-lg font-semibold"
-                style={{ color: "var(--pc-text-primary)" }}
+                className="text-lg font-semibold text-pc-text"
               >
                 {t("dashboard.add_memory")}
               </h3>
@@ -2709,11 +2651,10 @@ function MemoriesTab() {
             <div className="space-y-4">
               <div>
                 <label
-                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider"
-                  style={{ color: "var(--pc-text-secondary)" }}
+                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider text-pc-text-secondary"
                 >
                   {t("dashboard.mem.field_key")}{" "}
-                  <span style={{ color: "var(--color-status-error)" }}>*</span>
+                  <span className="text-status-error">*</span>
                 </label>
                 <input
                   type="text"
@@ -2725,11 +2666,10 @@ function MemoriesTab() {
               </div>
               <div>
                 <label
-                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider"
-                  style={{ color: "var(--pc-text-secondary)" }}
+                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider text-pc-text-secondary"
                 >
                   {t("dashboard.mem.field_content")}{" "}
-                  <span style={{ color: "var(--color-status-error)" }}>*</span>
+                  <span className="text-status-error">*</span>
                 </label>
                 <textarea
                   value={formContent}
@@ -2741,8 +2681,7 @@ function MemoriesTab() {
               </div>
               <div>
                 <label
-                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider"
-                  style={{ color: "var(--pc-text-secondary)" }}
+                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider text-pc-text-secondary"
                 >
                   {t("dashboard.mem.field_category")}
                 </label>
@@ -2756,8 +2695,7 @@ function MemoriesTab() {
               </div>
               <div>
                 <label
-                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider"
-                  style={{ color: "var(--pc-text-secondary)" }}
+                  className="block text-xs font-semibold mb-1.5 uppercase tracking-wider text-pc-text-secondary"
                 >
                   {t("dashboard.mem.field_agent")}
                 </label>
@@ -2774,8 +2712,7 @@ function MemoriesTab() {
                   ))}
                 </select>
                 <p
-                  className="text-[11px] mt-1"
-                  style={{ color: "var(--pc-text-faint)" }}
+                  className="text-[11px] mt-1 text-pc-text-faint"
                 >
                   {t("dashboard.mem.agent_hint")}
                 </p>
@@ -2848,8 +2785,7 @@ function MemoryContent({
   return (
     <>
       <p
-        className="text-sm whitespace-pre-wrap break-words"
-        style={{ color: "var(--pc-text-secondary)" }}
+        className="text-sm whitespace-pre-wrap break-words text-pc-text-secondary"
       >
         {display}
       </p>
@@ -3074,8 +3010,7 @@ function AgentsSection() {
 
       <header className="flex items-center gap-2">
         <h2
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: "var(--pc-text-secondary)" }}
+          className="text-sm font-semibold uppercase tracking-wider text-pc-text-secondary"
         >
           {t("dash.agents_heading")}
         </h2>
@@ -3121,8 +3056,7 @@ function AgentsSection() {
           style={{ borderColor: "var(--pc-border)" }}
         >
           <p
-            className="text-sm font-medium mb-2"
-            style={{ color: "var(--pc-text-primary)" }}
+            className="text-sm font-medium mb-2 text-pc-text"
           >
             {t("dashboard.no_agents_configured")}
           </p>

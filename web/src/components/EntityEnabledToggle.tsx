@@ -86,8 +86,7 @@ export default function EntityEnabledToggle({
         </button>
         {error && (
           <span
-            className="text-[11px]"
-            style={{ color: 'var(--color-status-error)' }}
+            className="text-[11px] text-status-error"
             title={error}
           >
             {t('entity_toggle.save_failed')}
@@ -96,8 +95,7 @@ export default function EntityEnabledToggle({
       </div>
       {driftConflict && (
         <div
-          className="inline-flex items-center gap-2 text-[11px]"
-          style={{ color: 'var(--color-status-warning)' }}
+          className="inline-flex items-center gap-2 text-[11px] text-status-warning"
         >
           <span>{t('entity_toggle.drift_conflict')}</span>
           <button

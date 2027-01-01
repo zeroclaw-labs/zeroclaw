@@ -99,7 +99,7 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           {/* Page title — the primary on-screen label for the current section
               now that the rail is icon-only. Truncates (rather than pushing the
               action cluster) so the right-side icons never get squeezed. */}
-          <h1 className="h-9 leading-9 text-base sm:text-lg font-semibold tracking-tight truncate min-w-0" style={{ color: 'var(--pc-text-primary)' }}>{pageTitle}</h1>
+          <h1 className="h-9 leading-9 text-base sm:text-lg font-semibold tracking-tight truncate min-w-0 text-pc-text">{pageTitle}</h1>
         </div>
 
         {/* Right-side controls. shrink-0 so the title yields first and these

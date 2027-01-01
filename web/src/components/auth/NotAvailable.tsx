@@ -13,11 +13,11 @@ export function NotAvailable({ access }: { access: Exclude<PathAccess, 'allowed'
       <Card padded={false} className="p-6 w-full max-w-lg" data-not-available={access}>
         <div className="flex items-center gap-2 mb-2">
           <Lock className="size-5 shrink-0" style={{ color: 'var(--pc-text-muted)' }} />
-          <h2 className="text-lg font-semibold" style={{ color: 'var(--pc-text-primary)' }}>
+          <h2 className="text-lg font-semibold text-pc-text">
             {t('auth.not_available')}
           </h2>
         </div>
-        <p className="text-sm" style={{ color: 'var(--pc-text-muted)' }}>
+        <p className="text-sm text-pc-text-muted">
           {access === 'needs-pairing' ? t('auth.not_available_pairing') : t('auth.not_available_body')}
         </p>
       </Card>
