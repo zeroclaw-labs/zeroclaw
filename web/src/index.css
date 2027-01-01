@@ -311,7 +311,7 @@ code, kbd, pre {
 }
 
 @utility error-panel {
-  @apply rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 text-sm text-status-error;
+  @apply rounded-md border border-status-error/25 bg-status-error/10 text-sm text-status-error;
 }
 
 /* Card */

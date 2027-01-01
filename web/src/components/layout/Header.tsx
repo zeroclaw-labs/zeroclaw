@@ -112,12 +112,12 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           <button
             type="button"
             onClick={onOpenPalette}
-            className="hidden sm:flex h-9 items-center gap-2 rounded-[var(--radius-md)] border border-pc-border bg-pc-input pl-2.5 pr-2 text-sm text-pc-text-muted transition-colors hover:border-pc-border-strong hover:text-pc-text-secondary hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+            className="hidden sm:flex h-9 items-center gap-2 rounded-md border border-pc-border bg-pc-input pl-2.5 pr-2 text-sm text-pc-text-muted transition-colors hover:border-pc-border-strong hover:text-pc-text-secondary hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
             aria-label={t('nav.cmdk.placeholder')}
           >
             <Search className="size-[20px] shrink-0" aria-hidden="true" />
             <span className="hidden md:inline w-32 text-left">{t('nav.cmdk.placeholder')}</span>
-            <kbd className="ml-1 flex items-center gap-0.5 rounded-[var(--radius-sm)] border border-pc-border bg-pc-elevated px-1.5 py-0.5 text-[11px] font-mono text-pc-text-faint">
+            <kbd className="ml-1 flex items-center gap-0.5 rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 text-[11px] font-mono text-pc-text-faint">
               <span className="text-[13px] leading-none">⌘</span>K
             </kbd>
           </button>

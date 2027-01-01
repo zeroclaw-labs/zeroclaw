@@ -329,7 +329,7 @@ function StepEditor({
   return (
     <div
       ref={rowRef}
-      className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-3"
+      className="rounded-lg border border-pc-border bg-pc-surface p-3"
     >
       <div className="mb-2 flex items-center gap-2">
         <HelpTip text={sopFieldHelp('SopStep', 'number')}>

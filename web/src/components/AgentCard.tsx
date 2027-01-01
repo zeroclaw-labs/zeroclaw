@@ -79,7 +79,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         .filter(Boolean)
         .join(' ')}
     >
-      <div className="size-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
+      <div className="size-8 rounded-md flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
         <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="size-4 text-pc-accent" imageClassName="h-full w-full" />
       </div>
       <div className="min-w-0 flex-1">
@@ -144,7 +144,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') openChat(e);
         }}
-        className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[var(--radius-md)] flex-shrink-0 text-xs font-medium cursor-pointer bg-pc-accent/10 text-pc-accent hover:bg-pc-accent/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md flex-shrink-0 text-xs font-medium cursor-pointer bg-pc-accent/10 text-pc-accent hover:bg-pc-accent/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
         <MessageSquare className="size-3.5" />
         <span className="hidden sm:inline">{t('agent.open_chat')}</span>

@@ -256,7 +256,7 @@ export default function Tools() {
         description={
           <>
             {t('tools.description_prefix')}{' '}
-            <code className="rounded-[var(--radius-sm)] px-1 py-0.5 text-[0.85em] font-mono bg-pc-code text-pc-text-secondary">
+            <code className="rounded-sm px-1 py-0.5 text-[0.85em] font-mono bg-pc-code text-pc-text-secondary">
               risk_profiles.&lt;name&gt;.allowed_tools
             </code>
             {t('tools.description_suffix')}
@@ -268,7 +268,7 @@ export default function Tools() {
               <select
                 value={selectedAgent}
                 onChange={(e) => setSelectedAgent(e.target.value)}
-                className="h-9 min-w-0 max-w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 text-sm font-medium text-pc-text-secondary transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
+                className="h-9 min-w-0 max-w-full rounded-md border border-pc-border bg-pc-input px-3 text-sm font-medium text-pc-text-secondary transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
                 aria-label={t('tools.agent_select_label')}
                 title={t('tools.agent_select_label')}
               >
@@ -287,14 +287,14 @@ export default function Tools() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t('tools.search')}
-                className="w-full h-9 pl-9 pr-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
+                className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
               />
             </div>
             {/* Exit path: tool access is configured per risk profile, so send
                 the operator to the risk-profiles config section. */}
             <Link
               to="/config/risk_profiles"
-              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-[var(--radius-md)] border border-pc-border bg-transparent text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-md border border-pc-border bg-transparent text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
             >
               {t('tools.configure_access')}
               <ArrowRight className="size-3.5" />
@@ -365,7 +365,7 @@ export default function Tools() {
                               <ChevronRight className="size-3 transition-transform group-open/schema:rotate-90" />
                               {t('tools.parameter_schema')}
                             </summary>
-                            <pre className="mt-2 text-xs rounded-[var(--radius-md)] p-3 overflow-auto max-h-64 font-mono bg-pc-code text-pc-text-secondary">
+                            <pre className="mt-2 text-xs rounded-md p-3 overflow-auto max-h-64 font-mono bg-pc-code text-pc-text-secondary">
                               {JSON.stringify(tool.parameters, null, 2)}
                             </pre>
                           </details>
@@ -484,7 +484,7 @@ function ToolAccessMatrix({
           return (
             <li
               key={profile}
-              className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 hover:bg-pc-elevated/40"
+              className="flex items-center justify-between gap-2 rounded-sm px-2 py-1.5 hover:bg-pc-elevated/40"
             >
               <div className="min-w-0 flex items-center gap-2">
                 <Link

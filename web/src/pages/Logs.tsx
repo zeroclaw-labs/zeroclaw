@@ -38,7 +38,7 @@ const OUTCOME_OPTIONS = ['', 'success', 'failure', 'unknown'];
 // Shared token classes for the tokenized filter controls — keeps the
 // inputs/selects calm and consistent without repeating the long class list.
 const CONTROL_CLASS =
-  'px-2 py-1 text-xs rounded-[var(--radius-md)] border border-pc-border ' +
+  'px-2 py-1 text-xs rounded-md border border-pc-border ' +
   'bg-pc-input text-pc-text placeholder:text-pc-text-faint ' +
   'focus-visible:outline-none focus-visible:border-pc-accent ' +
   'focus-visible:ring-1 focus-visible:ring-pc-accent';
@@ -530,7 +530,7 @@ export default function Logs() {
         <button
           type="button"
           onClick={() => setFiltersOpen((value) => !value)}
-          className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-[var(--radius-md)] border border-pc-border bg-pc-surface text-pc-text-muted transition-colors hover:bg-pc-elevated/60 hover:text-pc-text"
+          className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border border-pc-border bg-pc-surface text-pc-text-muted transition-colors hover:bg-pc-elevated/60 hover:text-pc-text"
         >
           {filtersOpen ? (
             <ChevronUp className="size-3" />
@@ -546,7 +546,7 @@ export default function Logs() {
           {activeFieldKeys.map((key) => (
             <span
               key={key}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-base text-[10px] font-mono text-pc-text"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-pc-border bg-pc-base text-[10px] font-mono text-pc-text"
             >
               <span className="text-pc-text-faint">{key}=</span>
               <input
@@ -575,7 +575,7 @@ export default function Logs() {
               }}
               onBlur={() => setAddingField(false)}
               defaultValue=""
-              className="px-2 py-1 text-[10px] rounded-[var(--radius-md)] border border-pc-border bg-pc-base text-pc-text"
+              className="px-2 py-1 text-[10px] rounded-md border border-pc-border bg-pc-base text-pc-text"
             >
               <option value="" disabled>
                 {t('logs.pick_a_key')}
@@ -591,7 +591,7 @@ export default function Logs() {
               type="button"
               onClick={() => setAddingField(true)}
               disabled={inactiveAttributionKeys.length === 0}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-base text-[10px] text-pc-text-muted transition-colors hover:text-pc-text disabled:opacity-40 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-pc-border bg-pc-base text-[10px] text-pc-text-muted transition-colors hover:text-pc-text disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Plus className="size-3" /> {t('logs.add_filter')}
             </button>
@@ -670,7 +670,7 @@ function FilterableValue({
         type="button"
         onClick={onClick}
         title={`${t('logs.filter_where_prefix')}${attrKey} = ${value}`}
-        className="rounded-[var(--radius-sm)] px-0.5 -mx-0.5 text-pc-text-muted transition-colors hover:bg-pc-accent/10 hover:text-pc-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-pc-accent cursor-pointer"
+        className="rounded-sm px-0.5 -mx-0.5 text-pc-text-muted transition-colors hover:bg-pc-accent/10 hover:text-pc-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-pc-accent cursor-pointer"
       >
         {value}
       </button>
@@ -694,7 +694,7 @@ function LogRow({
   );
   const hasMessage = typeof event.message === 'string' && event.message.length > 0;
   return (
-    <div className="rounded-[var(--radius-md)] px-3 py-2 border border-pc-border bg-pc-code text-xs font-mono">
+    <div className="rounded-md px-3 py-2 border border-pc-border bg-pc-code text-xs font-mono">
       <div className="flex items-start gap-3">
         <span className="whitespace-nowrap mt-0.5 text-[10px] text-pc-text-faint">
           {formatTimestamp(event['@timestamp'])}
@@ -713,7 +713,7 @@ function LogRow({
             type="button"
             onClick={() => onFilterAction(event.event.action)}
             title={`${t('logs.filter_where_prefix')}event.action = ${event.event.action}`}
-            className="rounded-[var(--radius-sm)] px-0.5 -mx-0.5 transition-colors hover:bg-pc-accent/10 hover:text-pc-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-pc-accent cursor-pointer"
+            className="rounded-sm px-0.5 -mx-0.5 transition-colors hover:bg-pc-accent/10 hover:text-pc-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-pc-accent cursor-pointer"
           >
             {event.event.action}
           </button>

@@ -49,7 +49,7 @@ const CHIP_CLASS =
 
 const ACTION_BASE =
   'inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm ' +
-  'font-medium whitespace-nowrap rounded-[var(--radius-md)] border ' +
+  'font-medium whitespace-nowrap rounded-md border ' +
   'transition-colors duration-150 select-none ' +
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface';
@@ -153,7 +153,7 @@ export default function AgentDrawer({
       >
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-pc-border">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="size-10 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
+            <div className="size-10 rounded-md flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
               <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="size-5 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             <div className="min-w-0">
@@ -187,7 +187,7 @@ export default function AgentDrawer({
             onClick={onClose}
             aria-label={t('agent.close')}
             title={t('agent.close')}
-            className="size-8 flex-shrink-0 rounded-[var(--radius-md)] flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-8 flex-shrink-0 rounded-md flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X className="size-4" />
           </button>

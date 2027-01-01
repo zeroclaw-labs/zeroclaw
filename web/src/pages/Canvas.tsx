@@ -337,7 +337,7 @@ export default function Canvas() {
       {actionError && (
         <div
           role="alert"
-          className="flex items-center gap-2 px-3 py-2 rounded-[var(--radius-md)] text-xs border border-status-error/25 bg-status-error/10 text-status-error"
+          className="flex items-center gap-2 px-3 py-2 rounded-md text-xs border border-status-error/25 bg-status-error/10 text-status-error"
         >
           {actionError}
         </div>
@@ -350,7 +350,7 @@ export default function Canvas() {
           onChange={(e) => setCanvasIdInput(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleSwitchCanvas()}
           placeholder={t('canvas.canvas_id_placeholder')}
-          className="h-9 px-3 rounded-[var(--radius-md)] text-sm border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
+          className="h-9 px-3 rounded-md text-sm border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
         />
         <Button size="md" onClick={handleSwitchCanvas}>
           {t('canvas.switch')}
@@ -370,7 +370,7 @@ export default function Canvas() {
                     setHistory([]);
                   }}
                   className={[
-                    'px-2 py-1 rounded-[var(--radius-sm)] text-xs font-mono border transition-colors',
+                    'px-2 py-1 rounded-sm text-xs font-mono border transition-colors',
                     active
                       ? 'bg-pc-accent/10 text-pc-accent border-pc-accent/30'
                       : 'bg-pc-elevated text-pc-text-muted border-pc-border hover:text-pc-text hover:border-pc-border-strong',
@@ -385,7 +385,7 @@ export default function Canvas() {
       </div>
 
       <div className="flex-1 flex gap-4 min-h-0">
-        <div className="flex-1 rounded-[var(--radius-lg)] border border-pc-border bg-pc-base overflow-hidden shadow-[var(--pc-shadow-sm)]">
+        <div className="flex-1 rounded-lg border border-pc-border bg-pc-base overflow-hidden shadow-[var(--pc-shadow-sm)]">
           {currentFrame ? (
             <iframe
               sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
@@ -425,7 +425,7 @@ export default function Canvas() {
                       key={frame.frame_id}
                       onClick={() => handleSelectHistoryFrame(frame)}
                       className={[
-                        'w-full text-left px-2 py-1.5 rounded-[var(--radius-sm)] text-xs transition-colors border',
+                        'w-full text-left px-2 py-1.5 rounded-sm text-xs transition-colors border',
                         active
                           ? 'bg-pc-accent/10 border-pc-accent/30'
                           : 'border-transparent hover:bg-[var(--pc-hover)]',
@@ -453,7 +453,7 @@ export default function Canvas() {
       </div>
 
       {currentFrame && (
-        <div className="flex items-center justify-between px-3 py-2 rounded-[var(--radius-md)] text-xs bg-pc-elevated border border-pc-border text-pc-text-muted">
+        <div className="flex items-center justify-between px-3 py-2 rounded-md text-xs bg-pc-elevated border border-pc-border text-pc-text-muted">
           <span>
             {t('canvas.type_label')} <span className="font-mono text-pc-text-secondary">{currentFrame.content_type}</span>
             <span className="mx-2 text-pc-text-faint">|</span>

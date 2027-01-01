@@ -347,7 +347,7 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
         role="dialog"
         aria-modal="true"
         aria-label={t('nav.cmdk.title')}
-        className="relative w-full max-w-xl overflow-hidden rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface shadow-[var(--pc-shadow-md)]"
+        className="relative w-full max-w-xl overflow-hidden rounded-lg border border-pc-border bg-pc-surface shadow-[var(--pc-shadow-md)]"
       >
         <div className="flex items-center gap-2.5 border-b border-pc-border px-3.5">
           <Search className="size-4 shrink-0 text-pc-text-muted" aria-hidden="true" />
@@ -406,7 +406,7 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
                   onClick={() => commit(d.to)}
                   onMouseMove={() => setSelected(i)}
                   className={[
-                    'flex w-full items-center gap-3 rounded-[var(--radius-md)] px-3 py-2 text-left text-sm transition-colors',
+                    'flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm transition-colors',
                     isSel ? 'bg-pc-accent/10 text-pc-text' : 'text-pc-text-secondary',
                   ].join(' ')}
                 >
@@ -434,16 +434,16 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
 
         <div className="flex items-center gap-3 border-t border-pc-border px-3.5 py-2 text-[11px] text-pc-text-faint">
           <span className="flex items-center gap-1">
-            <kbd className="rounded-[var(--radius-sm)] border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↑</kbd>
-            <kbd className="rounded-[var(--radius-sm)] border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↓</kbd>
+            <kbd className="rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↑</kbd>
+            <kbd className="rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↓</kbd>
             {t('nav.cmdk.hint.navigate')}
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="rounded-[var(--radius-sm)] border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↵</kbd>
+            <kbd className="rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↵</kbd>
             {t('nav.cmdk.hint.open')}
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="rounded-[var(--radius-sm)] border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">esc</kbd>
+            <kbd className="rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">esc</kbd>
             {t('nav.cmdk.hint.dismiss')}
           </span>
         </div>

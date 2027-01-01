@@ -154,7 +154,7 @@ export function ChatTabBar({
               onClick={() => onSelect(tab.key)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
               className={[
-                'group flex items-center gap-2 h-8 pl-2.5 pr-1.5 rounded-[var(--radius-md)]',
+                'group flex items-center gap-2 h-8 pl-2.5 pr-1.5 rounded-md',
                 'text-xs font-medium whitespace-nowrap transition-colors',
                 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
                 active
@@ -176,7 +176,7 @@ export function ChatTabBar({
                   if (!closableLast) onClose(tab.key);
                 }}
                 className={[
-                  'inline-flex items-center justify-center h-5 w-5 rounded-[var(--radius-sm)] shrink-0',
+                  'inline-flex items-center justify-center h-5 w-5 rounded-sm shrink-0',
                   'text-pc-text-muted transition-colors',
                   closableLast
                     ? 'opacity-30 cursor-not-allowed'
@@ -201,7 +201,7 @@ export function ChatTabBar({
             aria-expanded={pickerOpen}
             aria-label={t('workspace.open_chat')}
             title={t('workspace.open_chat')}
-            className="inline-flex items-center justify-center size-8 rounded-[var(--radius-md)] text-pc-text-secondary border border-transparent transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="inline-flex items-center justify-center size-8 rounded-md text-pc-text-secondary border border-transparent transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
           >
             <Plus className="size-4" />
           </button>
@@ -210,7 +210,7 @@ export function ChatTabBar({
             <div
               role="menu"
               aria-label={t('workspace.open_chat')}
-              className="absolute right-0 top-full mt-1.5 z-50 min-w-[200px] max-h-72 overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated py-1 shadow-[var(--pc-shadow-md)]"
+              className="absolute right-0 top-full mt-1.5 z-50 min-w-[200px] max-h-72 overflow-y-auto rounded-md border border-pc-border bg-pc-elevated py-1 shadow-[var(--pc-shadow-md)]"
             >
               {pickerLoading && (
                 <div className="flex items-center gap-2 px-3 py-2 text-xs text-pc-text-muted">

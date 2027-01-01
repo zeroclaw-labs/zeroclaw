@@ -364,7 +364,7 @@ export default function SectionNavigator({
           onClick={() => onNavigate(e.url)}
           aria-current={sel ? "page" : undefined}
           className={[
-            "w-full flex items-center gap-2 rounded-[var(--radius-sm)] mx-1.5 pl-5 pr-2.5 py-1.5",
+            "w-full flex items-center gap-2 rounded-sm mx-1.5 pl-5 pr-2.5 py-1.5",
             "text-sm text-left transition-colors truncate",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
             sel
@@ -389,7 +389,7 @@ export default function SectionNavigator({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('section_nav.search_placeholder')}
-            className="w-full pl-8 pr-3 py-2 text-sm rounded-[var(--radius-md)] bg-pc-input border border-pc-border text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="w-full pl-8 pr-3 py-2 text-sm rounded-md bg-pc-input border border-pc-border text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
           />
         </div>
       </div>
@@ -417,7 +417,7 @@ export default function SectionNavigator({
                       onClick={() => onSelectSection(h.section.key)}
                       aria-current={active ? "page" : undefined}
                       className={[
-                        "mx-1.5 flex items-center justify-between gap-2 rounded-[var(--radius-sm)]",
+                        "mx-1.5 flex items-center justify-between gap-2 rounded-sm",
                         "px-2.5 py-1.5 text-sm text-left transition-colors",
                         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
                         active
@@ -442,7 +442,7 @@ export default function SectionNavigator({
                     onClick={() => onNavigate(h.entity.url)}
                     aria-current={sel ? "page" : undefined}
                     className={[
-                      "mx-1.5 flex items-center justify-between gap-2 rounded-[var(--radius-sm)]",
+                      "mx-1.5 flex items-center justify-between gap-2 rounded-sm",
                       "px-2.5 py-1.5 text-sm text-left transition-colors",
                       "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
                       sel
@@ -487,7 +487,7 @@ export default function SectionNavigator({
                   <div key={s.key}>
                     <div
                       className={[
-                        "group mx-1.5 flex items-center gap-1 rounded-[var(--radius-sm)]",
+                        "group mx-1.5 flex items-center gap-1 rounded-sm",
                         "transition-colors",
                         active
                           ? "bg-pc-accent/10"
@@ -529,7 +529,7 @@ export default function SectionNavigator({
                           active || sectionSelected ? "page" : undefined
                         }
                         className={[
-                          "flex-1 min-w-0 text-left text-sm py-1.5 pr-1 transition-colors truncate rounded-[var(--radius-sm)]",
+                          "flex-1 min-w-0 text-left text-sm py-1.5 pr-1 transition-colors truncate rounded-sm",
                           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
                           active || sectionSelected
                             ? "text-pc-accent font-medium"
@@ -547,7 +547,7 @@ export default function SectionNavigator({
                           // Always visible on touch (no hover); hover-reveal on
                           // desktop only. Was opacity-0 unconditionally, so the
                           // add affordance never appeared on mobile.
-                          className="flex-shrink-0 p-1.5 mr-0.5 rounded-[var(--radius-sm)] text-pc-text-faint opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-pc-accent hover:bg-pc-accent/10 transition-opacity"
+                          className="flex-shrink-0 p-1.5 mr-0.5 rounded-sm text-pc-text-faint opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-pc-accent hover:bg-pc-accent/10 transition-opacity"
                         >
                           <Plus className="size-3.5" />
                         </button>

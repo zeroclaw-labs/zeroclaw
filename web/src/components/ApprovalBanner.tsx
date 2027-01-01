@@ -58,7 +58,7 @@ export default function ApprovalBanner({ pending, onRespond }: ApprovalBannerPro
                   {t('agent.approval_arguments')}:
                 </p>
                 <pre
-                  className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed p-2 rounded-[var(--radius-md)] max-h-40 overflow-auto bg-pc-code text-pc-text-secondary border border-pc-border"
+                  className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed p-2 rounded-md max-h-40 overflow-auto bg-pc-code text-pc-text-secondary border border-pc-border"
                   aria-labelledby="approval-banner-args-label"
                 >
                   {pending.argumentsSummary}

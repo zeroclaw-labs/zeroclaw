@@ -37,7 +37,7 @@ function AvailableAgentsList() {
       {error !== null && (
         <div
           data-agents-load-error=""
-          className="mb-4 px-4 py-3 rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm"
+          className="mb-4 px-4 py-3 rounded-md border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm"
         >
           <AlertCircle className="size-4 flex-shrink-0 mt-0.5" />
           <span className="flex-1">{error || t('agents_list.load_failed')}</span>
@@ -48,22 +48,22 @@ function AvailableAgentsList() {
       )}
 
       {loading ? (
-        <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
+        <div className="rounded-lg border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
           {t('common.loading')}
         </div>
       ) : error !== null ? null : agents.length === 0 ? (
-        <div className="rounded-[var(--radius-lg)] border border-dashed border-pc-border bg-pc-surface p-12 text-center">
-          <div className="size-12 rounded-[var(--radius-lg)] mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
+        <div className="rounded-lg border border-dashed border-pc-border bg-pc-surface p-12 text-center">
+          <div className="size-12 rounded-lg mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
             <Bot className="size-6 text-pc-accent" />
           </div>
           <p className="text-sm text-pc-text-muted">{t('agents_list.available_empty')}</p>
         </div>
       ) : (
-        <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface overflow-hidden">
+        <div className="rounded-lg border border-pc-border bg-pc-surface overflow-hidden">
           {agents.map((agent) => {
             const identity = (
               <>
-                <div className="size-8 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
+                <div className="size-8 rounded-md flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
                   <Bot className="size-4 text-pc-accent" />
                 </div>
                 <span className="min-w-0 flex-1 text-sm font-semibold truncate text-pc-text">
@@ -86,7 +86,7 @@ function AvailableAgentsList() {
                 className={`${rowClass} transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]`}
               >
                 {identity}
-                <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[var(--radius-md)] flex-shrink-0 text-xs font-medium bg-pc-accent/10 text-pc-accent">
+                <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md flex-shrink-0 text-xs font-medium bg-pc-accent/10 text-pc-accent">
                   <MessageSquare className="size-3.5" />
                   <span className="hidden sm:inline">{t('agent.open_chat')}</span>
                 </span>
@@ -193,7 +193,7 @@ function OperatorAgentsList() {
       />
 
       {state.error !== null && (
-        <div className="mb-4 px-4 py-3 rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm">
+        <div className="mb-4 px-4 py-3 rounded-md border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm">
           <AlertCircle className="size-4 flex-shrink-0 mt-0.5" />
           <span role="alert" className="flex-1">{state.error.message}</span>
           {state.error.source === 'load' && (
@@ -205,11 +205,11 @@ function OperatorAgentsList() {
       )}
 
       {state.loading && state.agents.length === 0 ? (
-        <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
+        <div className="rounded-lg border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
           {t('common.loading')}
         </div>
       ) : state.agents.length > 0 ? (
-        <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface overflow-hidden">
+        <div className="rounded-lg border border-pc-border bg-pc-surface overflow-hidden">
           {state.agents.map((agent) => (
             <AgentCard
               key={agent.alias}
@@ -235,8 +235,8 @@ function OperatorAgentsList() {
 
 function EmptyState() {
   return (
-    <div className="rounded-[var(--radius-lg)] border border-dashed border-pc-border bg-pc-surface p-12 text-center">
-      <div className="size-12 rounded-[var(--radius-lg)] mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
+    <div className="rounded-lg border border-dashed border-pc-border bg-pc-surface p-12 text-center">
+      <div className="size-12 rounded-lg mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
         <Bot className="size-6 text-pc-accent" />
       </div>
       <p className="text-base font-medium mb-1 text-pc-text">

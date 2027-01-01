@@ -30,7 +30,7 @@ export default function SopStepList({
   const stateByStep = overlayStateByStep(overlay);
   const callsByStep = overlayCallsByStep(overlay);
   return (
-    <div className="divide-y divide-pc-border rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface text-sm">
+    <div className="divide-y divide-pc-border rounded-lg border border-pc-border bg-pc-surface text-sm">
       {graph.nodes
         .filter((node) => node.kind === 'step')
         .map((node) => {

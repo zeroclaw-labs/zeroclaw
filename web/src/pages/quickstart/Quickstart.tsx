@@ -41,9 +41,9 @@ import { LabeledInput } from "./quickstart-form-controls";
 // Shared tokenized field control classes. Calm input surface with an accent
 // focus ring — replaces the legacy `input-electric` utility.
 const INPUT_CLASS =
-  "w-full h-9 px-3 rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
+  "w-full h-9 px-3 rounded-md border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
 const TEXTAREA_CLASS =
-  "w-full px-3 py-2 rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
+  "w-full px-3 py-2 rounded-md border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
 
 interface StagedProvider {
   provider_type: string;
@@ -460,13 +460,13 @@ export default function Quickstart() {
       {applyFailed && (
         <p
           role="alert"
-          className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
+          className="rounded-md border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
         >
           {t("quickstart.create_failed")}
         </p>
       )}
       {errors.length > 0 && (
-        <ul className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
+        <ul className="rounded-md border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
           {errors.map((e, i) => (
             <li key={i}>
               <code>
@@ -509,7 +509,7 @@ function Stepper({ steps }: { steps: { label: string; done: boolean }[] }) {
         return (
           <li key={step.label} className="flex items-center gap-2 flex-1 min-w-0">
             <div
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-[var(--radius-md)] border text-xs font-medium min-w-0 ${state}`}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-md border text-xs font-medium min-w-0 ${state}`}
             >
               <span
                 className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] ${
@@ -554,7 +554,7 @@ function Section({
     <Card className="p-5 space-y-4">
       <header className="flex items-center gap-3">
         <span
-          className={`flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] ${
+          className={`flex h-7 w-7 items-center justify-center rounded-md ${
             done
               ? "bg-status-success/10 text-status-success"
               : "bg-pc-elevated text-pc-text-muted"
@@ -602,7 +602,7 @@ function PresetSection({
           {t("common.loading")}
         </div>
       ) : (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+        <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
           {rows.map((r) => {
             const selected = r.value === value;
             return (
@@ -646,7 +646,7 @@ function StagedRow({
   onRemove: () => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-[var(--radius-md)] bg-pc-elevated">
+    <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-md bg-pc-elevated">
       <div className="min-w-0">
         <div className="font-medium text-pc-text">{label}</div>
         {sub && (
@@ -956,7 +956,7 @@ function ChannelsList({
   return (
     <>
       {staged.length > 0 && (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+        <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
           {staged.map((c, i) => (
             <div
               key={`${c.channel_type}.${c.alias}.${i}`}
@@ -1036,7 +1036,7 @@ function PeerGroupsList({
   return (
     <>
       {stagedPeerGroups.length > 0 && (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+        <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
           {stagedPeerGroups.map((pg, i) => (
             <div
               key={`${pg.name}.${i}`}
@@ -1214,7 +1214,7 @@ function PersonalityFilesList({
 
   return (
     <div className="space-y-3">
-      <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+      <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
         {filenames.map((fn) => {
           const isStaged = stagedByFilename.has(fn);
           const isEditing = editing === fn;

@@ -786,7 +786,7 @@ export default function Config() {
 function ConfigAliasHelpBox() {
   return (
     <div
-      className="rounded-[var(--radius-md)] border border-pc-border px-3 py-2 text-xs text-pc-text-secondary"
+      className="rounded-md border border-pc-border px-3 py-2 text-xs text-pc-text-secondary"
       style={{ background: "var(--pc-bg-surface-subtle)" }}
     >
       <p className="mb-1">

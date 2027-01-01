@@ -120,7 +120,7 @@ export default function Integrations() {
               type="button"
               onClick={() => setActiveCategory(cat)}
               className={[
-                'px-3 h-7 inline-flex items-center rounded-[var(--radius-md)] text-[13px] font-medium transition-colors cursor-pointer border',
+                'px-3 h-7 inline-flex items-center rounded-md text-[13px] font-medium transition-colors cursor-pointer border',
                 active
                   ? 'bg-pc-accent border-transparent text-[#0b1220]'
                   : 'bg-transparent border-pc-border text-pc-text-secondary hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong',
@@ -186,7 +186,7 @@ export default function Integrations() {
                     aria-label={`${ctaLabel}: ${integration.name}`}
                     className={[
                       'group p-5 w-full text-left flex flex-col gap-3 cursor-pointer',
-                      'bg-pc-surface border border-pc-border rounded-[var(--radius-lg)]',
+                      'bg-pc-surface border border-pc-border rounded-lg',
                       'transition-colors hover:bg-[var(--pc-hover)] hover:border-pc-border-strong',
                       'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
                       'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',
@@ -197,7 +197,7 @@ export default function Integrations() {
                 ) : (
                   <div
                     key={integration.name}
-                    className="p-5 w-full text-left flex flex-col gap-3 bg-pc-surface border border-pc-border rounded-[var(--radius-lg)]"
+                    className="p-5 w-full text-left flex flex-col gap-3 bg-pc-surface border border-pc-border rounded-lg"
                   >
                     {body}
                   </div>

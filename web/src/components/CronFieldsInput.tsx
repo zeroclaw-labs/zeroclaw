@@ -81,7 +81,7 @@ export default function CronFieldsInput({
                 aria-invalid={invalid}
                 aria-describedby={`${fieldId}-hint${invalid ? ` ${fieldId}-error` : ''}`}
                 className={[
-                  'w-full rounded-[var(--radius-md)] border bg-pc-input px-3 py-2.5 text-sm font-mono text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--pc-focus)]/30',
+                  'w-full rounded-md border bg-pc-input px-3 py-2.5 text-sm font-mono text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--pc-focus)]/30',
                   invalid
                     ? 'border-status-error focus:border-status-error'
                     : 'border-pc-border focus:border-pc-border-strong',
@@ -100,7 +100,7 @@ export default function CronFieldsInput({
         })}
       </div>
 
-      <div className="mt-4 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3">
+      <div className="mt-4 rounded-md border border-pc-border bg-pc-elevated p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium uppercase tracking-wider text-pc-text-faint">
             {t('cron.schedule_assembled')}

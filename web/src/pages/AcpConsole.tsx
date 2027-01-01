@@ -534,7 +534,7 @@ export default function AcpConsole() {
               value={selectedAgentAlias ?? ''}
               onChange={(event) => setSelectedAgentAlias(event.target.value || null)}
               disabled={agentsLoading || !hasEnabledAgent || busy}
-              className="h-9 min-w-0 max-w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 text-[13px] font-medium text-pc-text-secondary disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
+              className="h-9 min-w-0 max-w-full rounded-md border border-pc-border bg-pc-input px-3 text-[13px] font-medium text-pc-text-secondary disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
               aria-label={t('acp.agent_select_label')}
               title={t('acp.agent_select_label')}
             >
@@ -583,14 +583,14 @@ export default function AcpConsole() {
       </section>
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 px-4 py-3 flex items-start gap-2 text-sm text-status-error">
+        <div className="rounded-md border border-status-error/20 bg-status-error/10 px-4 py-3 flex items-start gap-2 text-sm text-status-error">
           <AlertCircle className="size-4 mt-0.5 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       {!agentsLoading && !hasEnabledAgent && (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-pc-text-secondary">
+        <div className="rounded-md border border-pc-border bg-pc-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-pc-text-secondary">
           <span>
             {agents.length === 0
               ? t('acp.agent.none_configured')
@@ -656,7 +656,7 @@ export default function AcpConsole() {
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               rows={3}
-              className="min-h-20 flex-1 resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 py-2 text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
+              className="min-h-20 flex-1 resize-none rounded-md border border-pc-border bg-pc-input px-3 py-2 text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
               placeholder={t('acp.prompt_placeholder')}
             />
             <Button type="submit" size="md" disabled={!canSend} className="sm:w-32">
@@ -683,7 +683,7 @@ export default function AcpConsole() {
                 permissions.map((permission) => (
                   <div
                     key={String(permission.id)}
-                    className="rounded-[var(--radius-md)] border border-status-warning/20 bg-status-warning/5 p-3 space-y-3"
+                    className="rounded-md border border-status-warning/20 bg-status-warning/5 p-3 space-y-3"
                   >
                     <div>
                       <div className="text-sm font-medium text-pc-text">
@@ -696,7 +696,7 @@ export default function AcpConsole() {
                       )}
                     </div>
                     {permission.detail && (
-                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] bg-pc-code p-2 text-xs text-pc-text-secondary">
+                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-sm bg-pc-code p-2 text-xs text-pc-text-secondary">
                         {permission.detail}
                       </pre>
                     )}
@@ -739,7 +739,7 @@ export default function AcpConsole() {
                   {events.map((event, index) => (
                     <li
                       key={`${event}-${index}`}
-                      className="rounded-[var(--radius-sm)] bg-pc-code px-2 py-1.5 font-mono text-xs text-pc-text-secondary"
+                      className="rounded-sm bg-pc-code px-2 py-1.5 font-mono text-xs text-pc-text-secondary"
                     >
                       {event}
                     </li>
@@ -781,7 +781,7 @@ function TranscriptMessage({ message }: { message: ConsoleMessage }) {
   const tone = TRANSCRIPT_TONE[message.kind];
 
   return (
-    <article className={`rounded-[var(--radius-md)] border p-3 ${tone.className}`}>
+    <article className={`rounded-md border p-3 ${tone.className}`}>
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="text-[11px] font-semibold uppercase tracking-wide text-pc-text-muted">
           {message.title ?? t(tone.labelKey)}
@@ -794,7 +794,7 @@ function TranscriptMessage({ message }: { message: ConsoleMessage }) {
         {message.content}
       </div>
       {message.detail && (
-        <pre className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] bg-pc-base p-2 text-xs text-pc-text-secondary">
+        <pre className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap rounded-sm bg-pc-base p-2 text-xs text-pc-text-secondary">
           {message.detail}
         </pre>
       )}

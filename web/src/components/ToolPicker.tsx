@@ -249,7 +249,7 @@ export default function ToolPicker({
                 key={name}
                 className={[
                   // min-h keeps the whole chip a comfortable touch target.
-                  'inline-flex min-h-[44px] items-center gap-1 rounded-[var(--radius-md)] pl-2.5 pr-1 text-xs font-medium border',
+                  'inline-flex min-h-[44px] items-center gap-1 rounded-md pl-2.5 pr-1 text-xs font-medium border',
                   known
                     ? 'border-pc-accent/30 bg-pc-accent/10 text-pc-accent'
                     : 'border-status-warning/30 bg-status-warning/10 text-status-warning',
@@ -289,7 +289,7 @@ export default function ToolPicker({
           onChange={(e) => setSearch(e.target.value)}
           disabled={disabled || loading || error !== null}
           placeholder={t('tool_picker.search_placeholder')}
-          className="w-full h-9 pl-9 pr-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
         />
       </div>
 
@@ -355,7 +355,7 @@ export default function ToolPicker({
           {t('tool_picker.loading')}
         </div>
       ) : error ? (
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 px-3 py-2 text-xs text-status-error">
+        <div className="rounded-md border border-status-error/25 bg-status-error/10 px-3 py-2 text-xs text-status-error">
           {t('tool_picker.load_failed_prefix')}{error}
         </div>
       ) : (
@@ -366,7 +366,7 @@ export default function ToolPicker({
           aria-multiselectable="true"
           aria-label={t('tool_picker.available_tools')}
           onKeyDown={onListboxKeyDown}
-          className="max-h-64 overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface divide-y divide-pc-border/60"
+          className="max-h-64 overflow-y-auto rounded-md border border-pc-border bg-pc-surface divide-y divide-pc-border/60"
         >
           {/* Unknown-but-selected entries float to the top so the operator
               can see (and keep or drop) tools the catalog no longer lists. */}

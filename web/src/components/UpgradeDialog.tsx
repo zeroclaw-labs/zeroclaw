@@ -304,7 +304,7 @@ export function UpgradeDialog({
       <div className="absolute inset-0 bg-pc-base/70 backdrop-blur-sm" />
       <div
         ref={panelRef}
-        className="relative w-full max-w-md mx-4 rounded-[var(--radius-xl)] border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
+        className="relative w-full max-w-md mx-4 rounded-xl border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 pt-5 pb-4 flex flex-col gap-3">
@@ -323,7 +323,7 @@ export function UpgradeDialog({
                 disabled={loading}
                 title={t('upgrade.recheck')}
                 aria-label={t('upgrade.recheck')}
-                className="inline-flex size-6 items-center justify-center rounded-[var(--radius-sm)] text-pc-text-muted hover:text-pc-text hover:bg-pc-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className="inline-flex size-6 items-center justify-center rounded-sm text-pc-text-muted hover:text-pc-text hover:bg-pc-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               </button>
@@ -367,7 +367,7 @@ export function UpgradeDialog({
                 {isNewer && info?.release_notes && view === 'info' && (
                   <div className="flex flex-col gap-1">
                     <div className="text-xs font-medium text-pc-text">{t('upgrade.notes')}</div>
-                    <div className="max-h-48 overflow-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface px-3 py-2 text-xs leading-relaxed text-pc-text-muted whitespace-pre-wrap">
+                    <div className="max-h-48 overflow-auto rounded-md border border-pc-border bg-pc-surface px-3 py-2 text-xs leading-relaxed text-pc-text-muted whitespace-pre-wrap">
                       {info.release_notes}
                     </div>
                   </div>
@@ -404,7 +404,7 @@ export function UpgradeDialog({
             ))}
 
           {view === 'confirm' && (
-            <div className="text-xs text-pc-text-muted rounded-[var(--radius-md)] border border-pc-border bg-pc-surface px-3 py-2">
+            <div className="text-xs text-pc-text-muted rounded-md border border-pc-border bg-pc-surface px-3 py-2">
               {t('upgrade.confirm_body')}
             </div>
           )}
@@ -470,7 +470,7 @@ export function UpgradeDialog({
                     <summary className="cursor-pointer text-pc-text-muted">
                       {t('upgrade.log')}
                     </summary>
-                    <pre className="mt-1 max-h-40 overflow-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface px-3 py-2 text-[11px] leading-relaxed text-pc-text-muted whitespace-pre-wrap">
+                    <pre className="mt-1 max-h-40 overflow-auto rounded-md border border-pc-border bg-pc-surface px-3 py-2 text-[11px] leading-relaxed text-pc-text-muted whitespace-pre-wrap">
                       {status.log_tail.join('\n')}
                     </pre>
                   </details>

@@ -189,7 +189,7 @@ function RailNavItem({
         className={({ isActive }) =>
           [
             railLinkClassName,
-            'rounded-[var(--radius-md)] transition-colors duration-150',
+            'rounded-md transition-colors duration-150',
             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
             isActive
               ? 'bg-pc-accent/10 text-pc-accent'
@@ -221,7 +221,7 @@ function RailNavItem({
         createPortal(
           <span
             role="tooltip"
-            className="pointer-events-none fixed z-9999 whitespace-nowrap rounded-[var(--radius-sm)] px-2 py-1 text-xs"
+            className="pointer-events-none fixed z-9999 whitespace-nowrap rounded-sm px-2 py-1 text-xs"
             style={{
               top: tooltipTop,
               left: tooltipLeft ?? 0, // set alongside tooltipTop in the `update` closure
@@ -262,7 +262,7 @@ function DrawerNavItem({
       className={({ isActive }) =>
         [
           'group relative flex items-center justify-start gap-3 px-3 py-2',
-          'rounded-[var(--radius-md)] text-sm font-medium transition-colors duration-150',
+          'rounded-md text-sm font-medium transition-colors duration-150',
           isActive
             ? 'bg-pc-accent/10 text-pc-text'
             : 'text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)]',

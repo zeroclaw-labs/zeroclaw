@@ -854,7 +854,7 @@ function OverviewTab({
                                 <button
                                   type="button"
                                   onClick={() => setHealthFix(fix)}
-                                  className="inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-[var(--radius-md)] border border-pc-border bg-transparent px-2 text-[11px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
+                                  className="inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-md border border-pc-border bg-transparent px-2 text-[11px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
                                 >
                                   {t("dashboard.fix")}
                                   <ArrowRight className="size-3" />
@@ -3135,7 +3135,7 @@ function AgentsSection() {
           </Link>
         </div>
       ) : (
-        <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface overflow-hidden">
+        <div className="rounded-lg border border-pc-border bg-pc-surface overflow-hidden">
           {visibleAgents!.map((agent) => (
             <AgentCard
               key={agent.alias}

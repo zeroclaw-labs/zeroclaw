@@ -129,7 +129,7 @@ function SeverityFilterToggle({
       aria-pressed={active}
       title={active ? `${t('doctor.hide_prefix')}${label}` : `${t('doctor.show_prefix')}${label}`}
       className={[
-        'inline-flex items-center gap-2 rounded-[var(--radius-md)] border px-2.5 py-1 transition-colors duration-150 cursor-pointer select-none',
+        'inline-flex items-center gap-2 rounded-md border px-2.5 py-1 transition-colors duration-150 cursor-pointer select-none',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',
         active
           ? 'border-pc-accent bg-pc-accent/10 text-pc-text'
@@ -318,7 +318,7 @@ export default function Doctor() {
                           <button
                             type="button"
                             onClick={() => setFixTarget(target)}
-                            className="inline-flex h-7 flex-shrink-0 items-center gap-1 rounded-[var(--radius-md)] border border-pc-border bg-transparent px-2.5 text-[13px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
+                            className="inline-flex h-7 flex-shrink-0 items-center gap-1 rounded-md border border-pc-border bg-transparent px-2.5 text-[13px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
                           >
                             {target.label}
                             <ArrowRight className="size-3.5" />
@@ -327,7 +327,7 @@ export default function Doctor() {
                         {link && (
                           <Link
                             to={link[0]}
-                            className="inline-flex h-7 flex-shrink-0 items-center gap-1 rounded-[var(--radius-md)] border border-pc-border bg-transparent px-2.5 text-[13px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+                            className="inline-flex h-7 flex-shrink-0 items-center gap-1 rounded-md border border-pc-border bg-transparent px-2.5 text-[13px] font-medium text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
                           >
                             {link[1]}
                             <ArrowRight className="size-3.5" />
@@ -358,7 +358,7 @@ export default function Doctor() {
 
       {!results && !loading && !error && (
         <Card className="flex flex-col items-center justify-center py-16">
-          <div className="size-16 rounded-[var(--radius-lg)] flex items-center justify-center mb-4 bg-pc-elevated border border-pc-border">
+          <div className="size-16 rounded-lg flex items-center justify-center mb-4 bg-pc-elevated border border-pc-border">
             <Stethoscope className="size-8 text-pc-accent" />
           </div>
           <p className="text-lg font-semibold mb-1 text-pc-text">

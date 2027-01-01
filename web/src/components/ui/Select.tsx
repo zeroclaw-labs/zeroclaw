@@ -131,7 +131,7 @@ export function Select({
           ref={listRef}
           id={listboxId}
           role="listbox"
-          className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
+          className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-md border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {options.map((o, i) => {
             const sel = o.value === value;
@@ -146,7 +146,7 @@ export function Select({
                   onMouseMove={() => setActive(i)}
                   onClick={() => choose(o.value)}
                   className={[
-                    "flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-sm transition-colors",
+                    "flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-sm transition-colors",
                     act
                       ? "bg-pc-accent/10 text-pc-text"
                       : "text-pc-text-secondary hover:bg-pc-elevated/60",

@@ -2185,7 +2185,7 @@ function FieldRow({
       <div
         className={
           showValidation
-            ? "mt-2 space-y-1.5 rounded-[var(--radius-md)] ring-1 ring-status-error p-1.5 -m-1.5"
+            ? "mt-2 space-y-1.5 rounded-md ring-1 ring-status-error p-1.5 -m-1.5"
             : "mt-2 space-y-1.5"
         }
         aria-invalid={showValidation || undefined}
