@@ -553,12 +553,12 @@ external_peers = ["+15551234567"]
 
 [peer_groups.lark_default]
 agents = ["complex_agent"]
-channel = "lark"
+channel = "lark.default"
 external_peers = ["ou_admin"]
 
 [peer_groups.lark_feishu]
 agents = ["complex_agent"]
-channel = "lark"
+channel = "lark.feishu"
 external_peers = ["ou_feishu_admin"]
 
 [peer_groups.linq_default]

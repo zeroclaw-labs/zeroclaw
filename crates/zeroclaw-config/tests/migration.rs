@@ -1776,9 +1776,57 @@ allowed_users = ["ou_alice", "ou_bob"]
         .peer_groups
         .get("lark_feishu")
         .expect("feishu allow-list folds into [peer_groups.lark_feishu]");
-    assert_eq!(group.channel, "lark");
+    assert_eq!(group.channel, "lark.feishu");
     let peers: Vec<&str> = group.external_peers.iter().map(|p| p.as_str()).collect();
     assert_eq!(peers, vec!["ou_alice", "ou_bob"]);
+}
+
+#[test]
+fn v2_feishu_and_lark_allow_lists_stay_on_their_own_alias() {
+    // An operator moved the Feishu app to `[channels.lark]` with
+    // `use_feishu = true`, narrowed its list, and left the old
+    // `[channels.feishu]` block disabled. Neither list may leak onto the
+    // other alias after the upgrade.
+    let raw = r#"
+schema_version = 2
+
+[channels.lark]
+enabled = true
+use_feishu = true
+app_id = "cli_feishu"
+app_secret = "secret"
+allowed_users = ["ou_alice"]
+
+[channels.feishu]
+enabled = false
+app_id = "cli_feishu"
+app_secret = "secret"
+allowed_users = ["ou_alice", "ou_mallory"]
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 lark + feishu blocks migrate");
+    assert_eq!(
+        cfg.channel_external_peers("lark", "default"),
+        vec!["ou_alice"]
+    );
+    assert_eq!(
+        cfg.channel_external_peers("lark", "feishu"),
+        vec!["ou_alice", "ou_mallory"]
+    );
+}
+
+#[test]
+fn v2_lark_allow_list_stays_type_wide_without_a_feishu_list() {
+    let raw = r#"
+schema_version = 2
+
+[channels.lark]
+enabled = true
+app_id = "cli_lark"
+app_secret = "secret"
+allowed_users = ["ou_alice"]
+"#;
+    let cfg = migrate_to_current(raw).expect("V2 lark block migrates");
+    assert_eq!(cfg.peer_groups["lark_default"].channel, "lark");
 }
 
 #[test]
