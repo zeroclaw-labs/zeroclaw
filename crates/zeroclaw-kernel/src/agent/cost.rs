@@ -367,12 +367,10 @@ pub fn record_tool_loop_cost_usage(
     record_tool_loop_cost_usage_inner(model_provider_name, model, usage, true)
 }
 
-/// Compute cost_usd for a provider/model/usage triple using the task-local
-/// pricing context but WITHOUT updating any accumulators. For emitting
-/// Usage events for rejected attempts where the cost is already accounted
-/// via settle_provider_attempts. Prices the usage exactly like the
-/// settlement path, including the cache-write band, so the projected
-/// rejected cost and the settled record agree.
+/// Project the rate-sheet cost in USD for the supplied provider, model, and
+/// usage without recording it. Returns `None` outside a cost-tracking scope
+/// or when input and output tokens total zero. This projection does not
+/// account for an individual attempt's attribution or chargeability.
 pub fn compute_cost_usd(
     model_provider_name: &str,
     model: &str,
@@ -452,12 +450,8 @@ pub(crate) fn record_accepted_attempt_cost_usage(
     )
 }
 
-/// Resolve the effective rate sheet for one attempt from the task-local
-/// pricing context and price its usage, without touching any accumulator or
-/// tracker. Shared by the settlement path and the rejected-attempt projection
-/// so both derive the same cost from the same usage. Returns `None` when no
-/// cost-tracking context is scoped or the usage carries no input/output
-/// tokens.
+/// Select rate-sheet pricing for callers that supply a provider and model
+/// directly.
 fn price_usage(
     model_provider_name: &str,
     model: &str,
