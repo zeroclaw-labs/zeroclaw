@@ -12255,17 +12255,11 @@ data: {\"type\":\"message_stop\"}\n\n";
         body["content"] = serde_json::json!([
             {"type": "fallback"}, {"type": "text", "text": "partial"}
         ]);
-        let (addr, server) = spawn_messages_server(body).await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&format!("http://{addr}"))
-            .server_fallback_models(vec!["model-b".to_string()])
-            .build();
+        let (_server, provider) = accounted_messages_fixture(body, true).await;
         let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_accounted_attempt(&attempts[0], "model-a", true, "invalid", Some(7), None);
         assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
-        server.abort();
     }
 
     #[tokio::test]
