@@ -11149,7 +11149,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (HTML, default, no key), "duckduckgo-lite" (Lite, no key), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (HTML, default, no key), "duckduckgo-lite" (Lite, no key), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "olostep" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -11264,6 +11264,12 @@ pub struct WebSearchConfig {
     /// `subpages` and freshness parameters).
     #[serde(default)]
     pub exa_search_type: Option<String>,
+    /// Olostep API key (required if search_provider is `"olostep"`). Obtain at <https://www.olostep.com/dashboard/api-keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub olostep_api_key: Option<String>,
     /// AI/ML API key (required if search_provider is `"aimlapi"`): searches run through the AI/ML API Toolbox at `https://tools.aimlapi.com`, billed per run. Obtain at <https://aimlapi.com/app/keys>.
     #[serde(default)]
     #[secret]
@@ -11325,6 +11331,7 @@ impl Default for WebSearchConfig {
             deepseek_api_key: None,
             exa_api_key: None,
             exa_search_type: None,
+            olostep_api_key: None,
             aimlapi_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
@@ -40460,6 +40467,7 @@ enabled = true
             "sofya",
             "searchapi",
             "tinyfish",
+            "olostep",
         ] {
             config.web_search.search_provider = name.into();
             config
