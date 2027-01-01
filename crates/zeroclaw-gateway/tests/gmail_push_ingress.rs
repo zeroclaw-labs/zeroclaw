@@ -1,6 +1,9 @@
 #![cfg(feature = "channel-email")]
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -192,6 +195,16 @@ async fn listener_with_settings(
     (channel, recv, task)
 }
 
+fn mailbox_message(id: &str, labels: &[&str]) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "id": id, "threadId": "t", "labelIds": labels,
+        "payload": {
+            "headers": [{"name": "From", "value": "alice@example.invalid"}],
+            "mimeType": "text/plain", "body": {"data": URL_SAFE_NO_PAD.encode(id)}
+        }
+    }))
+}
+
 #[tokio::test]
 async fn gmail_router_delivers_only_to_the_live_selected_listener() {
     let dir = GmailPushDirectory::default();
@@ -207,19 +220,42 @@ async fn gmail_router_delivers_only_to_the_live_selected_listener() {
     assert_eq!(gateway.post("", "work", 10).await, 409);
     assert_eq!(gateway.post("/absent", "work", 10).await, 404);
     assert_eq!(gateway.post("/work", "work", 10).await, 200);
-    Mock::given(method("GET")).and(path("/history")).and(query_param("startHistoryId","10"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId":"20","history":[{"messagesAdded":[{"message":{"id":"m1"}}]}]})))
-        .expect(1).mount(&mail).await;
-    Mock::given(method("GET")).and(path("/messages/m1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"m1","threadId":"t","payload":{"headers":[{"name":"From","value":"alice@example.invalid"}]}})))
-        .expect(1).mount(&mail).await;
+    // One push can cover both an archived message and inbox mail from the same sender.
+    Mock::given(method("GET"))
+        .and(path("/history"))
+        .and(query_param("startHistoryId", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "historyId": "20",
+            "history": [{"messagesAdded": [
+                {"message": {"id": "archived"}}, {"message": {"id": "m1"}}
+            ]}]
+        })))
+        .expect(1)
+        .mount(&mail)
+        .await;
+    for (id, labels) in [("archived", &["UNREAD"][..]), ("m1", &["UNREAD", "INBOX"])] {
+        Mock::given(method("GET"))
+            .and(path(format!("/messages/{id}")))
+            .respond_with(mailbox_message(id, labels))
+            .expect(1)
+            .mount(&mail)
+            .await;
+    }
     assert_eq!(gateway.post("/work", "work", 20).await, 200);
     let message = work.try_recv().unwrap();
     assert_eq!(message.id, "gmail_m1");
+    assert_eq!(message.content, "Subject: \n\nm1");
     assert_eq!(message.channel_alias.as_deref(), Some("work"));
+    assert!(matches!(
+        work.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     assert!(other.try_recv().is_err());
     assert_eq!(gateway.post("/work", "work", 20).await, 200);
-    assert!(work.try_recv().is_err());
+    assert!(matches!(
+        work.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     work_task.abort();
     assert!(work_task.await.unwrap_err().is_cancelled());
     assert_eq!(gateway.post("/work", "work", 21).await, 503);
@@ -248,9 +284,12 @@ async fn gmail_slow_delivery_survives_the_http_deadline_and_retry() {
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10))
             .set_body_json(serde_json::json!({"historyId":"20","history":[{"messagesAdded":[{"message":{"id":"m1"}}]}]})))
         .expect(1).mount(&mail).await;
-    Mock::given(method("GET")).and(path("/messages/m1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"m1","threadId":"t","payload":{"headers":[{"name":"From","value":"alice@example.invalid"}]}})))
-        .expect(1).mount(&mail).await;
+    Mock::given(method("GET"))
+        .and(path("/messages/m1"))
+        .respond_with(mailbox_message("m1", &["INBOX"]))
+        .expect(1)
+        .mount(&mail)
+        .await;
     assert_eq!(gateway.post("", "work", 20).await, 503);
     assert_eq!(
         gateway.post("", "work", 20).await,
@@ -353,10 +392,7 @@ async fn gmail_retries_from_the_same_cursor_until_history_reaches_the_notificati
         .await;
     Mock::given(method("GET"))
         .and(path("/messages/m1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": "m1", "threadId": "thread",
-            "payload": {"headers": [{"name": "From", "value": "alice@example.invalid"}]}
-        })))
+        .respond_with(mailbox_message("m1", &["INBOX"]))
         .expect(1)
         .mount(&mail)
         .await;
@@ -453,10 +489,7 @@ async fn gmail_redelivery_survives_webhook_secret_rotation() {
         .await;
     Mock::given(method("GET"))
         .and(path("/messages/m1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": "m1", "threadId": "thread",
-            "payload": {"headers": [{"name": "From", "value": "alice@example.invalid"}]}
-        })))
+        .respond_with(mailbox_message("m1", &["INBOX"]))
         .expect(1)
         .mount(&mail)
         .await;

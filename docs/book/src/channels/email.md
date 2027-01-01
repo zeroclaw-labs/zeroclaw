@@ -153,6 +153,11 @@ prefix, or store an existing one in 1Password and set `webhook_secret` to its
    unavailable, busy, or takes longer than eight seconds to confirm delivery.
    The listener continues accepted work after this deadline. Pub/Sub can retry.
 
+The listener checks each message's Gmail label IDs when it fetches the message.
+By default, only messages with the `INBOX` label can reach the agent.
+If you set several IDs in `label_filter`, any one of them can match.
+Set `label_filter = []` to accept all labels. Sender rules still apply.
+
 The daemon keeps the Gmail history ID in memory when you rotate only the
 webhook secret. Restarting the process, disabling the mailbox, or changing the
 alias, owning agent, OAuth token, topic, or label filter starts a new history.

@@ -145,6 +145,14 @@ pub struct GmailMessage {
     pub internal_date: String,
 }
 
+#[derive(Deserialize)]
+struct DeliveryMessage {
+    #[serde(default, rename = "labelIds")]
+    label_ids: Vec<String>,
+    #[serde(flatten)]
+    message: GmailMessage,
+}
+
 /// Message payload with headers and parts.
 #[derive(Debug, Deserialize)]
 pub struct MessagePayload {
@@ -543,6 +551,10 @@ impl GmailPushChannel {
 
     /// Fetch a full message by ID from the Gmail API.
     pub async fn fetch_message(&self, message_id: &str) -> Result<GmailMessage> {
+        Ok(self.fetch_delivery_message(message_id).await?.message)
+    }
+
+    async fn fetch_delivery_message(&self, message_id: &str) -> Result<DeliveryMessage> {
         let token = self.config.oauth_token.clone();
         let url = format!("{}/messages/{}?format=full", self.api_root, message_id);
 
@@ -678,7 +690,17 @@ impl GmailPushChannel {
     }
 
     async fn deliver_message(&self, id: &str, tx: &mpsc::Sender<ChannelMessage>) -> Result<()> {
-        let gmail_msg = self.fetch_message(id).await?;
+        // A watch limits notifications, but history can include unrelated additions.
+        // Check the labels on the same message snapshot as the body we would send.
+        let DeliveryMessage {
+            label_ids,
+            message: gmail_msg,
+        } = self.fetch_delivery_message(id).await?;
+        let filter = &self.config.label_filter;
+        if !filter.is_empty() && !label_ids.iter().any(|label| filter.contains(label)) {
+            return Ok(());
+        }
+
         let sender = extract_header(&gmail_msg, "From").unwrap_or_default();
         let sender_email = extract_email_from_header(&sender);
 
@@ -1115,7 +1137,56 @@ mod tests {
     }
 
     fn message(id: &str, from: &str) -> serde_json::Value {
-        serde_json::json!({"id":id, "threadId":"thread-1", "payload":{"headers":[{"name":"From","value":from}]}})
+        serde_json::json!({
+            "id": id, "threadId": "thread-1", "labelIds": ["INBOX"],
+            "payload": {"headers": [{"name": "From", "value": from}]}
+        })
+    }
+
+    #[tokio::test]
+    async fn gmail_delivery_uses_exact_label_ids_and_allows_an_empty_filter() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        let mut channel = mock_channel(server.uri());
+        let channel = Arc::get_mut(&mut channel).unwrap();
+        let (tx, mut output) = mpsc::channel(4);
+        let mut unlabeled = message("unlabeled", "alice@example.invalid");
+        unlabeled.as_object_mut().unwrap().remove("labelIds");
+        let mut tagged = message("tagged", "alice@example.invalid");
+        tagged["labelIds"] = serde_json::json!(["UNREAD", "Label_42"]);
+        for (id, body, reads) in [
+            ("unlabeled", unlabeled, 2),
+            ("tagged", tagged, 2),
+            ("blocked", message("blocked", "other@example.invalid"), 1),
+        ] {
+            Mock::given(path(format!("/messages/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(reads)
+                .mount(&server)
+                .await;
+        }
+
+        channel.config.label_filter = vec!["INBOX".into(), "label_42".into()];
+        channel.deliver_message("unlabeled", &tx).await.unwrap();
+        channel.deliver_message("tagged", &tx).await.unwrap();
+        assert!(matches!(
+            output.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        channel.config.label_filter = vec!["INBOX".into(), "Label_42".into()];
+        channel.deliver_message("tagged", &tx).await.unwrap();
+        assert_eq!(output.try_recv().unwrap().id, "gmail_tagged");
+        channel.config.label_filter.clear();
+        channel.deliver_message("unlabeled", &tx).await.unwrap();
+        assert_eq!(output.try_recv().unwrap().id, "gmail_unlabeled");
+        channel.deliver_message("blocked", &tx).await.unwrap();
+        assert!(matches!(
+            output.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        server.verify().await;
     }
 
     #[tokio::test]
