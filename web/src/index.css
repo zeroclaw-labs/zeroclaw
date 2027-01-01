@@ -224,11 +224,6 @@ code, kbd, pre {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes pulse-dot {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.4; }
-}
-
 @keyframes bounce-dot {
   0%, 80%, 100% { transform: translateY(0); opacity: 0.45; }
   40% { transform: translateY(-4px); opacity: 1; }
@@ -288,10 +283,6 @@ code, kbd, pre {
 
 .animate-bounce-soft {
   animation: bounce-soft 1.4s ease-in-out infinite;
-}
-
-.pulse-dot {
-  animation: pulse-dot 2s ease-in-out infinite;
 }
 
 .bounce-dot {
@@ -460,95 +451,12 @@ code, kbd, pre {
   color: var(--pc-text-secondary);
 }
 
-/* Danger button */
-.btn-danger {
-  background: rgba(239, 68, 68, 0.1);
-  color: #f87171;
-  border: 1px solid rgba(239, 68, 68, 0.2);
-  border-radius: 0.75rem;
-  font-weight: 500;
-  font-size: 0.875rem;
-  padding: 0.5rem 1rem;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.btn-danger:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.15);
-}
-
-.btn-danger:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-/* Status badge */
-.badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-  padding: 0.25rem 0.75rem;
-  border-radius: 9999px;
-  font-size: 0.75rem;
-  font-weight: 500;
-  border: 1px solid;
-}
-
-.badge-success {
-  background: rgba(0, 230, 138, 0.08);
-  color: #34d399;
-  border-color: rgba(0, 230, 138, 0.2);
-}
-
-.badge-warning {
-  background: rgba(255, 170, 0, 0.08);
-  color: #fbbf24;
-  border-color: rgba(255, 170, 0, 0.2);
-}
-
-.badge-error {
-  background: rgba(255, 68, 102, 0.08);
-  color: #f87171;
-  border-color: rgba(255, 68, 102, 0.2);
-}
-
-.badge-info {
-  background: rgba(0, 128, 255, 0.08);
-  color: #60a5fa;
-  border-color: rgba(0, 128, 255, 0.2);
-}
-
 /* Status dot */
 .status-dot {
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 9999px;
   flex-shrink: 0;
-}
-
-.status-dot-success {
-  background: var(--color-status-success);
-  box-shadow: 0 0 6px var(--color-status-success);
-}
-
-.status-dot-warning {
-  background: var(--color-status-warning);
-  box-shadow: 0 0 6px var(--color-status-warning);
-}
-
-.status-dot-error {
-  background: var(--color-status-error);
-  box-shadow: 0 0 6px var(--color-status-error);
-}
-
-.status-dot-info {
-  background: var(--color-status-info);
-  box-shadow: 0 0 6px var(--color-status-info);
-}
-
-/* Glow dot (legacy) */
-.glow-dot {
-  box-shadow: 0 0 6px currentColor;
 }
 
 /* Gradient text */
@@ -581,45 +489,6 @@ code, kbd, pre {
   background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.15), transparent);
   background-size: 200% 100%;
   animation: shimmer 2s infinite;
-}
-
-/* Table */
-.table-electric {
-  width: 100%;
-}
-
-.table-electric thead tr {
-  border-bottom: 1px solid var(--pc-border);
-}
-
-.table-electric thead th {
-  color: var(--pc-text-muted);
-  font-weight: 500;
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  padding: 0.75rem 1rem;
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  /* Match the surface background so rows do not bleed through on scroll */
-  background: var(--pc-bg-surface);
-  backdrop-filter: blur(8px);
-}
-
-.table-electric tbody tr {
-  border-bottom: 1px solid var(--pc-separator);
-  transition: all 0.2s ease;
-}
-
-.table-electric tbody tr:hover {
-  background: var(--pc-hover);
-}
-
-.table-electric tbody td {
-  padding: 0.75rem 1rem;
-  font-size: 0.875rem;
-  color: var(--pc-text-primary);
 }
 
 /* ── Chat markdown (agent bubbles) ── */
@@ -659,9 +528,6 @@ code, kbd, pre {
   .animate-float,
   .animate-progress-sweep,
   .animate-bounce-soft {
-    animation: none;
-  }
-  .pulse-dot {
     animation: none;
   }
   .bounce-dot {
