@@ -4231,8 +4231,15 @@ mod tests {
     /// resolve at boot: that stale credential is not what the runtime will
     /// send, and constructing or dispatching with it can fail the update over a
     /// key that was never going to be used.
-    #[tokio::test]
-    async fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override() {
+    #[test]
+    fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override() {
+        block_on_large_stack(
+            set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override_body,
+        );
+    }
+
+    async fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override_body()
+     {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
