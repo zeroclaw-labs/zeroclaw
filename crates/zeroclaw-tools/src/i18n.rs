@@ -252,6 +252,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn english_memory_recall_search_mode_discloses_provider_query() {
+        let strings = load_tool_strings("en");
+        let description = &strings["tool-memory-recall-search-mode"];
+        assert!(
+            description.contains("On shared SQLite memory, explicitly requesting embedding or hybrid can send the query text to the configured embedding provider, even when bm25 is the default."),
+            "{description}"
+        );
+    }
+
+    #[test]
     fn normalized_env_locale_rejects_posix_sentinels() {
         assert_eq!(normalized_env_locale(""), None);
         assert_eq!(normalized_env_locale("   "), None);
