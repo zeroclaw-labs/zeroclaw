@@ -4434,7 +4434,7 @@ mod tests {
 
         const INPUT: &str = "input only the child reads";
         const CHILD: &str = "CHILD: read child-input.txt";
-        crate::install_default_ports();
+        let _ = crate::ports::cron::register_cron_port(crate::cron::default_cron_runtime_port());
         // The policy changes just before the model asks for this tool.
         for changed_before in [None, Some("spawn_subagent"), Some("file_read")] {
             let tmp = TempDir::new().unwrap();
