@@ -256,6 +256,15 @@ Streaming is a capability boundary. A channel may support draft edits,
 multi-message streaming, typing indicators, or only final-send behavior. The
 shared lifecycle decides how those capabilities are used during a turn.
 
+Typing refresh cadence and cancellation belong to the shared reply lifecycle.
+`Channel::start_typing` performs one bounded transport refresh;
+`Channel::stop_typing` cancels the vendor indicator when supported, otherwise
+it is a no-op and the last indicator expires. Transport hooks must not start
+their own recurring timers. The Matrix single-message pre-draft typing scope
+is also orchestrator-owned: it stops before the externally visible draft.
+The architecture test checks direct recurring timers in production typing and
+draft-progress hooks, not indirect calls through arbitrary helpers.
+
 Review streaming changes by asking:
 
 - does the channel declare the capability instead of hardcoding behavior in

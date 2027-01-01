@@ -1358,12 +1358,14 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         self.send(&SendMessage::new(trimmed, recipient)).await
     }
 
-    /// Signal that the bot is processing a response (e.g. "typing" indicator).
+    /// Send one bounded typing-indicator refresh. The caller owns refresh
+    /// cadence and cancellation; implementations must not start recurring tasks.
     async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Stop any active typing indicator.
+    /// Stop the typing indicator if the transport supports explicit cancellation.
+    /// A transport with expiring indicators may implement this as a no-op.
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }

@@ -339,8 +339,6 @@ pub struct MattermostChannel {
     thread_replies: bool,
     /// When true, only respond to messages that @-mention the bot.
     mention_only: bool,
-    /// Handle for the background typing-indicator loop (aborted on stop_typing).
-    typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     attachment_config: Option<attachments::AttachmentSource>,
@@ -401,7 +399,6 @@ impl MattermostChannel {
             peer_resolver,
             thread_replies,
             mention_only,
-            typing_handle: Mutex::new(None),
             proxy_url: None,
             attachment_config: None,
             transcription: None,
@@ -1151,61 +1148,30 @@ impl Channel for MattermostChannel {
     }
 
     async fn start_typing(&self, recipient: &str) -> Result<()> {
-        // Cancel any existing typing loop before starting a new one.
-        self.stop_typing(recipient).await?;
-
-        let client = self.http_client();
-        let token = self.token().await?.to_string();
-        let base_url = self.base_url.clone();
-
-        // recipient is "channel_id" or "channel_id:root_id"
-        let (channel_id, parent_id) = match recipient.split_once(':') {
-            Some((channel, parent)) => (channel.to_string(), Some(parent.to_string())),
-            None => (recipient.to_string(), None),
-        };
-
-        let handle = zeroclaw_spawn::spawn!(async move {
-            let url = format!("{base_url}/api/v4/users/me/typing");
-            loop {
-                let mut body = serde_json::json!({ "channel_id": channel_id });
-                if let Some(ref pid) = parent_id {
-                    body.as_object_mut()
-                        .unwrap()
-                        .insert("parent_id".to_string(), serde_json::json!(pid));
-                }
-
-                if let Ok(r) = client
-                    .post(&url)
-                    .bearer_auth(&token)
-                    .json(&body)
-                    .send()
-                    .await
-                    && !r.status().is_success()
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({"status": r.status().to_string()})),
-                        "typing indicator failed"
-                    );
-                }
-
-                // Mattermost typing events expire after ~6s; re-fire every 4s.
-                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let token = self.token().await?;
+        // Preserve the exact root or thread destination for this turn.
+        let body = match recipient.split_once(':') {
+            Some((channel, parent)) => {
+                serde_json::json!({"channel_id": channel, "parent_id": parent})
             }
-        });
-
-        let mut guard = self.typing_handle.lock();
-        *guard = Some(handle);
-
+            None => serde_json::json!({"channel_id": recipient}),
+        };
+        let response = self
+            .http_client()
+            .post(format!("{}/api/v4/users/me/typing", self.base_url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            bail!("Mattermost typing indicator failed: {}", response.status());
+        }
         Ok(())
     }
 
     async fn stop_typing(&self, _recipient: &str) -> Result<()> {
-        let mut guard = self.typing_handle.lock();
-        if let Some(handle) = guard.take() {
-            handle.abort();
-        }
+        // Mattermost typing events expire automatically; the caller owns refresh.
         Ok(())
     }
 
@@ -5009,6 +4975,117 @@ mod approval_tests {
             false,
             false,
         )
+    }
+
+    #[tokio::test]
+    async fn mattermost_typing_sends_one_action_for_each_exact_recipient() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for body in [
+            json!({"channel_id": "room-a"}),
+            json!({"channel_id": "room-b", "parent_id": "root-b"}),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/api/v4/users/me/typing"))
+                .and(header("authorization", "Bearer token"))
+                .and(body_json(body))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let channel = channel_at(&server.uri(), vec![]);
+        channel.start_typing("room-a").await.unwrap();
+        channel.start_typing("room-b:root-b").await.unwrap();
+        // The scoped turn owns refresh scheduling.
+        tokio::time::sleep(Duration::from_millis(4400)).await;
+        channel.stop_typing("room-a").await.unwrap();
+        channel.stop_typing("room-b:root-b").await.unwrap();
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn scoped_mattermost_typing_cancels_stalled_thread_and_refreshes_other_room() {
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let thread = json!({"channel_id": "room-a", "parent_id": "root-a"});
+        let room = json!({"channel_id": "room-b"});
+        for (body, delay) in [
+            (thread.clone(), Duration::from_secs(10)),
+            (room.clone(), Duration::ZERO),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/api/v4/users/me/typing"))
+                .and(body_json(body))
+                .respond_with(ResponseTemplate::new(200).set_delay(delay))
+                .mount(&server)
+                .await;
+        }
+
+        async fn wait_for_requests(server: &MockServer, body: &serde_json::Value, count: usize) {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let observed = server
+                        .received_requests()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .filter(|request| {
+                            serde_json::from_slice::<serde_json::Value>(&request.body)
+                                .is_ok_and(|received| received == *body)
+                        })
+                        .count();
+                    if observed >= count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("typing request must reach the exact recipient");
+        }
+
+        let channel: Arc<dyn Channel> = Arc::new(channel_at(&server.uri(), vec![]));
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let a = crate::orchestrator::spawn_scoped_typing_task(
+            channel.clone(),
+            "room-a:root-a".into(),
+            first.clone(),
+        );
+        wait_for_requests(&server, &thread, 1).await;
+        let b =
+            crate::orchestrator::spawn_scoped_typing_task(channel, "room-b".into(), second.clone());
+        wait_for_requests(&server, &room, 1).await;
+
+        // Cancelling a stalled request must not wait for the HTTP timeout
+        // or stop refresh for a different active conversation.
+        first.cancel();
+        tokio::time::timeout(Duration::from_secs(1), a)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_requests(&server, &room, 2).await;
+        second.cancel();
+        tokio::time::timeout(Duration::from_secs(1), b)
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap() == thread)
+                .count(),
+            1
+        );
     }
 
     fn approval_request() -> zeroclaw_api::channel::ChannelApprovalRequest {
