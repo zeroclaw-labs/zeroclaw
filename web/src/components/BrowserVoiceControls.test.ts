@@ -210,6 +210,18 @@ test('keyboard continuous mode reads only completed new assistant replies', asyn
   await act(async () => { renderer.unmount(); });
 });
 
+test('an unknown browser speech availability never renders a translation key', async () => {
+  localStatus = 'unrecognized-browser-status';
+  const { default: Settings } = await import('./BrowserVoiceSettings.tsx');
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(createElement(Settings), options); });
+  const rendered = JSON.stringify(renderer.toJSON());
+  assert.ok(rendered.includes('unavailable'));
+  assert.ok(!rendered.includes('voice.status_'));
+  await act(async () => { renderer.unmount(); });
+  localStatus = 'available';
+});
+
 test('the language download explicitly requests local recognition', async () => {
   localStatus = 'downloadable';
   const { default: Settings } = await import('./BrowserVoiceSettings.tsx');

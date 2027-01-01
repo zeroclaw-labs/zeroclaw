@@ -46,6 +46,8 @@ const MAP_KEYS: Record<string, string[]> = {
   channels: ["telegram"],
   "channels.telegram": ["main"],
   agents: ["default"],
+  "providers.models": ["openai"],
+  "providers.models.openai": ["default"],
 };
 
 interface Sent {
@@ -64,7 +66,7 @@ function respond(path: string, method: string): Response {
   switch (url.pathname) {
     case "/api/config/sections":
       return json(200, {
-        sections: [section("channels", "typed_family_map"), section("agents", "one_tier_alias_map")],
+        sections: [section("channels", "typed_family_map"), section("agents", "one_tier_alias_map"), section("providers.models", "typed_family_map")],
       });
     case "/api/config/sections/channels":
       return json(200, {
@@ -82,6 +84,11 @@ function respond(path: string, method: string): Response {
       const mapPath = url.searchParams.get("path") ?? "";
       return json(200, { path: mapPath, keys: MAP_KEYS[mapPath] ?? [] });
     }
+    case "/api/config/delete-plan":
+      return json(200, {
+        path: url.searchParams.get("path"), key: url.searchParams.get("key"),
+        allowed: true, blockers: [], scrubs: [], cascades_owned_state: false,
+      });
     case "/api/config/list":
       return json(200, { entries: [] });
     case "/api/config/drift":
@@ -247,4 +254,20 @@ test("creating an agent still sends its write, and the refusal is shown", async 
   ]);
   assert.equal(here, "/config/agents");
   assert.ok(textOf(renderer!.root).includes(REFUSAL), "the gateway's refusal is shown");
+});
+
+test("the OpenAI alias deletion preview shows translated text without deleting anything", async () => {
+  const root = await mountAt("/config/providers.models/openai");
+  const row = component(root, "AliasRow", { alias: "default" });
+  const trash = row.findAllByType("button").find((button) => button.props.title === "Delete this alias");
+  assert.ok(trash);
+  await act(async () => {
+    trash.props.onClick({ stopPropagation() {} });
+  });
+  await settle();
+  const preview = component(renderer!.root, "AliasRow", { alias: "default" });
+  assert.ok(textOf(preview).includes("No references — safe to delete."));
+  assert.ok(preview.findAllByType("button").some((button) => textOf(button) === "Delete"));
+  assert.deepEqual(writes(), []);
+  assert.ok(sent.some((request) => request.path === "/api/config/delete-plan?path=providers.models.openai&key=default"));
 });
