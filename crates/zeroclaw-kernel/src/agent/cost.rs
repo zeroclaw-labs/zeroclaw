@@ -2219,6 +2219,42 @@ mod tests {
         assert_eq!(record.usage.billable_input_tokens(), 1_000);
     }
 
+    async fn run_isolated_cost_warning_test(test: &str, child_env: &str) -> bool {
+        if std::env::var_os(child_env).is_some() {
+            return false;
+        }
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(child_env, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("run isolated cost-warning test");
+        assert!(
+            output.status.success(),
+            "isolated cost-warning test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated cost-warning test did not run exactly one test"
+        );
+        true
+    }
+
+    fn capture_pricing_events() -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        zeroclaw_log::subscribe_or_install()
+    }
+
+    fn is_pricing_warning(event: &serde_json::Value) -> bool {
+        event["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+    }
+
     #[tokio::test]
     async fn unattributed_ledger_preserves_optional_carriers_without_pricing() {
         // The logging subscriber and warning deduplication are process-global.
@@ -2226,29 +2262,10 @@ mod tests {
         const CHILD: &str = "ZEROCLAW_TEST_UNATTRIBUTED_COST_WARNING";
         const TEST: &str =
             "agent::cost::tests::unattributed_ledger_preserves_optional_carriers_without_pricing";
-        if std::env::var_os(CHILD).is_none() {
-            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
-                .env(CHILD, "1")
-                .kill_on_drop(true)
-                .output()
-                .await
-                .expect("run isolated cost-warning test");
-            assert!(
-                output.status.success(),
-                "isolated cost-warning test failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "isolated cost-warning test did not run exactly one test"
-            );
+        if run_isolated_cost_warning_test(TEST, CHILD).await {
             return;
         }
-        zeroclaw_log::try_install_capture_subscriber();
-        assert!(zeroclaw_log::__private_test_capture_layer_active());
-        let mut events = zeroclaw_log::subscribe_or_install();
+        let mut events = capture_pricing_events();
         let catalog = serde_json::from_str(
             r#"{"models":{"(unattributed)":{"input_usd_per_mtok":1.0,"output_usd_per_mtok":1.0}}}"#,
         )
@@ -2296,11 +2313,6 @@ mod tests {
                 .expect("recorded usage");
             })
             .await;
-        let is_pricing_warning = |event: &serde_json::Value| {
-            event["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
-        };
         assert!(
             !std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
             "unattributed usage must not emit a missing-pricing warning"
@@ -2347,26 +2359,10 @@ mod tests {
     async fn unbilled_usage_without_rates_does_not_warn() {
         const CHILD: &str = "ZEROCLAW_TEST_UNBILLED_COST_WARNING";
         const TEST: &str = "agent::cost::tests::unbilled_usage_without_rates_does_not_warn";
-        if std::env::var_os(CHILD).is_none() {
-            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
-                .env(CHILD, "1")
-                .kill_on_drop(true)
-                .output()
-                .await
-                .expect("run isolated warning test");
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        if run_isolated_cost_warning_test(TEST, CHILD).await {
             return;
         }
-        zeroclaw_log::try_install_capture_subscriber();
-        assert!(zeroclaw_log::__private_test_capture_layer_active());
-        let mut events = zeroclaw_log::subscribe_or_install();
+        let mut events = capture_pricing_events();
         crate::agent::pricing_catalog::set_global_pricing_catalog(
             crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
         );
@@ -2391,12 +2387,9 @@ mod tests {
                 .expect("record unbilled usage");
             })
             .await;
-        let is_warning = |event: &serde_json::Value| {
-            event["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
-        };
-        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event))
+        );
         let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
         let row: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(ledger.lines().next().unwrap()).unwrap();
@@ -2416,7 +2409,9 @@ mod tests {
                 .expect("record billed usage");
             })
             .await;
-        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event))
+        );
     }
 
     #[tokio::test]

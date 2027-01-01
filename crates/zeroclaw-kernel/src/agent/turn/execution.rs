@@ -940,11 +940,7 @@ mod run_model_query_tests {
         assert_eq!(summaries[1].model, "model-b");
         assert!((summaries[0].cost_usd.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
         assert!((summaries[1].cost_usd.unwrap() - 170.0 / 1_000_000.0).abs() < 1e-12);
-        let stored = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = crate::agent::turn::read_required_cost_records(workspace.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].usage.model, "model-a");
         assert_eq!(rows[1].usage.model, "model-b");
@@ -1002,12 +998,7 @@ mod run_model_query_tests {
             assert_eq!(summaries.len(), 1);
             assert_eq!(summaries[0].model, "model-b");
             let usage = *turn_usage.lock();
-            let stored =
-                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].usage.model, "model-b");
             assert_eq!(rows[0].usage.total_tokens, 55);
@@ -1184,13 +1175,7 @@ mod run_model_query_tests {
                 }
             );
             assert!((usage.cost_usd - (prior_cost + expected)).abs() < 1e-12);
-            let ledger =
-                std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-                    .expect("persisted cost ledger");
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].usage.model, "model-a");
             assert_eq!(rows[0].usage.total_tokens, prior_input + prior_output);
@@ -1278,12 +1263,7 @@ mod run_model_query_tests {
                     ),
                     !explicit_zero
                 );
-                let ledger =
-                    std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-                let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let rows = crate::agent::turn::read_required_cost_records(workspace.path());
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].usage.model, "model-b");
                 assert_eq!(
@@ -1368,12 +1348,7 @@ mod run_model_query_tests {
         } else {
             result.expect("fallback response");
         }
-        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl"))
-            .expect("persisted cost ledger");
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = crate::agent::turn::read_required_cost_records(workspace.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].usage.total_tokens, 535 + prior_output);
         let serialized = serde_json::to_value(&rows[0]).unwrap();
@@ -1464,12 +1439,7 @@ mod run_model_query_tests {
             )
             .await;
             assert!(result.is_err(), "refusal must remain an error");
-            let ledger =
-                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[1].usage.model, "model-b");
             assert!((rows[1].usage.cost_usd - expected).abs() < 1e-12);
@@ -1519,12 +1489,7 @@ mod run_model_query_tests {
             )
             .await;
             result.expect("fallback succeeds");
-            let ledger =
-                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].usage.model, "model-a");
             assert_eq!(
@@ -1589,11 +1554,7 @@ mod run_model_query_tests {
                 assert!(scope.take().attempts().is_empty());
             })
             .await;
-        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = crate::agent::turn::read_required_cost_records(workspace.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(
             (

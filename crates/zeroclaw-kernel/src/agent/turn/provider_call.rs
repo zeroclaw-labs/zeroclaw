@@ -3288,12 +3288,7 @@ mod streaming_fallback_tests {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
             assert_eq!(calls.load(Ordering::Relaxed), 1);
-            let stored = std::fs::read_to_string(workspace.path().join("state/costs.jsonl"))
-                .expect("cost ledger");
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(
                 rows[0].usage.model,

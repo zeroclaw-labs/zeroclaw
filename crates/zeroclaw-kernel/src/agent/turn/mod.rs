@@ -7894,6 +7894,18 @@ mod trim_budget_tests {
 }
 
 #[cfg(test)]
+fn read_required_cost_records(
+    workspace: &std::path::Path,
+) -> Vec<zeroclaw_config::cost::types::CostRecord> {
+    let ledger = std::fs::read_to_string(workspace.join("state/costs.jsonl"))
+        .expect("persisted cost ledger");
+    ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[cfg(test)]
 fn run_anthropic_test_in_fresh_process(test_name: &str, child_env: &str) -> bool {
     // The real provider uses a process-wide HTTP-client cache. Keep these
     // fixtures separate from connections spawned by other tests' runtimes.
@@ -8737,28 +8749,8 @@ vision_model_provider = "custom.vision"
                 expected_cost: 170.0 / 1_000_000.0,
             },
         ];
-        let semantic_empty_case = Case {
-            requested: "model-a",
-            terminal_model: Some("model-b"),
-            top_model: Some("model-b"),
-            prior: true,
-            handoff: false,
-            poison_sink: false,
-            expected_model: "model-b",
-            expected_route: "model-b",
-            expected_cost: 170.0 / 1_000_000.0,
-        };
-        let stream_recovery_case = Case {
-            requested: "model-a",
-            terminal_model: Some("model-b"),
-            top_model: Some("model-b"),
-            prior: true,
-            handoff: false,
-            poison_sink: false,
-            expected_model: "model-b",
-            expected_route: "model-b",
-            expected_cost: 170.0 / 1_000_000.0,
-        };
+        let semantic_empty_case = cases[0].clone();
+        let stream_recovery_case = cases[0].clone();
         let partial_case = cases[0].clone();
         for (case, semantic_empty, stream_recovery, partial) in cases
             .into_iter()
@@ -8939,13 +8931,7 @@ vision_model_provider = "custom.vision"
                 assert_eq!((&*usage[1].0, usage[1].1), ("model-b", false));
                 assert!((usage[0].2.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
                 assert!((usage[1].2.unwrap() - 170.0 / 1_000_000.0).abs() < 1e-12);
-                let ledger =
-                    std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-                        .unwrap();
-                let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let rows = crate::agent::turn::read_required_cost_records(workspace.path());
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[0].usage.model, "model-a");
                 assert_eq!(rows[1].usage.model, "model-b");

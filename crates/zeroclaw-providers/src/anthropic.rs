@@ -11102,10 +11102,10 @@ data: {\"type\":\"message_stop\"}\n\n";
             .build()
     }
 
-    async fn accounted_messages_response(
+    async fn accounted_messages_fixture(
         body: serde_json::Value,
         fallbacks: bool,
-    ) -> crate::dispatch::AccountedChatOutcome {
+    ) -> (wiremock::MockServer, AnthropicModelProvider) {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
 
         let server = MockServer::start().await;
@@ -11124,6 +11124,14 @@ data: {\"type\":\"message_stop\"}\n\n";
                 Vec::new()
             })
             .build();
+        (server, provider)
+    }
+
+    async fn accounted_messages_response(
+        body: serde_json::Value,
+        fallbacks: bool,
+    ) -> crate::dispatch::AccountedChatOutcome {
+        let (_server, provider) = accounted_messages_fixture(body, fallbacks).await;
         let messages = [ChatMessage::user("hello")];
         crate::dispatch::ProviderDispatch::from_ref(&provider)
             .chat_accounted_outcome(
@@ -12127,25 +12135,13 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn fallback_chain_spends_one_generation_attempt() {
         use crate::dispatch::{AccountedChatScope, ProviderDispatch};
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_api::model_provider::{GenerationAttemptBudget, ToolRoundPolicy};
 
-        let server = MockServer::start().await;
         let body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
         ]));
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
+        let (_server, provider) = accounted_messages_fixture(body, true).await;
         let budget = GenerationAttemptBudget::new(1);
         let scope = AccountedChatScope::new();
         let messages = [ChatMessage::user("hello")];
