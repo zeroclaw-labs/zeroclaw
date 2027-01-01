@@ -134,6 +134,18 @@ test("signed in: safe methods carry neither CSRF nor a bearer", async () => {
   }
 });
 
+test("personality preview only requests a draft under the signed-in session", async () => {
+  auth.setOidcSession(session());
+  const draft = { name: "Ada", personality: "Concise", instructions: "Check facts" };
+  responder = () => json(200, draft);
+  assert.deepEqual(await api.generatePersonalityDraft("fixture.reviewer", "Ada", "Concise"), draft);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.method, "POST");
+  assert.ok(requests[0]?.url.endsWith("/api/personality/draft"));
+  assert.equal(requests[0]?.headers.get(auth.CSRF_HEADER), "csrf-1");
+  assert.equal(requests[0]?.headers.has("Authorization"), false);
+});
+
 test("signed in: the personality PUT carries the CSRF header too", async () => {
   auth.setOidcSession(session());
   responder = () => json(200, { filename: "SOUL.md", mtime_ms: 1 });
