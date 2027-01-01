@@ -4173,7 +4173,6 @@ impl AcpServer {
         let rows = Arc::make_mut(&mut pending.rows);
         rows.extend(delta);
         let window = pending.replace.then(|| {
-            let is_opening = zeroclaw_runtime::agent::is_turn_opening_user_message;
             let mut live = session.agent.history().iter().filter(|message| {
                 !matches!(message, ConversationMessage::Chat(chat) if chat.role == "system")
             });
@@ -4182,56 +4181,22 @@ impl AcpServer {
             } else {
                 None
             };
-            let mut retained: Vec<_> = live.filter(|m| is_opening(m)).cloned().collect();
-            // A prolonged outage must not accumulate turns the agent evicted.
-            // Only pending rows still in its retained window are retryable.
-            let mut remaining = retained.len();
-            for (index, message) in rows.iter().enumerate().rev() {
-                if is_opening(message) {
-                    remaining = remaining.saturating_sub(1);
-                    if remaining == 0 {
-                        rows.drain(..index);
-                        break;
-                    }
-                }
-            }
-            retained.truncate(remaining);
-            (crumb, retained)
+            let live_messages: Vec<_> = live.cloned().collect();
+            // Drop pending turns the live agent no longer holds, including a
+            // middle turn removed after a failed write.
+            *rows = Self::retain_live_pending_turns(rows, &live_messages);
+            (crumb, live_messages)
         });
         let delta = Arc::clone(&pending.rows);
         let persisted = tokio::task::spawn_blocking(move || {
-            let Some((crumb, retained)) = window else {
+            let Some((crumb, live_messages)) = window else {
                 return store.append_turn(&session_id, &delta);
             };
             let breadcrumb = crumb.is_some();
-            let project = |mut stored: Vec<ConversationMessage>| {
-                let mut start = stored.len();
-                let mut prompts = stored.iter().enumerate().rev().filter(|(_, message)| {
-                    zeroclaw_runtime::agent::is_turn_opening_user_message(message)
-                });
-                // Verify the retained prefix before committing the cut. Failed
-                // media is degraded only in the provider view.
-                for expected in retained.iter().rev() {
-                    let (index, original) = prompts
-                        .next()
-                        .ok_or_else(|| anyhow::Error::msg("incomplete retained ACP transcript"))?;
-                    let mut projected = original.clone();
-                    if !Self::same_prompt(&projected, expected) {
-                        zeroclaw_runtime::agent::degrade_media_in_message(&mut projected);
-                        anyhow::ensure!(
-                            Self::same_prompt(&projected, expected),
-                            "retained ACP prompt mismatch"
-                        );
-                    }
-                    start = index;
-                }
-                Ok(crumb
-                    .into_iter()
-                    .chain(stored.drain(start..))
-                    .chain(delta.iter().cloned())
-                    .collect::<Vec<_>>())
+            let project = |stored: Vec<ConversationMessage>| {
+                Self::project_retained_transcript(crumb.clone(), stored, &live_messages, &delta)
             };
-            if retained.is_empty() {
+            if live_messages.is_empty() {
                 store.replace_messages_and_breadcrumb(
                     &session_id,
                     &project(Vec::new())?,
@@ -4253,6 +4218,185 @@ impl AcpServer {
 
     fn same_prompt(a: &ConversationMessage, b: &ConversationMessage) -> bool {
         matches!((a, b), (ConversationMessage::Chat(a), ConversationMessage::Chat(b)) if a.content == b.content)
+    }
+
+    fn transcript_body(
+        messages: &[ConversationMessage],
+        crumb_present: bool,
+    ) -> &[ConversationMessage] {
+        let mut body = messages;
+        if matches!(
+            body.first(),
+            Some(ConversationMessage::Chat(chat)) if chat.role == "system"
+        ) {
+            body = &body[1..];
+        }
+        if crumb_present
+            && body.first().is_some_and(|message| {
+                matches!(
+                    message,
+                    ConversationMessage::Chat(chat)
+                        if chat.role == "user"
+                            && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                                &chat.content
+                            )
+                )
+            })
+        {
+            body = &body[1..];
+        }
+        body
+    }
+
+    fn split_turns(messages: &[ConversationMessage]) -> Vec<&[ConversationMessage]> {
+        let mut turns = Vec::new();
+        let mut start = None;
+        for (index, message) in messages.iter().enumerate() {
+            if zeroclaw_runtime::agent::is_turn_opening_user_message(message) {
+                if let Some(turn_start) = start {
+                    turns.push(&messages[turn_start..index]);
+                }
+                start = Some(index);
+            }
+        }
+        if let Some(turn_start) = start {
+            turns.push(&messages[turn_start..]);
+        }
+        turns
+    }
+
+    fn prompt_matches_live(client: &ConversationMessage, live: &ConversationMessage) -> bool {
+        if Self::same_prompt(client, live) {
+            return true;
+        }
+        let mut projected = client.clone();
+        zeroclaw_runtime::agent::degrade_media_in_message(&mut projected);
+        Self::same_prompt(&projected, live)
+    }
+
+    fn turn_answer(turn: &[ConversationMessage]) -> Option<&str> {
+        turn.iter().rev().find_map(|message| match message {
+            ConversationMessage::Chat(chat) if chat.role == "assistant" => {
+                Some(chat.content.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    fn turn_failed(turn: &[ConversationMessage]) -> bool {
+        turn.iter().any(Self::is_failure_boundary)
+    }
+
+    fn prompt_matches_turn(live: &[ConversationMessage], client: &[ConversationMessage]) -> bool {
+        match (live.first(), client.first()) {
+            (Some(live_opening), Some(client_opening)) => {
+                Self::prompt_matches_live(client_opening, live_opening)
+            }
+            _ => false,
+        }
+    }
+
+    fn answers_compatible(live: &[ConversationMessage], client: &[ConversationMessage]) -> bool {
+        match (Self::turn_answer(live), Self::turn_answer(client)) {
+            (Some(live_answer), Some(client_answer)) if live_answer == client_answer => true,
+            (Some(live_answer), _)
+                if Self::turn_failed(client)
+                    && live_answer
+                        == zeroclaw_runtime::i18n::get_required_cli_string("turn-failed") =>
+            {
+                true
+            }
+            (Some(_), Some(_)) => false,
+            _ => true,
+        }
+    }
+
+    fn live_prompt_is_unique(
+        live_turns: &[&[ConversationMessage]],
+        live_turn: &[ConversationMessage],
+    ) -> bool {
+        live_turns
+            .iter()
+            .filter(|other| Self::prompt_matches_turn(other, live_turn))
+            .count()
+            == 1
+    }
+
+    fn matching_client_turn(
+        live_turn: &[ConversationMessage],
+        candidates: &[&[ConversationMessage]],
+        require_answer: bool,
+    ) -> Option<usize> {
+        let prompt_matches: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| Self::prompt_matches_turn(live_turn, candidate))
+            .map(|(index, _)| index)
+            .collect();
+        if prompt_matches.len() == 1 && !require_answer {
+            return prompt_matches.first().copied();
+        }
+        prompt_matches
+            .iter()
+            .copied()
+            .find(|&index| {
+                matches!(
+                    (
+                        Self::turn_answer(live_turn),
+                        Self::turn_answer(candidates[index])
+                    ),
+                    (Some(live_answer), Some(client_answer)) if live_answer == client_answer
+                )
+            })
+            .or_else(|| {
+                prompt_matches
+                    .iter()
+                    .copied()
+                    .find(|&index| Self::answers_compatible(live_turn, candidates[index]))
+            })
+    }
+
+    fn retain_live_pending_turns(
+        pending: &[ConversationMessage],
+        live_messages: &[ConversationMessage],
+    ) -> Vec<ConversationMessage> {
+        let live_turns = Self::split_turns(live_messages);
+        Self::split_turns(pending)
+            .into_iter()
+            .filter(|pending_turn| {
+                live_turns.iter().any(|live_turn| {
+                    Self::prompt_matches_turn(live_turn, pending_turn)
+                        && (Self::live_prompt_is_unique(&live_turns, live_turn)
+                            || Self::answers_compatible(live_turn, pending_turn))
+                })
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn project_retained_transcript(
+        crumb: Option<ConversationMessage>,
+        stored: Vec<ConversationMessage>,
+        live_messages: &[ConversationMessage],
+        pending: &[ConversationMessage],
+    ) -> anyhow::Result<Vec<ConversationMessage>> {
+        let stored_turns = Self::split_turns(Self::transcript_body(&stored, crumb.is_some()));
+        let pending_turns = Self::split_turns(pending);
+        let mut candidates = stored_turns
+            .into_iter()
+            .chain(pending_turns)
+            .collect::<Vec<_>>();
+        let mut kept = Vec::new();
+        let live_turns = Self::split_turns(live_messages);
+        for live_turn in &live_turns {
+            let require_answer = !Self::live_prompt_is_unique(&live_turns, live_turn);
+            let index = Self::matching_client_turn(live_turn, &candidates, require_answer)
+                .ok_or_else(|| anyhow::Error::msg("incomplete retained ACP transcript"))?;
+            kept.extend(candidates[index].iter().cloned());
+            candidates.drain(..=index);
+        }
+        Ok(crumb.into_iter().chain(kept).collect())
     }
 
     fn persist_result(
@@ -9947,6 +10091,159 @@ mod tests {
                 stored.messages
             );
         }
+    }
+
+    async fn assert_failed_write_retry_keeps_protected_opening(
+        sid: &str,
+        prompt_a: &str,
+        prompt_b: &str,
+        prompt_c: &str,
+        prompt_d: &str,
+    ) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        store
+            .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+            .unwrap();
+        store
+            .append_turn(
+                sid,
+                &[
+                    ConversationMessage::Chat(ChatMessage::user(prompt_a)),
+                    ConversationMessage::Chat(ChatMessage::assistant("old A")),
+                    ConversationMessage::Chat(ChatMessage::user(prompt_b)),
+                    ConversationMessage::Chat(ChatMessage::assistant("old B")),
+                ],
+            )
+            .unwrap();
+        let config = make_test_config(cwd.path());
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        let db = rusqlite::Connection::open(cwd.path().join("sessions/acp-sessions.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_write BEFORE INSERT ON acp_messages
+                          BEGIN SELECT RAISE(ABORT, 'transient write failure'); END;",
+        )
+        .unwrap();
+        let c = vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt_c)),
+            ConversationMessage::Chat(ChatMessage::assistant("failed C")),
+        ];
+        {
+            let mut live = session.session.lock().await;
+            live.agent.seed_conversation_history(c.clone());
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                c,
+                false,
+            )
+            .await
+            .unwrap_err();
+        }
+        db.execute_batch("DROP TRIGGER reject_write").unwrap();
+        let d = vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt_d)),
+            ConversationMessage::Chat(ChatMessage::assistant("new D")),
+        ];
+        {
+            let mut live = session.session.lock().await;
+            // Model protected-opening compaction: A stays, B and C leave, D arrives.
+            live.agent.clear_history();
+            live.agent.set_history_has_trim_breadcrumb(true);
+            live.agent.seed_conversation_history(vec![
+                ConversationMessage::Chat(ChatMessage::user(
+                    zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+                )),
+                ConversationMessage::Chat(ChatMessage::user(prompt_a)),
+                ConversationMessage::Chat(ChatMessage::assistant("old A")),
+                ConversationMessage::Chat(ChatMessage::user(prompt_d)),
+                ConversationMessage::Chat(ChatMessage::assistant("new D")),
+            ]);
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                d,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+        let stored = reopened.load_session(sid).unwrap().unwrap();
+        assert!(stored.trim_breadcrumb);
+        assert!(
+            matches!(&stored.messages[..], [
+                _,
+                ConversationMessage::Chat(a),
+                ConversationMessage::Chat(a_answer),
+                ConversationMessage::Chat(d_prompt),
+                ConversationMessage::Chat(d_answer)
+            ] if a.content == prompt_a
+                && a_answer.content == "old A"
+                && d_prompt.content == prompt_d
+                && d_answer.content == "new D"),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::Chat(chat)
+                    if chat.content == "old B" || chat.content == "failed C"
+            )),
+            "{:?}",
+            stored.messages
+        );
+        if prompt_a != prompt_b {
+            assert!(
+                !stored.messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat)
+                        if chat.content == prompt_b || chat.content == prompt_c
+                )),
+                "{:?}",
+                stored.messages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_write_retry_keeps_protected_opening_after_middle_compaction() {
+        assert_failed_write_retry_keeps_protected_opening(
+            "retry-middle-compaction",
+            "A",
+            "B",
+            "C",
+            "D",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_write_retry_keeps_protected_opening_when_prompts_repeat() {
+        assert_failed_write_retry_keeps_protected_opening(
+            "retry-middle-compaction-repeat",
+            "same",
+            "same",
+            "same",
+            "same",
+        )
+        .await;
     }
 
     #[tokio::test]
