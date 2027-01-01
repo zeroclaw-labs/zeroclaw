@@ -14791,12 +14791,17 @@ async fn ws_connect_via_proxy(
                     .await
                     .with_context(|| format!("SOCKS5 connect to {target_addr} via {proxy_addr}"))?
             } else {
-                let password = proxy.password().unwrap_or("");
+                // `Url` keeps userinfo percent-encoded; the proxy expects the
+                // plain username and password.
+                let username = urlencoding::decode(proxy.username())
+                    .context("SOCKS5 proxy username is not valid UTF-8 once decoded")?;
+                let password = urlencoding::decode(proxy.password().unwrap_or(""))
+                    .context("SOCKS5 proxy password is not valid UTF-8 once decoded")?;
                 tokio_socks::tcp::Socks5Stream::connect_with_password(
                     proxy_addr.as_str(),
                     target_addr.as_str(),
-                    proxy.username(),
-                    password,
+                    &username,
+                    &password,
                 )
                 .await
                 .with_context(|| format!("SOCKS5 auth connect to {target_addr} via {proxy_addr}"))?
@@ -52158,6 +52163,54 @@ api_token = "tok"
             !error.contains("proxy-password") && !error.contains("review:"),
             "the WebSocket proxy error carries the proxy URL's userinfo"
         );
+    }
+
+    /// A SOCKS5 proxy URL carries its username and password percent-encoded,
+    /// as URL userinfo must. The WebSocket tunnel sends them to the proxy
+    /// decoded, so a password with `@` or `:` in it authenticates.
+    #[cfg(feature = "ws-transport")]
+    #[test]
+    async fn websocket_socks5_proxy_sends_decoded_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = ::zeroclaw_spawn::spawn!(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 2];
+            socket.read_exact(&mut greeting).await.unwrap();
+            let mut methods = vec![0u8; usize::from(greeting[1])];
+            socket.read_exact(&mut methods).await.unwrap();
+            // Pick username/password authentication (RFC 1929).
+            socket.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut version_and_len = [0u8; 2];
+            socket.read_exact(&mut version_and_len).await.unwrap();
+            let mut username = vec![0u8; usize::from(version_and_len[1])];
+            socket.read_exact(&mut username).await.unwrap();
+            let mut password_len = [0u8; 1];
+            socket.read_exact(&mut password_len).await.unwrap();
+            let mut password = vec![0u8; usize::from(password_len[0])];
+            socket.read_exact(&mut password).await.unwrap();
+            // Refuse, so the client stops here.
+            socket.write_all(&[0x01, 0x01]).await.unwrap();
+            (
+                String::from_utf8(username).unwrap(),
+                String::from_utf8(password).unwrap(),
+            )
+        });
+
+        let proxy_url = format!("socks5://ops%40corp:p%40ss%3Aword@127.0.0.1:{port}");
+        let result = ws_connect_with_proxy(
+            "ws://ws.example.invalid/socket",
+            "channel.websocket-socks5-credentials-test",
+            Some(&proxy_url),
+        )
+        .await;
+        assert!(result.is_err(), "the test proxy refuses every login");
+
+        let (username, password) = proxy.await.unwrap();
+        assert_eq!(username, "ops@corp");
+        assert_eq!(password, "p@ss:word");
     }
 
     /// `Debug` for a channel config with a proxy shows the proxy's scheme,
