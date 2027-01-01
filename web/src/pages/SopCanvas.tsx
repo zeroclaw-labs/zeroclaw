@@ -565,7 +565,7 @@ export default function SopCanvas({
   }, [pos]);
 
   return (
-    <div ref={scrollRef} className="relative overflow-auto rounded-lg border border-pc-border bg-pc-bg-base">
+    <div ref={scrollRef} className="relative overflow-auto rounded-lg border border-pc-border bg-pc-base">
       {readOnly ? null : (
         <div className="absolute right-2 top-2 z-10 flex gap-1">
           {onUndo ? (

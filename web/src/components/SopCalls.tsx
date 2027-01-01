@@ -557,7 +557,7 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
         >
           <div className="text-xs">
             <span className="mb-1 block text-pc-text-muted">{t('sops.call_args')}</span>
-            <pre className="max-h-40 overflow-auto rounded bg-pc-bg-base p-2 font-mono text-xs text-pc-text">
+            <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
               {stringify(call.args)}
             </pre>
           </div>
@@ -566,14 +566,14 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
           ) : null}
           <div className="text-xs">
             <span className="mb-1 block text-pc-text-muted">{t('sops.call_output')}</span>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-pc-bg-base p-2 font-mono text-xs text-pc-text">
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
               {call.output}
             </pre>
           </div>
           {call.output_data !== undefined && call.output_data !== null ? (
             <div className="text-xs">
               <span className="mb-1 block text-pc-text-muted">{t('sops.call_output_data')}</span>
-              <pre className="max-h-40 overflow-auto rounded bg-pc-bg-base p-2 font-mono text-xs text-pc-text">
+              <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
                 {stringify(call.output_data)}
               </pre>
             </div>
