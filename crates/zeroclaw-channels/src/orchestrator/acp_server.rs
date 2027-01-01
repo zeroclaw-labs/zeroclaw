@@ -4297,8 +4297,7 @@ impl AcpServer {
         live: &[ConversationMessage],
         client: &[ConversationMessage],
     ) -> bool {
-        let live_ids = Self::turn_tool_call_ids(live);
-        live_ids.is_empty() || live_ids == Self::turn_tool_call_ids(client)
+        Self::turn_tool_call_ids(live) == Self::turn_tool_call_ids(client)
     }
 
     fn turn_failed(turn: &[ConversationMessage]) -> bool {
@@ -4351,15 +4350,16 @@ impl AcpServer {
             .filter(|(_, candidate)| Self::prompt_matches_turn(live_turn, candidate))
             .map(|(index, _)| index)
             .collect();
-        // Same-second retries can share a prompt and final answer. The live
-        // tool calls identify which of those turns survived the trim.
+        // Same-second retries can share a prompt and final answer. Prefer an
+        // exact tool-call match, including a direct answer with no calls.
+        // Fall back to prompt matches only when live history no longer carries
+        // the tool rows that the stored client turn still has.
         let tool_matches: Vec<usize> = prompt_matches
             .iter()
             .copied()
             .filter(|&index| Self::live_tools_match_client(live_turn, candidates[index]))
             .collect();
-        let eligible = if Self::turn_tool_call_ids(live_turn).is_empty() || tool_matches.is_empty()
-        {
+        let eligible = if tool_matches.is_empty() {
             prompt_matches
         } else {
             tool_matches
@@ -4392,12 +4392,21 @@ impl AcpServer {
         live_messages: &[ConversationMessage],
     ) -> Vec<ConversationMessage> {
         let live_turns = Self::split_turns(live_messages);
-        Self::split_turns(pending)
-            .into_iter()
+        let pending_turns = Self::split_turns(pending);
+        pending_turns
+            .iter()
+            .copied()
             .filter(|pending_turn| {
                 live_turns.iter().any(|live_turn| {
-                    Self::prompt_matches_turn(live_turn, pending_turn)
-                        && Self::live_tools_match_client(live_turn, pending_turn)
+                    if !Self::prompt_matches_turn(live_turn, pending_turn) {
+                        return false;
+                    }
+                    let exact_tools = Self::live_tools_match_client(live_turn, pending_turn);
+                    let any_exact = pending_turns.iter().any(|other| {
+                        Self::prompt_matches_turn(live_turn, other)
+                            && Self::live_tools_match_client(live_turn, other)
+                    });
+                    (exact_tools || !any_exact)
                         && (Self::live_prompt_is_unique(&live_turns, live_turn)
                             || Self::answers_compatible(live_turn, pending_turn))
                 })
@@ -10424,6 +10433,121 @@ mod tests {
     async fn protected_opening_trim_keeps_surviving_same_second_status_tool_result() {
         assert_trim_keeps_surviving_same_second_status_turn(
             "same-second-status-protected-opening",
+            true,
+        )
+        .await;
+    }
+
+    fn same_second_direct_status_turn(prompt: &str) -> Vec<ConversationMessage> {
+        vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt)),
+            ConversationMessage::Chat(ChatMessage::assistant("OK")),
+        ]
+    }
+
+    async fn assert_trim_keeps_surviving_same_second_direct_answer(sid: &str, keep_opening: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        store
+            .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+            .unwrap();
+        let prompt = "[CURRENT DATE & TIME: 2027-01-01 12:00:00 UTC]\n\nstatus";
+        let opening = [
+            ConversationMessage::Chat(ChatMessage::user("opening")),
+            ConversationMessage::Chat(ChatMessage::assistant("opened")),
+        ];
+        let old_turn = same_second_status_turn(prompt, "old-call", "old-result");
+        let new_turn = same_second_direct_status_turn(prompt);
+        let mut stored = Vec::new();
+        if keep_opening {
+            stored.extend(opening.iter().cloned());
+        }
+        stored.extend(old_turn.iter().cloned());
+        store.append_turn(sid, &stored).unwrap();
+
+        let config = make_test_config(cwd.path());
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        {
+            let mut live = session.session.lock().await;
+            live.agent.clear_history();
+            live.agent.set_history_has_trim_breadcrumb(true);
+            let mut retained = vec![ConversationMessage::Chat(ChatMessage::user(
+                zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+            ))];
+            if keep_opening {
+                retained.extend(opening.iter().cloned());
+            }
+            retained.extend(new_turn.iter().cloned());
+            live.agent.seed_conversation_history(retained);
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                new_turn,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+        let stored = reopened.load_session(sid).unwrap().unwrap();
+        assert!(
+            stored_tool_ids(&stored.messages).is_empty(),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::ToolResults(results)
+                    if results.iter().any(|result| result.content == "old-result")
+            )),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::Chat(chat) if chat.role == "assistant" && chat.content == "OK"
+            )),
+            "{:?}",
+            stored.messages
+        );
+        if keep_opening {
+            assert!(
+                stored.messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat) if chat.content == "opening"
+                )),
+                "{:?}",
+                stored.messages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_turn_trim_keeps_surviving_same_second_direct_answer() {
+        assert_trim_keeps_surviving_same_second_direct_answer("same-second-direct-trim", false)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn protected_opening_trim_keeps_surviving_same_second_direct_answer() {
+        assert_trim_keeps_surviving_same_second_direct_answer(
+            "same-second-direct-protected-opening",
             true,
         )
         .await;
