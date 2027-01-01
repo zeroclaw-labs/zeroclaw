@@ -22,6 +22,11 @@ sender_desc = "an E.164 phone number or a signal-cli source identifier"
 sender_example = "+15550100"
 
 [[channel]]
+key = "webapp"
+sender_desc = "a user handle chosen when pairing a device"
+sender_example = "alex"
+
+[[channel]]
 key = "whatsapp"
 sender_desc = "a phone identifier (Cloud API) or the JID user part (Web mode)"
 sender_example = "+15550100"
