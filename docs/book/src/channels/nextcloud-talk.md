@@ -114,7 +114,11 @@ the webhook. There is no mode that accepts an unverified request.
 - **Bot-originated events** (`actorType = "bots"`) are ignored: prevents feedback loops
 - **System events** (joins, leaves, membership changes) are ignored
 - **Non-message events** are ignored
-- **User messages** are dispatched to the agent loop
+- **User messages** are dispatched to the agent loop. Talk's rich-object
+  placeholders are filled in the way the chat view shows them: a mention
+  becomes `@<name>` and any other object (a shared file, a poll) its `name`.
+  A placeholder with no matching parameter or no name is kept as written, and
+  a filled-in name is not expanded again.
 - **Replies** go back to the originating room via the `token` in the webhook payload
 
 ## Quick validation

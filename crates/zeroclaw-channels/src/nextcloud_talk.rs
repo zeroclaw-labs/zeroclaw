@@ -823,6 +823,10 @@ impl Channel for NextcloudTalkChannel {
 /// `parameters`, the way the chat view shows them: a mention becomes `@<name>`
 /// and any other object (a shared file, a poll) its `name`. A placeholder with
 /// no matching parameter or no name is left as written.
+///
+/// A key never contains `{`, so each `{` only looks as far as the next brace.
+/// That keeps the scan linear on room text such as a long run of unmatched
+/// opening braces, and lets an inner placeholder resolve inside literal ones.
 fn render_rich_message(message: &str, parameters: Option<&serde_json::Value>) -> String {
     let Some(parameters) = parameters.and_then(serde_json::Value::as_object) else {
         return message.to_string();
@@ -831,14 +835,21 @@ fn render_rich_message(message: &str, parameters: Option<&serde_json::Value>) ->
     let mut rest = message;
     while let Some((before, after)) = rest.split_once('{') {
         out.push_str(before);
-        let resolved = after.split_once('}').and_then(|(key, tail)| {
-            let name = parameters
-                .get(key)?
-                .get("name")?
-                .as_str()
-                .filter(|name| !name.trim().is_empty())?;
-            Some((key, name, tail))
-        });
+        let resolved = after
+            .find(['{', '}'])
+            .and_then(|end| {
+                after[end..]
+                    .strip_prefix('}')
+                    .map(|tail| (&after[..end], tail))
+            })
+            .and_then(|(key, tail)| {
+                let name = parameters
+                    .get(key)?
+                    .get("name")?
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())?;
+                Some((key, name, tail))
+            });
         match resolved {
             Some((key, name, tail)) => {
                 if key.starts_with("mention-") {
@@ -1367,6 +1378,18 @@ mod tests {
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].content, expected);
         }
+
+        // A long run of unmatched opening braces is passed through in one
+        // pass, and a placeholder after it still resolves.
+        let run = "{".repeat(60_000);
+        let messages = channel.parse_webhook_payload(&as2_note_payload(serde_json::json!({
+            "message": format!("{run}{{mention-user1}} {run}"),
+            "parameters": {
+                "mention-user1": { "type": "user", "id": "bob", "name": "Bob" }
+            }
+        })));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, format!("{run}@Bob {run}"));
     }
 
     #[test]
