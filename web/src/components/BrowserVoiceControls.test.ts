@@ -215,11 +215,14 @@ test('an unknown browser speech availability never renders a translation key', a
   const { default: Settings } = await import('./BrowserVoiceSettings.tsx');
   let renderer!: ReactTestRenderer;
   await act(async () => { renderer = create(createElement(Settings), options); });
-  const rendered = JSON.stringify(renderer.toJSON());
-  assert.ok(rendered.includes('unavailable'));
-  assert.ok(!rendered.includes('voice.status_'));
-  await act(async () => { renderer.unmount(); });
-  localStatus = 'available';
+  try {
+    const rendered = JSON.stringify(renderer.toJSON());
+    assert.ok(rendered.includes('unavailable'));
+    assert.ok(!rendered.includes('voice.status_'));
+  } finally {
+    await act(async () => { renderer.unmount(); });
+    localStatus = 'available';
+  }
 });
 
 test('the language download explicitly requests local recognition', async () => {
