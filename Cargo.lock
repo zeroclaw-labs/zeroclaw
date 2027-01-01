@@ -14371,6 +14371,7 @@ dependencies = [
  "zeroclaw-providers",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-tools",
  "zerocode",
 ]
 

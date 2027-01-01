@@ -13,6 +13,7 @@ use crate::pairing::{
     PAIRING_CODE_TTL_MAX_SECS, PAIRING_CODE_TTL_MIN_SECS, PairingCodePolicy,
 };
 use crate::scattered_types::OutboundSmtp;
+use crate::toml_read::{ReadError, from_toml_value};
 use crate::traits::{ApplicationCapability, ChannelConfig, HasPropKind, PropKind};
 use crate::validation_bail;
 use anyhow::{Context, Result};
@@ -3522,6 +3523,42 @@ pub struct DropRouterModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Anubis Router ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AnubisRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl AnubisRouterEndpoint {
+    /// Canonical Anubis Router endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AnubisRouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.anubisrouter.com/v1";
+}
+
+impl ModelEndpoint for AnubisRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.anubisrouter"]
+pub struct AnubisRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Guts Verse ──
 
 #[derive(
@@ -4998,6 +5035,7 @@ impl_default_family_endpoint! {
     AigrowModelProviderConfig,
     CommentLlmModelProviderConfig,
     DropRouterModelProviderConfig,
+    AnubisRouterModelProviderConfig,
     GutsverseModelProviderConfig,
     Synap402ModelProviderConfig,
     OaklmModelProviderConfig,
@@ -27351,9 +27389,8 @@ pub async fn persisted_peer_groups(
         // and must not be confused with "could not read it".
         return Ok(Some(std::collections::HashMap::new()));
     };
-    let groups = table
-        .clone()
-        .try_into()
+    let groups = from_toml_value(table.clone())
+        .map_err(ReadError::into_toml_error)
         .context("Failed to deserialize [peer_groups] from config.toml")?;
     Ok(Some(groups))
 }
@@ -28001,9 +28038,8 @@ impl Config {
                 }
                 let mut t = toml::Table::new();
                 t.insert((*key).clone(), raw[key.as_str()].clone());
-                let consumed = toml::to_string(&t)
+                let consumed = from_toml_value::<Config>(toml::Value::Table(t))
                     .ok()
-                    .and_then(|s| toml::from_str::<Config>(&s).ok())
                     .and_then(|c| toml::to_string(&c).ok())
                     .and_then(|s| s.parse::<toml::Table>().ok())
                     .is_some_and(|t| t != *defaults);
@@ -33567,8 +33603,8 @@ fn refuse_changes_to_unread_sections(
         .context("Serialized config is not a TOML table")?;
     // The resilient load resets a section it cannot read to the value the
     // section takes when the file omits it.
-    let omitted: Config = toml::Value::Table(toml::Table::new())
-        .try_into()
+    let omitted: Config = from_toml_value(toml::Value::Table(toml::Table::new()))
+        .map_err(ReadError::into_toml_error)
         .context("An empty config does not deserialize")?;
     let reset: toml::Table = toml::Value::try_from(&omitted)
         .context("Failed to serialize the empty config to TOML value")?
@@ -57785,8 +57821,24 @@ channel = "notion"
     /// The shared `[transcription]` table beside a V3 alias of the family its
     /// fields would move to: both are kept, on every path, with or without
     /// other V3 sections in the file.
-    #[test]
-    async fn v4_review_r4_transcription_alias_collision_is_not_lost() {
+    #[::core::prelude::v1::test]
+    fn v4_review_r4_transcription_alias_collision_is_not_lost() {
+        // Debug builds on Windows need more than the 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(v4_review_r4_transcription_alias_collision_is_not_lost_inner());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn v4_review_r4_transcription_alias_collision_is_not_lost_inner() {
         let transcription_only = "[transcription]\napi_key = \"groq-key-global\"\n\
             model = \"whisper-large-v3\"\n\n\
             [providers.transcription.groq.default]\napi_key = \"groq-key-alias\"\n";
