@@ -179,11 +179,11 @@ fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.limits(limits);
     let decoded = reader.decode().map_err(|error| error.to_string())?;
-    let mut png = Vec::new();
+    let mut png = std::io::Cursor::new(Vec::new());
     decoded
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|error| error.to_string())?;
-    Ok(png)
+    Ok(png.into_inner())
 }
 
 #[async_trait]
@@ -512,7 +512,7 @@ impl Tool for ReadImageTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wrappers::{PathGuardedTool, RateLimitedTool};
+    use crate::wrappers::{PathAccessMode, PathGuardedTool, RateLimitedTool};
     use std::path::{Component, Path, PathBuf};
     use tempfile::TempDir;
     use zeroclaw_config::autonomy::AutonomyLevel;
@@ -566,7 +566,11 @@ mod tests {
     fn wrapped_tool(workspace: std::path::PathBuf) -> Box<dyn Tool> {
         let security = workspace_security(workspace);
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(ReadImageTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                ReadImageTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Read,
+            ),
             security,
         ))
     }

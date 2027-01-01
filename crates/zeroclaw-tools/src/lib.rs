@@ -75,6 +75,7 @@ pub mod llm_task;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;
+pub mod mcp_oauth;
 pub mod mcp_prompt;
 pub mod mcp_prompts_tool;
 pub mod mcp_protocol;
@@ -241,6 +242,10 @@ mod session_tool_marker_guard {
             Box::new(crate::sessions::SessionsHistoryTool::new(
                 backend.clone(),
                 security.clone(),
+            )),
+            Box::new(crate::sessions::SessionsSearchTool::new(
+                backend.clone(),
+                "rowan",
             )),
             Box::new(crate::sessions::SessionsSendTool::new(
                 backend.clone(),

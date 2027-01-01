@@ -9,7 +9,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendDelivery, SendMessage};
 use zeroclaw_config::schema::ProxiedWsStream;
 
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
@@ -495,6 +495,44 @@ impl DingTalkChannel {
         }
     }
 
+    /// Text of a robot callback. Plain messages carry it in `text.content`;
+    /// text sent together with an inline picture arrives as msgtype
+    /// `richText`, whose `content.richText` list holds the text segments
+    /// alongside the picture items. A voice message arrives as msgtype
+    /// `audio` with DingTalk's speech-to-text result in `content.recognition`.
+    fn extract_text(data: &serde_json::Value) -> String {
+        let msgtype = data.get("msgtype").and_then(|t| t.as_str());
+        if msgtype == Some("audio") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("recognition"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        if msgtype == Some("richText") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("richText"))
+                .and_then(|r| r.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+        }
+        data.get("text")
+            .and_then(|t| t.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
     fn resolve_chat_id(data: &serde_json::Value, sender_id: &str) -> String {
         let is_private_chat = data
             .get("conversationType")
@@ -564,6 +602,10 @@ impl Channel for DingTalkChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.send_with_delivery(message).await.map(|_| ())
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
         let result = async {
             let webhooks = self.session_webhooks.read().await;
             let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
@@ -605,9 +647,28 @@ impl Channel for DingTalkChannel {
                 .await
                 .map_err(reqwest::Error::without_url)?;
 
-            crate::util::ensure_success(resp, "webhook reply").await?;
+            let resp = crate::util::ensure_success(resp, "webhook reply").await?;
 
-            Ok(())
+            // DingTalk rejects a reply (expired session webhook, rate limit,
+            // oversized content) with HTTP 200 and a non-zero `errcode`;
+            // success is {"errcode":0,"errmsg":"ok"}. A body that cannot be
+            // read means the reply's outcome is unknown, so it is a failed
+            // send; a readable body that is not JSON or has no `errcode` is
+            // still accepted by ordinary sends, but cannot confirm delivery.
+            let text = resp.text().await.map_err(reqwest::Error::without_url)?;
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let Some(errcode) = result.get("errcode").and_then(|v| v.as_i64()) else {
+                return Ok(SendDelivery::Unconfirmed);
+            };
+            if errcode != 0 {
+                let errmsg = result
+                    .get("errmsg")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                anyhow::bail!("DingTalk webhook reply error (errcode={errcode}): {errmsg}");
+            }
+
+            Ok(SendDelivery::Text)
         }
         .await;
         if message.error_notice {
@@ -628,6 +689,11 @@ impl Channel for DingTalkChannel {
     /// `error_notice` swaps to ❌Error instead.
     async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.send(message).await?;
+        self.spawn_completion_reaction(message, EMOTION_DONE).await;
+        Ok(())
+    }
+
+    async fn complete_final_reply(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.spawn_completion_reaction(message, EMOTION_DONE).await;
         Ok(())
     }
@@ -777,12 +843,8 @@ impl Channel for DingTalkChannel {
                     };
 
                     // Extract message content
-                    let content = data
-                        .get("text")
-                        .and_then(|t| t.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .trim();
+                    let content = Self::extract_text(&data);
+                    let content = content.trim();
 
                     if content.is_empty() {
                         continue;
@@ -1107,6 +1169,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_final_reply_consumes_thinking_targets_without_sending() {
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        {
+            let mut targets = ch.reaction_targets.write().await;
+            targets.insert("inbound-1".into(), fake_reaction_target("msg-1"));
+            targets.insert("inbound-2".into(), fake_reaction_target("msg-2"));
+        }
+        let reply = SendMessage::new("already delivered", "chat")
+            .in_reply_to(Some("inbound-1".into()))
+            .merged_in_reply_to(vec!["inbound-2".into()]);
+        ch.complete_final_reply(&reply).await.unwrap();
+        assert!(
+            ch.reaction_targets.read().await.is_empty(),
+            "a skipped final reply must still resolve Thinking on the answered messages"
+        );
+    }
+
+    #[tokio::test]
     async fn ack_reactions_resolver_reads_live_setting() {
         // The resolver reads canonical config at reaction time: flipping
         // the setting after construction changes behavior with no restart.
@@ -1212,6 +1292,139 @@ mod tests {
                 "transport error carries the session webhook URL: {rendered}"
             );
         }
+    }
+
+    /// DingTalk reports a rejected reply (expired session webhook, rate
+    /// limit, oversized content) as HTTP 200 with a non-zero `errcode`.
+    #[tokio::test]
+    async fn send_reports_a_nonzero_errcode_in_a_200_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errcode": 300001,
+                "errmsg": "session expired",
+            })))
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("a non-zero errcode is a failed send");
+        let chain = format!("{err:#}");
+        assert!(chain.contains("errcode=300001"), "{chain}");
+        assert!(chain.contains("session expired"), "{chain}");
+    }
+
+    /// A reply whose body breaks off before Content-Length is reached cannot
+    /// be checked for an `errcode`, so the send is reported as failed.
+    #[tokio::test]
+    async fn send_reports_a_truncated_reply_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SESSION: &str = "DINGTALK-TEST-SESSION-0123456789";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                          content-length: 100\r\n\r\n{\"errcode\":3",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("http://{addr}/robot/sendBySession?session={SESSION}"),
+        );
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("a truncated reply body is a failed send");
+        for rendered in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(
+                !rendered.contains(SESSION),
+                "body read error carries the session webhook URL: {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_non_json_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Unconfirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_zero_errcode_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errcode": 0,
+                "errmsg": "ok",
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Text
+        );
     }
 
     #[test]
@@ -1324,6 +1537,72 @@ client_secret = "secret"
             parsed.get("text").and_then(|v| v.get("content")),
             Some(&serde_json::json!("hello"))
         );
+    }
+
+    #[test]
+    fn extract_text_reads_speech_recognition_of_an_audio_message() {
+        // Shape from DingTalk's robot message callback: a voice message
+        // arrives as msgtype `audio` with DingTalk's transcript in
+        // `content.recognition`.
+        let data = serde_json::json!({
+            "msgtype": "audio",
+            "content": {
+                "duration": 4000,
+                "downloadCode": "dl-1",
+                "recognition": "what is the weather today"
+            },
+            "senderStaffId": "staff-1",
+        });
+        assert_eq!(
+            DingTalkChannel::extract_text(&data),
+            "what is the weather today"
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_forwards_text_of_a_rich_text_message() {
+        time::timeout(TEST_TIMEOUT, async {
+            let (mut channel, _gateway, socket) = mock_stream_gateway().await;
+            channel.peer_resolver = Arc::new(|| vec!["*".to_string()]);
+            let (tx, mut rx) = mpsc::channel::<ChannelMessage>(1);
+            // Shape from DingTalk's robot message callback: text with an
+            // inline picture arrives as msgtype `richText`, not `text`.
+            let data = serde_json::json!({
+                "msgtype": "richText",
+                "content": {
+                    "richText": [
+                        {"text": "what is in"},
+                        {"type": "picture", "downloadCode": "dl-1"},
+                        {"text": "this picture?"}
+                    ]
+                },
+                "senderStaffId": "staff-1",
+                "conversationType": "1",
+            });
+            let frame = serde_json::json!({
+                "type": "CALLBACK",
+                "headers": {"topic": DINGTALK_BOT_CALLBACK_TOPIC, "messageId": "m-1"},
+                "data": data.to_string(),
+            });
+            let peer = async {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut stream = accept_async(stream).await.unwrap();
+                stream
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+                let message = rx.recv().await.expect("rich text message was dropped");
+                assert_eq!(message.content, "what is in\nthis picture?");
+                assert_eq!(message.sender, "staff-1");
+                stream
+            };
+            tokio::select! {
+                _ = peer => {}
+                result = channel.listen(tx) => panic!("listener exited: {result:?}"),
+            }
+        })
+        .await
+        .expect("rich text message was not forwarded");
     }
 
     #[test]

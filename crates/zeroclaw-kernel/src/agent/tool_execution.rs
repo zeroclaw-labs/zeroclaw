@@ -138,6 +138,7 @@ pub(crate) struct ToolDispatchContext<'a> {
     pub excluded_tools: &'a [String],
     pub approval: Option<&'a ApprovalManager>,
     pub model_switch_callback: Option<&'a ModelSwitchCallback>,
+    pub interactive_authorization: bool,
 }
 
 /// Exclusion predicate shared with elicitation: a tool the executor would
@@ -564,7 +565,8 @@ async fn execute_one_tool_with_provenance(
     // The registry may hold a tool object inherited from a different agent.
     let context = ToolExecutionContext::new(cancellation_token.cloned())
         .with_agent_alias(meta.agent_alias)
-        .with_native_file_read(native_file_read);
+        .with_native_file_read(native_file_read)
+        .with_interactive_authorization(dispatch.interactive_authorization);
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
@@ -913,11 +915,34 @@ pub(crate) fn is_sensitive_session_prompt_tool(call_name: &str) -> bool {
 
 // ── Parallel / sequential decision ───────────────────────────────────────
 
+/// Whether this prepared call waits for a user response before the model can
+/// continue. A batch that contains one must stop there: executing later calls
+/// from the same reply would act before the user's answer is known.
+pub(crate) fn tool_call_waits_for_user_reply(name: &str, arguments: &serde_json::Value) -> bool {
+    match name {
+        "ask_user" => true,
+        "escalate_to_human" => arguments
+            .get("wait_for_response")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 pub fn should_execute_tools_in_parallel(
     tool_calls: &[ParsedToolCall],
     approval: Option<&ApprovalManager>,
 ) -> bool {
     if tool_calls.len() <= 1 {
+        return false;
+    }
+
+    // A question that waits for a user reply must be the last call of its
+    // batch. Keep sequential order so nothing runs alongside or after it.
+    if tool_calls
+        .iter()
+        .any(|call| tool_call_waits_for_user_reply(&call.name, &call.arguments))
+    {
         return false;
     }
 
@@ -1043,6 +1068,7 @@ pub(crate) async fn execute_tools_sequential(
                 .unwrap_or(dispatch.excluded_tools),
             model_switch_callback: dispatch.model_switch_callback,
             approval: dispatch.approval,
+            interactive_authorization: dispatch.interactive_authorization,
         };
         // Discovery in an earlier call can change the callable set after
         // preparation. Recheck at dispatch, against this live resolution.
@@ -1178,6 +1204,10 @@ mod tests {
                 autonomy: AutonomyLevel::Supervised,
                 workspace_dir: workspace.clone(),
                 data_dir: Some(dir.path().to_owned()),
+                // `SOUL.md` is a default write guardrail; the
+                // operator must list it as an exception for the agent to
+                // write it at all.
+                guardrail_exceptions: vec!["SOUL.md".into()],
                 ..crate::security::SecurityPolicy::default()
             });
             use zeroclaw_tools::identity_history;
@@ -1212,6 +1242,7 @@ mod tests {
                             excluded_tools: exclusions,
                             approval: Some(approval),
                             model_switch_callback: None,
+                            interactive_authorization: false,
                         },
                         &test_turn_meta(),
                         &observer,
@@ -1321,6 +1352,7 @@ mod tests {
                         excluded_tools: &[],
                         approval: Some(&approval),
                         model_switch_callback: None,
+                        interactive_authorization: false,
                     },
                     &test_turn_meta(),
                     &observer,
@@ -1457,6 +1489,7 @@ mod tests {
                                 excluded_tools: &[],
                                 approval: None,
                                 model_switch_callback: None,
+                                interactive_authorization: false,
                             },
                             &test_turn_meta(),
                             &NoopObserver,
@@ -1596,6 +1629,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -1704,6 +1738,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -1769,6 +1804,7 @@ mod tests {
                     excluded_tools: &excluded,
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -1836,6 +1872,7 @@ mod tests {
                 excluded_tools: &excluded,
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -1921,6 +1958,7 @@ mod tests {
                 excluded_tools: &excluded,
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2048,6 +2086,94 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tools-external")]
+    #[tokio::test]
+    async fn codex_search_failure_trace_respects_tool_io_policy() {
+        use crate::tools::WebSearchTool;
+        use zeroclaw_config::schema::WebSearchConfig;
+        use zeroclaw_log::LogConfig;
+
+        let _writer = zeroclaw_log::__private_test_writer_lock();
+        let _hook = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let temp = tempfile::tempdir().unwrap();
+        let _reset_writer = scopeguard::guard((), |_| {
+            zeroclaw_log::init_from_config(
+                &LogConfig {
+                    log_persistence: "none".into(),
+                    ..Default::default()
+                },
+                temp.path(),
+            );
+        });
+        // No profile or auth store is installed. Exercise the real local failure path,
+        // never a subscription request. Inspect the persisted trace, not a mock.
+        let config = WebSearchConfig {
+            codex_model: Some("test-model".into()),
+            ..Default::default()
+        };
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(
+            WebSearchTool::new("codex".into(), None, None, 1, 1).with_codex_config(&config, None),
+        )];
+        const MARKER: &str = "codex-dispatch-query-sentinel";
+        for (mode, deny, captures) in [
+            ("off", false, false),
+            ("full", true, false),
+            ("redacted", false, true),
+        ] {
+            let path = temp.path().join(format!("{mode}.jsonl"));
+            let cfg = LogConfig {
+                log_persistence_path: path.display().to_string(),
+                log_tool_io: mode.into(),
+                log_tool_io_denylist: if deny {
+                    vec!["web_search_tool".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            zeroclaw_log::init_from_config(&cfg, temp.path());
+            let outcome = execute_one_tool(
+                "web_search_tool",
+                serde_json::json!({"query":MARKER}),
+                Some("search-test-call"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                    interactive_authorization: false,
+                },
+                &test_turn_meta(),
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.success);
+            zeroclaw_log::flush().unwrap();
+            let trace = std::fs::read_to_string(path).unwrap();
+            let failure = trace
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| {
+                    row["attributes"]["tool_call_id"] == "search-test-call"
+                        && row["message"] == "tool error: web_search_tool"
+                })
+                .expect("Codex search failure in the persisted executor trace");
+            assert_eq!(failure["attributes"]["tool"], "web_search_tool");
+            assert_eq!(failure.to_string().contains(MARKER), captures);
+            assert_eq!(
+                trace.contains(MARKER),
+                captures,
+                "capture policy {mode}, deny={deny}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_tool_trace_applies_io_policy_to_input_and_error() {
         use zeroclaw_log::LogConfig;
@@ -2084,6 +2210,7 @@ mod tests {
                     excluded_tools: &[],
                     approval: None,
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &test_turn_meta(),
                 &NoopObserver,
@@ -2137,6 +2264,7 @@ mod tests {
                     excluded_tools: &[],
                     approval: None,
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &test_turn_meta(),
                 &NoopObserver,
@@ -2178,6 +2306,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2229,6 +2358,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2324,6 +2454,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -2420,6 +2551,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2506,6 +2638,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2580,6 +2713,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -2680,6 +2814,7 @@ mod tests {
                     activated_tools: None,
                     excluded_tools: &excluded,
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &test_turn_meta(),
                 &observer,
@@ -2765,6 +2900,7 @@ mod tests {
                     activated_tools: None,
                     excluded_tools: &[],
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &observer,
@@ -2851,6 +2987,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -3034,6 +3171,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &observer,
@@ -3153,6 +3291,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &observer,
@@ -3269,6 +3408,7 @@ mod tests {
                     excluded_tools: &[],
                     model_switch_callback: None,
                     approval: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -3335,6 +3475,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3380,6 +3521,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3433,6 +3575,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3457,13 +3600,11 @@ mod tests {
             Some("call-1".to_string()),
             outcome,
         ))];
-        let mut history: Vec<ChatMessage> = Vec::new();
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut history,
             &mut detector,
             &ignore,
             0,
@@ -3550,6 +3691,14 @@ mod tests {
         }
     }
 
+    fn parsed_tool_call_with_args(name: &str, arguments: serde_json::Value) -> ParsedToolCall {
+        ParsedToolCall {
+            name: name.to_string(),
+            arguments,
+            tool_call_id: None,
+        }
+    }
+
     fn supervised_risk_profile() -> RiskProfileConfig {
         RiskProfileConfig {
             level: AutonomyLevel::Supervised,
@@ -3591,6 +3740,40 @@ mod tests {
         assert!(
             !should_execute_tools_in_parallel(&calls, Some(&approval_mgr)),
             "tool_search in a mixed approval batch must still force sequential execution"
+        );
+    }
+
+    #[test]
+    fn waiting_question_in_batch_forces_serial() {
+        for calls in [
+            vec![parsed_tool_call("record"), parsed_tool_call("ask_user")],
+            vec![
+                parsed_tool_call("record"),
+                parsed_tool_call_with_args(
+                    "escalate_to_human",
+                    serde_json::json!({"summary": "help", "wait_for_response": true}),
+                ),
+            ],
+        ] {
+            assert!(
+                !should_execute_tools_in_parallel(&calls, None),
+                "a call that waits for a user response must run after the rest of its batch: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_only_escalation_stays_parallel_eligible() {
+        let calls = vec![
+            parsed_tool_call("record"),
+            parsed_tool_call_with_args(
+                "escalate_to_human",
+                serde_json::json!({"summary": "notify", "wait_for_response": false}),
+            ),
+        ];
+        assert!(
+            should_execute_tools_in_parallel(&calls, None),
+            "a notification-only escalation does not wait for a reply"
         );
     }
 
@@ -3870,6 +4053,7 @@ mod tests {
                 excluded_tools: &[],
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -3954,6 +4138,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
@@ -4011,6 +4196,7 @@ mod tests {
                 excluded_tools: &[],
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &NoopObserver,
