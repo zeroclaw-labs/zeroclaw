@@ -57,6 +57,8 @@ struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
 }
 
@@ -120,6 +122,8 @@ struct NativeChatRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
 }
@@ -415,6 +419,18 @@ impl OpenAiModelProvider {
         .resolve_level(level, None, None)
     }
 
+    /// Output cap as `(max_tokens, max_completion_tokens)`. OpenAI's own Chat
+    /// Completions API deprecated `max_tokens` and rejects it on reasoning
+    /// models (o-series, gpt-5), while `max_completion_tokens` works on every
+    /// model. Other endpoints served through this provider keep `max_tokens`.
+    fn output_token_limits(&self) -> (Option<u32>, Option<u32>) {
+        if self.base_url == BASE_URL {
+            (None, self.max_tokens)
+        } else {
+            (self.max_tokens, None)
+        }
+    }
+
     /// Entry point. Only `alias` is required; every other field is set
     /// via a labelled chain method on the returned [`OpenAiBuilder`].
     pub fn builder(alias: &str) -> OpenAiBuilder {
@@ -624,6 +640,7 @@ impl OpenAiModelProvider {
             temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
             effort,
         );
+        let (max_tokens, max_completion_tokens) = self.output_token_limits();
         let native_request = NativeChatRequest {
             model: model.to_string(),
             messages: Self::convert_messages(request.messages),
@@ -639,7 +656,8 @@ impl OpenAiModelProvider {
                 && self.supports_single_tool_rounds(model))
             .then_some(false),
             tools,
-            max_tokens: self.max_tokens,
+            max_tokens,
+            max_completion_tokens,
             reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
         if ::zeroclaw_log::debug_enabled() {
@@ -749,6 +767,7 @@ impl ModelProvider for OpenAiModelProvider {
             content: message.to_string(),
         });
 
+        let (max_tokens, max_completion_tokens) = self.output_token_limits();
         let request = ChatRequest {
             model: model.to_string(),
             messages,
@@ -756,7 +775,8 @@ impl ModelProvider for OpenAiModelProvider {
             top_p: self.top_p,
             top_k: self.top_k,
             min_p: self.min_p,
-            max_tokens: self.max_tokens,
+            max_tokens,
+            max_completion_tokens,
             reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
 
@@ -866,6 +886,7 @@ impl ModelProvider for OpenAiModelProvider {
             )
         };
 
+        let (max_tokens, max_completion_tokens) = self.output_token_limits();
         let native_request = NativeChatRequest {
             model: model.to_string(),
             messages: Self::convert_messages(messages),
@@ -879,7 +900,8 @@ impl ModelProvider for OpenAiModelProvider {
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
             parallel_tool_calls: None,
-            max_tokens: self.max_tokens,
+            max_tokens,
+            max_completion_tokens,
             reasoning_effort: None,
         };
 
@@ -2630,7 +2652,7 @@ mod tests {
                 request,
                 &tx,
                 false,
-                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
             ),
         )
         .await
@@ -3541,6 +3563,7 @@ mod tests {
             top_k: None,
             min_p: None,
             max_tokens: None,
+            max_completion_tokens: None,
             reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -3562,6 +3585,7 @@ mod tests {
             top_k: None,
             min_p: None,
             max_tokens: None,
+            max_completion_tokens: None,
             reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -4490,11 +4514,11 @@ mod tests {
     fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
         assert_eq!(
             crate::stream_idle_timeout(120),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
         assert_eq!(
             crate::stream_idle_timeout(300),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
     }
 
@@ -4502,11 +4526,11 @@ mod tests {
     fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
         assert_eq!(
             crate::stream_idle_timeout(301),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(301))
+            crate::StreamIdleBound(std::time::Duration::from_secs(301))
         );
         assert_eq!(
             crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(3600))
+            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 
@@ -4543,7 +4567,7 @@ mod tests {
                 request,
                 &tx,
                 false,
-                crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT),
+                crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
             ),
         )
         .await
@@ -4765,6 +4789,57 @@ mod tests {
 mod attempt_budget_tests {
     use super::*;
     use crate::bounded::tests as fixture;
+
+    async fn chat_completions_body(
+        provider: &OpenAiModelProvider,
+        server: &fixture::Server,
+    ) -> serde_json::Value {
+        let messages = [ChatMessage::user("fixture")];
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+        provider
+            .chat_with_attempt_budget(
+                request,
+                "gpt-5",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                &budget,
+            )
+            .await
+            .unwrap();
+        server.requests.lock()[0].1.clone()
+    }
+
+    #[tokio::test]
+    async fn chat_completions_sends_max_completion_tokens_to_openai() {
+        let server = fixture::server(vec![fixture::Reply::json(200, fixture::CHAT_OK)]).await;
+        let provider = OpenAiModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .max_tokens(Some(512))
+            .build();
+        let body =
+            fixture::at_endpoint(&server.url, chat_completions_body(&provider, &server)).await;
+        assert_eq!(body["max_completion_tokens"], 512, "{body}");
+        assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_keeps_max_tokens_for_custom_endpoints() {
+        let server = fixture::server(vec![fixture::Reply::json(200, fixture::CHAT_OK)]).await;
+        let provider = OpenAiModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .base_url(&server.url)
+            .max_tokens(Some(512))
+            .build();
+        let body = chat_completions_body(&provider, &server).await;
+        assert_eq!(body["max_tokens"], 512, "{body}");
+        assert!(body.get("max_completion_tokens").is_none(), "{body}");
+    }
 
     #[tokio::test]
     async fn chat_completions_shares_budget_across_calls() {

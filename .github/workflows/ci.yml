@@ -26,7 +26,7 @@ env:
 
 # ── Runner selection: a checked-in label on each compile-heavy job ──────────
 # The Rust-compiling jobs below (lint, build, check, check-plugin-backends,
-# check-32bit, bench, test, test-channel-features, test-tool-features, test-cli-only, memory-postgres-test, memory-mariadb-test, msrv, parallel-runtime-test,
+# check-32bit, bench, test, test-channel-features, test-tool-features, test-cli-only, memory-postgres-test, memory-mariadb-test, memory-mysql-test, msrv, parallel-runtime-test,
 # installer-drift) and the Linux `build` matrix entry name their runner label
 # directly, so runner selection does not wait for fmt. The separate required
 # Windows jobs wait for windows-required-changes; the build matrix
@@ -260,6 +260,9 @@ jobs:
 
       - name: Test docs stable metadata promotion
         run: python3 scripts/docs/promote_stable_test.py
+
+      - name: Test Semgrep advisory comment script
+        run: python3 scripts/ci/semgrep_advisory_comment_test.py
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -662,7 +665,8 @@ jobs:
       - name: Check voice-wake
         if: runner.os != 'Linux'
         shell: bash
-        run: cargo check --locked -p zeroclaw-channels --no-default-features --features voice-wake --target ${{ matrix.target }}
+        # Keep the feature selection isolated but reuse the macOS check's dependencies.
+        run: cargo check --profile ci --locked -p zeroclaw-channels --no-default-features --features voice-wake --target ${{ matrix.target }}
       - name: Test voice-wake
         if: runner.os == 'Linux'
         shell: bash
@@ -866,8 +870,8 @@ jobs:
             features: plugins-wasm-cranelift
             suite: runtime
             cache-key: plugins-cranelift-runtime
-            # Six serial test steps. Warm-cache runs reached 18-20 minutes
-            # and hit the shared 20-minute limit (#10558).
+            # Keep headroom for the admission fixtures. Earlier warm-cache
+            # runs hit the shared 20-minute limit (#10558).
             timeout-minutes: 30
           - name: plugins pulley backend
             features: plugins-wasm-pulley
@@ -1429,8 +1433,10 @@ jobs:
       # and asserts on real loopback socket hits, so this is the step that
       # proves a granted destination is reached and an ungranted or wrong-host
       # destination never sees a packet.
+      # Run it once on the components leg. Its root build also serves the
+      # CLI tests while the runtime leg handles the admission fixtures.
       - name: Run channel egress boundary e2e
-        if: steps.changed.outputs.run == 'true' && matrix.features == 'plugins-wasm-cranelift' && matrix.suite != 'smoke'
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: cargo test --locked --features plugins-wasm-cranelift --test channel_egress_e2e
       # Channel WebSocket lifecycle proof. A root target for the same
       # crate-graph reason as the two steps above: it drives the production
@@ -1452,7 +1458,7 @@ jobs:
       # through `plugin update` against a local registry serving the in-tree
       # tool fixture, built for the fixture target installed above.
       - name: Run root CLI plugin tests
-        if: steps.changed.outputs.run == 'true' && matrix.suite == 'runtime'
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: |
           cargo test --locked --features plugins-wasm-cranelift --bin zeroclaw
           cargo test --locked --features plugins-wasm-cranelift --test component -- plugin_info_cli plugin_update_cli
@@ -1834,7 +1840,7 @@ jobs:
       - name: Run opt-in tool tests
         run: >-
           cargo nextest run --locked --no-fail-fast
-          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
+          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-skills -p zeroclaw-channels -p zeroclaw-gateway
           --features tools-compat
           --lib --test integration
           -E 'not binary(integration) or test(/^report_template_tool_test::/)'
@@ -1866,7 +1872,13 @@ jobs:
   # feature set and checks the artifact ratchet, so the build cannot quietly
   # pick the gateway up again.
   test-cli-only:
-    name: Test (CLI-only build)
+    name: CLI-only (${{ matrix.task }})
+    # The standalone binary must be built without test feature unification.
+    # Run its ratchet alongside Clippy, independently of the test binaries.
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, lint-and-artifact]
     needs: [master-debounce]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -1885,12 +1897,13 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           use-blacksmith: 'true'
-          shared-key: cli-only
+          shared-key: cli-only-${{ matrix.task }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install test system dependencies
         run: bash scripts/ci/apt_install.sh lld expect python3
       - name: Install cargo-nextest
+        if: matrix.task == 'tests'
         run: |
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
@@ -1900,10 +1913,13 @@ jobs:
           list="$(cargo run --quiet --locked -p xtask --bin generate -- features --selection cli-only --target x86_64-unknown-linux-gnu)"
           echo "list=${list}" >> "$GITHUB_OUTPUT"
       - name: Clippy (CLI-only build)
+        if: matrix.task == 'lint-and-artifact'
         run: cargo clippy --locked -p zeroclaw --all-targets --no-default-features --features "${{ steps.features.outputs.list }}" -- -D warnings
       - name: Test (CLI-only build)
+        if: matrix.task == 'tests'
         run: cargo nextest run --locked -p zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}" --lib --bins --test component --test integration --test system --test architecture
       - name: Artifact ratchet (CLI-only build)
+        if: matrix.task == 'lint-and-artifact'
         run: |
           cargo build --locked -p zeroclaw --bin zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}"
           bash scripts/ci/cli_only_ratchet.sh run x86_64-unknown-linux-gnu target/debug/zeroclaw
@@ -2008,6 +2024,63 @@ jobs:
           ZEROCLAW_TEST_MARIADB_URL: mysql://root:zeroclaw_root@127.0.0.1:3306/zeroclaw_test
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+
+  memory-mysql-test:
+    name: Test (MySQL Memory)
+    needs: [master-debounce]
+    if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea # 8.4.13.1
+        env:
+          MYSQL_ROOT_PASSWORD: zeroclaw_root
+          MYSQL_DATABASE: zeroclaw_test
+          MYSQL_USER: zeroclaw_test
+          MYSQL_PASSWORD: zeroclaw_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uzeroclaw_test -pzeroclaw_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-cache
+        id: rust-cache
+        with:
+          use-blacksmith: 'true'
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Ensure web/dist placeholder exists
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Install LLD linker
+        run: bash scripts/ci/apt_install.sh lld
+      - name: Install cargo-nextest
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
+      - name: Run SQL memory feature tests together
+        run: cargo nextest run --locked -p zeroclaw-memory --features memory-mariadb,memory-mysql
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      - name: Run memory-mysql feature tests
+        run: cargo nextest run --locked -p zeroclaw-memory --features memory-mysql
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      - name: Run MySQL acceptance tests
+        run: cargo test --locked -p zeroclaw-memory --features memory-mysql -- --ignored --test-threads=1
+        env:
+          ZEROCLAW_TEST_MYSQL_URL: mysql://root:zeroclaw_root@127.0.0.1:3306/zeroclaw_test
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   parallel-runtime-test-changes:
     name: Detect parallel runtime test changes
@@ -2246,9 +2319,9 @@ jobs:
           emit nix      "\.nix$|^flake\.(nix|lock)$|^nix/|${wf}"
           emit nix_hash "(^|/)Cargo\.(toml|lock)$|^nix/hashes\.json$|^scripts/ci/list_git_dep_keys(_test)?\.py$|${wf}"
           # The generated dashboard contract includes schemas owned by the
-          # config, runtime, and SOP graph crates and is rendered by the xtask generator.
+          # config, runtime, skills, and SOP graph crates and is rendered by the xtask generator.
           # Keep this trigger aligned with every source that can change it.
-          emit web      "^web/|^crates/zeroclaw-(config|gateway|runtime|sop-graph)/|^xtask/|^Cargo\.(toml|lock)$|^\.nvmrc$|${wf}"
+          emit web      "^web/|^crates/zeroclaw-(config|gateway|runtime|skills|sop-graph)/|^xtask/|^Cargo\.(toml|lock)$|^\.nvmrc$|${wf}"
 
   nix-eval:
     name: Nix Module Eval
@@ -2483,7 +2556,7 @@ jobs:
   gate:
     name: CI Required Gate
     if: always()
-    needs: [master-debounce, fmt, history-guard, repo-structure, relay-container-smoke-changes, relay-container-smoke, path-changes, lint, windows-clippy-tools-changes, windows-clippy-tools, windows-required-changes, windows-service-smoke, build, windows-build, windows-task-owner-recovery, check, check-plugin-backends, msrv, check-32bit, bench, test, test-channel-features, test-tool-features, test-cli-only, memory-postgres-test, memory-mariadb-test, parallel-runtime-test-changes, parallel-runtime-test, test-landlock, security, nix-eval, nix-hash-drift, docs-style, installer-drift, zerocode-rpc-boundary, web-permission-tests, crates-preflight-changes, crates-preflight]
+    needs: [master-debounce, fmt, history-guard, repo-structure, relay-container-smoke-changes, relay-container-smoke, path-changes, lint, windows-clippy-tools-changes, windows-clippy-tools, windows-required-changes, windows-service-smoke, build, windows-build, windows-task-owner-recovery, check, check-plugin-backends, msrv, check-32bit, bench, test, test-channel-features, test-tool-features, test-cli-only, memory-postgres-test, memory-mariadb-test, memory-mysql-test, parallel-runtime-test-changes, parallel-runtime-test, test-landlock, security, nix-eval, nix-hash-drift, docs-style, installer-drift, zerocode-rpc-boundary, web-permission-tests, crates-preflight-changes, crates-preflight]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - name: Check results

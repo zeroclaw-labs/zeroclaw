@@ -108,7 +108,7 @@ Each tool is registered via factory and described to the model via Fluent-locali
 
 ### `zeroclaw-memory`
 
-Conversation memory and retrieval. SQLite is the default backend. PostgreSQL (`--features memory-postgres`) and MariaDB/MySQL (`--features memory-mariadb`) are opt-in shared stores for multi-instance deployments; MariaDB recall is keyword-only, with no embeddings or vector search. MariaDB requires 11.4.5+ (CI tests 11.8); MySQL requires 8.0.17+. Optional:
+Conversation memory and retrieval. SQLite is the default backend. PostgreSQL (`--features memory-postgres`), MariaDB (`--features memory-mariadb`), and MySQL (`--features memory-mysql`) are opt-in shared stores for multi-instance deployments. MariaDB and MySQL recall are keyword-only, with no embeddings or vector search; both use `mysql://` URLs but resolve separate config maps, `[storage.mariadb.<alias>]` and `[storage.mysql.<alias>]`. Supported versions: MariaDB 11.4.5+ (CI tests 11.8) and MySQL 8.4 LTS; MySQL 8.0.17+ is best-effort, while MySQL 5.7 and older 8.0 releases are rejected. The SQL backend shares one implementation across both flags and supports `tls = true` (verified system roots) without silent fallback; custom CA/mTLS client certificates are not part of this iteration. Runtime database users need only `SELECT`/`INSERT`/`UPDATE`/`DELETE` plus the DDL needed to create their schema/table where applicable. Optional:
 
 - Embedding backends (OpenAI, Ollama, local)
 - Vector retrieval over stored conversations (pgvector when on PostgreSQL)

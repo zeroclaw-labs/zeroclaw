@@ -1149,6 +1149,7 @@ pub async fn run_with_authority(
         let rpc_auth = std::sync::Arc::clone(&inbound_auth);
 
         Some(std::sync::Arc::new(RpcContext {
+            channel_available: registry.channel_available.unwrap_or(|_| false),
             gateway_sessions: gateway_sessions.clone(),
             #[cfg(test)]
             config_commit_pause: None,
@@ -3109,7 +3110,8 @@ fn resolve_heartbeat_delivery(config: &Config) -> Result<Option<(String, String)
         // Both explicitly set — validate and use.
         (Some(channel), Some(target)) => {
             validate_heartbeat_channel_config(config, channel)?;
-            Ok(Some((channel.to_string(), target.to_string())))
+            let channel = resolve_bare_feishu_target(config, channel)?;
+            Ok(Some((channel, target.to_string())))
         }
         // Only one set — error.
         (Some(_), None) => anyhow::bail!("heartbeat.to is required when heartbeat.target is set"),
@@ -3336,6 +3338,32 @@ fn auto_detect_heartbeat_channel(config: &Config) -> Option<(String, String)> {
     None
 }
 
+/// Delivery reaches a Feishu bot through its Lark instance: the live
+/// registry keys Lark channels as `lark` / `lark.<alias>`, and the
+/// config-built fallback needs a dotted `feishu.<alias>` ref. A bare `feishu`
+/// target (the form a V2 config carries over) is therefore pinned to the one
+/// `[channels.lark.<alias>]` block with `use_feishu = true`.
+fn resolve_bare_feishu_target(config: &Config, channel: &str) -> Result<String> {
+    if !channel.eq_ignore_ascii_case("feishu") {
+        return Ok(channel.to_string());
+    }
+    let mut feishu = config
+        .channels
+        .lark
+        .iter()
+        .filter(|(_, lark)| lark.use_feishu)
+        .map(|(alias, _)| alias);
+    match (feishu.next(), feishu.next()) {
+        (Some(alias), None) => Ok(format!("feishu.{alias}")),
+        (None, _) => anyhow::bail!(
+            "heartbeat.target is set to {channel} but no [channels.lark.<alias>] block has use_feishu = true"
+        ),
+        (Some(_), Some(_)) => anyhow::bail!(
+            "heartbeat.target is set to {channel} but more than one [channels.lark.<alias>] block has use_feishu = true; set heartbeat.target to feishu.<alias>"
+        ),
+    }
+}
+
 fn validate_heartbeat_channel_config(config: &Config, channel: &str) -> Result<()> {
     // A heartbeat target may be a bare channel type ("telegram") or a
     // configured instance's composite key ("telegram.roy"). The channel
@@ -3343,8 +3371,13 @@ fn validate_heartbeat_channel_config(config: &Config, channel: &str) -> Result<(
     // is keyed by channel *type*, so validate the type segment. The delivery
     // path (deliver_announcement) resolves the instance alias at send time,
     // matching how cron delivery accepts `<type>.<alias>` refs — see
-    // cron_delivery_channel_pattern.
-    let channel_type = channel.split_once('.').map_or(channel, |(ty, _)| ty);
+    // cron_delivery_channel_pattern. Feishu has no table of its own: it is a
+    // `[channels.lark.<alias>]` block with `use_feishu = true`, and delivery
+    // routes `feishu` there, so check it against the Lark registry entry.
+    let channel_type = match channel.split_once('.').map_or(channel, |(ty, _)| ty) {
+        ty if ty.eq_ignore_ascii_case("feishu") => "lark",
+        ty => ty,
+    };
     if !config.channels.is_known_channel(channel_type) {
         anyhow::bail!("unsupported heartbeat.target channel: {channel}");
     }
@@ -3503,6 +3536,8 @@ mod tests {
 
         const TEN_MINUTES: Duration = Duration::from_millis(10 * 60 * 1000 + 1);
 
+        // Worker startup consults the process-wide registry hook even with MCP disabled.
+        let _mcp_guard = lock_heartbeat_mcp_registry_test_state().await;
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
@@ -4899,6 +4934,7 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -5128,6 +5164,67 @@ mod tests {
         );
     }
 
+    fn feishu_lark_config() -> zeroclaw_config::schema::LarkConfig {
+        zeroclaw_config::schema::LarkConfig {
+            use_feishu: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_delivery_accepts_feishu_target_configured_under_lark() {
+        // Feishu has no table of its own: it is configured as a
+        // `[channels.lark.<alias>]` block with `use_feishu = true`. A heartbeat
+        // aimed at Feishu must not be refused as an unknown channel, and a
+        // bare `feishu` must come out as the dotted `feishu.<alias>` ref the
+        // delivery layer can send to (no live channel is registered as
+        // `feishu`, and the config-built fallback rejects undotted names).
+        let mut config = Config::default();
+        config
+            .channels
+            .lark
+            .insert("work".to_string(), feishu_lark_config());
+        config.heartbeat.to = Some("oc_heartbeat_chat".into());
+
+        for target in ["feishu", "feishu.work"] {
+            config.heartbeat.target = Some(target.into());
+            let resolved = resolve_heartbeat_delivery(&config)
+                .unwrap_or_else(|err| panic!("{target} was refused: {err}"));
+            assert_eq!(
+                resolved,
+                Some(("feishu.work".to_string(), "oc_heartbeat_chat".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_delivery_rejects_bare_feishu_without_a_single_feishu_instance() {
+        let mut config = Config::default();
+        config.heartbeat.target = Some("feishu".into());
+        config.heartbeat.to = Some("oc_heartbeat_chat".into());
+        config.channels.lark.insert(
+            "intl".to_string(),
+            zeroclaw_config::schema::LarkConfig::default(),
+        );
+        let err = resolve_heartbeat_delivery(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("use_feishu = true"),
+            "expected missing-Feishu rejection, got: {err}"
+        );
+
+        for alias in ["cn", "ops"] {
+            config
+                .channels
+                .lark
+                .insert(alias.to_string(), feishu_lark_config());
+        }
+        let err = resolve_heartbeat_delivery(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("feishu.<alias>"),
+            "expected ambiguous-Feishu rejection, got: {err}"
+        );
+    }
+
     #[test]
     fn resolve_delivery_rejects_composite_of_undeliverable_type() {
         // Deliverability is a property of the channel type, so a composite key
@@ -5192,6 +5289,7 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
 
@@ -5231,6 +5329,7 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -5294,6 +5393,7 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         config.peer_groups.insert(

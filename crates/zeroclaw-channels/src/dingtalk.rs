@@ -9,7 +9,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendDelivery, SendMessage};
 use zeroclaw_config::schema::ProxiedWsStream;
 
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
@@ -498,9 +498,19 @@ impl DingTalkChannel {
     /// Text of a robot callback. Plain messages carry it in `text.content`;
     /// text sent together with an inline picture arrives as msgtype
     /// `richText`, whose `content.richText` list holds the text segments
-    /// alongside the picture items.
+    /// alongside the picture items. A voice message arrives as msgtype
+    /// `audio` with DingTalk's speech-to-text result in `content.recognition`.
     fn extract_text(data: &serde_json::Value) -> String {
-        if data.get("msgtype").and_then(|t| t.as_str()) == Some("richText") {
+        let msgtype = data.get("msgtype").and_then(|t| t.as_str());
+        if msgtype == Some("audio") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("recognition"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        if msgtype == Some("richText") {
             return data
                 .get("content")
                 .and_then(|c| c.get("richText"))
@@ -592,6 +602,10 @@ impl Channel for DingTalkChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.send_with_delivery(message).await.map(|_| ())
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
         let result = async {
             let webhooks = self.session_webhooks.read().await;
             let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
@@ -640,10 +654,12 @@ impl Channel for DingTalkChannel {
             // success is {"errcode":0,"errmsg":"ok"}. A body that cannot be
             // read means the reply's outcome is unknown, so it is a failed
             // send; a readable body that is not JSON or has no `errcode` is
-            // still taken as delivered.
+            // still accepted by ordinary sends, but cannot confirm delivery.
             let text = resp.text().await.map_err(reqwest::Error::without_url)?;
             let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-            let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(errcode) = result.get("errcode").and_then(|v| v.as_i64()) else {
+                return Ok(SendDelivery::Unconfirmed);
+            };
             if errcode != 0 {
                 let errmsg = result
                     .get("errmsg")
@@ -652,7 +668,7 @@ impl Channel for DingTalkChannel {
                 anyhow::bail!("DingTalk webhook reply error (errcode={errcode}): {errmsg}");
             }
 
-            Ok(())
+            Ok(SendDelivery::Text)
         }
         .await;
         if message.error_notice {
@@ -673,6 +689,11 @@ impl Channel for DingTalkChannel {
     /// `error_notice` swaps to ❌Error instead.
     async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.send(message).await?;
+        self.spawn_completion_reaction(message, EMOTION_DONE).await;
+        Ok(())
+    }
+
+    async fn complete_final_reply(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.spawn_completion_reaction(message, EMOTION_DONE).await;
         Ok(())
     }
@@ -1148,6 +1169,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_final_reply_consumes_thinking_targets_without_sending() {
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        {
+            let mut targets = ch.reaction_targets.write().await;
+            targets.insert("inbound-1".into(), fake_reaction_target("msg-1"));
+            targets.insert("inbound-2".into(), fake_reaction_target("msg-2"));
+        }
+        let reply = SendMessage::new("already delivered", "chat")
+            .in_reply_to(Some("inbound-1".into()))
+            .merged_in_reply_to(vec!["inbound-2".into()]);
+        ch.complete_final_reply(&reply).await.unwrap();
+        assert!(
+            ch.reaction_targets.read().await.is_empty(),
+            "a skipped final reply must still resolve Thinking on the answered messages"
+        );
+    }
+
+    #[tokio::test]
     async fn ack_reactions_resolver_reads_live_setting() {
         // The resolver reads canonical config at reaction time: flipping
         // the setting after construction changes behavior with no restart.
@@ -1336,7 +1375,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let ch = DingTalkChannel::new(
@@ -1350,7 +1389,12 @@ mod tests {
             format!("{}/robot/sendBySession?session=s", server.uri()),
         );
 
-        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Unconfirmed
+        );
     }
 
     #[tokio::test]
@@ -1361,7 +1405,7 @@ mod tests {
                 "errcode": 0,
                 "errmsg": "ok",
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let ch = DingTalkChannel::new(
@@ -1375,7 +1419,12 @@ mod tests {
             format!("{}/robot/sendBySession?session=s", server.uri()),
         );
 
-        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Text
+        );
     }
 
     #[test]
@@ -1487,6 +1536,26 @@ client_secret = "secret"
         assert_eq!(
             parsed.get("text").and_then(|v| v.get("content")),
             Some(&serde_json::json!("hello"))
+        );
+    }
+
+    #[test]
+    fn extract_text_reads_speech_recognition_of_an_audio_message() {
+        // Shape from DingTalk's robot message callback: a voice message
+        // arrives as msgtype `audio` with DingTalk's transcript in
+        // `content.recognition`.
+        let data = serde_json::json!({
+            "msgtype": "audio",
+            "content": {
+                "duration": 4000,
+                "downloadCode": "dl-1",
+                "recognition": "what is the weather today"
+            },
+            "senderStaffId": "staff-1",
+        });
+        assert_eq!(
+            DingTalkChannel::extract_text(&data),
+            "what is the weather today"
         );
     }
 

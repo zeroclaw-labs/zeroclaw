@@ -53,9 +53,9 @@ pub use outcome::MalformedToolProtocolExhausted;
 #[doc(hidden)]
 pub use outcome::current_model_switch_state;
 pub use outcome::{
-    ContextWindowExceeded, SystemPromptFloorExceedsBudget, append_safeguard_fallback_notice,
-    context_window_exceeded_from_error, is_semantic_empty_terminal_completion,
-    semantic_empty_terminal_completion_message, terminal_completion_error_message,
+    ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
+    is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
+    terminal_completion_error_message,
 };
 pub use outcome::{
     ModelSwitchCallback, ModelSwitchRequested, ServedRoute, ServedRouteSink, ToolLoopCancelled,
@@ -106,15 +106,34 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
-use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_api::ingress::{IngressContext, IngressDecision, Transport};
 use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
+
+/// Position of an engine-injected recalled-memory block within the target
+/// user message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryPlacement {
+    #[default]
+    Prefix,
+    Suffix,
+}
 
 /// The injector's exact raw-history position, carried through prefix trims.
 #[derive(Clone)]
 pub struct MemoryPreamble {
     pub preamble: String,
     pub index: usize,
+    pub placement: MemoryPlacement,
+}
+
+impl MemoryPreamble {
+    pub fn strip_from<'a>(&self, content: &'a str) -> &'a str {
+        match self.placement {
+            MemoryPlacement::Prefix => content.strip_prefix(&self.preamble).unwrap_or(content),
+            MemoryPlacement::Suffix => content.strip_suffix(&self.preamble).unwrap_or(content),
+        }
+    }
 }
 
 pub(super) fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
@@ -162,14 +181,14 @@ pub(crate) fn retained_context_snapshot(
         breadcrumb,
         injected
             .as_ref()
-            .map(|target| (target.preamble.as_str(), target.index)),
+            .map(|target| (target.preamble.as_str(), target.index, target.placement)),
     )
 }
 
 pub(crate) fn retained_context_snapshot_with_memory(
     history: &[ChatMessage],
     breadcrumb: bool,
-    injected: Option<(&str, usize)>,
+    injected: Option<(&str, usize, MemoryPlacement)>,
 ) -> zeroclaw_api::agent::RetainedContextSnapshot {
     zeroclaw_api::agent::RetainedContextSnapshot {
         // Reuse the Agent's canonical replay path so native tool calls/results
@@ -178,8 +197,10 @@ pub(crate) fn retained_context_snapshot_with_memory(
         retained_messages: injected
             .map_or_else(
                 || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                |(preamble, index, placement)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(
+                        history, preamble, index, placement,
+                    )
                 },
             )
             .into_iter()
@@ -1381,17 +1402,16 @@ fn context_window_exceeded_error(
     .into()
 }
 
-/// Refuse a request whose non-droppable floor — the system messages plus the
-/// native tool definitions serialized into the same provider request —
-/// already meets or exceeds the operator's context budget. The warning event
-/// keeps its historical `context_floor_exceeds_budget` key — dashboards and
-/// the incident trace match on it — but the turn now fails closed instead of
-/// dispatching.
-fn context_floor_budget_exceeded_error(
+/// Report a request whose non-droppable floor (the system messages plus the
+/// native tool definitions serialized into the same provider request) already
+/// meets or exceeds the context budget. The budget is a history-trimming
+/// target, not a request limit, so the request is still sent when it fits the
+/// model window; what the operator loses is older turns, and this says why.
+fn record_context_floor_over_budget(
     (provider_name, model): (&str, &str),
     system_floor: usize,
     budget: usize,
-) -> anyhow::Error {
+) {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
@@ -1399,23 +1419,18 @@ fn context_floor_budget_exceeded_error(
         model_provider = %provider_name,
     );
     let _guard = span.entered();
-    let error = SystemPromptFloorExceedsBudget {
-        system_floor_tokens: system_floor,
-        context_token_budget: budget,
-    };
     ::zeroclaw_log::record!(
         WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_category(::zeroclaw_log::EventCategory::Agent)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(::serde_json::json!({
                 "system_floor": system_floor,
                 "budget": budget,
                 "error_key": "context_floor_exceeds_budget",
             })),
-        error.remediation()
+        crate::agent::history::context_floor_remediation(system_floor, budget)
     );
-    error.into()
 }
 
 struct PreDispatchTrimResult {
@@ -2146,18 +2161,22 @@ async fn run_tool_call_loop_impl<'a>(
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
-    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+    let ingress = p.ingress.clone();
+    zeroclaw_api::TOOL_LOOP_INGRESS
         .scope(
-            store,
-            zeroclaw_providers::with_video_read_policy(
-                policy,
-                Box::pin(run_tool_call_loop_scoped(
-                    p,
-                    initial_ingress,
-                    seed_reported_usage,
-                    repetition_guard,
-                    bridge_profile_effort,
-                )),
+            Some(ingress),
+            zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                store,
+                zeroclaw_providers::with_video_read_policy(
+                    policy,
+                    Box::pin(run_tool_call_loop_scoped(
+                        p,
+                        initial_ingress,
+                        seed_reported_usage,
+                        repetition_guard,
+                        bridge_profile_effort,
+                    )),
+                ),
             ),
         )
         .await
@@ -2385,6 +2404,14 @@ async fn run_tool_call_loop_scoped<'a>(
 
     if let Some(turn_memory) = &memory {
         let has_session = turn_memory.sessions.iter().any(Option::is_some);
+        // Channel turns keep stable timestamped user content ahead of volatile
+        // turn-only context so exact-prefix caches match the persisted user
+        // turn on subsequent requests without persisting recalled memory.
+        let placement = if matches!(ingress.origin, zeroclaw_api::ingress::TurnOrigin::Channel) {
+            MemoryPlacement::Suffix
+        } else {
+            MemoryPlacement::Prefix
+        };
         if let crate::agent::memory_inject::InjectPolicy::Inject {
             exclude_conversation,
         } = crate::agent::memory_inject::resolve_inject_policy(
@@ -2393,10 +2420,12 @@ async fn run_tool_call_loop_scoped<'a>(
             turn_memory.suppress,
         ) && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
             // Idempotence: a model-switch retry re-enters the engine with the
-            // same history; the preamble must not stack.
-            && !turn_state.history[last_user_idx]
-                .content
-                .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+            // same history; the memory block must not stack.
+            && injected_memory_preamble.is_none()
+            && (placement == MemoryPlacement::Suffix
+                || !turn_state.history[last_user_idx]
+                    .content
+                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN))
         {
             let scopes: Vec<Option<&str>> =
                 turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
@@ -2417,11 +2446,25 @@ async fn run_tool_call_loop_scoped<'a>(
             .await;
             if !context.is_empty() {
                 let existing = &turn_state.history[last_user_idx].content;
-                turn_state.history[last_user_idx].content = format!("{context}{existing}");
-                *injected_memory_preamble = Some(MemoryPreamble {
-                    preamble: context,
-                    index: last_user_idx,
-                });
+                match placement {
+                    MemoryPlacement::Prefix => {
+                        turn_state.history[last_user_idx].content = format!("{context}{existing}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: context,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                    MemoryPlacement::Suffix => {
+                        let suffix = format!("\n\n{}", context.trim_end());
+                        turn_state.history[last_user_idx].content = format!("{existing}{suffix}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: suffix,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                }
             }
         }
     }
@@ -2497,6 +2540,10 @@ async fn run_tool_call_loop_scoped<'a>(
         session_prompt_approval_required,
         channel_name,
         channel_reply_target,
+        channel_alias: match &ingress.transport {
+            Transport::Channel { alias, .. } => Some(alias.as_str()),
+            _ => None,
+        },
         channel_thread_ts: ingress.thread_ts.as_deref(),
         cancellation_token: cancellation_token.as_ref(),
         on_delta: on_delta.as_ref(),
@@ -3059,36 +3106,17 @@ async fn run_tool_call_loop_scoped<'a>(
             let system_floor =
                 crate::agent::history::estimate_system_floor_tokens(&provider_request_messages)
                     + tool_schema_tokens;
-            // Hard stop: when the non-droppable floor (system messages plus
-            // native tool schemas) meets or exceeds the context budget, no
-            // history trim can bring the request under it, so the request
-            // must not reach the provider (the warning-only predecessor of
-            // this gate sent a 563K-char system prompt to a live conversation
-            // on 2026-10-20). The refusal is a typed turn error, not a panic,
-            // so callers can deliver the remediation.
-            //
-            // The refusal is raised only when the operator budget is the
-            // binding constraint (`budget < model capacity`): when the budget
-            // reaches model capacity (an explicit budget clamped by the
-            // route's window, or the legacy default clamped the same way),
-            // the capacity check below refuses the identical request with
-            // `ContextWindowExceeded`. That error carries the window's
-            // provenance, so its remediation names a larger model window
-            // only when the window is configured capacity — when it is the
-            // unconfigured-model compatibility stub (possibly raised to the
-            // budget), the refusal instead names `max_context_tokens`,
-            // which is the remediation that actually helps.
-            if context_token_budget < model_context_window
-                && !crate::agent::history::system_floor_within_budget(
-                    system_floor,
-                    context_token_budget,
-                )
-            {
-                return Err(context_floor_budget_exceeded_error(
+            // No history trim can bring such a request under the budget. It
+            // is still dispatched when it fits the model window: shipped
+            // presets and saved profiles set budgets below the default tool
+            // set, and refusing here would refuse their every turn. A request
+            // the model cannot take is refused by the capacity check below.
+            if system_floor >= context_token_budget {
+                record_context_floor_over_budget(
                     (active_model_provider_name, provider_request_model),
                     system_floor,
                     context_token_budget,
-                ));
+                );
             }
         }
 
@@ -4668,6 +4696,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 knobs,
                 channel_name,
                 channel_reply_target,
+                &ingress.transport,
                 cancellation_token.clone(),
                 on_delta.clone(),
                 shared_budget.as_ref().map(ExecutionTreeBudget::child),
@@ -5366,6 +5395,9 @@ pub async fn drive_live_sop_actions(
     knobs: &LoopKnobs,
     channel_name: &str,
     channel_reply_target: Option<&str>,
+    // The enclosing turn's transport: a step's cron job announces to the
+    // conversation that started the turn.
+    transport: &Transport,
     cancellation_token: Option<CancellationToken>,
     on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     shared_budget: Option<ExecutionTreeBudget>,
@@ -5895,7 +5927,10 @@ pub async fn drive_live_sop_actions(
                                     },
                                     image_cache: nested_image_state,
                                     memory: None,
-                                    ingress: IngressContext::sub_turn(),
+                                    ingress: IngressContext {
+                                        transport: transport.clone(),
+                                        ..IngressContext::derived_or_sub_turn()
+                                    },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
                                     // observer/receipt/OTel records for the
@@ -7998,6 +8033,7 @@ mod active_route_context_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);
@@ -11879,12 +11915,6 @@ mod tool_lifecycle_abandonment_tests {
         // still present when the pre-dispatch gate below runs. The hook's
         // large insertion is what pushes the actual dispatched population
         // over this budget, forcing that gate to drop a whole turn.
-        //
-        // The fail-closed system-floor gate measures the post-hook request,
-        // so the budget must also clear the hook-inflated system floor —
-        // otherwise the turn fails with the budget refusal before the
-        // pre-dispatch gate runs and the structural-mutation check below is
-        // never reached.
         let post_hook_system_floor = crate::agent::history::estimate_system_floor_tokens(&[
             ChatMessage::system("system"),
             ChatMessage::system("z".repeat(2000)),
@@ -11925,124 +11955,80 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_refusal_fails_closed_when_operator_budget_is_binding() {
-        // The non-droppable system floor (~1,007 tokens) meets the operator
-        // budget while staying far under model capacity, so the turn must be
-        // refused before any provider call with the typed budget error — the
-        // model-capacity floor path below cannot produce that refusal because
-        // the request fits the window.
-        let mut history = vec![
-            ChatMessage::system(format!("text prompt {}", "s".repeat(4000))),
-            ChatMessage::user("x".repeat(20_000)),
-        ];
-        let provider = ScriptedProvider {
-            responses: Mutex::new(vec![]),
-            calls: Mutex::new(0),
-        };
-        let registry = registry_with(Vec::new());
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
-
-        let result = run_scripted_loop_with_budget(
-            &provider,
-            &registry,
-            &observer,
-            None,
-            &pacing,
-            "floor-budget-refusal",
-            false,
-            None,
-            &mut history,
-            1_000,
-            None,
-        )
-        .await;
-
-        let error = result
-            .expect_err("a system floor at the operator budget must fail closed before dispatch");
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, 1_000);
-        assert!(
-            refusal.system_floor_tokens >= 1_000,
-            "the refusal must report the measured floor, got {}",
-            refusal.system_floor_tokens
-        );
-    }
-
-    #[tokio::test]
-    async fn system_floor_gate_counts_native_tool_schemas_and_refuses_before_dispatch() {
-        // Reviewer repro: the system prompt alone fits the budget and the
-        // tool schemas alone fit the budget, but their SUM meets the budget —
-        // both ride in the same provider request and no history trim can
-        // remove either one. The legacy system-only measurement dispatched
-        // exactly this shape.
+    async fn floor_over_the_budget_dispatches_when_it_fits_the_model_window() {
+        // The system prompt and the native tool schemas together outgrow the
+        // history budget, which no trim can fix. The model window still holds
+        // the request, so the turn has to run.
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
         ];
         let (schema_tokens, registry) = heavy_schema_registry(6, 6_000);
-        let system_floor = crate::agent::history::estimate_system_floor_tokens(&history);
-        assert!(
-            schema_tokens > 0,
-            "the heavy registry must contribute a native schema share"
-        );
+        let floor = crate::agent::history::estimate_system_floor_tokens(&history) + schema_tokens;
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![text_response()]),
+            calls: Mutex::new(0),
+        };
+        assert!(floor < zeroclaw_config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK);
+
+        for budget in [floor, floor / 2] {
+            *provider.calls.lock().expect("call count lock") = 0;
+            run_scripted_loop_with_budget(
+                &provider,
+                &registry,
+                &NoopObserver,
+                None,
+                &zeroclaw_config::schema::PacingConfig::default(),
+                "floor-over-budget-dispatch",
+                false,
+                None,
+                &mut history,
+                budget,
+                None,
+            )
+            .await
+            .expect("a history budget below the fixed prompt must not refuse the turn");
+            assert_eq!(*provider.calls.lock().expect("call count lock"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn floor_over_the_model_window_is_refused_before_dispatch() {
+        // A runaway prompt on a model whose window is not configured: it is
+        // over the assumed window as well as the budget, so nothing is sent.
+        let mut history = vec![
+            ChatMessage::system("s".repeat(563_000)),
+            ChatMessage::user("hello".to_string()),
+        ];
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![]),
             calls: Mutex::new(0),
         };
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
 
-        // The budget sits exactly at the combined floor, below the 32,000
-        // model-window stub, so the operator budget (not capacity) binds.
-        let budget = system_floor + schema_tokens;
-        let result = run_scripted_loop_with_budget(
+        let error = run_scripted_loop_with_budget(
             &provider,
-            &registry,
-            &observer,
+            &registry_with(Vec::new()),
+            &NoopObserver,
             None,
-            &pacing,
-            "floor-tool-schemas-refusal",
+            &zeroclaw_config::schema::PacingConfig::default(),
+            "floor-over-window-refusal",
             false,
             None,
             &mut history,
-            budget,
+            40_000,
             None,
         )
-        .await;
+        .await
+        .expect_err("a prompt larger than the model window must be refused");
 
-        let error = result.expect_err(
-            "a floor of system messages plus native tool schemas at the budget \
-             must fail closed before dispatch",
-        );
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, budget);
-        let known_minimum = system_floor + schema_tokens;
-        assert!(
-            refusal.system_floor_tokens >= known_minimum,
-            "the measured floor ({}) must include the native tool schema tokens \
-             on top of the system messages (known minimum: {known_minimum}, \
-             system floor alone: {system_floor})",
-            refusal.system_floor_tokens,
-        );
-        assert_eq!(
-            *provider.calls.lock().expect("call count lock"),
-            0,
-            "the budget refusal must stop the turn before any provider dispatch"
-        );
+        let exceeded = context_window_exceeded_from_error(&error)
+            .expect("the refusal must keep its typed cause");
+        assert!(exceeded.system_tokens > exceeded.model_context_window);
+        assert_eq!(*provider.calls.lock().expect("call count lock"), 0);
     }
 
     #[tokio::test]
-    async fn system_floor_gate_dispatches_when_floor_with_schemas_fits_budget() {
-        // The same heavy-schema shape dispatches once the budget clears the
-        // whole non-droppable floor: the gate is a fail-closed stop, not a
-        // penalty on requests that fit.
+    async fn floor_with_schemas_inside_the_budget_dispatches() {
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
@@ -12079,7 +12065,7 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_gate_opt_out_zero_budget_dispatches_heavy_schemas() {
+    async fn zero_budget_dispatches_heavy_schemas() {
         // A zero budget is the explicit proactive-trimming disable sentinel:
         // it must never hard-stop, even when the combined floor would meet a
         // nonzero budget. Capacity is the only remaining bound and the heavy

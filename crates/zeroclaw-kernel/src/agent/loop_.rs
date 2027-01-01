@@ -1101,7 +1101,7 @@ fn remove_interactive_memory_preamble(
     }
 }
 
-fn autosave_memory_key(prefix: &str) -> String {
+pub(super) fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
 
@@ -1246,7 +1246,7 @@ pub async fn agent_turn(
         keep_tool_context_turns,
         context_token_budget,
         channel,
-        IngressContext::from_origin(origin),
+        IngressContext::ingress_for_turn(origin, None),
         memory,
         agent_alias,
         turn_id,
@@ -2038,7 +2038,7 @@ async fn run_inner(
     // belongs to the same conversation.
     let links = conversation_links(&config, None);
     let __zc_body = async move {
-        let _execution_admission = execution_admission;
+        let turn_admission = execution_admission;
         let agent_alias: &str = __zc_alias.as_str();
         // ── Effective per-agent runtime tunables ──────────────────────
         // Profile values (when set) override the agent's inline fields.
@@ -2088,6 +2088,13 @@ async fn run_inner(
             Some(sec) => sec,
             None => Arc::new(SecurityPolicy::for_agent(&config, agent_alias)?),
         };
+        // A cron job and a headless SOP step run under their agent's policy
+        // with exclusions the runtime added for that run. A subagent shares
+        // its parent's policy and already holds the parent's registration.
+        let scheduled_run = matches!(
+            internal_principal,
+            Some(zeroclaw_api::ingress::InternalPrincipal::Cron { .. })
+        ) || (sop_step_scope.is_some() && !is_subagent_caller);
 
         let agent_provider_resolved = config
             .resolved_model_provider_for_agent(agent_alias)
@@ -2163,7 +2170,12 @@ async fn run_inner(
                 live_config: execution_capability
                     .as_ref()
                     .map(AgentExecutionCapability::config_handle),
-                execution_capability: execution_capability.clone(),
+                execution_capability: match &turn_admission {
+                    Some(admission) if scheduled_run => {
+                        Some(admission.scheduled_registry_capability(&security))
+                    }
+                    _ => execution_capability.clone(),
+                },
                 acp_sessions: None,
             })?,
             None => tools::supplied_registry_base()?,
@@ -2884,9 +2896,10 @@ async fn run_inner(
                                 steering: None,
                                 new_messages_out: None,
                                 image_cache: None,
-                                // Origin is threaded from the entry point;
-                                // source/transport/trust stay phase-1
-                                // placeholders until per-transport stamping.
+                                // Origin is threaded from the entry point.
+                                // A SubTurn inherits the scoped parent
+                                // envelope; other origins keep their
+                                // constructor stamp until that entry migrates.
                                 memory: Some(crate::agent::memory_inject::TurnMemory {
                                     handle: mem.as_ref(),
                                     query: effective_msg.clone(),
@@ -2899,7 +2912,7 @@ async fn run_inner(
                                         &config.security.nat64_prefixes,
                                     ),
                                 }),
-                                ingress: IngressContext::from_parts(
+                                ingress: IngressContext::ingress_for_turn(
                                     origin,
                                     internal_principal.clone(),
                                 ),
@@ -3028,24 +3041,32 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_improvement.enabled
             {
-                TOOL_LOOP_COST_TRACKING_CONTEXT
+                zeroclaw_api::TOOL_LOOP_INGRESS
                     .scope(
-                        cost_tracking_context.clone(),
-                        crate::ports::skills::skill_port().maybe_review_skills_after_turn(
-                            crate::ports::skills::SkillReviewRequest {
-                                config: &config,
-                                agent_alias,
-                                history: own_history.to_vec(),
-                                model_provider: model_provider.as_ref(),
-                                provider_name: &provider_name,
-                                model_name: &model_name,
-                                effective_temperature,
-                                observer: observer.as_ref(),
-                                max_tool_result_chars: agent.resolved.max_tool_result_chars,
-                                effective_context_budget: agent.resolved.effective_context_budget(),
-                                cancellation_token: None, // no parent token in single-shot run
-                                bound_capabilities: Some(&bound_capabilities),
-                            },
+                        Some(IngressContext::ingress_for_turn(
+                            origin,
+                            internal_principal.clone(),
+                        )),
+                        TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                            cost_tracking_context.clone(),
+                            crate::ports::skills::skill_port().maybe_review_skills_after_turn(
+                                crate::ports::skills::SkillReviewRequest {
+                                    config: &config,
+                                    agent_alias,
+                                    history: own_history.to_vec(),
+                                    model_provider: model_provider.as_ref(),
+                                    provider_name: &provider_name,
+                                    model_name: &model_name,
+                                    effective_temperature,
+                                    observer: observer.as_ref(),
+                                    max_tool_result_chars: agent.resolved.max_tool_result_chars,
+                                    effective_context_budget: agent
+                                        .resolved
+                                        .effective_context_budget(),
+                                    cancellation_token: None, // no parent token in single-shot run
+                                    bound_capabilities: Some(&bound_capabilities),
+                                },
+                            ),
                         ),
                     )
                     .await;
@@ -3496,6 +3517,7 @@ async fn run_inner(
                                                 summary_compaction:
                                                     SummaryCompaction::from_config(
                                                         &agent.resolved.context_compression,
+                                                        eff_max_history_turns,
                                                     ),
                                                 ..LoopKnobs::default()
                                             },
@@ -3519,9 +3541,10 @@ async fn run_inner(
                                         cache: &mut image_cache,
                                         provider_state: &mut provider_image_state,
                                     }),
-                                    // Origin is threaded from the entry point;
-                                    // source/transport/trust stay phase-1
-                                    // placeholders until per-transport stamping.
+                                    // Origin is threaded from the entry point.
+                                    // A SubTurn inherits the scoped parent
+                                    // envelope; other origins keep their
+                                    // constructor stamp until that entry migrates.
                                     memory: Some(crate::agent::memory_inject::TurnMemory {
                                         handle: mem.as_ref(),
                                         query: effective_input.clone(),
@@ -3535,7 +3558,7 @@ async fn run_inner(
                                             &config.security.nat64_prefixes,
                                         ),
                                     }),
-                                    ingress: IngressContext::from_parts(
+                                    ingress: IngressContext::ingress_for_turn(
                                         origin,
                                         internal_principal.clone(),
                                     ),
@@ -3907,7 +3930,7 @@ pub(crate) fn process_message_shared<'a>(
         agent_alias,
         message,
         session_id,
-        IngressContext::from_parts(origin, internal_principal),
+        IngressContext::ingress_for_turn(origin, internal_principal),
         None,
         Vec::new(),
     )
@@ -3937,7 +3960,7 @@ pub fn process_message_with_capabilities<'a>(
         agent_alias,
         message,
         session_id,
-        IngressContext::from_parts(origin, internal_principal),
+        IngressContext::ingress_for_turn(origin, internal_principal),
         None,
         Vec::new(),
     )
@@ -3966,7 +3989,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         agent_alias,
         message,
         session_id,
-        IngressContext::from_parts(origin, internal_principal),
+        IngressContext::ingress_for_turn(origin, internal_principal),
         execution_admission,
         Vec::new(),
     )
@@ -4082,7 +4105,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         agent_alias,
         message,
         session_id,
-        IngressContext::from_parts(origin, internal_principal),
+        IngressContext::ingress_for_turn(origin, internal_principal),
         execution_admission,
         Vec::new(),
     )
@@ -4128,7 +4151,7 @@ pub async fn process_message_with_live_config_and_admission(
         agent_alias,
         message,
         session_id,
-        IngressContext::from_origin(origin),
+        IngressContext::ingress_for_turn(origin, None),
         execution_admission,
         Vec::new(),
     )
@@ -8673,6 +8696,137 @@ mod tests {
         );
     }
 
+    fn channel_steering_context(message_id: &str, sender: &str, alias: &str) -> IngressContext {
+        IngressContext {
+            message_id: Some(message_id.to_string()),
+            source_class: zeroclaw_api::ingress::SourceClass::External,
+            sender: Some(sender.to_string()),
+            transport: zeroclaw_api::ingress::Transport::Channel {
+                kind: "telegram".to_string(),
+                alias: alias.to_string(),
+            },
+            trust: zeroclaw_api::ingress::TrustClass::Untrusted,
+            origin: TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: None,
+        }
+    }
+
+    /// Two channel-shaped steering injections are each evaluated with their
+    /// own envelope. Channel dispatch still passes `steering: None`; this
+    /// pins the runtime steering boundary those injections will use.
+    #[tokio::test]
+    async fn loop_steering_admission_keeps_per_injection_channel_context() {
+        let observations = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let model_provider = ScriptedModelProvider::from_text_responses(vec!["steered answer"]);
+        let mut history = vec![ChatMessage::user("original".to_string())];
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let observer = NoopObserver;
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let first = channel_steering_context("ch-1", "actor-a", "ops");
+        let second = channel_steering_context("ch-2", "actor-b", "support");
+        let (steering_tx, mut steering_rx) = tokio::sync::mpsc::channel(4);
+        steering_tx
+            .send(crate::agent::SteeringInput::new("from-a").with_ingress(first.clone()))
+            .await
+            .expect("first steering message should enqueue");
+        steering_tx
+            .send(crate::agent::SteeringInput::new("from-b").with_ingress(second.clone()))
+            .await
+            .expect("second steering message should enqueue");
+
+        let opening = IngressContext {
+            message_id: Some("ch-open".to_string()),
+            source_class: zeroclaw_api::ingress::SourceClass::External,
+            sender: Some("actor-open".to_string()),
+            transport: zeroclaw_api::ingress::Transport::Channel {
+                kind: "telegram".to_string(),
+                alias: "ops".to_string(),
+            },
+            trust: zeroclaw_api::ingress::TrustClass::Untrusted,
+            origin: TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: None,
+        };
+
+        crate::security::ingress::with_test_policy_probe(
+            Arc::clone(&observations),
+            None,
+            run_tool_call_loop(ToolLoop {
+                parent_agent_alias: None,
+                served_route_sink: None,
+                sop_reassembly: None,
+                capability_binding: None,
+                exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
+                    model_access: ResolvedModelAccess {
+                        model_provider: &model_provider,
+                        provider_name: "scripted",
+                        model: "scripted-model",
+                        dispatch_model: "scripted-model",
+                        temperature: Some(0.0),
+                    },
+                    tools_registry: &tools_registry,
+                    observer: &observer,
+                    silent: true,
+                    approval: None,
+                    multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                    config: None,
+                    max_tool_iterations: 3,
+                    hooks: None,
+                    excluded_tools: &[],
+                    dedup_exempt_tools: &[],
+                    activated_tools: None,
+                    model_switch_callback: None,
+                    pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                    strict_tool_parsing: false,
+                    parallel_tools: false,
+                    max_tool_result_chars: 0,
+                    keep_tool_context_turns: 2,
+                    context_limits: test_context_limits(0),
+                    context_limits_resolver: None,
+                    receipt_generator: None,
+                    knobs: &LoopKnobs::default(),
+                    security: None,
+                },
+                history: &mut history,
+                history_has_trim_breadcrumb: &mut false,
+                injected_memory_preamble: &mut None,
+                channel_name: "telegram",
+                channel_reply_target: None,
+                cancellation_token: None,
+                on_delta: None,
+                shared_budget: None,
+                channel: None,
+                collected_receipts: None,
+                event_tx: None,
+                steering: Some(&mut steering_rx),
+                new_messages_out: None,
+                image_cache: None,
+                memory: None,
+                ingress: opening.clone(),
+                agent_alias: None,
+                turn_id: &turn_id,
+            }),
+        )
+        .await
+        .expect("steered loop should succeed");
+
+        let observations = observations.lock().clone();
+        assert_eq!(
+            observations
+                .iter()
+                .map(|observation| observation.text.as_str())
+                .collect::<Vec<_>>(),
+            ["original", "from-a", "from-b"],
+            "the loop admits the opening message, then each steering injection"
+        );
+        assert_eq!(observations[0].ingress, Some(opening));
+        assert_eq!(observations[1].ingress, Some(first));
+        assert_eq!(observations[2].ingress, Some(second));
+    }
+
     /// Memory backend whose `recall` returns one Core entry. Used to exercise
     /// the engine's unified memory-context injection wiring.
     struct StaticRecallMemory;
@@ -8869,7 +9023,7 @@ mod tests {
             (user_msg, recalls)
         }
 
-        // User-facing origin: preamble injected, one successful recall event.
+        // User-facing interactive origin: preamble injected before user text.
         let (msg, recalls) = run_case(
             &StaticRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::Interactive,
@@ -8878,6 +9032,23 @@ mod tests {
         assert!(msg.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
         assert!(msg.contains("remembered: the server is prod-3"));
         assert!(msg.ends_with("what server?"));
+        assert_eq!(recalls.len(), 1);
+        assert!(recalls[0].1, "recall event must report success");
+
+        // Channel origin: recalled memory appended after the stable user text
+        // so exact-prefix caches match the persisted user turn before diverging.
+        let (msg, recalls) = run_case(
+            &StaticRecallMemory,
+            zeroclaw_api::ingress::TurnOrigin::Channel,
+        )
+        .await;
+        assert!(
+            msg.starts_with("what server?\n\n"),
+            "channel turn must keep stable user text ahead of recalled memory: {msg}"
+        );
+        assert!(msg.contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
+        assert!(msg.contains("remembered: the server is prod-3"));
+        assert!(msg.ends_with(zeroclaw_memory::MEMORY_CONTEXT_CLOSE));
         assert_eq!(recalls.len(), 1);
         assert!(recalls[0].1, "recall event must report success");
 
@@ -10189,6 +10360,120 @@ mod tests {
                 "mode": "announce",
                 "channel": "telegram",
                 "to": "chat-42",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_delivery_defaults_to_the_origin_when_approvals_go_elsewhere() {
+        let model_provider = ScriptedModelProvider::from_text_responses(vec![
+            r#"<tool_call>
+{"name":"cron_add","arguments":{"job_type":"agent","prompt":"remind me later","schedule":{"kind":"every","every_ms":60000}}}
+</tool_call>"#,
+            "done",
+        ]);
+
+        let recorded_args = Arc::new(Mutex::new(Vec::new()));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                RecordingArgsTool::new("cron_add", Arc::clone(&recorded_args)),
+            )]);
+
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("schedule a reminder"),
+        ];
+        let observer = NoopObserver;
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let sender = "a".repeat(64);
+        let approver = crate::agent::agent::routed_approval_channel(
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            zeroclaw_config::autonomy::ApprovalRoute::default(),
+            None,
+        );
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            // Test transcripts start fresh: no prior trim, no crumb.
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "nostr",
+            channel_reply_target: Some(&sender),
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: Some(approver.as_ref()),
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext {
+                transport: zeroclaw_api::ingress::Transport::Channel {
+                    kind: "nostr".to_string(),
+                    alias: "home".to_string(),
+                },
+                ..IngressContext::channel()
+            },
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("cron_add delivery defaults should be injected");
+
+        assert!(
+            result.ends_with("done"),
+            "result should end with 'done', got: {result}"
+        );
+
+        let recorded = recorded_args
+            .lock()
+            .expect("recorded args lock should be valid");
+        let delivery = recorded[0]["delivery"].clone();
+        assert_eq!(
+            delivery,
+            serde_json::json!({
+                "mode": "announce",
+                "channel": "nostr.home",
+                "to": sender,
             })
         );
     }
@@ -18357,6 +18642,372 @@ This is an example, not an invocation."#;
         assert_eq!(outcome.reasoning_content, "Step 1: consider options.");
     }
 
+    #[tokio::test]
+    async fn kimi_streamed_tool_call_replay_preserves_reasoning_content() {
+        // A Kimi-shaped SSE tool-call turn must replay the assembled
+        // `reasoning_content` on the next Chat Completions request. The mock
+        // speaks the documented Kimi stream (`delta.reasoning_content`, then
+        // `delta.tool_calls`).
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+        use tokio::net::TcpListener;
+        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_for_route = Arc::clone(&request_count);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_route);
+                let request_count = Arc::clone(&request_count_for_route);
+                async move {
+                    let n = request_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    captured.lock().unwrap().push(body);
+                    let sse = if n == 1 {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Need to inspect \"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"the workspace.\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_kimi_1\",\"type\":\"function\",\"function\":{\"name\":\"count_tool\",\"arguments\":\"\"}}]}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"value\\\":\\\"A\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                    };
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind Kimi confirmation server");
+        let addr = listener
+            .local_addr()
+            .expect("read Kimi confirmation address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve Kimi confirmation stream");
+        });
+
+        let model_provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("test-key"))
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("count_tool", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("run native tools"),
+        ];
+        let observer = NoopObserver;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DraftEvent>(64);
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "kimi-code",
+                    model: "kimi-for-coding",
+                    dispatch_model: "kimi-for-coding",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 5,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "telegram",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: Some(tx),
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("streamed Kimi tool-call turn should finish");
+
+        while rx.recv().await.is_some() {}
+        server.abort();
+
+        assert!(
+            result.ends_with("done"),
+            "result should end with 'done', got: {result}"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let requests = captured.lock().unwrap().clone();
+        assert!(
+            requests.len() >= 2,
+            "tool replay must issue a follow-up request, got {}",
+            requests.len()
+        );
+        let follow_up = &requests[1];
+        let assistant = follow_up["messages"]
+            .as_array()
+            .expect("follow-up messages")
+            .iter()
+            .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+            .expect("follow-up request must include the assistant tool-call message");
+        assert_eq!(
+            assistant.get("reasoning_content").and_then(|v| v.as_str()),
+            Some("Need to inspect the workspace."),
+            "streamed Kimi reasoning_content must be replayed on the assistant tool-call message; assistant={assistant}"
+        );
+
+        let history_assistant = history
+            .iter()
+            .find(|message| message.role == "assistant" && message.content.contains("tool_calls"))
+            .expect("loop history must keep the assistant tool-call row");
+        let history_json: serde_json::Value =
+            serde_json::from_str(&history_assistant.content).expect("assistant history JSON");
+        assert_eq!(
+            history_json
+                .get("reasoning_content")
+                .and_then(|v| v.as_str()),
+            Some("Need to inspect the workspace."),
+            "loop history must keep streamed reasoning_content; history={history_json}"
+        );
+    }
+
+    async fn run_kimi_stream_replay_probe(
+        first_sse: &'static str,
+    ) -> (String, Vec<serde_json::Value>, Vec<ChatMessage>) {
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+        use tokio::net::TcpListener;
+        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_for_route = Arc::clone(&request_count);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_route);
+                let request_count = Arc::clone(&request_count_for_route);
+                async move {
+                    let n = request_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    captured.lock().unwrap().push(body);
+                    let sse = if n == 1 {
+                        first_sse
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                    };
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind Kimi confirmation server");
+        let addr = listener
+            .local_addr()
+            .expect("read Kimi confirmation address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve Kimi confirmation stream");
+        });
+
+        let model_provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("test-key"))
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("count_tool", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("run native tools"),
+        ];
+        let observer = NoopObserver;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DraftEvent>(64);
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "kimi-code",
+                    model: "kimi-for-coding",
+                    dispatch_model: "kimi-for-coding",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 5,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "telegram",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: Some(tx),
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("streamed Kimi tool-call turn should finish");
+
+        while rx.recv().await.is_some() {}
+        server.abort();
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        (result, captured.lock().unwrap().clone(), history)
+    }
+
+    fn follow_up_assistant_tool_call(requests: &[serde_json::Value]) -> serde_json::Value {
+        assert!(
+            requests.len() >= 2,
+            "tool replay must issue a follow-up request, got {}",
+            requests.len()
+        );
+        requests[1]["messages"]
+            .as_array()
+            .expect("follow-up messages")
+            .iter()
+            .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+            .cloned()
+            .expect("follow-up request must include the assistant tool-call message")
+    }
+
+    #[tokio::test]
+    async fn kimi_streamed_tool_call_without_reasoning_replays_empty_field() {
+        let (_result, requests, _history) = run_kimi_stream_replay_probe(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_kimi_1\",\"type\":\"function\",\"function\":{\"name\":\"count_tool\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"value\\\":\\\"A\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let assistant = follow_up_assistant_tool_call(&requests);
+        assert_eq!(
+            assistant.get("reasoning_content").and_then(|v| v.as_str()),
+            Some(""),
+            "Kimi Code tool-call replay must include reasoning_content even when the stream emitted none; assistant={assistant}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_streamed_tool_call_empty_reasoning_deltas_replay_empty_field() {
+        let (_result, requests, _history) = run_kimi_stream_replay_probe(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_kimi_1\",\"type\":\"function\",\"function\":{\"name\":\"count_tool\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"value\\\":\\\"A\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let assistant = follow_up_assistant_tool_call(&requests);
+        assert_eq!(
+            assistant.get("reasoning_content").and_then(|v| v.as_str()),
+            Some(""),
+            "empty streamed Kimi reasoning_content must still be present on tool-call replay; assistant={assistant}"
+        );
+    }
+
     // ── glob_match tests ──────────────────────────────────────────────────────
 
     #[test]
@@ -19595,6 +20246,7 @@ This is an example, not an invocation."#;
                 source_max_chars: 50_000,
                 timeout_secs: 0,
                 tool_result_chars: 2_000,
+                max_history_turns: 50,
             }),
             ..LoopKnobs::default()
         };
@@ -19691,6 +20343,120 @@ This is an example, not an invocation."#;
             )),
             "expected a summarized HistoryTrimmed event"
         );
+    }
+
+    #[tokio::test]
+    async fn summary_compaction_runs_when_short_turns_exceed_the_history_cap() {
+        let provider = ScriptedModelProvider::from_text_responses(vec![
+            "final answer",
+            "## Goal\nearlier short turns",
+        ]);
+        let remaining = Arc::clone(&provider.responses);
+        let observer = NoopObserver;
+        let mut history = vec![ChatMessage::system("system")];
+        for n in 0..6 {
+            history.push(ChatMessage::user(format!("q{n}")));
+            history.push(ChatMessage::assistant(format!("a{n}")));
+        }
+        history.push(ChatMessage::user("current question"));
+        let budget = 32_000;
+        let estimated = crate::agent::history::estimate_history_tokens(&history);
+        assert!(
+            estimated < budget / 2,
+            "short turns must stay below the token trigger: {estimated}"
+        );
+        let knobs = LoopKnobs {
+            summary_compaction: Some(SummaryCompaction {
+                threshold_ratio: 0.5,
+                summary_max_chars: 400,
+                source_max_chars: 50_000,
+                timeout_secs: 0,
+                tool_result_chars: 2_000,
+                max_history_turns: 5,
+            }),
+            ..LoopKnobs::default()
+        };
+        let mut crumb = false;
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "scripted",
+                    model: "test-model",
+                    dispatch_model: "test-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ),
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 2,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: zeroclaw_config::schema::ResolvedContextLimits {
+                    model_context_window: 128_000,
+                    context_token_budget: budget,
+                    model_context_window_source:
+                        zeroclaw_config::schema::ModelContextWindowSource::Configured,
+                },
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &knobs,
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut crumb,
+            injected_memory_preamble: &mut None,
+            channel_name: "test",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: "summary-turn-limit-test",
+        })
+        .await
+        .expect("tool loop should complete");
+
+        assert_eq!(result, "final answer");
+        assert!(
+            remaining.lock().unwrap().is_empty(),
+            "the summary call must be made when the turn cap is exceeded"
+        );
+        assert!(crumb, "the summary occupies the breadcrumb slot");
+        assert!(
+            history[1].content.contains("## Goal\nearlier short turns"),
+            "summary row not installed: {:?}",
+            history[1].content
+        );
+        assert!(!history.iter().any(|m| m.content == "q0"));
+        assert_eq!(history.last().unwrap().content, "final answer");
     }
 
     #[tokio::test]
@@ -22938,12 +23704,6 @@ This is an example, not an invocation."#;
             HookBudgetScenario::PlainToNativeFloor | HookBudgetScenario::SummaryFloor
         );
         let floor = over_soft_budget && !allow_soft_floor;
-        // The fail-closed floor gate counts native tool schemas in the
-        // non-droppable floor, so the PlainToNative soft-floor shape — schema
-        // floor above the operator budget, budget below model capacity — is
-        // now refused before dispatch instead of reaching the provider.
-        let budget_refusal =
-            matches!(scenario, HookBudgetScenario::PlainToNativeFloor) && allow_soft_floor;
         let capacity = if floor { budget } else { 32_768 };
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut hooks = HookRunner::new();
@@ -23067,23 +23827,6 @@ This is an example, not an invocation."#;
                 exceeded.raw_estimated_tokens <= exceeded.estimated_tokens,
                 "calibration only ever scales the total up"
             );
-        } else if budget_refusal {
-            let error = result.expect_err(
-                "a native-schema floor at the operator budget must fail closed \
-                 before the provider call",
-            );
-            let refusal = error
-                .chain()
-                .find_map(|source| {
-                    source.downcast_ref::<crate::agent::turn::SystemPromptFloorExceedsBudget>()
-                })
-                .expect("the budget refusal must retain its typed cause");
-            assert_eq!(refusal.context_token_budget, budget);
-            assert!(
-                refusal.system_floor_tokens >= budget,
-                "the reported floor must cover the native tool schemas, got {}",
-                refusal.system_floor_tokens
-            );
         } else {
             let text = result.expect("request must fit");
             if summary {
@@ -23098,11 +23841,7 @@ This is an example, not an invocation."#;
             "one hook per preparation"
         );
         let captured = requests.lock().unwrap();
-        assert_eq!(
-            captured.len(),
-            if floor || budget_refusal { 1 } else { 2 },
-            "a refused turn must not dispatch the schema-heavy follow-up request"
-        );
+        assert_eq!(captured.len(), if floor { 1 } else { 2 });
         assert_eq!(captured[0].model, first_model);
         for request in captured.iter() {
             let tokens = estimate_history_tokens(&request.messages) + request.schema_tokens;
@@ -23111,7 +23850,7 @@ This is an example, not an invocation."#;
                 "an oversized request reached the provider"
             );
         }
-        if !floor && !budget_refusal {
+        if !floor {
             let next = &captured[1];
             assert_eq!(next.model, next_model);
             assert!(
@@ -23199,16 +23938,13 @@ This is an example, not an invocation."#;
                 "failed summary must not append a synthetic user turn"
             );
         }
-        // A budget refusal happens at the pre-dispatch gate, before any whole-
-        // turn trim: the older turn stays and no crumb or trim event is
-        // written.
         assert_eq!(
             history
                 .iter()
                 .any(|m| m.content.starts_with("retained older turn")),
-            untrimmed || budget_refusal,
+            untrimmed,
         );
-        assert_eq!(crumb_present, !untrimmed && !budget_refusal);
+        assert_eq!(crumb_present, !untrimmed);
         let mut trims = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             if let zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
@@ -23221,7 +23957,7 @@ This is an example, not an invocation."#;
                 trims.push((tokens_after, tokens_after_source, unsatisfiable_floor));
             }
         }
-        assert_eq!(trims.len(), usize::from(!untrimmed && !budget_refusal));
+        assert_eq!(trims.len(), usize::from(!untrimmed));
         if let Some((tokens_after, source, unsatisfiable)) = trims.first() {
             assert_eq!(*unsatisfiable, floor.then_some(true));
             assert_eq!(tokens_after.unwrap() > budget as u64, over_soft_budget);
@@ -23281,12 +24017,7 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
-    async fn hook_selected_native_schema_soft_floor_fails_closed_before_dispatch() {
-        // The hook switches the follow-up request to a native-tools model,
-        // pushing the schema-inclusive non-droppable floor over the operator
-        // budget. The pre-dispatch gate must refuse before that request is
-        // sent — the budget is binding (below capacity), so the refusal is
-        // the typed budget error, not the model-window one.
+    async fn hook_selected_native_schema_soft_floor_still_dispatches() {
         assert_hook_selected_request_budget(HookBudgetScenario::PlainToNativeFloor, true).await;
     }
 
@@ -23666,14 +24397,10 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn soft_context_floor_dispatches_the_complete_latest_turn() {
-        // The budget stays above the non-droppable system floor (~1,007
-        // tokens) so the fail-closed floor gate does not refuse the turn
-        // outright; the newest turn alone still exceeds it, so the
-        // pre-dispatch gate cannot trim the turn away either.
-        assert_context_floor_dispatch(2_000, 32_768, context_floor_history(), true, false).await;
+        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, false).await;
         let history = context_floor_history();
         let exact_capacity = estimate_history_tokens(&history);
-        assert_context_floor_dispatch(2_000, exact_capacity, history, true, false).await;
+        assert_context_floor_dispatch(100, exact_capacity, history, true, false).await;
     }
 
     #[tokio::test]
@@ -23711,9 +24438,7 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn streaming_context_floor_uses_model_capacity_not_the_soft_budget() {
-        // 2_000 stays above the system floor (~1,007 tokens), so the
-        // fail-closed floor gate leaves the turn to the capacity check.
-        assert_context_floor_dispatch(2_000, 32_768, context_floor_history(), true, true).await;
+        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, true).await;
         assert_context_floor_dispatch(100, 100, context_floor_history(), false, true).await;
         assert_context_floor_dispatch(0, 100, context_floor_history(), false, true).await;
     }

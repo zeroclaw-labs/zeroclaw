@@ -13,7 +13,7 @@ use zeroclaw_api::attribution::{Attributable, Role};
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage,
     ChannelModelPickerRequest, DraftProgress, PollRequest, ProgressEvent, RoomCreationOptions,
-    SendMessage,
+    SendDelivery, SendMessage,
 };
 use zeroclaw_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_RECIPIENT_CAP};
 
@@ -28,6 +28,8 @@ pub(crate) async fn scope_progress_send<F: std::future::Future>(future: F) -> F:
 enum PacedOp {
     /// An ordinary outbound message. Dispatches to `inner.send`.
     Send(SendMessage),
+    /// An immediate send that needs a delivery receipt.
+    SendWithDelivery(SendMessage),
     /// A completed assistant response. Dispatches to `inner.send_final`.
     SendFinal(SendMessage),
     SendPoll(PollRequest),
@@ -46,7 +48,9 @@ impl PacedOp {
     /// The recipient key this op paces against.
     fn recipient(&self) -> &str {
         match self {
-            Self::Send(message) | Self::SendFinal(message) => &message.recipient,
+            Self::Send(message) | Self::SendWithDelivery(message) | Self::SendFinal(message) => {
+                &message.recipient
+            }
             Self::SendPoll(poll) => &poll.recipient,
             Self::FinalizeDraft { recipient, .. } => recipient,
         }
@@ -55,7 +59,9 @@ impl PacedOp {
     /// Character count of the payload, for the overflow-drop log.
     fn payload_chars(&self) -> usize {
         match self {
-            Self::Send(message) | Self::SendFinal(message) => message.content.chars().count(),
+            Self::Send(message) | Self::SendWithDelivery(message) | Self::SendFinal(message) => {
+                message.content.chars().count()
+            }
             Self::SendPoll(poll) => {
                 poll.question.chars().count()
                     + poll
@@ -69,28 +75,37 @@ impl PacedOp {
     }
 
     /// Dispatch to the correct inner-channel method for this op.
-    async fn dispatch(self, inner: &Arc<dyn Channel>) -> Result<()> {
+    async fn dispatch(self, inner: &Arc<dyn Channel>) -> Result<SendDelivery> {
         match self {
-            Self::Send(message) => inner.send(&message).await,
-            Self::SendFinal(message) => inner.send_final(&message).await,
-            Self::SendPoll(poll) => inner.send_poll(&poll).await,
+            Self::Send(message) => inner
+                .send(&message)
+                .await
+                .map(|()| SendDelivery::Unconfirmed),
+            Self::SendWithDelivery(message) => inner.send_with_delivery(&message).await,
+            Self::SendFinal(message) => inner
+                .send_final(&message)
+                .await
+                .map(|()| SendDelivery::Unconfirmed),
+            Self::SendPoll(poll) => inner
+                .send_poll(&poll)
+                .await
+                .map(|()| SendDelivery::Unconfirmed),
             Self::FinalizeDraft {
                 recipient,
                 message_id,
                 text,
                 suppress_voice,
                 force_voice,
-            } => {
-                inner
-                    .finalize_draft_with_modality(
-                        &recipient,
-                        &message_id,
-                        &text,
-                        suppress_voice,
-                        force_voice,
-                    )
-                    .await
-            }
+            } => inner
+                .finalize_draft_with_modality(
+                    &recipient,
+                    &message_id,
+                    &text,
+                    suppress_voice,
+                    force_voice,
+                )
+                .await
+                .map(|()| SendDelivery::Unconfirmed),
         }
     }
 }
@@ -101,7 +116,7 @@ struct PendingSend {
     /// One-shot back-channel for delivering the eventual send result to
     /// the caller. The caller awaits this so a paced `send()` still
     /// returns the inner channel's result rather than swallowing it.
-    reply: oneshot::Sender<Result<()>>,
+    reply: oneshot::Sender<Result<SendDelivery>>,
     expires_with_caller: bool,
 }
 
@@ -218,7 +233,7 @@ impl PacedChannel {
         })
     }
 
-    async fn paced_dispatch(&self, op: PacedOp) -> Result<()> {
+    async fn paced_dispatch(&self, op: PacedOp) -> Result<SendDelivery> {
         let recipient_key = op.recipient().to_string();
         let expires_with_caller = EPHEMERAL_PROGRESS.try_with(|_| ()).is_ok();
 
@@ -252,7 +267,7 @@ impl PacedChannel {
                     .position(|pending| pending.expires_with_caller)
                     .and_then(|index| state.queue.remove(index))
                 {
-                    let _ = superseded.reply.send(Ok(()));
+                    let _ = superseded.reply.send(Ok(SendDelivery::Unconfirmed));
                 }
             }
             // A cancelled poll no longer needs a slot. Scan only on pressure.
@@ -450,12 +465,34 @@ impl Channel for PacedChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
-        self.paced_dispatch(PacedOp::Send(message.clone())).await
+        self.paced_dispatch(PacedOp::Send(message.clone()))
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> Result<SendDelivery> {
+        self.paced_dispatch(PacedOp::SendWithDelivery(message.clone()))
+            .await
+    }
+
+    fn matches_final_delivery(
+        &self,
+        delivery: SendDelivery,
+        message: &SendMessage,
+        finalizing_draft: bool,
+    ) -> bool {
+        self.inner
+            .matches_final_delivery(delivery, message, finalizing_draft)
     }
 
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
         self.paced_dispatch(PacedOp::SendFinal(message.clone()))
             .await
+            .map(|_| ())
+    }
+
+    async fn complete_final_reply(&self, message: &SendMessage) -> Result<()> {
+        self.inner.complete_final_reply(message).await
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -670,6 +707,7 @@ impl Channel for PacedChannel {
             force_voice: false,
         })
         .await
+        .map(|_| ())
     }
 
     fn supports_voice_draft_finalization(&self) -> bool {
@@ -692,6 +730,7 @@ impl Channel for PacedChannel {
             force_voice,
         })
         .await
+        .map(|_| ())
     }
 
     async fn cancel_draft(&self, recipient: &str, message_id: &str) -> Result<()> {
@@ -751,7 +790,9 @@ impl Channel for PacedChannel {
         if !self.inner.supports_native_polls() {
             return self.inner.send_poll(poll).await;
         }
-        self.paced_dispatch(PacedOp::SendPoll(poll.clone())).await
+        self.paced_dispatch(PacedOp::SendPoll(poll.clone()))
+            .await
+            .map(|_| ())
     }
 
     /// Must be forwarded explicitly: the trait default returns `None`, so
@@ -931,6 +972,9 @@ mod tests {
         async fn send(&self, _message: &SendMessage) -> Result<()> {
             self.sends.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        async fn send_with_delivery(&self, _message: &SendMessage) -> Result<SendDelivery> {
+            Ok(SendDelivery::Voice)
         }
         fn supports_voice_draft_finalization(&self) -> bool {
             true
@@ -1351,6 +1395,33 @@ mod tests {
             1,
             "first send to a recipient must forward immediately",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_send_with_delivery_is_distinct_from_ordinary_send() {
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let channel = PacedChannel::wrap(
+            counting.clone(),
+            &PacingFixture {
+                interval_secs: 1,
+                depth: 4,
+            },
+        );
+        let message = SendMessage::new("reply", "peer");
+        channel.send(&message).await.unwrap();
+        assert_eq!(counting.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            channel.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Voice
+        );
+        assert_eq!(counting.sends.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

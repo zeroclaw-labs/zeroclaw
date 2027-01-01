@@ -7,7 +7,7 @@ import { AUTH_EVENTS, subscribeOidcSession } from '@/lib/auth';
 import { CodexUsageChecker, formatPercent, type CodexUsageFetcher } from '@/lib/codexUsage.logic';
 import { t } from '@/lib/i18n';
 import {
-  computeCacheHitPercent,
+  cacheMetrics,
   formatModelSpendSummary,
   formatUsd,
   reconcileConversationUsage,
@@ -76,11 +76,14 @@ function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, note }: { label: string; value: string; note?: string }) {
   return (
-    <div className="flex flex-wrap justify-between gap-2 break-words">
-      <dt className="text-pc-text-secondary">{label}</dt>
-      <dd className="text-pc-text">{value}</dd>
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 [overflow-wrap:anywhere]">
+      <dt className="text-pc-text-secondary">
+        {label}
+        {note && <small className="block text-xs">{note}</small>}
+      </dt>
+      <dd className="text-end tabular-nums text-pc-text">{value}</dd>
     </div>
   );
 }
@@ -128,7 +131,15 @@ function LocalUsage({ state, liveUsage, showBudget }: {
   const usage = (data || state.kind === 'error') && (recorded || liveUsage.turnCount > 0)
     ? reconcileConversationUsage(data?.conversation, liveUsage)
     : null;
-  const cacheHit = usage ? computeCacheHitPercent(usage.inputTokens, usage.cachedInputTokens) : null;
+  const ledger = recorded ? data?.conversation : null;
+  const cache = usage && cacheMetrics(
+    usage.inputTokens, usage.cachedInputTokens, ledger?.cache_reported_input_tokens,
+  );
+  const reasoning = ledger?.reasoning_tokens;
+  const reporting = ledger?.reasoning_request_count;
+  const knownReasoning = ledger && reasoning !== undefined && Number.isSafeInteger(reasoning)
+    && reasoning >= 0 && reporting !== undefined && Number.isSafeInteger(reporting)
+    && reporting > 0 && reporting <= ledger.request_count;
 
   return (
     <div className="flex flex-col gap-2 border-t border-pc-border pt-2">
@@ -148,11 +159,29 @@ function LocalUsage({ state, liveUsage, showBudget }: {
             <dl className="flex flex-col gap-0.5">
               <Stat label={t('agent.route_usage_input')} value={usage.inputTokens.toLocaleString()} />
               <Stat label={t('agent.route_usage_output')} value={usage.outputTokens.toLocaleString()} />
-              <Stat label={t('agent.route_usage_cached')} value={usage.cachedInputTokens.toLocaleString()} />
+              <Stat
+                label={t('agent.route_usage_cached')}
+                value={cache?.hit == null && usage.cachedInputTokens === 0
+                  ? t('agent.route_usage_unknown') : usage.cachedInputTokens.toLocaleString()}
+              />
               <Stat
                 label={t('agent.route_usage_cache_hit')}
-                value={cacheHit === null ? t('agent.route_usage_unknown') : `${formatPercent(cacheHit)}%`}
+                value={cache?.hit == null ? t('agent.route_usage_unknown') : `${formatPercent(cache.hit)}%`}
               />
+              <Stat
+                label={t('agent.route_usage_coverage')}
+                value={cache?.coverage == null ? t('agent.route_usage_unknown') : `${formatPercent(cache.coverage)}%`}
+              />
+              {knownReasoning && (
+                <Stat
+                  label={t('agent.route_usage_reasoning')}
+                  note={reporting === ledger.request_count ? undefined
+                    : t('agent.route_usage_partial_reasoning')
+                      .replace('{count}', () => reporting.toLocaleString())
+                      .replace('{total}', () => ledger.request_count.toLocaleString())}
+                  value={reasoning.toLocaleString()}
+                />
+              )}
               {(usage.costUsd > 0 || (recorded && usage.unpricedTokens === 0)) && (
                 <Stat label={t('agent.route_usage_spend')} value={formatUsd(usage.costUsd)} />
               )}
@@ -231,6 +260,35 @@ export default function RouteUsage({
 }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
+  const panelRef = useRef<HTMLElement>(null);
+  // A fraction of the viewport alone can extend past a wrapped header or
+  // the bottom of a split pane. Keep the whole report reachable by scrolling.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const pane = panel.closest('[role="tabpanel"]');
+    const fit = () => {
+      const viewport = window.visualViewport;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const limit = Math.min(bottom, pane?.getBoundingClientRect().bottom ?? bottom);
+      const room = Math.floor(limit - panel.getBoundingClientRect().top - 6);
+      if (room > 0) panel.style.setProperty('--usage-room', `${room}px`);
+      else panel.style.removeProperty('--usage-room');
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    if (pane) observer.observe(pane);
+    if (panel.parentElement) observer.observe(panel.parentElement);
+    window.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('scroll', fit);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('scroll', fit);
+    };
+  }, [open]);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const route = resolveRoutePresentation(activeRoute, currentModel, codexUsageAvailable);
@@ -321,9 +379,10 @@ export default function RouteUsage({
 
       {open && (
         <section
+          ref={panelRef}
           id={panelId}
           aria-label={title}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem,var(--usage-room,68dvh))] overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
         >
           <div className="flex items-center justify-between gap-2">
             <p className="min-w-0 [overflow-wrap:anywhere] text-pc-text">
