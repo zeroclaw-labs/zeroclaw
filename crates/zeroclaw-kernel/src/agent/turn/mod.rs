@@ -53,9 +53,9 @@ pub use outcome::MalformedToolProtocolExhausted;
 #[doc(hidden)]
 pub use outcome::current_model_switch_state;
 pub use outcome::{
-    ContextWindowExceeded, SystemPromptFloorExceedsBudget, append_safeguard_fallback_notice,
-    context_window_exceeded_from_error, is_semantic_empty_terminal_completion,
-    semantic_empty_terminal_completion_message, terminal_completion_error_message,
+    ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
+    is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
+    terminal_completion_error_message,
 };
 pub use outcome::{
     ModelSwitchCallback, ModelSwitchRequested, ServedRoute, ServedRouteSink, ToolLoopCancelled,
@@ -1402,17 +1402,16 @@ fn context_window_exceeded_error(
     .into()
 }
 
-/// Refuse a request whose non-droppable floor — the system messages plus the
-/// native tool definitions serialized into the same provider request —
-/// already meets or exceeds the operator's context budget. The warning event
-/// keeps its historical `context_floor_exceeds_budget` key — dashboards and
-/// the incident trace match on it — but the turn now fails closed instead of
-/// dispatching.
-fn context_floor_budget_exceeded_error(
+/// Report a request whose non-droppable floor (the system messages plus the
+/// native tool definitions serialized into the same provider request) already
+/// meets or exceeds the context budget. The budget is a history-trimming
+/// target, not a request limit, so the request is still sent when it fits the
+/// model window; what the operator loses is older turns, and this says why.
+fn record_context_floor_over_budget(
     (provider_name, model): (&str, &str),
     system_floor: usize,
     budget: usize,
-) -> anyhow::Error {
+) {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
@@ -1420,23 +1419,18 @@ fn context_floor_budget_exceeded_error(
         model_provider = %provider_name,
     );
     let _guard = span.entered();
-    let error = SystemPromptFloorExceedsBudget {
-        system_floor_tokens: system_floor,
-        context_token_budget: budget,
-    };
     ::zeroclaw_log::record!(
         WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_category(::zeroclaw_log::EventCategory::Agent)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(::serde_json::json!({
                 "system_floor": system_floor,
                 "budget": budget,
                 "error_key": "context_floor_exceeds_budget",
             })),
-        error.remediation()
+        crate::agent::history::context_floor_remediation(system_floor, budget)
     );
-    error.into()
 }
 
 struct PreDispatchTrimResult {
@@ -3112,36 +3106,17 @@ async fn run_tool_call_loop_scoped<'a>(
             let system_floor =
                 crate::agent::history::estimate_system_floor_tokens(&provider_request_messages)
                     + tool_schema_tokens;
-            // Hard stop: when the non-droppable floor (system messages plus
-            // native tool schemas) meets or exceeds the context budget, no
-            // history trim can bring the request under it, so the request
-            // must not reach the provider (the warning-only predecessor of
-            // this gate sent a 563K-char system prompt to a live conversation
-            // on 2026-10-20). The refusal is a typed turn error, not a panic,
-            // so callers can deliver the remediation.
-            //
-            // The refusal is raised only when the operator budget is the
-            // binding constraint (`budget < model capacity`): when the budget
-            // reaches model capacity (an explicit budget clamped by the
-            // route's window, or the legacy default clamped the same way),
-            // the capacity check below refuses the identical request with
-            // `ContextWindowExceeded`. That error carries the window's
-            // provenance, so its remediation names a larger model window
-            // only when the window is configured capacity — when it is the
-            // unconfigured-model compatibility stub (possibly raised to the
-            // budget), the refusal instead names `max_context_tokens`,
-            // which is the remediation that actually helps.
-            if context_token_budget < model_context_window
-                && !crate::agent::history::system_floor_within_budget(
-                    system_floor,
-                    context_token_budget,
-                )
-            {
-                return Err(context_floor_budget_exceeded_error(
+            // No history trim can bring such a request under the budget. It
+            // is still dispatched when it fits the model window: shipped
+            // presets and saved profiles set budgets below the default tool
+            // set, and refusing here would refuse their every turn. A request
+            // the model cannot take is refused by the capacity check below.
+            if system_floor >= context_token_budget {
+                record_context_floor_over_budget(
                     (active_model_provider_name, provider_request_model),
                     system_floor,
                     context_token_budget,
-                ));
+                );
             }
         }
 
@@ -11941,12 +11916,6 @@ mod tool_lifecycle_abandonment_tests {
         // still present when the pre-dispatch gate below runs. The hook's
         // large insertion is what pushes the actual dispatched population
         // over this budget, forcing that gate to drop a whole turn.
-        //
-        // The fail-closed system-floor gate measures the post-hook request,
-        // so the budget must also clear the hook-inflated system floor —
-        // otherwise the turn fails with the budget refusal before the
-        // pre-dispatch gate runs and the structural-mutation check below is
-        // never reached.
         let post_hook_system_floor = crate::agent::history::estimate_system_floor_tokens(&[
             ChatMessage::system("system"),
             ChatMessage::system("z".repeat(2000)),
@@ -11987,124 +11956,80 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_refusal_fails_closed_when_operator_budget_is_binding() {
-        // The non-droppable system floor (~1,007 tokens) meets the operator
-        // budget while staying far under model capacity, so the turn must be
-        // refused before any provider call with the typed budget error — the
-        // model-capacity floor path below cannot produce that refusal because
-        // the request fits the window.
-        let mut history = vec![
-            ChatMessage::system(format!("text prompt {}", "s".repeat(4000))),
-            ChatMessage::user("x".repeat(20_000)),
-        ];
-        let provider = ScriptedProvider {
-            responses: Mutex::new(vec![]),
-            calls: Mutex::new(0),
-        };
-        let registry = registry_with(Vec::new());
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
-
-        let result = run_scripted_loop_with_budget(
-            &provider,
-            &registry,
-            &observer,
-            None,
-            &pacing,
-            "floor-budget-refusal",
-            false,
-            None,
-            &mut history,
-            1_000,
-            None,
-        )
-        .await;
-
-        let error = result
-            .expect_err("a system floor at the operator budget must fail closed before dispatch");
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, 1_000);
-        assert!(
-            refusal.system_floor_tokens >= 1_000,
-            "the refusal must report the measured floor, got {}",
-            refusal.system_floor_tokens
-        );
-    }
-
-    #[tokio::test]
-    async fn system_floor_gate_counts_native_tool_schemas_and_refuses_before_dispatch() {
-        // Reviewer repro: the system prompt alone fits the budget and the
-        // tool schemas alone fit the budget, but their SUM meets the budget —
-        // both ride in the same provider request and no history trim can
-        // remove either one. The legacy system-only measurement dispatched
-        // exactly this shape.
+    async fn floor_over_the_budget_dispatches_when_it_fits_the_model_window() {
+        // The system prompt and the native tool schemas together outgrow the
+        // history budget, which no trim can fix. The model window still holds
+        // the request, so the turn has to run.
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
         ];
         let (schema_tokens, registry) = heavy_schema_registry(6, 6_000);
-        let system_floor = crate::agent::history::estimate_system_floor_tokens(&history);
-        assert!(
-            schema_tokens > 0,
-            "the heavy registry must contribute a native schema share"
-        );
+        let floor = crate::agent::history::estimate_system_floor_tokens(&history) + schema_tokens;
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![text_response()]),
+            calls: Mutex::new(0),
+        };
+        assert!(floor < zeroclaw_config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK);
+
+        for budget in [floor, floor / 2] {
+            *provider.calls.lock().expect("call count lock") = 0;
+            run_scripted_loop_with_budget(
+                &provider,
+                &registry,
+                &NoopObserver,
+                None,
+                &zeroclaw_config::schema::PacingConfig::default(),
+                "floor-over-budget-dispatch",
+                false,
+                None,
+                &mut history,
+                budget,
+                None,
+            )
+            .await
+            .expect("a history budget below the fixed prompt must not refuse the turn");
+            assert_eq!(*provider.calls.lock().expect("call count lock"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn floor_over_the_model_window_is_refused_before_dispatch() {
+        // A runaway prompt on a model whose window is not configured: it is
+        // over the assumed window as well as the budget, so nothing is sent.
+        let mut history = vec![
+            ChatMessage::system("s".repeat(563_000)),
+            ChatMessage::user("hello".to_string()),
+        ];
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![]),
             calls: Mutex::new(0),
         };
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
 
-        // The budget sits exactly at the combined floor, below the 32,000
-        // model-window stub, so the operator budget (not capacity) binds.
-        let budget = system_floor + schema_tokens;
-        let result = run_scripted_loop_with_budget(
+        let error = run_scripted_loop_with_budget(
             &provider,
-            &registry,
-            &observer,
+            &registry_with(Vec::new()),
+            &NoopObserver,
             None,
-            &pacing,
-            "floor-tool-schemas-refusal",
+            &zeroclaw_config::schema::PacingConfig::default(),
+            "floor-over-window-refusal",
             false,
             None,
             &mut history,
-            budget,
+            40_000,
             None,
         )
-        .await;
+        .await
+        .expect_err("a prompt larger than the model window must be refused");
 
-        let error = result.expect_err(
-            "a floor of system messages plus native tool schemas at the budget \
-             must fail closed before dispatch",
-        );
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, budget);
-        let known_minimum = system_floor + schema_tokens;
-        assert!(
-            refusal.system_floor_tokens >= known_minimum,
-            "the measured floor ({}) must include the native tool schema tokens \
-             on top of the system messages (known minimum: {known_minimum}, \
-             system floor alone: {system_floor})",
-            refusal.system_floor_tokens,
-        );
-        assert_eq!(
-            *provider.calls.lock().expect("call count lock"),
-            0,
-            "the budget refusal must stop the turn before any provider dispatch"
-        );
+        let exceeded = context_window_exceeded_from_error(&error)
+            .expect("the refusal must keep its typed cause");
+        assert!(exceeded.system_tokens > exceeded.model_context_window);
+        assert_eq!(*provider.calls.lock().expect("call count lock"), 0);
     }
 
     #[tokio::test]
-    async fn system_floor_gate_dispatches_when_floor_with_schemas_fits_budget() {
-        // The same heavy-schema shape dispatches once the budget clears the
-        // whole non-droppable floor: the gate is a fail-closed stop, not a
-        // penalty on requests that fit.
+    async fn floor_with_schemas_inside_the_budget_dispatches() {
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
@@ -12141,7 +12066,7 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_gate_opt_out_zero_budget_dispatches_heavy_schemas() {
+    async fn zero_budget_dispatches_heavy_schemas() {
         // A zero budget is the explicit proactive-trimming disable sentinel:
         // it must never hard-stop, even when the combined floor would meet a
         // nonzero budget. Capacity is the only remaining bound and the heavy

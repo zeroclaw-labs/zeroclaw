@@ -244,6 +244,10 @@ mod session_tool_marker_guard {
                 backend.clone(),
                 security.clone(),
             )),
+            Box::new(crate::sessions::SessionsSearchTool::new(
+                backend.clone(),
+                "rowan",
+            )),
             Box::new(crate::sessions::SessionsSendTool::new(
                 backend.clone(),
                 security.clone(),

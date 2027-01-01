@@ -218,6 +218,7 @@ export function AgentChatInner({
     sendMessage,
     connected,
     conversationLimited,
+    sessionOpenElsewhere,
     retryConnection,
     conversationPerSocket,
     startsConversationOnSend,
@@ -1006,13 +1007,15 @@ export function AgentChatInner({
           {error}
         </div>
       )}
-      {conversationLimited && (
+      {(conversationLimited || sessionOpenElsewhere) && (
         <div
-          data-conversation-limit=""
+          data-conversation-limit={conversationLimited ? '' : undefined}
           className="px-4 py-2 border-b border-pc-border bg-pc-surface text-pc-text-secondary flex items-center gap-2 text-sm animate-fade-in"
         >
           <AlertCircle className="h-4 w-4 shrink-0" />
-          <span className="flex-1">{t('agent.conversation_limit')}</span>
+          <span className="flex-1">
+            {sessionOpenElsewhere ? t('agent.session_busy') : t('agent.conversation_limit')}
+          </span>
           <Button size="sm" variant="ghost" onClick={retryConnection}>
             {t('common.retry')}
           </Button>

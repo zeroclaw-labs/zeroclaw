@@ -4503,3 +4503,205 @@ async fn issue_8794_cancel_during_approval_keeps_earlier_denial_result() {
         waiting.content
     );
 }
+
+/// Channel that answers `ask_user` with a fixed outcome.
+struct ScriptedAskChannel {
+    outcome: zeroclaw_api::channel::AskOutcome,
+}
+
+impl ::zeroclaw_api::attribution::Attributable for ScriptedAskChannel {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Channel(
+            ::zeroclaw_api::attribution::ChannelKind::AcpChannel,
+        )
+    }
+    fn alias(&self) -> &str {
+        "test"
+    }
+}
+
+#[async_trait]
+impl zeroclaw_api::channel::Channel for ScriptedAskChannel {
+    fn name(&self) -> &str {
+        "test"
+    }
+    async fn send(&self, _message: &zeroclaw_api::channel::SendMessage) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn listen(
+        &self,
+        _tx: mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn supports_request_answer(&self) -> bool {
+        true
+    }
+    async fn request_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<zeroclaw_api::channel::AskOutcome> {
+        Ok(self.outcome.clone())
+    }
+}
+
+fn ask_batch_agent(
+    outcome: zeroclaw_api::channel::AskOutcome,
+    parallel: bool,
+    risk: zeroclaw_config::schema::RiskProfileConfig,
+    approval_channel: Option<Arc<dyn zeroclaw_api::channel::Channel>>,
+    record_calls: Arc<AtomicUsize>,
+) -> TestAgent {
+    let channels: tools::PerToolChannelHandle =
+        Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+    channels.write().insert(
+        "test".into(),
+        Arc::new(ScriptedAskChannel { outcome }) as Arc<dyn zeroclaw_api::channel::Channel>,
+    );
+    let ask = tools::AskUserTool::new(Arc::new(SecurityPolicy::default()), channels);
+    let record = CountingTool {
+        name: "record",
+        calls: record_calls,
+    };
+    let provider = ScriptedProvider::new(vec![
+        tool_response(vec![
+            tool_call_args(
+                "q",
+                "ask_user",
+                serde_json::json!({
+                    "channel": "test",
+                    "question": "Record this?",
+                    "choices": ["Yes", "No"],
+                }),
+            ),
+            tool_call("r", "record"),
+        ]),
+        text_response("done"),
+    ]);
+    let mut agent = approval_agent(
+        Box::new(provider),
+        vec![Box::new(ask), Box::new(record)],
+        Some(Arc::new(ApprovalManager::for_non_interactive(&risk))),
+        approval_channel,
+    );
+    agent.config.resolved.parallel_tools = parallel;
+    agent
+}
+
+fn auto_approve_ask_and_record() -> zeroclaw_config::schema::RiskProfileConfig {
+    zeroclaw_config::schema::RiskProfileConfig {
+        auto_approve: vec!["ask_user".into(), "record".into()],
+        ..zeroclaw_config::schema::RiskProfileConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn ask_user_should_end_the_current_batch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = ask_batch_agent(
+        zeroclaw_api::channel::AskOutcome::Answered("No".into()),
+        false,
+        auto_approve_ask_and_record(),
+        None,
+        Arc::clone(&calls),
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("Ask before recording", tx, None, None)
+        .await
+        .expect("streamed turn should succeed");
+    let mut saw_no = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, TurnEvent::ToolResult { ref id, ref output, .. } if id == "q" && output == "No")
+        {
+            saw_no = true;
+        }
+    }
+    assert!(saw_no, "the model session must receive the user's answer");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a later call from the same reply must not run before the answer is known"
+    );
+}
+
+#[tokio::test]
+async fn parallel_mode_also_stops_after_a_waiting_question() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = ask_batch_agent(
+        zeroclaw_api::channel::AskOutcome::Answered("Yes".into()),
+        true,
+        auto_approve_ask_and_record(),
+        None,
+        Arc::clone(&calls),
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("Ask before recording", tx, None, None)
+        .await
+        .expect("streamed turn should succeed");
+    while rx.try_recv().is_ok() {}
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "parallel mode must not run a later call while the question is open"
+    );
+}
+
+#[tokio::test]
+async fn dismissed_question_still_ends_the_current_batch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = ask_batch_agent(
+        zeroclaw_api::channel::AskOutcome::Dismissed,
+        false,
+        auto_approve_ask_and_record(),
+        None,
+        Arc::clone(&calls),
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("Ask before recording", tx, None, None)
+        .await
+        .expect("streamed turn should succeed");
+    while rx.try_recv().is_ok() {}
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a dismissed question must not let later calls in the same reply run"
+    );
+}
+
+#[tokio::test]
+async fn call_after_question_never_reaches_approval() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let risk = zeroclaw_config::schema::RiskProfileConfig {
+        auto_approve: vec!["ask_user".into()],
+        always_ask: vec!["record".into()],
+        ..zeroclaw_config::schema::RiskProfileConfig::default()
+    };
+    let mut agent = ask_batch_agent(
+        zeroclaw_api::channel::AskOutcome::Answered("No".into()),
+        false,
+        risk,
+        Some(Arc::new(RecordingApprovalChannel {
+            response: zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+            requests: Arc::clone(&requests),
+        })),
+        Arc::clone(&calls),
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("Ask before recording", tx, None, None)
+        .await
+        .expect("streamed turn should succeed");
+    while rx.try_recv().is_ok() {}
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "a skipped call after a question must not prompt for approval"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

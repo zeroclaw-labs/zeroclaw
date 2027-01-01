@@ -84,7 +84,8 @@ use crate::screenshot::ScreenshotTool;
 use crate::send_via::SendViaTool;
 use crate::sessions::{
     SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool, SessionPromptSetTool,
-    SessionResetTool, SessionsCurrentTool, SessionsHistoryTool, SessionsListTool, SessionsSendTool,
+    SessionResetTool, SessionsCurrentTool, SessionsHistoryTool, SessionsListTool,
+    SessionsSearchTool, SessionsSendTool,
 };
 use crate::sessions_prompt::SessionsPromptTool;
 #[cfg(feature = "tools-external")]
@@ -181,6 +182,7 @@ tool_attribution!(SessionsCurrentTool, ToolKind::Plugin);
 tool_attribution!(SessionsHistoryTool, ToolKind::Plugin);
 tool_attribution!(SessionsListTool, ToolKind::Plugin);
 tool_attribution!(SessionsPromptTool, ToolKind::Plugin);
+tool_attribution!(SessionsSearchTool, ToolKind::Plugin);
 tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);

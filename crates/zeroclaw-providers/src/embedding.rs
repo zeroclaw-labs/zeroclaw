@@ -127,6 +127,9 @@ impl EmbeddingProvider for OpenAiEmbedding {
             .post(self.embeddings_url())
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
+            .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
+            .header("X-Title", "ZeroClaw")
+            .header("X-OpenRouter-Categories", "personal-agent,cli-agent")
             .json(&body)
             .send()
             .await?;

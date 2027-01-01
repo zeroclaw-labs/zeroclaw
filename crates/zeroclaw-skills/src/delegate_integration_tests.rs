@@ -429,6 +429,7 @@ target = "spawn_subagent"
                 "spawn_subagent",
                 "sessions_list",
                 "sessions_history",
+                "sessions_search",
                 "sessions_send",
                 "sessions_current",
             ]
@@ -568,6 +569,7 @@ target = "sessions_history"
                 "spawn_subagent",
                 "sessions_list",
                 "sessions_history",
+                "sessions_search",
                 "sessions_send",
                 "sessions_current",
             ]

@@ -1079,7 +1079,13 @@ if [ "$INSTALL_MODE" = "source" ]; then
     exit 0
   else
     info "Cloning into $INSTALL_DIR"
-    mkdir -p "$(dirname "$INSTALL_DIR")"
+    # The default source checkout can create the config directory before first run.
+    install_parent=$(dirname "$INSTALL_DIR")
+    if [ "$install_parent" = "$PREFIX/.zeroclaw" ]; then
+      mkdir -p -m 700 "$install_parent"
+    else
+      mkdir -p "$install_parent"
+    fi
     git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
     cd "$INSTALL_DIR"
   fi
