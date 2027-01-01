@@ -32,7 +32,7 @@ esac
 
 case "$scope" in
     all)
-        crates=(zeroclaw-kernel zeroclaw-runtime zeroclaw-skills zeroclaw-channels)
+        crates=(zeroclaw-kernel zeroclaw-runtime zeroclaw-skills zeroclaw-cron zeroclaw-channels)
         ;;
     channels)
         crates=(zeroclaw-channels)

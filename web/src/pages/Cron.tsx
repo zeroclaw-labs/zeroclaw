@@ -27,6 +27,7 @@ import {
   AlertCircle,
   CheckCircle,
   ChevronDown,
+  CircleMinus,
   Clock,
   Pause,
   Pencil,
@@ -87,6 +88,39 @@ function describeCronSettingsError(err: unknown) {
   }
 
   return { type: typeof err };
+}
+
+function CronStatus({ status }: { status: string | null }) {
+  let Icon = AlertCircle;
+  let tone = 'text-status-warning';
+  let label = status ?? '-';
+  const normalized = status?.toLowerCase();
+  switch (normalized) {
+    case 'ok':
+    case 'success':
+      Icon = CheckCircle;
+      tone = 'text-status-success';
+      break;
+    case 'precondition_failed':
+    case 'error':
+    case 'failed':
+      if (normalized === 'precondition_failed') label = t('cron.precondition_failed');
+      Icon = XCircle;
+      tone = 'text-status-error';
+      break;
+    case 'skipped_precondition':
+    case 'skipped':
+      if (normalized === 'skipped_precondition') label = t('cron.skipped_precondition');
+      Icon = CircleMinus;
+      tone = 'text-pc-text-muted';
+      break;
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs text-pc-text-secondary">
+      {status && <Icon className={`h-3.5 w-3.5 shrink-0 ${tone}`} aria-hidden="true" />}
+      {label}
+    </span>
+  );
 }
 
 function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?: number }) {
@@ -157,14 +191,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
             className="rounded-[var(--radius-md)] px-3 py-2 text-xs border border-pc-border bg-pc-elevated"
           >
             <div className="flex items-center justify-between mb-1">
-              <div className="flex items-center gap-2">
-                {run.status === 'ok' ? (
-                  <CheckCircle className="h-3.5 w-3.5 text-status-success" />
-                ) : (
-                  <XCircle className="h-3.5 w-3.5 text-status-error" />
-                )}
-                <span className="text-pc-text-secondary">{run.status}</span>
-              </div>
+              <CronStatus status={run.status} />
               <span className="text-pc-text-muted">
                 {formatDuration(run.duration_ms)}
               </span>
@@ -572,20 +599,6 @@ export default function Cron() {
       setTriggerError(err instanceof Error ? err.message : t('cron.trigger_error'));
     } finally {
       setTriggering(null);
-    }
-  };
-
-  const statusIcon = (status: string | null) => {
-    if (!status) return null;
-    switch (status.toLowerCase()) {
-      case 'ok':
-      case 'success':
-        return <CheckCircle className="h-4 w-4" style={{ color: 'var(--color-status-success)' }} />;
-      case 'error':
-      case 'failed':
-        return <XCircle className="h-4 w-4" style={{ color: 'var(--color-status-error)' }} />;
-      default:
-        return <AlertCircle className="h-4 w-4" style={{ color: 'var(--color-status-warning)' }} />;
     }
   };
 
@@ -1155,12 +1168,7 @@ export default function Cron() {
                       {formatDate(job.next_run)}
                     </td>
                     <td className="px-4 py-2.5 text-center">
-                      <div className="flex items-center gap-1.5 justify-center">
-                        {statusIcon(job.last_status)}
-                        <span className="text-xs capitalize text-pc-text-secondary">
-                          {job.last_status ?? '-'}
-                        </span>
-                      </div>
+                      <CronStatus status={job.last_status} />
                     </td>
                     <td className="px-4 py-2.5 text-center">
                       <Badge tone={job.enabled ? 'ok' : 'neutral'}>

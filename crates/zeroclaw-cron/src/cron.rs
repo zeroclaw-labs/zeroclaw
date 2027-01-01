@@ -1,25 +1,31 @@
 use crate::security::SecurityPolicy;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::path::Path;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandExecutionError, CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
-mod port;
-mod schedule;
-mod store;
-pub mod tools;
-mod types;
+pub use crate::tools;
+pub(crate) use crate::{store, types};
 
-pub(crate) use port::default_cron_runtime_port;
+#[doc(hidden)]
+pub use crate::port::default_cron_runtime_port;
 
 #[cfg(feature = "plugins-wasm")]
-pub mod outbox;
-pub mod scheduler;
+pub use crate::outbox;
+pub use crate::scheduler;
 
-pub use schedule::{
+pub use crate::validate_delivery_config;
+pub use crate::{
+    CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
+    deserialize_maybe_stringified,
+};
+pub use crate::{
     next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
+pub(crate) use store::finish_agent_claim;
+#[doc(hidden)]
+pub use store::update_job_authorized;
 pub(crate) use store::{
     JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
     list_job_snapshots_by_agent,
@@ -34,15 +40,10 @@ pub use store::{
     skip_missed_run, sync_declarative_jobs, update_job, update_job_for_agent,
     update_job_reassigning_owner,
 };
-pub(crate) use store::{finish_agent_claim, update_job_authorized};
-#[cfg(test)]
-pub(crate) use store::{
+#[cfg(any(test, feature = "test-util"))]
+pub use store::{
     force_release_failure_for_tests, notify_patch_writer_wait_for_test,
     reset_write_connection_count_for_tests, write_connection_count_for_tests,
-};
-pub use types::{
-    CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
-    deserialize_maybe_stringified,
 };
 
 #[cfg(test)]
@@ -122,7 +123,8 @@ fn rejected_shell_command(reason: CommandExecutionError) -> anyhow::Error {
             .with_attrs(::serde_json::json!({"reason": reason.to_string()})),
         "cron shell command rejected by security policy"
     );
-    let message = crate::tools::runtime_command_error::format_command_policy_error(reason);
+    let message =
+        zeroclaw_kernel::tools::runtime_command_error::format_command_policy_error(reason);
     anyhow::Error::msg(format!("blocked by security policy: {message}"))
 }
 
@@ -148,35 +150,6 @@ pub(crate) fn add_shell_job_with_runtime(
         CronShellOutputFormat::default(),
         || Ok(()),
     )
-}
-
-pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()> {
-    let Some(delivery) = delivery else {
-        return Ok(());
-    };
-
-    if delivery.mode.eq_ignore_ascii_case("none") {
-        return Ok(());
-    }
-    if !delivery.mode.eq_ignore_ascii_case("announce") {
-        bail!("unsupported delivery mode: {}", delivery.mode);
-    }
-
-    let channel = delivery.channel.as_deref().map(str::trim);
-    if channel.filter(|value| !value.is_empty()).is_none() {
-        bail!("delivery.channel is required for announce mode");
-    }
-
-    let has_target = delivery
-        .to
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
-    if !has_target {
-        bail!("delivery.to is required for announce mode");
-    }
-
-    Ok(())
 }
 
 pub fn add_shell_job_with_approval(
@@ -226,7 +199,8 @@ pub fn add_shell_job_with_approval_and_format(
 
 /// Check the shell policy before opening storage and acquire the caller's
 /// authority after SQLite grants the writer. The guard spans the insert and commit.
-pub(crate) fn add_shell_job_authorized<G>(
+#[doc(hidden)]
+pub fn add_shell_job_authorized<G>(
     config: &Config,
     agent_alias: &str,
     name: Option<String>,
@@ -488,7 +462,6 @@ pub fn add_job(
     add_shell_job(config, agent_alias, None, schedule, command)
 }
 
-#[allow(clippy::needless_pass_by_value)]
 pub fn add_once(
     config: &Config,
     agent_alias: &str,
@@ -607,6 +580,18 @@ mod security_validation_tests {
             &config.data_dir,
         );
         assert!(security.is_command_allowed("echo safe"));
+    }
+
+    #[test]
+    fn rejected_shell_command_preserves_shadow_details() {
+        let error = rejected_shell_command(CommandExecutionError::CwdShadow {
+            command: "fixture-command".into(),
+            file: "fixture-command.bat".into(),
+        });
+        let message = error.to_string();
+        assert!(message.contains("blocked by security policy"));
+        assert!(message.contains("fixture-command"));
+        assert!(message.contains("fixture-command.bat"));
     }
 
     #[test]
@@ -764,7 +749,7 @@ mod delay_range_tests {
 #[cfg(test)]
 mod validate_delivery_tests {
     use super::*;
-    use crate::cron::types::DeliveryConfig;
+    use crate::cron::DeliveryConfig;
 
     #[test]
     fn validate_delivery_accepts_webhook_with_thread_id() {
@@ -1008,3 +993,7 @@ mod remap_agent_command_tests {
         assert_eq!(updated.command, "");
     }
 }
+
+#[cfg(test)]
+#[path = "operator_update_test.rs"]
+mod operator_update_test;

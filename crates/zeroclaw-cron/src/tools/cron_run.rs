@@ -59,8 +59,7 @@ impl ManualCronClaim {
                 "agent cron_run: failed to release in-flight lock"
             ),
         }
-        // Once the manual run has finished (or cancellation has dropped this
-        // guard), recovery must be allowed to clear the token even if both
+        // An unstarted or completed run is safe to recover even when both
         // release attempts fail.
         cron::finish_agent_claim(&self.config, &self.job_id, &self.lock_token);
     }
@@ -269,6 +268,7 @@ impl Tool for CronRunTool {
                     approved,
                     &bound.capabilities,
                     selection,
+                    &claim.lock_token,
                 )
                 .await
             }
@@ -281,6 +281,7 @@ impl Tool for CronRunTool {
                     self.runtime.as_ref(),
                     approved,
                     selection,
+                    &claim.lock_token,
                 )
                 .await
             }
@@ -491,11 +492,13 @@ mod tests {
         config: &Arc<Config>,
         execution_capability: AgentExecutionCapability,
         capabilities: Option<&crate::composition::RuntimeCapabilities>,
-    ) -> crate::tools::AllToolsResult {
+    ) -> zeroclaw_kernel::tools::AllToolsResult {
         use crate::composition::ToolRequest;
         use zeroclaw_api::memory_traits::Memory;
 
-        crate::install_default_ports();
+        let _ = zeroclaw_kernel::ports::cron::register_cron_port(
+            crate::cron::default_cron_runtime_port(),
+        );
 
         let security = test_security(config);
         let runtime: Arc<dyn RuntimeAdapter> =
@@ -505,7 +508,7 @@ mod tests {
         let mut factory_config = (**config).clone();
         factory_config.tools.optional = vec!["cron_run".into()];
         let factory_config = Arc::new(factory_config);
-        let mut built = crate::tools::all_tools_with_runtime_context(
+        let mut built = zeroclaw_kernel::tools::all_tools_with_runtime_context(
             factory_config,
             &security,
             &config.risk_profiles[TEST_AGENT],
@@ -664,7 +667,7 @@ mod tests {
         }
 
         if run_cron_test_in_isolated_process(
-            "cron::tools::cron_run::tests::registered_cron_run_keeps_supplied_sources_and_lifecycle",
+            "tools::cron_run::tests::registered_cron_run_keeps_supplied_sources_and_lifecycle",
         )
         .await
         {
@@ -674,7 +677,7 @@ mod tests {
             let endpoint = counting_endpoint().await;
             let tmp = TempDir::new().unwrap();
             let (cfg, job) = agent_job_config(&tmp, &endpoint.url);
-            let authority = crate::LiveConfigAuthority::new((*cfg).clone());
+            let authority = zeroclaw_kernel::LiveConfigAuthority::new((*cfg).clone());
             let providers = Arc::new(CronProviders {
                 refuse,
                 lifecycle: authority.agent_lifecycle(),
@@ -742,7 +745,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         if run_cron_test_in_isolated_process(
-            "cron::tools::cron_run::tests::unbound_registered_cron_run_keeps_config_backed_agent_adapter",
+            "tools::cron_run::tests::unbound_registered_cron_run_keeps_config_backed_agent_adapter",
         )
         .await
         {
@@ -762,7 +765,7 @@ mod tests {
             .await;
         let tmp = TempDir::new().unwrap();
         let (cfg, job) = agent_job_config(&tmp, &format!("{}/v1", server.uri()));
-        let authority = crate::LiveConfigAuthority::new((*cfg).clone());
+        let authority = zeroclaw_kernel::LiveConfigAuthority::new((*cfg).clone());
         let built = registered_cron_tools(&cfg, authority.execution_capability(), None);
         let tool = built
             .tools
@@ -782,7 +785,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_run_releases_its_claim() {
+    async fn cancelled_run_releases_its_claim_for_subsequent_runs() {
         let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
@@ -819,9 +822,10 @@ mod tests {
 
         assert!(
             cron::claim_job_for_agent(&cfg, &job.id, TEST_AGENT, chrono::Utc::now()).unwrap(),
-            "a cancelled manual run must not leave its job locked"
+            "a cancelled cron_run tool call must release its claim without a process restart"
         );
         cron::release_job(&cfg, &job.id).unwrap();
+        assert_eq!(cron::clear_stale_locks(&cfg).unwrap(), 0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ impl CronRuntimePort for DefaultCronRuntimePort {
         push_capability_slot: &mut dyn FnMut(CapabilitySlot),
     ) {
         if should_register("cron_add") {
-            push_tool(Arc::new(super::tools::CronAddTool::new_with_runtime(
+            push_tool(Arc::new(crate::tools::CronAddTool::new_with_runtime(
                 Arc::clone(request.config),
                 Arc::clone(request.security),
                 request.agent_alias,
@@ -26,20 +26,20 @@ impl CronRuntimePort for DefaultCronRuntimePort {
             )));
         }
         if should_register("cron_list") {
-            push_tool(Arc::new(super::tools::CronListTool::new(
+            push_tool(Arc::new(crate::tools::CronListTool::new(
                 Arc::clone(request.config),
                 request.agent_alias,
             )));
         }
         if should_register("cron_remove") {
-            push_tool(Arc::new(super::tools::CronRemoveTool::new(
+            push_tool(Arc::new(crate::tools::CronRemoveTool::new(
                 Arc::clone(request.config),
                 Arc::clone(request.security),
                 request.agent_alias,
             )));
         }
         if should_register("cron_update") {
-            push_tool(Arc::new(super::tools::CronUpdateTool::new_with_runtime(
+            push_tool(Arc::new(crate::tools::CronUpdateTool::new_with_runtime(
                 Arc::clone(request.config),
                 Arc::clone(request.security),
                 request.agent_alias,
@@ -47,7 +47,7 @@ impl CronRuntimePort for DefaultCronRuntimePort {
             )));
         }
         if should_register("cron_run") {
-            let tool = super::tools::CronRunTool::new_with_runtime_and_capability(
+            let tool = crate::tools::CronRunTool::new_with_runtime_and_capability(
                 Arc::clone(request.config),
                 Arc::clone(request.security),
                 request.agent_alias,
@@ -58,7 +58,7 @@ impl CronRuntimePort for DefaultCronRuntimePort {
             push_tool(Arc::new(tool));
         }
         if should_register("cron_runs") {
-            push_tool(Arc::new(super::tools::CronRunsTool::new(
+            push_tool(Arc::new(crate::tools::CronRunsTool::new(
                 Arc::clone(request.config),
                 request.agent_alias,
             )));
@@ -74,7 +74,7 @@ impl CronRuntimePort for DefaultCronRuntimePort {
         // `schedule` creates shell-only jobs, so it needs a shell like `shell` does.
         if request.has_shell_access {
             if should_register("schedule") {
-                push_tool(Arc::new(super::tools::ScheduleTool::new_with_runtime(
+                push_tool(Arc::new(crate::tools::ScheduleTool::new_with_runtime(
                     Arc::clone(request.security),
                     Arc::clone(request.root_config_shared),
                     request.agent_alias,
@@ -87,6 +87,6 @@ impl CronRuntimePort for DefaultCronRuntimePort {
     }
 }
 
-pub(crate) fn default_cron_runtime_port() -> Arc<dyn CronRuntimePort> {
+pub fn default_cron_runtime_port() -> Arc<dyn CronRuntimePort> {
     Arc::new(DefaultCronRuntimePort)
 }

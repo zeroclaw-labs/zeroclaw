@@ -36,6 +36,7 @@ pub use zeroclaw_kernel::control_plane;
 // `crates/zeroclaw-observability`; re-exports here preserve the existing
 // `crate::observability::*` / `crate::process_stats::*` / `crate::cost::*`
 // paths so internal code and open PRs don't churn on move days.
+pub use zeroclaw_cron::cron;
 pub use zeroclaw_observability::cost;
 pub mod observability {
     pub use zeroclaw_observability::observability::*;
@@ -47,7 +48,6 @@ pub mod observability {
     }
 }
 pub use zeroclaw_observability::process_stats;
-pub mod cron;
 pub mod daemon;
 pub mod doctor;
 pub mod enroll;

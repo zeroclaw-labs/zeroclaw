@@ -362,6 +362,7 @@ fn seed_declarative_job(config_dir: &Path) {
             unfurl_media: None,
         }),
         shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
+        pre_hook: None,
     };
 
     let mut decls = std::collections::HashMap::new();
