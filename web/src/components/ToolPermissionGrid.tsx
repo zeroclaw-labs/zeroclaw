@@ -460,8 +460,7 @@ export default function ToolPermissionGrid({
       {loading ? (
         <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-text-muted">
           <div
-            className="h-4 w-4 border-2 rounded-full animate-spin border-pc-border"
-            style={{ borderTopColor: 'var(--pc-accent)' }}
+            className="h-4 w-4 loading-ring"
           />
           {t('tool_picker.loading')}
         </div>

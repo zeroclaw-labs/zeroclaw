@@ -255,8 +255,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
         {loading ? (
           <li className="px-3 py-6 flex items-center justify-center">
             <div
-              className="h-5 w-5 border-2 rounded-full animate-spin"
-              style={{ borderColor: 'var(--pc-border)', borderTopColor: 'var(--pc-accent)' }}
+              className="h-5 w-5 loading-ring"
             />
           </li>
         ) : error ? (

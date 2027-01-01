@@ -37,6 +37,16 @@ cargo web install       # npm ci --ignore-scripts in web/
 3. Update consumers in `web/src/` to match.
 4. `cargo web build` for the final bundle.
 
+## Shared styles
+
+Use the existing Tailwind theme tokens and shared controls before adding new
+styles. Reuse the `loading-ring` and `error-panel` utilities in
+`web/src/index.css` for themed loading rings and standard error panels; keep
+size, spacing, layout, and accessibility attributes with the calling component.
+Extract a shared utility when multiple components need the same styling rather
+than copying the declarations. Reserve inline styles for values that are
+actually dynamic.
+
 ## Logic tests
 
 Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:

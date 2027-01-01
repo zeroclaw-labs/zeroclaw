@@ -140,7 +140,7 @@ function ScopedChatWorkspace({ alias }: { alias: string }) {
   if (loading) {
     return (
       <div className="min-h-[60vh] flex items-center justify-center">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border border-t-pc-accent" />
+        <div className="h-8 w-8 loading-ring" />
       </div>
     );
   }

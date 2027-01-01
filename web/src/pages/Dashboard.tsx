@@ -1169,11 +1169,7 @@ function SessionsTab() {
       <div className="flex items-center justify-center h-48">
         <div className="flex items-center gap-3">
           <div
-            className="h-6 w-6 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="h-6 w-6 loading-ring"
           />
           <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             {t("dashboard.loading_sessions")}
@@ -1598,11 +1594,7 @@ function ChannelsTab() {
       <div className="flex items-center justify-center h-48">
         <div className="flex items-center gap-3">
           <div
-            className="h-6 w-6 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="h-6 w-6 loading-ring"
           />
           <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             {t("dashboard.loading_channels")}
@@ -1897,11 +1889,7 @@ export default function Dashboard() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="h-8 w-8 loading-ring"
         />
       </div>
     );
@@ -2584,11 +2572,7 @@ function MemoriesTab() {
       <div role="status" className="flex items-center justify-center h-48">
         <div className="flex items-center gap-3">
           <div
-            className="h-6 w-6 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="h-6 w-6 loading-ring"
           />
           <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             {t("dashboard.mem.loading")}

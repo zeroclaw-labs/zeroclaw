@@ -104,11 +104,7 @@ export default function SectionPicker({
     return (
       <div className="flex items-center justify-center py-12">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="h-8 w-8 loading-ring"
         />
       </div>
     );
@@ -119,7 +115,7 @@ export default function SectionPicker({
       {help && <p className="text-sm text-pc-text-secondary">{help}</p>}
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error animate-fade-in">
+        <div className="error-panel p-3 animate-fade-in">
           {error}
         </div>
       )}

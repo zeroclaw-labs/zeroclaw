@@ -223,11 +223,7 @@ export default function Config() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="h-8 w-8 loading-ring"
         />
       </div>
     );
@@ -236,7 +232,7 @@ export default function Config() {
   if (error) {
     return (
       <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+        <div className="error-panel p-4">
           {error}
         </div>
       </div>
@@ -914,7 +910,7 @@ function AliasListView({
       <ConfigAliasHelpBox />
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+        <div className="error-panel p-3">
           {error}
         </div>
       )}
@@ -922,11 +918,7 @@ function AliasListView({
       {loading ? (
         <div className="flex items-center justify-center py-12">
           <div
-            className="h-8 w-8 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="h-8 w-8 loading-ring"
           />
         </div>
       ) : (
@@ -1733,11 +1725,7 @@ function ConfiguredOnlyPicker({
     return (
       <div className="flex items-center justify-center py-12">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="h-8 w-8 loading-ring"
         />
       </div>
     );
@@ -1745,7 +1733,7 @@ function ConfiguredOnlyPicker({
 
   if (error) {
     return (
-      <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+      <div className="error-panel p-3">
         {error}
       </div>
     );

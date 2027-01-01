@@ -1380,11 +1380,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       return (
         <div className="flex items-center justify-center py-12">
           <div
-            className="h-8 w-8 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="h-8 w-8 loading-ring"
           />
         </div>
       );

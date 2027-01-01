@@ -65,7 +65,7 @@ export default function Plugins() {
       <div className="p-6">
         <div
           role="alert"
-          className="space-y-3 rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error"
+          className="space-y-3 error-panel p-4"
         >
           <p>
             {t("plugins.load_error")}: {error}
@@ -91,8 +91,7 @@ export default function Plugins() {
       >
         <span
           aria-hidden="true"
-          className="h-8 w-8 animate-spin rounded-full border-2 border-pc-border"
-          style={{ borderTopColor: "var(--pc-accent)" }}
+          className="h-8 w-8 loading-ring"
         />
         <span>{t("plugins.loading")}</span>
       </div>

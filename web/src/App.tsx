@@ -159,11 +159,7 @@ function AppContent() {
       >
         <div className="flex flex-col items-center gap-4 animate-fade-in">
           <div
-            className="h-10 w-10 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="h-10 w-10 loading-ring"
           />
           <p className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
             Connecting...

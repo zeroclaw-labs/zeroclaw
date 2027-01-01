@@ -204,11 +204,6 @@ code, kbd, pre {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
 @keyframes fadeInScale {
   from { opacity: 0; transform: scale(0.95); }
   to { opacity: 1; transform: scale(1); }
@@ -267,10 +262,6 @@ code, kbd, pre {
   animation: fade-in 0.3s ease-out;
 }
 
-.animate-fade-in-legacy {
-  animation: fadeIn 0.4s ease-out both;
-}
-
 .animate-fade-in-scale {
   animation: fadeInScale 0.3s ease-out both;
 }
@@ -285,10 +276,6 @@ code, kbd, pre {
 
 .animate-slide-in-up {
   animation: slideInUp 0.4s ease-out both;
-}
-
-.animate-pulse-glow {
-  animation: fadeIn 2s ease-in-out infinite;
 }
 
 .animate-float {
@@ -328,6 +315,14 @@ code, kbd, pre {
 
 /* ── Utility classes ── */
 
+@utility loading-ring {
+  @apply animate-spin rounded-full border-2 border-pc-border border-t-pc-accent;
+}
+
+@utility error-panel {
+  @apply rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 text-sm text-status-error;
+}
+
 /* Card */
 .card {
   background: var(--pc-bg-surface);
@@ -339,20 +334,6 @@ code, kbd, pre {
 .card:hover {
   background: var(--pc-bg-elevated);
   border-color: var(--pc-border-strong);
-}
-
-/* Glass card */
-.glass-card {
-  background: var(--pc-bg-surface);
-  border: 1px solid var(--pc-border);
-  border-radius: 1rem;
-  backdrop-filter: blur(16px);
-  transition: all 0.3s ease;
-}
-
-.glass-card:hover {
-  border-color: var(--pc-border-strong);
-  background: var(--pc-bg-elevated);
 }
 
 /* Surface panel */
@@ -621,7 +602,7 @@ code, kbd, pre {
   position: sticky;
   top: 0;
   z-index: 1;
-  /* Match glass-card background so rows do not bleed through on scroll */
+  /* Match the surface background so rows do not bleed through on scroll */
   background: var(--pc-bg-surface);
   backdrop-filter: blur(8px);
 }
@@ -640,51 +621,6 @@ code, kbd, pre {
   font-size: 0.875rem;
   color: var(--pc-text-primary);
 }
-
-/* ── Markdown styles ── */
-.markdown-body pre {
-  background: var(--pc-bg-code) !important;
-  border: 1px solid var(--pc-border);
-  border-radius: 0.75rem;
-  padding: 1rem;
-  overflow-x: auto;
-  margin: 0.5rem 0;
-  font-family: var(--pc-font-mono);
-  font-size: calc(var(--pc-font-size-mono) * 0.9);
-  line-height: 1.6;
-  max-width: 100%;
-  box-sizing: border-box;
-}
-
-.markdown-body pre code {
-  white-space: pre;
-  word-break: normal;
-  overflow-wrap: normal;
-}
-
-.markdown-body code {
-  background: var(--pc-accent-glow);
-  padding: 2px 6px;
-  border-radius: 6px;
-  font-size: calc(var(--pc-font-size-mono) * 0.95);
-  font-family: var(--pc-font-mono);
-}
-
-.markdown-body p { margin: 4px 0; }
-.markdown-body ul, .markdown-body ol { margin: 4px 0; padding-left: 20px; }
-.markdown-body ul { list-style-type: disc; }
-.markdown-body ol { list-style-type: decimal; }
-.markdown-body li { margin: 2px 0; }
-.markdown-body li > ul, .markdown-body li > ol { margin: 2px 0; }
-.markdown-body li > ul { list-style-type: circle; }
-.markdown-body li > ul > li > ul { list-style-type: square; }
-.markdown-body blockquote { border-left: 3px solid var(--pc-accent-dim); padding-left: 12px; margin: 8px 0; opacity: 0.8; }
-.markdown-body h1, .markdown-body h2, .markdown-body h3 { margin: 12px 0 4px; }
-.markdown-body a { color: var(--pc-accent-light); text-decoration: underline; }
-.markdown-body table { border-collapse: collapse; margin: 8px 0; display: block; overflow-x: auto; max-width: 100%; }
-.markdown-body th, .markdown-body td { border: 1px solid var(--pc-border); padding: 6px 12px; }
-.markdown-body th { background: var(--pc-accent-glow); }
-.markdown-body img { max-width: 100%; border-radius: 8px; }
 
 /* ── Chat markdown (agent bubbles) ── */
 .chat-markdown p { margin: 0.5em 0; }
@@ -716,12 +652,10 @@ code, kbd, pre {
 /* ── Accessibility: reduced motion ── */
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in,
-  .animate-fade-in-legacy,
   .animate-fade-in-scale,
   .animate-slide-in-left,
   .animate-slide-in-right,
   .animate-slide-in-up,
-  .animate-pulse-glow,
   .animate-float,
   .animate-progress-sweep,
   .animate-bounce-soft {
@@ -744,46 +678,4 @@ code, kbd, pre {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }
-}
-
-/* ── Tool call cards (AgentChat) ── */
-.tool-card {
-  border-left: 3px solid var(--pc-accent);
-  background: var(--pc-bg-surface);
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.5rem;
-}
-
-.tool-card__header {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 0.8125rem;
-  font-weight: 500;
-}
-
-.tool-card details summary {
-  cursor: pointer;
-  user-select: none;
-  font-size: 0.75rem;
-  color: var(--pc-text-muted);
-  margin-top: 0.25rem;
-}
-
-.tool-card pre {
-  font-size: 0.75rem;
-  white-space: pre-wrap;
-  word-break: break-all;
-  max-height: 12rem;
-  overflow-y: auto;
-  margin-top: 0.25rem;
-  padding: 0.5rem;
-  border-radius: 0.375rem;
-  background: var(--pc-bg-code);
-}
-
-.tool-card__inline {
-  font-size: 0.75rem;
-  color: var(--pc-text-muted);
-  margin-top: 0.25rem;
 }

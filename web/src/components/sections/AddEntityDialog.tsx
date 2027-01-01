@@ -143,7 +143,7 @@ export default function AddEntityDialog({
         </div>
 
         {error && (
-          <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+          <div className="error-panel p-3">
             {error}
           </div>
         )}

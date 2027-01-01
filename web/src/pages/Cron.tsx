@@ -108,7 +108,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
   if (loading) {
     return (
       <div className="flex items-center gap-2 px-4 py-3 text-xs text-pc-text-muted">
-        <div className="h-4 w-4 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        <div className="h-4 w-4 loading-ring" />
         {t('cron.loading_run_history')}
       </div>
     );
@@ -592,7 +592,7 @@ export default function Cron() {
   if (loadError) {
     return (
       <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+        <div className="error-panel p-4">
           {t('cron.load_error')}: {loadError}
         </div>
       </div>
@@ -602,7 +602,7 @@ export default function Cron() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        <div className="h-8 w-8 loading-ring" />
       </div>
     );
   }
@@ -662,7 +662,7 @@ export default function Cron() {
               </Button>
             </div>
             {formError && (
-              <div className="mb-4 rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+              <div className="mb-4 error-panel p-3">
                 {formError}
               </div>
             )}
@@ -1055,7 +1055,7 @@ export default function Cron() {
       )}
 
       {deleteError && (
-        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+        <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{deleteError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setDeleteError(null)} aria-label={t('cron.dismiss')}>
             <X className="h-4 w-4" />
@@ -1065,7 +1065,7 @@ export default function Cron() {
 
       {/* Inline trigger-error banner — keeps the cron table mounted on failed manual runs */}
       {triggerError && (
-        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+        <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{triggerError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setTriggerError(null)} aria-label={t('cron.dismiss')}>
             <X className="h-4 w-4" />
@@ -1076,7 +1076,7 @@ export default function Cron() {
       {/* Inline pause/resume-error banner — keeps the cron table mounted on a failed
           toggle or when the daemon silently ignores the `enabled` change */}
       {toggleError && (
-        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+        <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{toggleError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setToggleError(null)} aria-label={t('cron.dismiss')}>
             <X className="h-4 w-4" />
