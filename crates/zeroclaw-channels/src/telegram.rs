@@ -253,6 +253,33 @@ async fn ensure_telegram_message(response: reqwest::Response, token: &str) -> an
     Ok(())
 }
 
+/// Classify a voice-upload receipt without collapsing a confirmed rejection
+/// into an uncertain delivery. `ensure_telegram_message` uses one error for
+/// both, which is too coarse for `send_via` result reporting.
+///
+/// Confirmed delivery still requires HTTP success and a positive Telegram
+/// `message_id`. A proxy 502 can carry a success-shaped body after forwarding
+/// the upload, so that receipt stays uncertain.
+async fn classify_telegram_voice_receipt(
+    response: reqwest::Response,
+    token: &str,
+) -> Result<(), VoiceReplyFailure> {
+    let status = response.status();
+    let body = response.json_without_token(token).await.unwrap_or_default();
+    if status.is_success()
+        && body["ok"] == true
+        && body["result"]["message_id"]
+            .as_i64()
+            .is_some_and(|id| id > 0)
+    {
+        return Ok(());
+    }
+    if body["ok"] == false {
+        return Err(VoiceReplyFailure::Known);
+    }
+    Err(VoiceReplyFailure::Unconfirmed)
+}
+
 /// Result of one logical `sendMessage` call after rate-limit handling.
 enum SendMessageAttempt {
     Sent,
@@ -2940,6 +2967,24 @@ impl FileLookupError {
 
 fn normalize_telegram_api_base(api_base: &str) -> String {
     api_base.trim_end_matches('/').to_string()
+}
+
+/// Whether a voice-note attempt failed before Telegram could have accepted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceReplyFailure {
+    /// Synthesis, local preparation, or Telegram rejected the upload.
+    Known,
+    /// The upload may have reached Telegram, but the receipt is uncertain.
+    Unconfirmed,
+}
+
+impl VoiceReplyFailure {
+    fn log_label(self) -> &'static str {
+        match self {
+            Self::Known => "voice delivery failed",
+            Self::Unconfirmed => "voice delivery unconfirmed",
+        }
+    }
 }
 
 /// Owned inputs for one TTS synthesis and Telegram voice upload.
@@ -6186,15 +6231,15 @@ impl TelegramChannel {
         recipient: &str,
         content: &str,
         force: bool,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), VoiceReplyFailure> {
         if !force && !self.is_voice_chat(recipient) {
-            anyhow::bail!("voice reply is not enabled for this destination");
+            return Err(VoiceReplyFailure::Known);
         }
         let Some(tts_manager) = self.tts_manager.clone() else {
-            anyhow::bail!("TTS is not configured");
+            return Err(VoiceReplyFailure::Known);
         };
-        if let Some(reason) = crate::util::voice_reply_skip_reason(content) {
-            anyhow::bail!("voice reply skipped: {reason}");
+        if crate::util::voice_reply_skip_reason(content).is_some() {
+            return Err(VoiceReplyFailure::Known);
         }
         let job = crate::tts::SpeechJob::start(tts_manager.clone());
         Self::complete_voice_reply(self.voice_reply_work(
@@ -6232,7 +6277,7 @@ impl TelegramChannel {
         }
     }
 
-    async fn complete_voice_reply(work: VoiceReplyWork) -> anyhow::Result<()> {
+    async fn complete_voice_reply(work: VoiceReplyWork) -> Result<(), VoiceReplyFailure> {
         let mut result = work.job.finish(&work.text).await;
         if work.had_prepared_job
             && let Err(error) = &result
@@ -6272,7 +6317,7 @@ impl TelegramChannel {
                         .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
                     "TTS voice reply failed"
                 );
-                Err(error)
+                Err(VoiceReplyFailure::Known)
             }
         }
     }
@@ -6290,9 +6335,9 @@ impl TelegramChannel {
         voice_peer_resolver: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
         parts: Vec<Vec<u8>>,
         tts_manager: &crate::tts::TtsManager,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), VoiceReplyFailure> {
         if parts.is_empty() {
-            anyhow::bail!("TTS returned no audio parts");
+            return Err(VoiceReplyFailure::Known);
         }
 
         // A one-off voice note must not leave the chat stuck in voice-reply
@@ -6326,15 +6371,15 @@ impl TelegramChannel {
                 );
                 Ok(())
             }
-            Err(e) => {
+            Err(failure) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{}", e))})),
+                        .with_attrs(::serde_json::json!({"error": failure.log_label()})),
                     "TTS voice reply failed"
                 );
-                Err(e)
+                Err(failure)
             }
         }
     }
@@ -6349,17 +6394,21 @@ impl TelegramChannel {
         thread_id: Option<&str>,
         parts: Vec<Vec<u8>>,
         tts_manager: &crate::tts::TtsManager,
-    ) -> anyhow::Result<usize> {
+    ) -> Result<usize, VoiceReplyFailure> {
         // Re-mux, not byte concatenation: each part is a complete container.
         let audio_bytes = crate::tts::speech::concat_parts_to_opus(
             &parts,
             tts_manager.agent_output_format().unwrap_or("wav"),
         )
-        .await?;
+        .await
+        .map_err(|_| VoiceReplyFailure::Known)?;
         let audio_len = audio_bytes.len();
-        anyhow::ensure!(!audio_bytes.is_empty(), "TTS returned empty audio");
+        if audio_bytes.is_empty() {
+            return Err(VoiceReplyFailure::Known);
+        }
 
-        let (method, field, filename, mime) = telegram_audio_send_spec("opus")?;
+        let (method, field, filename, mime) =
+            telegram_audio_send_spec("opus").map_err(|_| VoiceReplyFailure::Known)?;
 
         let url = format!("{api_base}/bot{bot_token}/{method}");
         // The same per-channel proxy every other Telegram request uses; the
@@ -6373,20 +6422,25 @@ impl TelegramChannel {
                 field,
                 reqwest::multipart::Part::bytes(audio_bytes)
                     .file_name(filename)
-                    .mime_str(mime)?,
+                    .mime_str(mime)
+                    .map_err(|_| VoiceReplyFailure::Known)?,
             );
 
         if let Some(tid) = thread_id {
             form = form.text("message_thread_id", tid.to_string());
         }
 
-        let resp = client.post(&url).multipart(form).send_without_url().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text_without_token(bot_token).await.unwrap_or_default();
-            anyhow::bail!("{method} failed: status={status}, body={body}");
-        }
-        ensure_telegram_message(resp, bot_token).await?;
+        let resp = client
+            .post(&url)
+            .multipart(form)
+            .send_without_url()
+            .await
+            .map_err(|_| VoiceReplyFailure::Unconfirmed)?;
+        // Confirmed delivery needs HTTP success and a positive Telegram
+        // receipt. A proxy 502 can arrive after the upload was forwarded,
+        // even with a success-shaped body. Only an explicit Telegram
+        // `ok: false` is a confirmed rejection.
+        classify_telegram_voice_receipt(resp, bot_token).await?;
         Ok(audio_len)
     }
 
@@ -11892,12 +11946,15 @@ impl Channel for TelegramChannel {
             // Voice-only `send` returns after queueing TTS. Confirmed delivery
             // waits until Telegram accepts the note, so a later synthesis or
             // upload failure cannot suppress the ordinary text reply.
+            // A known synthesis or rejection is a failed send. Keep
+            // `Unconfirmed` only when the upload receipt itself is uncertain.
             return match self
                 .deliver_voice_reply_now(&message.recipient, &content, message.force_voice)
                 .await
             {
                 Ok(()) => Ok(SendDelivery::Voice),
-                Err(_) => Ok(SendDelivery::Unconfirmed),
+                Err(VoiceReplyFailure::Known) => anyhow::bail!("voice delivery failed"),
+                Err(VoiceReplyFailure::Unconfirmed) => Ok(SendDelivery::Unconfirmed),
             };
         }
         // Body-mode send_via disables inline media. Leave other payloads on
@@ -17667,8 +17724,8 @@ mod tests {
         );
     }
 
-    /// Confirmed voice delivery must wait for TTS. A synthesis failure is
-    /// `Unconfirmed`, so a later ordinary text reply is not suppressed.
+    /// Confirmed voice delivery must wait for TTS. A known synthesis failure
+    /// is a failed send, so callers do not treat the note as delivered.
     #[tokio::test]
     async fn send_with_delivery_reports_not_delivered_when_forced_voice_tts_fails() {
         use wiremock::matchers::{method, path_regex};
@@ -17722,14 +17779,14 @@ mod tests {
         let text = "Сбросьте питание контроллера и проверьте терминаторы шины Profibus DP на обоих концах.";
         assert!(text.len() > 40, "voice path requires substantive text");
 
-        let delivery = ch
+        let error = ch
             .send_with_delivery(&SendMessage::new(text, "123").force_voice())
             .await
-            .expect("send_with_delivery");
+            .expect_err("known TTS failure must not look like a successful send");
         assert_eq!(
-            delivery,
-            SendDelivery::Unconfirmed,
-            "a failed voice note must not count as confirmed delivery"
+            error.to_string(),
+            "voice delivery failed",
+            "the caller must see a sanitized failure, not the TTS provider body"
         );
 
         let tts_hits = mock_server
@@ -17751,6 +17808,171 @@ mod tests {
             .filter(|r| r.url.path().ends_with("/sendVoice"))
             .count();
         assert_eq!(send_voice, 0, "failed TTS must not upload a voice note");
+    }
+
+    async fn forced_voice_delivery_channel(mock_server: &wiremock::MockServer) -> TelegramChannel {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "abac".to_string(),
+            AliasedAgentConfig {
+                tts_provider: "openai.default".into(),
+                channels: vec!["telegram.telegram_test_alias".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "default".to_string(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
+                    uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
+                    voice: Some("alloy".to_string()),
+                    ..TtsProviderConfig::default()
+                },
+            },
+        );
+        multi_message_test_channel("telegram_test_alias", 0)
+            .with_api_base(mock_server.uri())
+            .with_tts(&config)
+    }
+
+    async fn mount_successful_tts(mock_server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"/v1/audio/speech$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"mock opus".to_vec()))
+            .mount(mock_server)
+            .await;
+    }
+
+    const FORCED_VOICE_TEXT: &str =
+        "Сбросьте питание контроллера и проверьте терминаторы шины Profibus DP на обоих концах.";
+
+    /// An explicit Telegram rejection is a known failure, not an uncertain receipt.
+    #[tokio::test]
+    async fn send_with_delivery_fails_when_telegram_rejects_forced_voice() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        mount_successful_tts(&mock_server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendVoice$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": false, "description": "rejected" })),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let error = forced_voice_delivery_channel(&mock_server)
+            .await
+            .send_with_delivery(&SendMessage::new(FORCED_VOICE_TEXT, "123").force_voice())
+            .await
+            .expect_err("an explicit Telegram rejection must not look successful");
+        assert_eq!(error.to_string(), "voice delivery failed");
+        assert_forced_voice_upload_attempted(&mock_server).await;
+    }
+
+    /// A 2xx without a Bot API receipt stays uncertain and must not arm a delivery.
+    #[tokio::test]
+    async fn send_with_delivery_keeps_missing_forced_voice_receipt_unconfirmed() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        mount_successful_tts(&mock_server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendVoice$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&mock_server)
+            .await;
+
+        let delivery = forced_voice_delivery_channel(&mock_server)
+            .await
+            .send_with_delivery(&SendMessage::new(FORCED_VOICE_TEXT, "123").force_voice())
+            .await
+            .expect("a missing receipt is uncertain, not a known failure");
+        assert_eq!(delivery, SendDelivery::Unconfirmed);
+        assert_forced_voice_upload_attempted(&mock_server).await;
+    }
+
+    /// A proxy 502 can arrive after the upload was forwarded, so the receipt stays uncertain.
+    #[tokio::test]
+    async fn send_with_delivery_keeps_proxy_502_forced_voice_unconfirmed() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        mount_successful_tts(&mock_server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendVoice$"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
+            .mount(&mock_server)
+            .await;
+
+        let delivery = forced_voice_delivery_channel(&mock_server)
+            .await
+            .send_with_delivery(&SendMessage::new(FORCED_VOICE_TEXT, "123").force_voice())
+            .await
+            .expect("a proxy 502 is ambiguous, not a known failure");
+        assert_eq!(delivery, SendDelivery::Unconfirmed);
+        assert_forced_voice_upload_attempted(&mock_server).await;
+    }
+
+    /// A 502 with a success-shaped Telegram body is still not HTTP success.
+    #[tokio::test]
+    async fn send_with_delivery_keeps_proxy_502_success_shaped_receipt_unconfirmed() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        mount_successful_tts(&mock_server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendVoice$"))
+            .respond_with(
+                ResponseTemplate::new(502).set_body_json(
+                    serde_json::json!({ "ok": true, "result": { "message_id": 42 } }),
+                ),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let delivery = forced_voice_delivery_channel(&mock_server)
+            .await
+            .send_with_delivery(&SendMessage::new(FORCED_VOICE_TEXT, "123").force_voice())
+            .await
+            .expect("a contradictory 502 receipt is uncertain, not confirmed delivery");
+        assert_eq!(delivery, SendDelivery::Unconfirmed);
+        assert_forced_voice_upload_attempted(&mock_server).await;
+    }
+
+    async fn assert_forced_voice_upload_attempted(mock_server: &wiremock::MockServer) {
+        let requests = mock_server.received_requests().await.unwrap();
+        let tts_hits = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/v1/audio/speech"))
+            .count();
+        let send_voice = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/sendVoice"))
+            .count();
+        assert!(
+            tts_hits >= 1,
+            "the voice path must reach TTS before classifying the upload receipt"
+        );
+        assert!(
+            send_voice >= 1,
+            "the voice path must upload before classifying the Telegram receipt"
+        );
     }
 
     /// Contract proof for the other direction: when the agent routes a reply to

@@ -1696,6 +1696,66 @@ mod tests {
         );
     }
 
+    struct FailedDeliveryChannel;
+
+    impl Attributable for FailedDeliveryChannel {
+        fn role(&self) -> Role {
+            Role::Channel(ChannelKind::Webhook)
+        }
+        fn alias(&self) -> &str {
+            "failed"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for FailedDeliveryChannel {
+        fn name(&self) -> &str {
+            "telegram.default"
+        }
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            anyhow::bail!("voice delivery failed")
+        }
+        async fn send_with_delivery(&self, _message: &SendMessage) -> anyhow::Result<SendDelivery> {
+            anyhow::bail!("voice delivery failed")
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_send_does_not_record_failed_delivery() {
+        let mut groups = HashMap::new();
+        groups.insert(
+            "g1".to_string(),
+            pg_with_peers("telegram", &["elisa"], &["@amaury"]),
+        );
+        let (tool, routing) = make_tool(
+            vec![(
+                "telegram.default",
+                Arc::new(FailedDeliveryChannel) as Arc<dyn Channel>,
+            )],
+            groups,
+        );
+
+        let result = tool
+            .execute(json!({
+                "target": "telegram.default",
+                "body": "Hello"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(
+            routing.lock().unwrap().immediate_sends.is_empty(),
+            "a failed send must not arm the duplicate guard"
+        );
+    }
+
     #[tokio::test]
     async fn immediate_send_inherits_turn_reply_identity_for_originating_recipient() {
         let ch = Arc::new(StubChannel::new("telegram.default"));

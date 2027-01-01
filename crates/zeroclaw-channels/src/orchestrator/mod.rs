@@ -34624,6 +34624,152 @@ runtime_profile = "hinted"
         }
     }
 
+    /// A known TTS failure must fail `send_via`, record no receipt, and still
+    /// deliver a different ordinary reply.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_send_via_reports_known_tts_failure_and_keeps_ordinary_reply() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::OutputModality::Voice;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        const VOICE_BODY: &str = "This is a substantive reply long enough to produce a voice note.";
+        const FINAL_TEXT: &str = "The voice note failed, so here is the ordinary reply instead.";
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/speech"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("tts failed"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/botfake-token/sendVoice"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 42}})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/botfake-token/sendMessage"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 42}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "test-agent".into(),
+            AliasedAgentConfig {
+                tts_provider: "openai.default".into(),
+                channels: vec!["telegram.test".into()],
+                ..Default::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "default".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("test".into()),
+                    model: Some("tts-1".into()),
+                    uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                    voice: Some("alloy".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let channel: Arc<dyn Channel> = Arc::new(
+            crate::telegram::TelegramChannel::new(
+                "fake-token".into(),
+                "test",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_api_base(server.uri())
+            .with_tts(&config),
+        );
+        let observer = Arc::new(RecordingObserver::default());
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            Arc::new(SendViaBodyModelProvider {
+                body: VOICE_BODY,
+                final_text: FINAL_TEXT,
+            }),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            observer.clone(),
+            vec![send_via_tool_for_modality(channel.clone(), Voice)],
+        );
+        let runtime = Arc::get_mut(&mut ctx).unwrap();
+        runtime.channels_by_name = Arc::new(HashMap::from([("test-channel".into(), channel)]));
+        runtime.show_tool_calls = false;
+        runtime.ack_reactions = false;
+        process_channel_message(
+            ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let send_via = observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                ObserverEvent::ToolCall {
+                    tool,
+                    success,
+                    result,
+                    ..
+                } if tool == "send_via" => Some((*success, result.clone())),
+                _ => None,
+            })
+            .expect("send_via must complete");
+        assert!(
+            !send_via.0,
+            "a known synthesis failure must make send_via report failure"
+        );
+        let result = send_via.1.unwrap_or_default();
+        assert!(
+            result.contains("voice delivery failed"),
+            "send_via must return a sanitized failure, got {result}"
+        );
+        assert!(
+            !result.contains("tts failed") && !result.contains("500"),
+            "send_via must not leak the TTS provider body, got {result}"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let tts_hits = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/v1/audio/speech"))
+            .count();
+        assert!(
+            tts_hits >= 1,
+            "the failed send_via must reach the TTS 500 mock rather than fail earlier"
+        );
+        let ordinary = requests.iter().any(|request| {
+            request.url.path().ends_with("/sendMessage")
+                && String::from_utf8_lossy(&request.body).contains(FINAL_TEXT)
+        });
+        assert!(
+            ordinary,
+            "the ordinary reply must still be delivered after the failed voice send"
+        );
+        server.verify().await;
+    }
+
     /// The first send is always text. Only a real attachment needs a second request.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
