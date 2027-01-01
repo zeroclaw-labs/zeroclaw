@@ -973,8 +973,10 @@ fn build_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
     headers
 }
 
-/// Extract text content from an iLink message's item_list.
-fn extract_text_from_items(items: &[serde_json::Value]) -> String {
+/// The first text or voice body in an iLink message's item_list, with the
+/// quoted message a text reply carries. Quoted context is kept apart so the
+/// sender's own words can be classified on their own.
+fn first_text_item(items: &[serde_json::Value]) -> Option<(&str, Option<&serde_json::Value>)> {
     for item in items {
         let item_type = item
             .get("type")
@@ -988,12 +990,7 @@ fn extract_text_from_items(items: &[serde_json::Value]) -> String {
                     .and_then(|ti| ti.get("text"))
                     .and_then(|t| t.as_str())
                 {
-                    // Handle ref_msg (quoted message)
-                    let ref_prefix = item
-                        .get("ref_msg")
-                        .map(quoted_message_prefix)
-                        .unwrap_or_default();
-                    return format!("{ref_prefix}{text}");
+                    return Some((text, item.get("ref_msg")));
                 }
             }
             ITEM_TYPE_VOICE => {
@@ -1004,18 +1001,37 @@ fn extract_text_from_items(items: &[serde_json::Value]) -> String {
                     .and_then(|t| t.as_str())
                     && !text.is_empty()
                 {
-                    return text.to_string();
+                    return Some((text, None));
                 }
             }
             _ => {}
         }
     }
-    String::new()
+    None
+}
+
+/// The sender's own text or voice transcript, without any quoted context.
+/// Commands such as `/bind` are recognized on this text only.
+fn sender_text_from_items(items: &[serde_json::Value]) -> String {
+    first_text_item(items)
+        .map(|(text, _)| text.to_string())
+        .unwrap_or_default()
+}
+
+/// Extract text content from an iLink message's item_list, prefixed with the
+/// quoted message when the text is a reply.
+fn extract_text_from_items(items: &[serde_json::Value]) -> String {
+    match first_text_item(items) {
+        Some((text, Some(ref_msg))) => format!("{}{text}", quoted_message_prefix(ref_msg)),
+        Some((text, None)) => text.to_string(),
+        None => String::new(),
+    }
 }
 
 /// Build the `[引用: ...]` prefix for a quoted message from its summary title
 /// and, when the quoted item is text or voice, its body. Quoted media has no
-/// body here; it is picked up as an attachment instead.
+/// body here; it is picked up as an attachment instead. Only one level is
+/// rendered: a quote inside the quoted item is not expanded again.
 fn quoted_message_prefix(ref_msg: &serde_json::Value) -> String {
     let mut parts = Vec::new();
     if let Some(title) = ref_msg
@@ -1026,7 +1042,7 @@ fn quoted_message_prefix(ref_msg: &serde_json::Value) -> String {
         parts.push(title.to_string());
     }
     if let Some(item) = ref_msg.get("message_item") {
-        let body = extract_text_from_items(std::slice::from_ref(item));
+        let body = sender_text_from_items(std::slice::from_ref(item));
         if !body.is_empty() {
             parts.push(body);
         }
@@ -3362,6 +3378,9 @@ impl Channel for WeChatChannel {
                     items: Vec<serde_json::Value>,
                     message_id: String,
                     text: String,
+                    /// The sender's own text, without quoted context; the
+                    /// pairing decision is made on this alone.
+                    command_text: String,
                     timestamp: u64,
                     context_token: Option<String>,
                 },
@@ -3380,7 +3399,9 @@ impl Channel for WeChatChannel {
                 Unauthorized {
                     from_user_id: String,
                     message_id: String,
-                    text: String,
+                    /// The sender's own text, without quoted context. It is
+                    /// only read for a pairing command, never delivered.
+                    command_text: String,
                     context_token: Option<String>,
                 },
                 /// A control message or empty message that has already been
@@ -3427,6 +3448,10 @@ impl Channel for WeChatChannel {
                 let message_id = inbound_message_id(msg, &cursor, message_index);
 
                 let text = extract_text_from_items(&items);
+                // Only the sender's own words can issue a command; a quoted
+                // message placed ahead of them must not hide or forge one.
+                let command_text = sender_text_from_items(&items);
+                let is_bind_command = Self::extract_bind_code(&command_text).is_some();
 
                 // Resolve current authorization from the canonical peer
                 // configuration. A prior `/bind` from this sender in the
@@ -3436,7 +3461,7 @@ impl Channel for WeChatChannel {
                 // runs, before crossing the CDN/workspace trust boundary.
                 let currently_authorized = self.is_user_allowed(from_user_id);
                 let may_be_authorized_by_staged_bind = staged_bind_senders.contains(from_user_id);
-                if currently_authorized && Self::extract_bind_code(&text).is_some() {
+                if currently_authorized && is_bind_command {
                     // A held batch can be replayed after its bind already
                     // succeeded but before the attachment and cursor commit.
                     // Treat that replayed control message as a no-op for the
@@ -3452,13 +3477,13 @@ impl Channel for WeChatChannel {
                     continue;
                 }
                 if !currently_authorized && !may_be_authorized_by_staged_bind {
-                    if Self::extract_bind_code(&text).is_some() {
+                    if is_bind_command {
                         staged_bind_senders.insert(from_user_id.to_string());
                     }
                     staged.push(StagedInbound::Unauthorized {
                         from_user_id: from_user_id.to_string(),
                         message_id,
-                        text,
+                        command_text,
                         context_token: reply_context_token,
                     });
                     continue;
@@ -3481,6 +3506,7 @@ impl Channel for WeChatChannel {
                         items,
                         message_id,
                         text,
+                        command_text,
                         timestamp,
                         context_token: reply_context_token,
                     });
@@ -3534,7 +3560,7 @@ impl Channel for WeChatChannel {
                         StagedInbound::Unauthorized {
                             from_user_id,
                             message_id,
-                            text,
+                            command_text,
                             context_token,
                         } => {
                             if !self
@@ -3542,7 +3568,7 @@ impl Channel for WeChatChannel {
                                     &cursor,
                                     &from_user_id,
                                     &message_id,
-                                    &text,
+                                    &command_text,
                                     context_token.as_deref(),
                                 )
                                 .await
@@ -3555,6 +3581,7 @@ impl Channel for WeChatChannel {
                             items,
                             message_id,
                             text,
+                            command_text,
                             timestamp,
                             context_token,
                         } => {
@@ -3568,7 +3595,7 @@ impl Channel for WeChatChannel {
                                         &cursor,
                                         &from_user_id,
                                         &message_id,
-                                        &text,
+                                        &command_text,
                                         context_token.as_deref(),
                                     )
                                     .await
@@ -3578,7 +3605,7 @@ impl Channel for WeChatChannel {
                                 continue;
                             }
 
-                            if Self::extract_bind_code(&text).is_some() {
+                            if Self::extract_bind_code(&command_text).is_some() {
                                 // Preserve control classification across a
                                 // same-batch authorization transition. A
                                 // later `/bind` must not become agent input
@@ -4952,6 +4979,25 @@ mod tests {
     }
 
     #[test]
+    fn extract_text_renders_only_one_level_of_nested_quotes() {
+        let items = vec![serde_json::json!({
+            "type": 1,
+            "text_item": { "text": "agreed" },
+            "ref_msg": {
+                "message_item": {
+                    "type": 1,
+                    "text_item": { "text": "me too" },
+                    "ref_msg": {
+                        "title": "Bob",
+                        "message_item": { "type": 1, "text_item": { "text": "lunch?" } }
+                    }
+                }
+            }
+        })];
+        assert_eq!(extract_text_from_items(&items), "[引用: me too]\nagreed");
+    }
+
+    #[test]
     fn extract_text_with_quoted_media_keeps_title_only() {
         let items = vec![serde_json::json!({
             "type": 1,
@@ -5850,6 +5896,141 @@ mod tests {
 
         let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
         assert!(duplicate.is_err(), "post-bind message must deliver once");
+        assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// A `/bind` sent as a reply to an untitled quote must still be read as a
+    /// command: the quoted text goes ahead of the reply in agent input, but
+    /// only the sender's own words are classified. A later quoted `/bind` in
+    /// the same batch stays a control, while ordinary replies keep their
+    /// quoted text or transcript.
+    #[tokio::test]
+    async fn listen_pairs_quoted_bind_and_keeps_quoted_context_for_replies() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+
+        let quoted_text = serde_json::json!({
+            "title": "",
+            "message_item": { "type": 1, "text_item": { "text": "send me your code" } }
+        });
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")},
+                        "ref_msg": quoted_text
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "/bind another-code"},
+                        "ref_msg": quoted_text
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 3,
+                    "create_time_ms": 1_700_000_002_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "what does this mean?"},
+                        "ref_msg": quoted_text
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 4,
+                    "create_time_ms": 1_700_000_003_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "ok"},
+                        "ref_msg": {
+                            "message_item": { "type": 3, "voice_item": { "text": "call me back" } }
+                        }
+                    }]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        let mut contents = Vec::new();
+        for _ in 0..2 {
+            let delivered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("timed out waiting for a quoted reply")
+                .expect("listener closed before the quoted replies");
+            assert_eq!(delivered.sender, "new_user");
+            contents.push(delivered.content);
+        }
+        assert_eq!(
+            contents,
+            [
+                "[引用: send me your code]\nwhat does this mean?",
+                "[引用: call me back]\nok",
+            ]
+        );
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()],
+            "a quoted /bind must pair the sender"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                .await
+                .is_err(),
+            "neither quoted /bind may reach the agent"
+        );
         assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
 
         handle.abort();
