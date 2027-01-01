@@ -3154,70 +3154,48 @@ async fn run_tool_call_loop_scoped<'a>(
         // prompt framing. Rebuild after each whole-turn drop without invoking
         // the hook again. The soft target never makes the newest turn droppable;
         // only the model's capacity can reject its final retained population.
-        let history_len_before = turn_state.history.len();
-        let crumb_before = turn_state.crumb_present;
         let tokens_before_dispatch = dispatch_tokens(reported_population_estimated);
-        let post_hook_had_crumb = crumb_before;
-        let original_body_start = turn_state
-            .history
-            .iter()
-            .take_while(|m| m.is_system())
-            .count()
-            + usize::from(crumb_before);
-        let crumb_row = original_body_start.checked_sub(1).filter(|_| crumb_before);
-        let crumb_content_before =
-            crumb_row.and_then(|row| turn_state.history.get(row).map(|m| m.content.clone()));
-        // The gate attempts a whole-turn trim of the durable history but does
-        // not itself decide Trimmed vs. Floor for the client-visible event:
-        // a dropped turn can carry a disproportionate share of the measured
-        // population (e.g. a large multimodal attachment), so only the
-        // rebuilt post-hook request re-measured below is authoritative. A
-        // floor is fatal only when the rebuilt request exceeds model capacity.
-        // A newest turn above the proactive target can still be dispatched.
-        let mut trim_result = surface_oversized_dispatch_if_needed(
-            injected_memory_preamble,
-            turn_state.history,
-            &mut turn_state.crumb_present,
-            tokens_before_dispatch,
-            trim_budget,
-        );
-        *history_has_trim_breadcrumb = turn_state.crumb_present;
-        let history_was_trimmed = turn_state.history.len() != history_len_before
-            || turn_state.crumb_present != crumb_before;
-        if history_was_trimmed && hook_structural_mutation {
-            // The rebuild below reconstructs the post-hook request by
-            // trimming `post_hook_snapshot` as if everything past
-            // `pre_hook_messages.len()` were a hook-appended suffix and
-            // everything before it were the untouched, in-place durable
-            // prefix. A hook that inserted, removed, reordered, or rewrote an
-            // existing message breaks that assumption: the durable turn
-            // count the rebuild targets would no longer correspond to the
-            // actual post-hook message positions, so a whole-turn drop could
-            // retain a message the durable history already discarded, or
-            // discard one it retained. There is no way to reconstruct the
-            // correct request here without re-invoking the hook, which would
-            // break its exactly-once-per-request contract. Fail the turn
-            // explicitly instead of dispatching a request whose retained
-            // content no longer matches the durable, trimmed history.
-            return Err(anyhow::Error::msg(crate::i18n::get_required_cli_string(
-                "turn-context-hook-mutation-unsafe-error",
-            )));
-        }
-        if history_was_trimmed {
-            // Recount the prepared population after every removal. A raw
-            // estimate cannot predict the contribution of an image or hook
-            // suffix, so it must not choose several drops ahead of this check.
-            let mut total_dropped_messages = trim_result.dropped_messages;
+        if trim_budget != 0 && tokens_before_dispatch > trim_budget as u64 {
+            // Trial drops do not belong in the transcript until the rebuilt
+            // request is admitted. An unsendable floor cannot justify losing
+            // otherwise usable history.
+            let crumb_before = turn_state.crumb_present;
+            let mut candidate_history = turn_state.history.clone();
+            let mut candidate_crumb = crumb_before;
+            let mut candidate_preamble = injected_memory_preamble.clone();
+            let original_body_start = turn_state
+                .history
+                .iter()
+                .take_while(|m| m.is_system())
+                .count()
+                + usize::from(crumb_before);
+            let crumb_row = original_body_start.checked_sub(1).filter(|_| crumb_before);
+            let mut trim_result = surface_oversized_dispatch_if_needed(
+                &mut candidate_preamble,
+                &mut candidate_history,
+                &mut candidate_crumb,
+                tokens_before_dispatch,
+                trim_budget,
+            );
             let mut dropped_turns = usize::from(trim_result.dropped_messages > 0);
-            let mut tokens_after_dispatch = tokens_before_dispatch;
-            let max_iterations = crate::agent::history_trim::count_turns(turn_state.history) + 1;
+            let mut total_dropped_messages = trim_result.dropped_messages;
+            if total_dropped_messages > 0 && hook_structural_mutation {
+                // The rebuild can map an untouched prefix and an appended
+                // hook suffix, but not arbitrary rewrites. Running the hook
+                // again would violate its exactly-once contract.
+                return Err(anyhow::Error::msg(crate::i18n::get_required_cli_string(
+                    "turn-context-hook-mutation-unsafe-error",
+                )));
+            }
             // A trim inside a breadcrumb-context scope rewrites an existing
             // breadcrumb; the post-hook request carries the durable one.
             let refreshed_crumb = crumb_row
-                .and_then(|row| turn_state.history.get(row))
-                .filter(|crumb| crumb_content_before.as_deref() != Some(crumb.content.as_str()))
-                .cloned();
-            for _ in 0..max_iterations {
+                .and_then(|row| candidate_history.get(row).zip(turn_state.history.get(row)))
+                .filter(|(candidate, before)| candidate.content != before.content)
+                .map(|(candidate, _)| candidate.clone());
+            // Recount after each drop: a raw history estimate cannot predict
+            // the contribution of prepared media or the hook suffix.
+            while trim_result.outcome == PreDispatchOutcome::Trimmed {
                 // Wire roles cannot identify turns: prompt-mode results are
                 // plain user messages. Remove precisely the durable source
                 // span, preserving prepared media and the hook suffix.
@@ -3235,7 +3213,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 // If the durable trim inserted a fresh breadcrumb, mirror it
                 // in the post-hook request so the dispatched population
                 // matches the persisted history.
-                if !post_hook_had_crumb && turn_state.crumb_present {
+                if !crumb_before && candidate_crumb {
                     crate::agent::history_trim::insert_breadcrumb_deduped(
                         &mut trimmed_post_hook,
                         false,
@@ -3246,7 +3224,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 trimmed_post_hook.extend(hook_suffix.iter().cloned());
                 refresh_prompt_anchor(&mut trimmed_post_hook, use_native_tools);
                 refresh_scoped_tool_protocol_prompt(
-                    turn_state.history,
+                    &mut candidate_history,
                     &mut trimmed_post_hook,
                     use_native_tools,
                 );
@@ -3259,8 +3237,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         use_native_tools,
                         strict_tool_parsing,
                         max_system_prompt_chars,
-                        turn_state
-                            .history
+                        candidate_history
                             .iter()
                             .find(|message| message.role == "system")
                             .map(|message| message.content.as_str()),
@@ -3274,143 +3251,98 @@ async fn run_tool_call_loop_scoped<'a>(
                 reported_population_estimated =
                     crate::agent::history::estimate_history_tokens(&provider_request_messages)
                         + tool_schema_tokens;
-                tokens_after_dispatch = dispatch_tokens(reported_population_estimated);
+                let tokens_after_dispatch = dispatch_tokens(reported_population_estimated);
                 if tokens_after_dispatch <= trim_budget as u64 {
-                    break;
-                }
-                if trim_result.outcome == PreDispatchOutcome::Floor {
-                    // The prior call already found no droppable whole turn;
-                    // re-running it would repeat the same no-op decision.
                     break;
                 }
                 // Still over budget on the authoritative rebuilt count: try
                 // to drop another whole turn using that count, not the stale
                 // heuristic that decided the previous round stopped early.
-                let before_len = turn_state.history.len();
-                let before_crumb = turn_state.crumb_present;
                 trim_result = surface_oversized_dispatch_if_needed(
-                    injected_memory_preamble,
-                    turn_state.history,
-                    &mut turn_state.crumb_present,
+                    &mut candidate_preamble,
+                    &mut candidate_history,
+                    &mut candidate_crumb,
                     tokens_after_dispatch,
                     trim_budget,
                 );
-                *history_has_trim_breadcrumb = turn_state.crumb_present;
                 total_dropped_messages += trim_result.dropped_messages;
                 dropped_turns += usize::from(trim_result.dropped_messages > 0);
-                let dropped_more = turn_state.history.len() != before_len
-                    || turn_state.crumb_present != before_crumb;
-                if !dropped_more {
-                    break;
-                }
             }
+            let tokens_after_dispatch = dispatch_tokens(reported_population_estimated);
             let exceeds_model_window = tokens_after_dispatch > model_context_window as u64;
-            let event_budget = if exceeds_model_window {
-                model_context_window
-            } else {
-                trim_budget
-            };
-            trim_result.dropped_messages = total_dropped_messages;
-            if trim_result.dropped_messages > 0
-                && let Some(reported) = reported_for_route
-            {
-                record_reported_budget_trim(
-                    reported,
-                    tokens_before_dispatch,
-                    trim_budget,
-                    trim_result.dropped_messages,
-                    trim_result.kept_turns,
-                );
-            }
-            record_dispatch_trim(
-                (active_model_provider_name, provider_request_model),
-                &trim_result,
-                dropped_turns,
-                trim_budget,
-                tokens_before_dispatch,
-                tokens_after_dispatch,
-                dispatch_token_source,
-            );
-            if let Some(tx) = event_tx.as_ref() {
-                let _ = tx
-                    .send(TurnEvent::HistoryTrimmed {
-                        dropped_messages: trim_result.dropped_messages,
+            if total_dropped_messages > 0 || exceeds_model_window {
+                let (event_budget, event_tokens_after) = if exceeds_model_window {
+                    dropped_turns = 0;
+                    trim_result.dropped_messages = 0;
+                    trim_result.kept_turns =
+                        crate::agent::history_trim::count_turns(turn_state.history)
+                            .saturating_sub(usize::from(crumb_before));
+                    (model_context_window, tokens_before_dispatch)
+                } else {
+                    *turn_state.history = candidate_history;
+                    turn_state.crumb_present = candidate_crumb;
+                    *history_has_trim_breadcrumb = candidate_crumb;
+                    *injected_memory_preamble = candidate_preamble;
+                    trim_result.dropped_messages = total_dropped_messages;
+                    if let Some(reported) = reported_for_route {
+                        record_reported_budget_trim(
+                            reported,
+                            tokens_before_dispatch,
+                            trim_budget,
+                            trim_result.dropped_messages,
+                            trim_result.kept_turns,
+                        );
+                    }
+                    record_dispatch_trim(
+                        (active_model_provider_name, provider_request_model),
+                        &trim_result,
                         dropped_turns,
+                        trim_budget,
+                        tokens_before_dispatch,
+                        tokens_after_dispatch,
+                        dispatch_token_source,
+                    );
+                    (trim_budget, tokens_after_dispatch)
+                };
+                let reason = crate::i18n::get_required_cli_string("history-trim-reason-budget");
+                if let Some(tx) = event_tx.as_ref() {
+                    let _ = tx
+                        .send(TurnEvent::HistoryTrimmed {
+                            dropped_messages: trim_result.dropped_messages,
+                            dropped_turns,
+                            kept_turns: trim_result.kept_turns,
+                            reason: reason.clone(),
+                            token_budget: Some(event_budget as u64),
+                            tokens_before: Some(tokens_before_dispatch),
+                            tokens_after: Some(event_tokens_after),
+                            tokens_before_source: Some(dispatch_token_source),
+                            tokens_after_source: Some(dispatch_token_source),
+                            unsatisfiable_floor: exceeds_model_window.then_some(true),
+                            retained_context: Some(retained_context_snapshot(
+                                injected_memory_preamble,
+                                turn_state.history,
+                                turn_state.crumb_present,
+                            )),
+                        })
+                        .await;
+                }
+                observer.record_event(
+                    &zeroclaw_api::observability_traits::ObserverEvent::HistoryTrimmed {
+                        dropped_messages: trim_result.dropped_messages,
                         kept_turns: trim_result.kept_turns,
-                        reason: crate::i18n::get_required_cli_string("history-trim-reason-budget"),
+                        reason,
+                        channel: None,
+                        agent_alias: agent_alias.map(str::to_string),
+                        turn_id: Some(turn_id.to_string()),
                         token_budget: Some(event_budget as u64),
                         tokens_before: Some(tokens_before_dispatch),
-                        tokens_after: Some(tokens_after_dispatch),
+                        tokens_after: Some(event_tokens_after),
                         tokens_before_source: Some(dispatch_token_source),
                         tokens_after_source: Some(dispatch_token_source),
                         unsatisfiable_floor: exceeds_model_window.then_some(true),
-                        retained_context: Some(retained_context_snapshot(
-                            injected_memory_preamble,
-                            turn_state.history,
-                            turn_state.crumb_present,
-                        )),
-                    })
-                    .await;
+                    },
+                );
             }
-            observer.record_event(
-                &zeroclaw_api::observability_traits::ObserverEvent::HistoryTrimmed {
-                    dropped_messages: trim_result.dropped_messages,
-                    kept_turns: trim_result.kept_turns,
-                    reason: crate::i18n::get_required_cli_string("history-trim-reason-budget"),
-                    channel: None,
-                    agent_alias: agent_alias.map(str::to_string),
-                    turn_id: Some(turn_id.to_string()),
-                    token_budget: Some(event_budget as u64),
-                    tokens_before: Some(tokens_before_dispatch),
-                    tokens_after: Some(tokens_after_dispatch),
-                    tokens_before_source: Some(dispatch_token_source),
-                    tokens_after_source: Some(dispatch_token_source),
-                    unsatisfiable_floor: exceeds_model_window.then_some(true),
-                },
-            );
-        } else if trim_result.outcome == PreDispatchOutcome::Floor
-            && tokens_before_dispatch > model_context_window as u64
-        {
-            // No droppable whole turn remained at all — the durable history
-            // and rebuilt request are identical, so the gate's measured
-            // population is already the authoritative count.
-            if let Some(tx) = event_tx.as_ref() {
-                let _ = tx
-                    .send(TurnEvent::HistoryTrimmed {
-                        dropped_messages: 0,
-                        dropped_turns: 0,
-                        kept_turns: trim_result.kept_turns,
-                        reason: crate::i18n::get_required_cli_string("history-trim-reason-budget"),
-                        token_budget: Some(model_context_window as u64),
-                        tokens_before: Some(tokens_before_dispatch),
-                        tokens_after: Some(tokens_before_dispatch),
-                        tokens_before_source: Some(dispatch_token_source),
-                        tokens_after_source: Some(dispatch_token_source),
-                        unsatisfiable_floor: Some(true),
-                        retained_context: Some(retained_context_snapshot(
-                            injected_memory_preamble,
-                            turn_state.history,
-                            turn_state.crumb_present,
-                        )),
-                    })
-                    .await;
-            }
-            observer.record_event(
-                &zeroclaw_api::observability_traits::ObserverEvent::HistoryTrimmed {
-                    dropped_messages: 0,
-                    kept_turns: trim_result.kept_turns,
-                    reason: crate::i18n::get_required_cli_string("history-trim-reason-budget"),
-                    channel: None,
-                    agent_alias: agent_alias.map(str::to_string),
-                    turn_id: Some(turn_id.to_string()),
-                    token_budget: Some(model_context_window as u64),
-                    tokens_before: Some(tokens_before_dispatch),
-                    tokens_after: Some(tokens_before_dispatch),
-                    tokens_before_source: Some(dispatch_token_source),
-                    tokens_after_source: Some(dispatch_token_source),
-                    unsatisfiable_floor: Some(true),
-                },
-            );
         }
         let retained_tokens = dispatch_tokens(reported_population_estimated);
         if retained_tokens > model_context_window as u64 {

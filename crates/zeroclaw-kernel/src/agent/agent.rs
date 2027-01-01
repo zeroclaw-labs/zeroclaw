@@ -10874,6 +10874,112 @@ mod tests {
         (agent, requests, executions)
     }
 
+    async fn check_context_window_refusal_history(streaming: bool) {
+        use zeroclaw_config::schema::{ModelContextWindowSource, ResolvedContextLimits};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let oversized = "newest user message ".repeat(2_000);
+        for window in [8_192, 32_768] {
+            let (mut agent, requests, _) = round_agent(
+                vec![
+                    round_response("previous answer", &[], 10),
+                    round_response("next answer", &[], 10),
+                ],
+                streaming,
+                true,
+                None,
+            );
+            agent.workspace_dir = workspace.path().to_path_buf();
+            agent.agent_workspace_dir = workspace.path().to_path_buf();
+            agent.context_limits_resolver = Some(Arc::new(move |_, _| ResolvedContextLimits {
+                model_context_window: window,
+                context_token_budget: 8_000,
+                model_context_window_source: ModelContextWindowSource::Configured,
+            }));
+
+            assert_eq!(
+                agent.turn("previous question").await.unwrap(),
+                "previous answer"
+            );
+            assert_eq!(requests.lock().len(), 1);
+            let generation = agent.history_trim_generation();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+            let result = if streaming {
+                agent
+                    .turn_streamed(&oversized, tx, None)
+                    .await
+                    .map(|(text, _)| text)
+            } else {
+                agent.turn(&oversized).await
+            };
+            let retained = |text: &str| {
+                agent.history().iter().any(|entry| {
+                    matches!(entry, ConversationMessage::Chat(message) if message.content.contains(text))
+                })
+            };
+            let trims: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    TurnEvent::HistoryTrimmed {
+                        dropped_messages,
+                        kept_turns,
+                        unsatisfiable_floor,
+                        ..
+                    } => Some((dropped_messages, kept_turns, unsatisfiable_floor)),
+                    _ => None,
+                })
+                .collect();
+
+            if window == 8_192 {
+                let error = result.expect_err("the newest turn on its own exceeds the window");
+                let exceeded = crate::agent::context_window_exceeded_from_error(&error).unwrap();
+                assert_eq!(exceeded.model_context_window, window);
+                assert!(exceeded.estimated_tokens > window);
+                assert_eq!(
+                    requests.lock().len(),
+                    1,
+                    "the refused turn must not dispatch"
+                );
+                assert!(retained("previous question"));
+                assert!(retained("previous answer"));
+                assert!(!agent.history_has_trim_breadcrumb());
+                assert_eq!(agent.history_trim_generation(), generation);
+                if streaming {
+                    assert_eq!(trims, [(0, 2, Some(true))]);
+                }
+            } else {
+                assert_eq!(result.unwrap(), "next answer");
+                let requests = requests.lock();
+                assert_eq!(requests.len(), 2);
+                assert!(
+                    requests[1]
+                        .1
+                        .iter()
+                        .any(|m| m.content.contains("newest user message"))
+                );
+                assert!(!requests[1].1.iter().any(|m| {
+                    m.content.contains("previous question") || m.content.contains("previous answer")
+                }));
+                assert!(!retained("previous question"));
+                assert!(!retained("previous answer"));
+                assert!(agent.history_has_trim_breadcrumb());
+                assert!(agent.history_trim_generation() > generation);
+                if streaming {
+                    assert!(trims.contains(&(2, 1, None)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_window_refusal_preserves_history() {
+        check_context_window_refusal_history(false).await;
+    }
+
+    #[tokio::test]
+    async fn context_window_refusal_preserves_history_when_streaming() {
+        check_context_window_refusal_history(true).await;
+    }
+
     #[tokio::test]
     async fn single_tool_rounds_trim_preserves_host_prompt_and_private_suffix() {
         use zeroclaw_api::model_provider::ToolRoundPolicy;
