@@ -1,6 +1,6 @@
 # ZeroClaw v0.9.2
 
-ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **611 commits** from **131 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
+ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **621 commits** from **132 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
 
 ## In brief
 
@@ -182,7 +182,7 @@ The config file format has not changed, but these setups need a change or a chec
 ### Documentation
 
 - New pages for [scheduled jobs](https://docs.zeroclaw.com/v0.9.2/en/agents/scheduled-jobs.html) (#13143), session prompts, Microsoft Teams, Zulip and XMPP.
-- The comparison with OpenClaw and Hermes Agent is up to date (#13173). Setup guides and generated CLI links are corrected (#12522).
+- The comparison with OpenClaw and Hermes Agent is up to date (#13173), and now covers voice, hardware, sandboxes and built-in tools (#13639). Setup guides and generated CLI links are corrected (#12522).
 - Guides cover embedding query prefixes (#12735), WhatsApp voice notes (#11056), what Keenable keeps (#13156), a Tsubasa provider recipe (#11674), output budgets for custom providers (#13857, closes #13788) and settings that have no effect (#13144). MCP examples cover Health Vietnam (#13527) and Magic Hour (#13688).
 
 ### For Rust library users and contributors
@@ -267,6 +267,7 @@ The config file format has not changed, but these setups need a change or a chec
 | Channels | A message added while a chat is being reloaded is kept (#13605, closes #12279) |
 | Channels | The cost of deciding whether to reply is recorded (#12814, closes #8831, #10782) |
 | Channels | The trimmed-history marker stays in step (#13145, closes #13119), and state files survive a reload (#13542, closes #13540) |
+| Channels | One Telegram chat finishing no longer stops the typing indicator in another (#13922) |
 | Channels | Telegram recovers from stalled requests (#13519, closes #11608), stops retrying hopeless transcriptions (#11601, closes #10863) and accepts `/command@bot` (#13752) |
 | Channels | Matrix approvals appear in the thread (#12224), and the quoted original is removed from replies while quotes you write are kept (#13753, #13792, closes #13791) |
 | Channels | Slack code blocks survive splitting (#13707), and `<`, `>` and `&` arrive as typed (#13755) |
@@ -281,6 +282,7 @@ The config file format has not changed, but these setups need a change or a chec
 | Channels | Lark shows names in place of `@_user_1` (#13754) and keeps code blocks whole across cards (#13829). DingTalk reads voice messages (#13869) |
 | Channels | X (Twitter) no longer answers old mentions after a restart (#13890) |
 | Channels | Channel checks no longer post a test message to WeCom groups (#13661, closes #9665) |
+| Channels | A final reply isn't sent again when `send_via` already delivered the same text to the same place, and a failed Telegram voice message is reported (#13659, closes #9718) |
 | Channels | Attachment paths are checked before the file system is touched (#13215, closes #12126) |
 | Cron | The scheduler keeps polling while jobs run (#12511, closes #12489) |
 | Cron | Cron tools deliver to Nostr (#13720), and heartbeats to Feishu (#13820) |
@@ -293,14 +295,19 @@ The config file format has not changed, but these setups need a change or a chec
 | Dashboard | Dictation doesn't send a draft you're editing (#12634, closes #12632) |
 | Dashboard | A generated title doesn't land on a reset chat (#13281, closes #13246), and empty chats stay out of the list (#13666, closes #13663) |
 | Dashboard | The Sessions list updates when a chat turn ends (#13793), and new SOP steps get their own number (#13723, closes #13722) |
+| Dashboard | Open menus in settings forms no longer hide behind the Save bar (#13916) |
+| Dashboard | The reload banner names a command that exists when you're connected from another machine (#13936, closes #13898) |
 | Dashboard | A suggested alias is always free (#13770) |
 | Dashboard | Plugin settings open (#13003), and speech providers can be deleted (#13459) |
 | Gateway | Start-up messages show `https` when the gateway serves TLS (#13362), and reload notices appear only for real changes (#13579) |
 | ZeroCode | Code in bold or italic text is styled (#13570), and file links no longer redraw the screen constantly (#13489, closes #13486) |
 | ZeroCode | The SOP tab appears only when the daemon supports it (#13640), and signing in again renews the device's stay-signed-in grant (#13821) |
+| ZeroCode | Clicks no longer reach a session behind the quit or reload question (#13781) |
 | RPC and ACP | A rejected video no longer blocks later messages (#13818) |
 | RPC and ACP | A plan that can't be saved is reported (#11572, closes #11020) |
+| RPC and ACP | Reconnecting while an agent is answering returns you to the same conversation instead of starting a second copy, and a conversation open in another dashboard tab says so and offers **Retry** (#13651) |
 | Config | A save or a new pairing no longer drops settings that couldn't be read (#13292) |
+| Config | New installs create `~/.zeroclaw` private to you, so hand edits apply live under a `0002` umask (#13921) |
 | Config | `config set` checks a value before writing it (#10499), and user and permission edits reach the running daemon at once (#11313, closes #10876, #11323), on Windows too (#11805, closes #11325) |
 | Config | Migration reads `[channels_config]` in version 2 files (#13212, closes #13152) |
 | Config | `knowledge_bundles` warns that nothing uses it (#13220, closes #12035) |
@@ -308,6 +315,7 @@ The config file format has not changed, but these setups need a change or a chec
 | CLI | Reports piped to `head` or `grep` end quietly (#13646), and a second daemon explains what is already running (#13656) |
 | CLI | Regional locales such as `fr_FR` use the language's translation (#11774, closes #11773) |
 | Quickstart | Only channels in your build are offered (#13691) |
+| Quickstart | ZeroCode lets you name a channel, so a second Telegram bot can be added (#13650) |
 | Quickstart | Required credentials are asked for (#12865, closes #12773), and a missing editor doesn't stop setup (#12890) |
 | Migration | OpenClaw memory goes to a configured agent (#13183, closes #13172) |
 | Migration | Old version 2 files keep an agent's model and key (#13815) and Feishu reminders (#13817) |
@@ -457,7 +465,7 @@ The config file still uses `schema_version = 4`, and there is nothing to convert
 - **Signing in to an MCP server needs a terminal on the machine that runs ZeroClaw** (#12449). There is no way yet to sign in from the dashboard or a container.
 - **`route_down` doesn't switch models at a spending limit** (#12626). It stops the turn. `warn` writes to the log but shows nothing in the chat (#12628).
 - **One-time codes for `gated_actions` and the emergency stop's tool and domain freezes don't apply to tool calls yet, and there is no `forbidden_commands` setting** (#13331). Use the risk profile's approvals and `allowed_commands`.
-- **Hand edits to `config.toml` don't apply live when its folder is group-writable** (#13356). On systems with a `0002` umask, `~/.zeroclaw` is created that way, and each start logs "Disk config change not applied". Run `chmod 700 ~/.zeroclaw` and restart, or reload the daemon after an edit.
+- **Upgraded installs: hand edits to `config.toml` don't apply live while its folder is group-writable** (#13356). Earlier versions created `~/.zeroclaw` that way on systems with a `0002` umask. New installs get a private folder (#13921), but ZeroClaw doesn't change the mode of an existing one. The log names the folder and the command: run `chmod 700 ~/.zeroclaw` and restart, or reload the daemon after an edit.
 - **The speech-to-speech channel and Goal Mode have settings but don't run yet** (#10430, #11879).
 - **XMPP encryption is the older OMEMO version and works on Linux only.** Its keys are stored in a private file that isn't encrypted (#11847).
 
@@ -498,18 +506,18 @@ The config file still uses `schema_version = 4`, and there is nothing to convert
 
 ## Binary size
 
-These are local `x86_64-unknown-linux-gnu` builds of v0.9.1 and the v0.9.2 source before the version bump (`6cc5549963`), using Rust 1.100.1. Sizes are in bytes. Published archives use target-specific build flags and may differ.
+These are local `x86_64-unknown-linux-gnu` builds of v0.9.1 and the v0.9.2 source before the version bump (`8933b91e61`), using Rust 1.100.1. Sizes are in bytes. Published archives use target-specific build flags and may differ.
 
 The report omits deltas because it could not verify the enabled Cargo features for every compiled dependency. The standard distribution has the same feature list in both releases.
 
 ```text
 before  3dfe4a2932fc  clean
-after   6cc554996375  clean
+after   8933b91e610c  clean
 profile                      before         after        delta   delta %  binary
-agent-runtime              43310584      42172024            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
-foundation                 18512344      15944808            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
-root-default               52721784      52492152            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
-standard-distribution      81850152      82369416            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
+agent-runtime              43310584      42190840            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
+foundation                 18512344      15945384            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
+root-default               52721784      52548728            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
+standard-distribution      81850152      82429320            -         -  not comparable: comparison_inputs missing Cargo enabled-feature evidence -> missing Cargo enabled-feature evidence
 ```
 
 ## Contributors
@@ -643,6 +651,7 @@ standard-distribution      81850152      82369416            -         -  not co
 - @wromansky
 - @xuexiaowengh
 - @yakumo-hx
+- @yanchenko
 - @zhek
 - @ztripez
 
