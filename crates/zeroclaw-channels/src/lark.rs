@@ -6887,6 +6887,9 @@ mod tests {
 
         let partial = make_channel().with_streaming(StreamMode::Partial, 500);
         assert!(partial.supports_draft_updates());
+
+        let default_mode = make_channel().with_streaming(StreamMode::default(), 500);
+        assert!(default_mode.supports_draft_updates());
     }
 
     #[tokio::test]

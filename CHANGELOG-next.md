@@ -17,6 +17,7 @@ The config file format has not changed, but these setups need a change or a chec
 - **Agents that aren't confined to their workspace.** `/mnt`, `/media` and Windows drives are closed by default (#12136), and `allowed_roots` now limits where they can write (#7821).
 - **MCP servers started by ZeroClaw.** They no longer see the daemon's environment variables. List what they need under `env` (#13326).
 - **Spending limits with `mode = "warn"`.** The limit no longer stops the agent. Old config files can contain this line without you having added it (#12500).
+- **Telegram, Discord and Lark replies.** These channels now stream an editable draft by default (`stream_mode = "partial"`). Set `stream_mode = "off"` to keep the previous single-message delivery.
 - **Voice.** `piper` now speaks Piper's own protocol, so an OpenAI-style wrapper has to move to `openai` (#13532). OpenAI speech needs a `model` (#13546).
 - **Chat history in JSONL files.** Dashboard and RPC chats need the SQLite store (#10412).
 - **Precompiled `.cwasm` plugins.** Rebuild them for Wasmtime 48.0.12 (#13635).

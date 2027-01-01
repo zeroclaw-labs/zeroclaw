@@ -8606,6 +8606,17 @@ mod tests {
         .with_streaming(StreamMode::MultiMessage, 1000, 600);
         assert!(multi.supports_draft_updates());
         assert_eq!(multi.multi_message_delay_ms, 600);
+
+        let default_mode = DiscordChannel::new(
+            "t".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            listen_to_bots,
+            mention_only,
+        )
+        .with_streaming(StreamMode::default(), 1000, 600);
+        assert!(default_mode.supports_draft_updates());
     }
 
     #[tokio::test]

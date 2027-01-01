@@ -234,6 +234,10 @@ Build with `channel-lark` for either Lark or Feishu. The root `channel-feishu` f
 
 Quickstart asks for the app's `app_id` and `app_secret` before it stages the alias, and offers `use_feishu` so a Feishu (China) app is pointed at `open.feishu.cn` instead of the international `open.larksuite.com` endpoint.
 
+Replies stream as an editable card by default (`stream_mode = "partial"`); set
+`stream_mode = "off"` for a single final message. `multi_message` is not supported
+and falls back to `off` with a warning.
+
 ## QQ
 
 Tencent's consumer messenger. Bot API access requires developer registration; `[channels.qq.<alias>]` takes the console's `app_id` and `app_secret`.

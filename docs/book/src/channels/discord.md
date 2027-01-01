@@ -113,7 +113,7 @@ search; the bot still replies normally either way.
 
 ## Streaming
 
-{{#streaming channel="Discord" mode="stream_mode" path="channels.discord.<alias>.stream_mode"}}
+{{#streaming channel="Discord" mode="stream_mode" path="channels.discord.<alias>.stream_mode" default="partial"}}
 
 ## Replies that feel natural
 

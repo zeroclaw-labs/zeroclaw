@@ -511,10 +511,11 @@ media-group downloads.
 
 ## Streaming and reasoning
 
-Telegram streams replies via the `stream_mode` setting: `off` (default) posts the
-whole reply once the agent finishes, `partial` posts a draft and edits it in place,
+Telegram streams replies via the `stream_mode` setting: `off` posts the
+whole reply once the agent finishes, `partial` (default) posts a draft and edits it in place,
 and `multi_message` posts each paragraph as its own message. `draft_update_interval_ms`
-paces the edits; raise it if Telegram rate-limits them.
+paces the edits; raise it if Telegram rate-limits them. Set `stream_mode = "off"` to
+keep a single final message.
 
 `stream_reasoning` controls what that draft shows while the model is generating:
 
