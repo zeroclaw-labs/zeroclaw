@@ -614,6 +614,9 @@ pub struct Agent {
     skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
     auto_save: bool,
     memory_session_id: Option<String>,
+    /// Text for the next streamed turn's user message only; see
+    /// [`Agent::set_next_turn_context`].
+    next_turn_context: Option<String>,
     history: Vec<ConversationMessage>,
     /// True only when `history` contains the synthetic trim breadcrumb inserted
     /// by this Agent. User text is never inferred to be synthetic by content.
@@ -1498,6 +1501,7 @@ impl AgentBuilder {
                 self.auto_save.unwrap_or(false)
             },
             memory_session_id: self.memory_session_id,
+            next_turn_context: None,
             history: Vec::new(),
             history_has_trim_breadcrumb: false,
             history_trim_generation: 0,
@@ -2209,11 +2213,24 @@ impl Agent {
             });
         }
 
-        let enriched = self.enrich_user_message(user_message);
+        let enriched = match self.next_turn_context.take() {
+            Some(context) => self.enrich_user_message(&format!("{context}{user_message}")),
+            None => self.enrich_user_message(user_message),
+        };
 
         let user_msg = ConversationMessage::Chat(ChatMessage::user(enriched));
         new_msgs.push(user_msg.clone());
         self.history.push(user_msg);
+    }
+
+    /// Put `context` directly in front of the next streamed turn's user
+    /// message, for that turn only. The model reads it with user-message
+    /// authority: it never enters the system prompt, and the memory entry
+    /// saved for the message holds the message alone. It does stay in this
+    /// agent's history, so a caller that persists the history and does not
+    /// want the context kept must remove it.
+    pub fn set_next_turn_context(&mut self, context: Option<String>) {
+        self.next_turn_context = context;
     }
 
     pub fn set_memory_session_id(&mut self, session_id: Option<String>) {
@@ -2711,8 +2728,7 @@ impl Agent {
         self.rebuild_streamed_system_prompt_for_active_provider(loop_history)
     }
 
-    #[cfg(any(test, feature = "test-util"))]
-    #[doc(hidden)]
+    /// Names of the tools this agent currently holds, after any narrowing.
     pub fn tool_names(&self) -> Vec<&str> {
         self.tools.iter().map(|t| t.name()).collect()
     }
@@ -10457,6 +10473,74 @@ mod tests {
         fn alias(&self) -> &str {
             "StreamingSteeringModelProvider"
         }
+    }
+
+    /// Next-turn context reaches the model inside that one user message. It is
+    /// not system prompt text, not part of the saved memory, and not repeated.
+    #[tokio::test]
+    async fn next_turn_context_belongs_to_one_user_message() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        config.agents.insert(
+            "session".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        let memory = zeroclaw_memory::create_memory_for_agent(&config, "session", None)
+            .await
+            .expect("per-agent memory");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::builder()
+            .model_provider(Box::new(StreamingSteeringModelProvider {
+                seen_messages: Arc::clone(&seen),
+                call_count: AtomicUsize::new(0),
+                fail_on_call: None,
+                fail_chat_on_call: None,
+                fail_after_delta_on_call: None,
+                delay_chat_on_call: None,
+            }))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::clone(&memory))
+            .observer(Arc::new(CapturingObserver::default()))
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .auto_save(true)
+            .build()
+            .expect("agent builds");
+
+        agent.set_next_turn_context(Some("contextprobe\n".into()));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+        let turn = agent.turn_streamed_for_bridge("first question", event_tx, None, None);
+        assert!(turn.await.is_ok());
+        let saved: Vec<_> = memory
+            .list(Some(&MemoryCategory::Conversation), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.content)
+            .collect();
+        assert_eq!(saved, ["first question"]);
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+        let turn = agent.turn_streamed_for_bridge("second question", event_tx, None, None);
+        assert!(turn.await.is_ok());
+        let seen = seen.lock();
+        let carrying: Vec<_> = seen[1]
+            .iter()
+            .filter(|message| message.content.contains("contextprobe"))
+            .collect();
+        assert_eq!(carrying.len(), 1, "{carrying:?}");
+        assert_eq!(carrying[0].role, "user");
+        assert!(
+            carrying[0]
+                .content
+                .ends_with("contextprobe\nfirst question")
+        );
     }
 
     struct GatedFinalCompletionProvider {

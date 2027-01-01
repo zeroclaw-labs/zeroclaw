@@ -6,6 +6,7 @@ pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
 pub mod api_browse;
+pub mod api_chat_completions;
 mod api_codex_usage;
 pub mod api_config;
 pub mod api_logs;
@@ -372,6 +373,12 @@ impl GatewayRateLimiter {
 
     fn allow_webhook(&self, key: &str) -> bool {
         self.webhook.allow(key)
+    }
+
+    /// The webhook limit, counted apart from webhook deliveries so neither
+    /// uses up the other's allowance.
+    fn allow_chat_completions(&self, key: &str) -> bool {
+        self.webhook.allow(&format!("chat-completions:{key}"))
     }
 }
 
@@ -3221,6 +3228,10 @@ pub async fn run_gateway_with_plugin_webhooks(
             Duration::from_secs(gateway_request_timeout_secs(&config.gateway)),
         ));
     let inner = inner.merge(upload_router);
+
+    // Applies its own body limit and one deadline over the whole turn, which a
+    // response-level timeout layer could not end for a streamed reply.
+    let inner = inner.merge(api_chat_completions::routes().with_state(state.clone()));
 
     // These routes can wait for a complete agent turn. Keep their timeout and
     // body limit on the sub-router so both survive `merge`. For `/webhook`,

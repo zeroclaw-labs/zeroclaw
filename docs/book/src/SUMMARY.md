@@ -75,6 +75,7 @@
   - [Feature matrix: ZeroClaw vs OpenClaw vs Hermes Agent](./reference/feature-matrix.md)
   - [API (rustdoc)](./api.md)
   - [Gateway HTTP API](./gateway/api.md)
+  - [OpenAI-compatible chat completions](./gateway/chat-completions.md)
   - [A2A agent discovery](./gateway/a2a-discovery.md)
   - [Web dashboard (web_dist_dir)](./gateway/web-dashboard.md)
 - [Agents](./agents/overview.md)
