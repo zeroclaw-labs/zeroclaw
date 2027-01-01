@@ -275,10 +275,23 @@ export function recognitionConstructor(): RecognitionConstructor | undefined {
   const w = window as unknown as { SpeechRecognition?: RecognitionConstructor; webkitSpeechRecognition?: RecognitionConstructor };
   return w.SpeechRecognition || w.webkitSpeechRecognition;
 }
-export async function localRecognitionStatus(language: string): Promise<string> {
+type LocalRecognitionAvailability = 'unavailable' | 'downloadable' | 'downloading' | 'available';
+
+export async function localRecognitionStatus(language: string): Promise<LocalRecognitionAvailability> {
   const constructor = recognitionConstructor();
   if (!window.isSecureContext || !constructor?.available) return 'unavailable';
-  try { return await constructor.available({ langs: [language], processLocally: true }); }
+  try {
+    const status = await constructor.available({ langs: [language], processLocally: true });
+    switch (status) {
+      case 'available':
+      case 'downloadable':
+      case 'downloading':
+      case 'unavailable':
+        return status;
+      default:
+        return 'unavailable';
+    }
+  }
   catch { return 'unavailable'; }
 }
 export function useBrowserVoices() {

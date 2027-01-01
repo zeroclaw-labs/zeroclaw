@@ -107,6 +107,7 @@ globalThis.fetch = async (input, init) => {
 
 const auth = await import("../lib/auth.ts");
 const { default: Config } = await import("./Config.tsx");
+const { setLocale } = await import("../lib/i18n.ts");
 const { MemoryRouter, Route, Routes, useLocation } = await import("react-router-dom");
 
 let here = "";
@@ -207,6 +208,7 @@ afterEach(async () => {
   });
   renderer = null;
   auth.setOidcSession(null);
+  setLocale("en");
 });
 
 test("a read-only account opens an existing channel from the overview without a write", async () => {
@@ -256,18 +258,25 @@ test("creating an agent still sends its write, and the refusal is shown", async 
   assert.ok(textOf(renderer!.root).includes(REFUSAL), "the gateway's refusal is shown");
 });
 
-test("the OpenAI alias deletion preview shows translated text without deleting anything", async () => {
-  const root = await mountAt("/config/providers.models/openai");
-  const row = component(root, "AliasRow", { alias: "default" });
-  const trash = row.findAllByType("button").find((button) => button.props.title === "Delete this alias");
-  assert.ok(trash);
-  await act(async () => {
-    trash.props.onClick({ stopPropagation() {} });
+for (const { locale, cancelLabel } of [
+  { locale: "en", cancelLabel: "Cancel" },
+  { locale: "de", cancelLabel: "Abbrechen" },
+] as const) {
+  test(`the OpenAI alias deletion preview uses ${locale} translations and English fallback without deleting anything`, async () => {
+    setLocale(locale);
+    const root = await mountAt("/config/providers.models/openai");
+    const row = component(root, "AliasRow", { alias: "default" });
+    const trash = row.findAllByType("button").find((button) => button.props.title === "Delete this alias");
+    assert.ok(trash);
+    await act(async () => {
+      trash.props.onClick({ stopPropagation() {} });
+    });
+    await settle();
+    const preview = component(renderer!.root, "AliasRow", { alias: "default" });
+    assert.ok(textOf(preview).includes("No references — safe to delete."));
+    assert.ok(preview.findAllByType("button").some((button) => textOf(button) === "Delete"));
+    assert.ok(preview.findAllByType("button").some((button) => textOf(button) === cancelLabel));
+    assert.deepEqual(writes(), []);
+    assert.ok(sent.some((request) => request.path === "/api/config/delete-plan?path=providers.models.openai&key=default"));
   });
-  await settle();
-  const preview = component(renderer!.root, "AliasRow", { alias: "default" });
-  assert.ok(textOf(preview).includes("No references — safe to delete."));
-  assert.ok(preview.findAllByType("button").some((button) => textOf(button) === "Delete"));
-  assert.deepEqual(writes(), []);
-  assert.ok(sent.some((request) => request.path === "/api/config/delete-plan?path=providers.models.openai&key=default"));
-});
+}

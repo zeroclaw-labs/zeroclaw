@@ -45,7 +45,7 @@ export function secretMapEntryKey(containerPath: string, entryPath: string): str
 export function secretMapKeyError(
   key: string,
   existingKeys: readonly string[],
-): string | null {
+) {
   // eslint-disable-next-line no-control-regex
   if (key.length === 0 || /[\s=\u0000-\u001f\u007f]/.test(key)) {
     return "fieldform.secret_map_key_invalid";

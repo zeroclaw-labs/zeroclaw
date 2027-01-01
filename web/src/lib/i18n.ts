@@ -7,7 +7,7 @@ import { getStatus } from './api';
 
 export type Locale = 'ar' | 'bn' | 'cs' | 'da' | 'de' | 'el' | 'en' | 'es' | 'fi' | 'fr' | 'he' | 'hi' | 'hu' | 'id' | 'it' | 'ja' | 'ko' | 'nb' | 'nl' | 'pl' | 'pt' | 'ro' | 'ru' | 'sv' | 'th' | 'tl' | 'tr' | 'uk' | 'ur' | 'vi' | 'zh';
 
-const translations: Record<Locale, Record<string, string>> = {
+const translations = {
   zh: {
     "voice.remote_device_resources": "要选择并试听语音，请在所选浏览器中打开此设置。可用语音及本地听写支持由该浏览器提供。其他偏好可在此修改。",
     "voice.device_load_error": "无法加载此设备的偏好设置。配对可能已被撤销。",
@@ -630,6 +630,16 @@ const translations: Record<Locale, Record<string, string>> = {
     'config.breadcrumb': "Config",
     'config.create_new': "Create new →",
     'config.delete_alias_title': "Delete this alias",
+    'config.rename_alias_title': "Rename this alias",
+    'config.rename_warnings_prefix': "Renamed, but some owned state didn't follow:",
+    'config.delete_checking': "Checking references…",
+    'config.delete_blocked': "Can't delete — referenced by:",
+    'config.delete_scrubs': "Deleting removes references in:",
+    'config.delete_no_refs': "No references — safe to delete.",
+    'config.delete_owned_state': "Also exports and removes this agent's memory, cron jobs, and session history.",
+    'config.delete_deleting': "Deleting…",
+    'config.delete_confirm': "Delete",
+    'config.delete_live_acp': "live ACP session(s) — end them first.",
     'config.empty_body': "Pick a section or entry from the navigator to view and edit it here.",
     'config.empty_title': "Select a setting",
     'config.load_items_error': "Couldn't load configured items: ",
@@ -1343,6 +1353,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'sops.step_agent_label': 'Agent override',
     'sops.step_agent_inherit': 'Inherit SOP agent',
     'sops.step_tools_label': 'Suggested tools',
+    'sops.trigger_edit_hint': 'Click to edit trigger',
     'sops.trigger_condition_hint':
       'Leave blank to fire on every event. Otherwise: `$.path.to.field >= 85` against a JSON payload, or `> 0` against a numeric payload. Operators: >= <= != == > <.',
     'sops.trigger_condition_placeholder': '$.value >= 85',
@@ -11069,6 +11080,9 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 };
 
+export type TranslationKey = keyof typeof translations.en;
+const catalog: Record<Locale, Record<string, string>> = translations;
+
 // ---------------------------------------------------------------------------
 // Current locale state
 // ---------------------------------------------------------------------------
@@ -11091,16 +11105,22 @@ export function setLocale(locale: Locale): void {
  * Translate a key using the current locale. Returns the key itself if no
  * translation is found.
  */
-export function t(key: string): string {
-  return translations[currentLocale]?.[key] ?? translations.en[key] ?? key;
+export function t(key: TranslationKey): string {
+  return tLocale(key, currentLocale);
+}
+
+/** Lookup a backend-defined optional key. Callers must supply a fallback. */
+export function optionalTranslation(key: string): string | undefined {
+  const value = catalog[currentLocale]?.[key] ?? catalog.en[key];
+  return value === key ? undefined : value;
 }
 
 /**
  * Get the translation for a specific locale. Falls back to English, then to the
  * raw key.
  */
-export function tLocale(key: string, locale: Locale): string {
-  return translations[locale]?.[key] ?? translations.en[key] ?? key;
+export function tLocale(key: TranslationKey, locale: Locale): string {
+  return catalog[locale]?.[key] ?? catalog.en[key] ?? key;
 }
 
 // ---------------------------------------------------------------------------
@@ -11149,7 +11169,7 @@ export const SUPPORTED_LOCALES: { code: Locale; name: string }[] = [
  * React hook that fetches the locale from /api/status on mount and keeps the
  * i18n module in sync. Returns the current locale and a `t` helper bound to it.
  */
-export function useLocale(): { locale: Locale; t: (key: string) => string } {
+export function useLocale(): { locale: Locale; t: (key: TranslationKey) => string } {
   const [locale, setLocaleState] = useState<Locale>(currentLocale);
 
   useEffect(() => {
@@ -11174,6 +11194,6 @@ export function useLocale(): { locale: Locale; t: (key: string) => string } {
 
   return {
     locale,
-    t: (key: string) => tLocale(key, locale),
+    t: (key: TranslationKey) => tLocale(key, locale),
   };
 }
