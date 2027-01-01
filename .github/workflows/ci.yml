@@ -2467,31 +2467,7 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
         run: cargo web check
-      - name: Run dashboard logic tests
-        working-directory: web
-        run: npm run test:logic
-      - name: Run permission and catalog regressions
-        working-directory: web
-        run: npm run test:permissions
-      - name: Run config draft Save all regression
-        working-directory: web
-        run: npm run test:config-draft-save-all
-      - name: Run turn-stream regressions
-        working-directory: web
-        run: npm run test:contexts
-      - name: Run run-surface regressions
-        working-directory: web
-        run: npm run test:sops
-      - name: Run SOP editor regressions
-        working-directory: web
-        run: npm run test:sop-editor
-      - name: Voice tests
-        working-directory: web
-        run: npm run test:voice
-      - name: Run dashboard sign-in regressions
-        working-directory: web
-        run: npm run test:auth
-      - name: Run mounted Canvas iframe and browser CSP regressions
+      - name: Run dashboard tests
         working-directory: web
         env:
           REQUIRE_CHROMIUM: '1'
@@ -2499,7 +2475,7 @@ jobs:
           if ! command -v chromium >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
           fi
-          npm run test:canvas
+          npm test
 
   # ── Required gate ─────────────────────────────────────────────────────────
   # Branch protection requires only this single job — internal structure
