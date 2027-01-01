@@ -65,7 +65,7 @@ export default function CronFieldsInput({
             <div key={definition.key}>
               <label
                 htmlFor={fieldId}
-                className="mb-1.5 block text-[11px] font-medium uppercase tracking-wider text-pc-text-faint"
+                className="mb-1.5 block form-label"
               >
                 {t(definition.labelKey)}
               </label>

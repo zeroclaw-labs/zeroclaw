@@ -314,6 +314,10 @@ code, kbd, pre {
   @apply rounded-md border border-status-error/25 bg-status-error/10 text-sm text-status-error;
 }
 
+@utility form-label {
+  @apply text-[11px] font-medium uppercase tracking-wider text-pc-text-faint;
+}
+
 /* Card */
 .card {
   background: var(--pc-bg-surface);

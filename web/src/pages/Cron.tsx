@@ -668,7 +668,7 @@ export default function Cron() {
             )}
             <div className="space-y-4">
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.job_type')}
                 </label>
                 {isEditing ? (
@@ -708,7 +708,7 @@ export default function Cron() {
                 )}
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.agent_label')} {!isEditing && <span className="text-status-error">*</span>}
                 </label>
                 {isEditing ? (
@@ -742,13 +742,13 @@ export default function Cron() {
                 )}
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.name_optional')}
                 </label>
                 <input type="text" value={formName} onChange={(e) => setFormName(e.target.value)} placeholder={t('cron.name_placeholder')} className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm" />
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.schedule_required')}
                   {canEditSchedule && <span className="text-status-error"> *</span>}
                 </label>
@@ -774,7 +774,7 @@ export default function Cron() {
               </div>
               {canEditTimezone && (
                 <div>
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.timezone')}
                   </label>
                   <input type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
@@ -783,7 +783,7 @@ export default function Cron() {
 
               {formJobType === 'shell' ? (
                 <div>
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.command_required')} <span className="text-status-error">*</span>
                   </label>
                   <textarea
@@ -797,7 +797,7 @@ export default function Cron() {
               ) : (
                 <>
                   <div>
-                    <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                    <label className="block mb-1.5 form-label">
                       {t('cron.prompt_required')} <span className="text-status-error">*</span>
                     </label>
                     <textarea
@@ -816,7 +816,7 @@ export default function Cron() {
                   {isEditing ? (
                     <>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.model_optional')}
                         </label>
                         <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary font-mono">
@@ -824,7 +824,7 @@ export default function Cron() {
                         </span>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.session_target')}
                         </label>
                         <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary">
@@ -832,7 +832,7 @@ export default function Cron() {
                         </span>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.allowed_tools_optional')}
                         </label>
                         <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary font-mono break-all">
@@ -843,7 +843,7 @@ export default function Cron() {
                   ) : (
                     <>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.model_optional')}
                         </label>
                         <input
@@ -855,7 +855,7 @@ export default function Cron() {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.session_target')}
                         </label>
                         <div className="flex gap-2">
@@ -882,7 +882,7 @@ export default function Cron() {
                         </div>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.allowed_tools_optional')}
                         </label>
                         {/* The form keeps `formAllowedTools` as the canonical
@@ -933,7 +933,7 @@ export default function Cron() {
                 // delivery config renders read-only (populated from the job)
                 // instead of being hidden.
                 <div className="border-t border-pc-border pt-4">
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.delivery')}
                   </label>
                   {formDeliveryMode === 'announce' ? (
@@ -966,7 +966,7 @@ export default function Cron() {
                 </div>
               ) : (
                 <div className="border-t border-pc-border pt-4">
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.delivery')}
                   </label>
                   <div className="flex gap-2 mb-2">
