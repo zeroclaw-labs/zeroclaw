@@ -90,7 +90,7 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           <Button
             variant="ghost"
             onClick={onMenuToggle}
-            className="md:hidden h-9 w-9 -ml-1.5 border-transparent px-0 shrink-0"
+            className="md:hidden size-9 -ml-1.5 border-transparent px-0 shrink-0"
             aria-label={t('header.open_menu')}
           >
             <Menu className="size-5 shrink-0" />
@@ -126,7 +126,7 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           <Button
             variant="ghost"
             onClick={onOpenPalette}
-            className="sm:hidden h-9 w-9 border-transparent px-0"
+            className="sm:hidden size-9 border-transparent px-0"
             aria-label={t('nav.cmdk.placeholder')}
           >
             <Search className="size-[20px] shrink-0" />
@@ -135,7 +135,7 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           <Button
             variant="ghost"
             onClick={() => setSettingsOpen(true)}
-            className="h-9 w-9 border-transparent px-0"
+            className="size-9 border-transparent px-0"
             aria-label={t('settings.title')}
           >
             <Settings className="size-[20px] shrink-0" />
