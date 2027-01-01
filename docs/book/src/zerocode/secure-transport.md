@@ -922,8 +922,13 @@ release that expects schema version 2, 3 or 4 (v0.9.1 expects 4), stop the
 daemon, back up `<data_dir>/tls/ledger.db`, and run:
 
 ```bash
-sqlite3 "<data_dir>/tls/ledger.db" \
-  "DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2;"
+db="<data_dir>/tls/ledger.db"
+# Only a version 5 ledger is changed. All three steps happen together or not at all.
+if [ "$(sqlite3 -readonly "$db" 'PRAGMA user_version;')" = 5 ]; then
+  sqlite3 -bail "$db" "BEGIN IMMEDIATE; DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2; COMMIT;"
+else
+  echo "Not a version 5 ledger; nothing changed."
+fi
 ```
 
 The older release recreates the tables it needs on open. Dropping them only ends

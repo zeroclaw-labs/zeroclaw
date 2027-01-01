@@ -439,7 +439,13 @@ The config file still uses `schema_version = 4`, and there is nothing to convert
 2. **If you use `[wss]`, for example for ZeroCode from another machine,** take the certificate ledger back. v0.9.2 moves `<data_dir>/tls/ledger.db` from version 4 to 5 on first use (#13286). It keeps every certificate and discards stored device refresh grants. v0.9.1 starts, but refuses secure connections and the certificate commands until you run this, with your data directory in place of `<data_dir>`:
 
    ```sh
-   sqlite3 "<data_dir>/tls/ledger.db" "DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2;"
+   db="<data_dir>/tls/ledger.db"
+   # Only a version 5 ledger is changed. All three steps happen together or not at all.
+   if [ "$(sqlite3 -readonly "$db" 'PRAGMA user_version;')" = 5 ]; then
+     sqlite3 -bail "$db" "BEGIN IMMEDIATE; DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2; COMMIT;"
+   else
+     echo "Not a version 5 ledger; nothing changed."
+   fi
    ```
 
    Certificates and revocations are kept. People sign in again when their access token expires.
