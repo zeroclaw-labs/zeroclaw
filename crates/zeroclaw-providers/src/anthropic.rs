@@ -2758,6 +2758,23 @@ impl AnthropicModelProvider {
         }
     }
 
+    /// Retain optional usage details from the preferred observation first.
+    fn with_fallback_usage_details(
+        mut preferred: TokenUsage,
+        fallback: Option<&TokenUsage>,
+    ) -> TokenUsage {
+        preferred.reasoning_tokens = preferred
+            .reasoning_tokens
+            .or_else(|| fallback.and_then(|usage| usage.reasoning_tokens));
+        preferred.provider_total_tokens = preferred
+            .provider_total_tokens
+            .or_else(|| fallback.and_then(|usage| usage.provider_total_tokens));
+        preferred.provider_cost_usd = preferred
+            .provider_cost_usd
+            .or_else(|| fallback.and_then(|usage| usage.provider_cost_usd));
+        preferred
+    }
+
     /// Merge two observations of the same attempt without adding them.
     fn merge_terminal_usage(
         top: Option<&TokenUsage>,
@@ -2775,17 +2792,7 @@ impl AnthropicModelProvider {
         if let Some(top) = top
             && complete_and_coherent(top)
         {
-            let mut observation = top.clone();
-            observation.reasoning_tokens = observation
-                .reasoning_tokens
-                .or_else(|| entry.and_then(|u| u.reasoning_tokens));
-            observation.provider_total_tokens = observation
-                .provider_total_tokens
-                .or_else(|| entry.and_then(|u| u.provider_total_tokens));
-            observation.provider_cost_usd = observation
-                .provider_cost_usd
-                .or_else(|| entry.and_then(|u| u.provider_cost_usd));
-            return Some(observation);
+            return Some(Self::with_fallback_usage_details(top.clone(), entry));
         }
         // Prefer a coherent complete observation over a field-wise merge
         // that could pair one input total with another attempt view's cache
@@ -2793,41 +2800,26 @@ impl AnthropicModelProvider {
         if let Some(entry) = entry
             && complete_and_coherent(entry)
         {
-            let mut observation = entry.clone();
-            observation.reasoning_tokens = observation
-                .reasoning_tokens
-                .or_else(|| top.and_then(|u| u.reasoning_tokens));
-            observation.provider_total_tokens = observation
-                .provider_total_tokens
-                .or_else(|| top.and_then(|u| u.provider_total_tokens));
-            observation.provider_cost_usd = observation
-                .provider_cost_usd
-                .or_else(|| top.and_then(|u| u.provider_cost_usd));
-            return Some(observation);
+            return Some(Self::with_fallback_usage_details(entry.clone(), top));
         }
-        Some(TokenUsage {
-            input_tokens: top
-                .and_then(|u| u.input_tokens)
-                .or_else(|| entry.and_then(|u| u.input_tokens)),
-            output_tokens: top
-                .and_then(|u| u.output_tokens)
-                .or_else(|| entry.and_then(|u| u.output_tokens)),
-            cached_input_tokens: top
-                .and_then(|u| u.cached_input_tokens)
-                .or_else(|| entry.and_then(|u| u.cached_input_tokens)),
-            cache_creation_input_tokens: top
-                .and_then(|u| u.cache_creation_input_tokens)
-                .or_else(|| entry.and_then(|u| u.cache_creation_input_tokens)),
-            reasoning_tokens: top
-                .and_then(|u| u.reasoning_tokens)
-                .or_else(|| entry.and_then(|u| u.reasoning_tokens)),
-            provider_total_tokens: top
-                .and_then(|u| u.provider_total_tokens)
-                .or_else(|| entry.and_then(|u| u.provider_total_tokens)),
-            provider_cost_usd: top
-                .and_then(|u| u.provider_cost_usd)
-                .or_else(|| entry.and_then(|u| u.provider_cost_usd)),
-        })
+        Some(Self::with_fallback_usage_details(
+            TokenUsage {
+                input_tokens: top
+                    .and_then(|u| u.input_tokens)
+                    .or_else(|| entry.and_then(|u| u.input_tokens)),
+                output_tokens: top
+                    .and_then(|u| u.output_tokens)
+                    .or_else(|| entry.and_then(|u| u.output_tokens)),
+                cached_input_tokens: top
+                    .and_then(|u| u.cached_input_tokens)
+                    .or_else(|| entry.and_then(|u| u.cached_input_tokens)),
+                cache_creation_input_tokens: top
+                    .and_then(|u| u.cache_creation_input_tokens)
+                    .or_else(|| entry.and_then(|u| u.cache_creation_input_tokens)),
+                ..top.cloned().unwrap_or_default()
+            },
+            entry,
+        ))
     }
 
     /// Keep the larger usable lower bounds for an incomplete terminal view.
@@ -2851,21 +2843,16 @@ impl AnthropicModelProvider {
             (None, None) => return Self::merge_terminal_usage(top, entry),
         }?;
 
-        Some(TokenUsage {
-            input_tokens: input_record.input_tokens,
-            output_tokens: output,
-            cached_input_tokens: input_record.cached_input_tokens,
-            cache_creation_input_tokens: input_record.cache_creation_input_tokens,
-            reasoning_tokens: top
-                .and_then(|usage| usage.reasoning_tokens)
-                .or_else(|| entry.and_then(|usage| usage.reasoning_tokens)),
-            provider_total_tokens: top
-                .and_then(|usage| usage.provider_total_tokens)
-                .or_else(|| entry.and_then(|usage| usage.provider_total_tokens)),
-            provider_cost_usd: top
-                .and_then(|usage| usage.provider_cost_usd)
-                .or_else(|| entry.and_then(|usage| usage.provider_cost_usd)),
-        })
+        Some(Self::with_fallback_usage_details(
+            TokenUsage {
+                input_tokens: input_record.input_tokens,
+                output_tokens: output,
+                cached_input_tokens: input_record.cached_input_tokens,
+                cache_creation_input_tokens: input_record.cache_creation_input_tokens,
+                ..top.cloned().unwrap_or_default()
+            },
+            entry,
+        ))
     }
 
     /// Detect a nonconforming response whose top-level usage already sums the
@@ -12010,6 +11997,67 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(merged.reasoning_tokens, Some(0));
         assert_eq!(merged.provider_total_tokens, Some(12));
         assert_eq!(merged.provider_cost_usd, Some(0.0));
+
+        let partial_top = TokenUsage {
+            input_tokens: Some(5),
+            cached_input_tokens: Some(1),
+            reasoning_tokens: Some(0),
+            provider_cost_usd: Some(0.0),
+            ..TokenUsage::default()
+        };
+        let complete_entry = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cached_input_tokens: Some(2),
+            reasoning_tokens: Some(9),
+            provider_total_tokens: Some(99),
+            provider_cost_usd: Some(0.5),
+            ..TokenUsage::default()
+        };
+        let details = |usage: &TokenUsage| {
+            (
+                usage.reasoning_tokens,
+                usage.provider_total_tokens,
+                usage.provider_cost_usd,
+            )
+        };
+
+        // A coherent complete entry keeps its own details ahead of partial top data.
+        let merged =
+            AnthropicModelProvider::merge_terminal_usage(Some(&partial_top), Some(&complete_entry))
+                .expect("complete entry");
+        assert_eq!(details(&merged), (Some(9), Some(99), Some(0.5)));
+        let entry_without_details = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
+            ..complete_entry.clone()
+        };
+        let merged = AnthropicModelProvider::merge_terminal_usage(
+            Some(&partial_top),
+            Some(&entry_without_details),
+        )
+        .expect("complete entry with fallback details");
+        assert_eq!(details(&merged), (Some(0), None, Some(0.0)));
+
+        // Partial merging selects the entry's input group but retains top-first details.
+        let merged = AnthropicModelProvider::merge_partial_terminal_usage(
+            Some(&partial_top),
+            Some(&complete_entry),
+        )
+        .expect("partial merge");
+        assert_eq!(merged.input_tokens, Some(10));
+        assert_eq!(merged.cached_input_tokens, Some(2));
+        assert_eq!(details(&merged), (Some(0), Some(99), Some(0.0)));
+
+        let partial_entry = TokenUsage {
+            input_tokens: None,
+            ..complete_entry
+        };
+        let merged =
+            AnthropicModelProvider::merge_terminal_usage(Some(&partial_top), Some(&partial_entry))
+                .expect("incomplete observations");
+        assert_eq!(details(&merged), (Some(0), Some(99), Some(0.0)));
     }
 
     #[test]
