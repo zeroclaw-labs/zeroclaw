@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, Pin } from 'lucide-react';
 import { useAgent } from '@/contexts/AgentContext';
+import { useChatPanelRoom } from '@/hooks/useChatPanelRoom';
+import Button from '@/components/ui/Button';
 import { t } from '@/lib/i18n';
 
 const action = 'w-full rounded-[var(--radius-md)] px-3 py-2 text-start text-xs font-medium hover:bg-[var(--pc-hover)] disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]';
@@ -19,6 +21,7 @@ export function ChatModelPicker({ agentAlias }: { agentAlias: string }) {
   const button = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const panel = useId();
+  const panelRef = useChatPanelRoom<HTMLDivElement>(open);
   const selected = candidate ?? currentModel;
   const primary = activeRoute.primaryProviderRef;
   const pending = Boolean(typing && primary && currentModel && primary !== currentModel);
@@ -86,7 +89,7 @@ export function ChatModelPicker({ agentAlias }: { agentAlias: string }) {
   }
 
   return (
-    <div className="min-w-0 @xl/chat-header:relative" ref={root}>
+    <div className={'min-w-0 @xl/chat-header:relative' + (pending ? ' basis-full @xl/chat-header:basis-auto' : '')} ref={root}>
       <button
         ref={button}
         data-model-picker=""
@@ -101,11 +104,12 @@ export function ChatModelPicker({ agentAlias }: { agentAlias: string }) {
         aria-expanded={open}
         aria-controls={open ? panel : undefined}
         disabled={modelLoading || (!modelSelectionReady && typing) || (!currentModel && !availableModels.length)}
-        className="flex items-center gap-1.5 px-2.5 h-7 max-w-full rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary hover:bg-[var(--pc-hover)] disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className={'flex items-center gap-1.5 px-2.5 h-7 max-w-full rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary hover:bg-[var(--pc-hover)] disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]'
+          + (pending ? ' w-full @xl/chat-header:w-auto' : '')}
       >
         {conversationModel && <Pin className="size-3 shrink-0 text-pc-accent" aria-label={t('agent.model_this_chat')} />}
         <span className="max-w-[180px] truncate">{displayed ?? t('agent.select_model')}</span>
-        {pending && <span className="max-w-[150px] truncate text-pc-accent" role="status">
+        {pending && <span className="ms-auto max-w-[150px] truncate text-pc-accent" role="status">
           {t('agent.model_next').replace('{model}', () => currentModel ?? '')}
         </span>}
         <ChevronDown className="size-3 shrink-0" />
@@ -116,7 +120,7 @@ export function ChatModelPicker({ agentAlias }: { agentAlias: string }) {
         </span>
       )}
       {open && (
-        <div id={panel} role="group" aria-label={t('agent.select_model')} className="absolute end-0 mt-1.5 w-[320px] max-w-[100cqw] max-h-[min(70dvh,26rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 text-xs text-pc-text">
+        <div ref={panelRef} id={panel} role="group" aria-label={t('agent.select_model')} className="absolute end-0 mt-1.5 w-[320px] max-w-[100cqw] max-h-[min(70dvh,26rem,var(--chat-panel-room,70dvh))] overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 text-xs text-pc-text">
           {confirmation ? (
             <div className="space-y-3 p-3">
               <p className="font-semibold wrap-anywhere">
@@ -129,9 +133,9 @@ export function ChatModelPicker({ agentAlias }: { agentAlias: string }) {
                 <button ref={cancel} type="button" disabled={modelLoading} className="px-3 py-2" onClick={() => setConfirmation(null)}>
                   {t('common.cancel')}
                 </button>
-                <button type="button" className="rounded-[var(--radius-md)] bg-pc-accent px-3 py-2 text-white disabled:opacity-50"
+                <Button size="sm" variant="primary"
                   disabled={!canSave || confirmation.from !== agentDefault || !connected || confirmation.guarded !== modelSelectionReady}
-                  onClick={save}>{modelLoading ? t('agent.model_switching') : t('common.save')}</button>
+                  onClick={save}>{modelLoading ? t('agent.model_switching') : t('common.save')}</Button>
               </div>
             </div>
           ) : (

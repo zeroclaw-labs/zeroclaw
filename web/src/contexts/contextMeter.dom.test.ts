@@ -1116,27 +1116,31 @@ test('usage separates cache coverage and partial reasoning without adding to out
   }
 });
 
-test('an open Usage panel follows the space left below its header on resize', async () => {
-  const chat = await mountMeter();
-  try {
-    await chat.receive({ type: 'session_start', session_id: 'meter-session', message_count: 0,
-      codex_usage_available: false });
-    await chat.click('Usage');
-    await settle();
-    const panel = document.getElementById(chat.button('Usage').getAttribute('aria-controls')!);
-    assert.ok(panel);
-    const viewport = window.visualViewport;
-    const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
-    panel.getBoundingClientRect = () => new DOMRect(0, bottom - 240, 280, 320);
-    window.dispatchEvent(new Event('resize'));
-    assert.equal(panel.style.getPropertyValue('--usage-room'), '234px');
-    panel.getBoundingClientRect = () => new DOMRect(0, bottom - 400, 280, 320);
-    window.dispatchEvent(new Event('resize'));
-    assert.equal(panel.style.getPropertyValue('--usage-room'), '394px');
-  } finally {
-    await chat.unmount();
-  }
-});
+for (const name of ['Usage', 'models']) {
+  test('the ' + name + ' panel follows the space left below its header on resize', async () => {
+    const chat = await mountMeter();
+    try {
+      await chat.receive({ type: 'session_start', session_id: 'meter-session', message_count: 0,
+        codex_usage_available: false });
+      if (name === 'models') await chat.openModels();
+      else await chat.click('Usage');
+      await settle();
+      const trigger = name === 'models' ? document.querySelector('button[data-model-picker]')! : chat.button('Usage');
+      const panel = document.getElementById(trigger.getAttribute('aria-controls')!);
+      assert.ok(panel);
+      const viewport = window.visualViewport;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      panel.getBoundingClientRect = () => new DOMRect(0, bottom - 240, 280, 320);
+      window.dispatchEvent(new Event('resize'));
+      assert.equal(panel.style.getPropertyValue('--chat-panel-room'), '234px');
+      panel.getBoundingClientRect = () => new DOMRect(0, bottom - 400, 280, 320);
+      window.dispatchEvent(new Event('resize'));
+      assert.equal(panel.style.getPropertyValue('--chat-panel-room'), '394px');
+    } finally {
+      await chat.unmount();
+    }
+  });
+}
 
 test('web model choices keep a reply and approval alive and require confirmation to change the default', async () => {
   const original = globalThis.fetch;
