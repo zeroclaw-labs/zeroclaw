@@ -2246,3 +2246,18 @@ service-control-active-turn-refused = Service stop, restart, or uninstall was no
 # Durable transcript recovery record only; hydration does not send a message or
 # automatically replay tools. The preceding durable user row owns the request.
 channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
+
+# Webapp channel CLI (zeroclaw channel webapp-pair / webapp-devices)
+cli-webapp-not-configured = webapp.{ $alias } is not configured. Add a [channels.webapp.{ $alias }] block first (see docs/book/src/channels/webapp.md).
+cli-webapp-pair-invalid-handle = '{ $user }' is not a valid user handle; handles match ^[a-z0-9][a-z0-9_-]{ "{" }0,31{ "}" }$.
+cli-webapp-pair-not-allowed = User '{ $user }' is not allowed on webapp.{ $alias }. Grant access first, e.g. a [peer_groups.webapp_{ $alias }] group with channel = "webapp.{ $alias }" and external_peers including "{ $user }", then re-run this command.
+cli-webapp-pair-enter = Open the web app in a browser (the address you serve it on) and enter this code on the pairing screen.
+cli-webapp-pair-code = Pairing code: { $code } (valid for 15 minutes)
+cli-webapp-devices-header = Devices for webapp.{ $alias }:
+cli-webapp-devices-empty = No devices have paired yet. Run `zeroclaw channel webapp-pair --alias { $alias } --user <handle>`.
+cli-webapp-devices-row = { $id }  { $user }  { $name }  created { $created }  last seen { $last_seen }  { $state }
+cli-webapp-devices-revoked = Revoked device { $id }.
+cli-webapp-devices-no-such-device = No device with id '{ $id }'.
+cli-webapp-feature-disabled = The webapp channel requires the 'channel-webapp' feature.
+cli-webapp-device-state-active = Active
+cli-webapp-device-state-revoked = Revoked { $at }
