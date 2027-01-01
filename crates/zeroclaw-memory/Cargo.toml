@@ -40,6 +40,9 @@ memory-mariadb = ["dep:mysql", "tokio/rt"]
 memory-mysql = ["dep:mysql", "tokio/rt"]
 
 [dev-dependencies]
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12", "ring"] }
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 toml = "1.0"
