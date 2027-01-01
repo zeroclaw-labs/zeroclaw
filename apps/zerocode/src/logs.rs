@@ -32,6 +32,8 @@ enum LogsTextSurface {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LogsTextSelection {
+    // A completed range remains available for copying after capture ends.
+    drag_active: bool,
     surface: LogsTextSurface,
     selection: TextSelection,
 }
@@ -1251,6 +1253,7 @@ impl Logs {
         self.copy_menu = None;
         self.copy_feedback = None;
         self.text_selection = Some(LogsTextSelection {
+            drag_active: true,
             surface,
             selection: TextSelection {
                 anchor: point,
@@ -1262,7 +1265,7 @@ impl Logs {
     }
 
     fn update_text_drag(&mut self, column: u16, row: u16) -> bool {
-        let Some(current) = self.text_selection else {
+        let Some(current) = self.text_selection.filter(|range| range.drag_active) else {
             return false;
         };
         let Some(head) = self
@@ -1272,22 +1275,22 @@ impl Logs {
             return false;
         };
         self.text_selection = Some(LogsTextSelection {
-            surface: current.surface,
             selection: TextSelection {
                 anchor: current.selection.anchor,
                 head,
                 dragged: head != current.selection.anchor,
             },
+            ..current
         });
         true
     }
 
-    fn finish_text_drag(&mut self) {
-        if self
-            .text_selection
-            .is_some_and(|selection| !selection.selection.dragged)
-        {
-            self.text_selection = None;
+    pub(crate) fn finish_text_drag(&mut self) {
+        if let Some(range) = &mut self.text_selection {
+            range.drag_active = false;
+            if !range.selection.dragged {
+                self.text_selection = None;
+            }
         }
     }
 
@@ -2592,6 +2595,7 @@ mod tests {
             Rect::new(0, 0, 90, 12),
         );
 
+        assert!(!logs.update_text_drag(from_side, row));
         let target = logs.selected_text_target().expect("drag selection");
         assert_eq!(target.surface, LogsTextSurface::List);
         assert!(target.text.contains("TUI disconnected; session ended"));

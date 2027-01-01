@@ -167,6 +167,7 @@ export interface AgentContextValue {
   /** The gateway refused this conversation at the account's conversation limit;
    * the socket stays closed until `retryConnection`. */
   conversationLimited: boolean;
+  sessionOpenElsewhere: boolean;
   retryConnection: () => void;
   /** Each socket is a conversation of its own (see `conversationPerSocket`):
    * no history to load, no conversation list, nothing to resume. */
@@ -437,7 +438,7 @@ export function AgentProvider({
   // to withhold the controls that would do that.
   const [sessionPersistence, setSessionPersistence] = useState<boolean | null>(null);
   const [connected, setConnected] = useState(false);
-  const [conversationLimited, setConversationLimited] = useState(false);
+  const [connectionBlock, setConnectionBlock] = useState<'limit' | 'active' | null>(null);
   // Fixed for the provider's life: a re-auth as another account reloads.
   const [perSocket] = useState(conversationPerSocket);
   // With one conversation per socket, none is open until a message starts
@@ -1362,6 +1363,11 @@ export function AgentProvider({
         break;
       }
 
+      case 'session_busy':
+        setError(null);
+        setConnectionBlock('active');
+        break;
+
       case 'error': {
         // Only a failed turn's frame carries the flag.
         if (!perSocket) applyPrimaryRoute(msg.active_route);
@@ -1410,6 +1416,7 @@ export function AgentProvider({
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
     const version = ++wsVersionRef.current;
+    setConnectionBlock(null);
     // Clear route capability for every socket creation or direct replacement
     // (switchModel / clearAllMessages) before the new session_start arrives.
     setCodexUsageAvailable(false);
@@ -1421,7 +1428,7 @@ export function AgentProvider({
       if (version !== wsVersionRef.current) return;
       // The transport alone cannot send ahead of a queued first message.
       setConnected(!perSocket);
-      setConversationLimited(false);
+      setConnectionBlock(null);
       setError(null);
       if (resyncOnOpenRef.current) {
         resyncOnOpenRef.current = false;
@@ -1509,7 +1516,7 @@ export function AgentProvider({
         return;
       }
 
-      if (ev.code === WS_CLOSE_CONVERSATION_LIMIT) setConversationLimited(true);
+      if (ev.code === WS_CLOSE_CONVERSATION_LIMIT) setConnectionBlock('limit');
 
       if (perSocket) {
         conversationIdRef.current = null;
@@ -1739,7 +1746,7 @@ export function AgentProvider({
       // No conversation is open: this message starts one on a new socket.
       pendingSendRef.current = content;
       setError(null);
-      setConversationLimited(false);
+      setConnectionBlock(null);
       setStartsConversationOnSend(false);
       localMessageMutationVersionRef.current += 1;
       setMessages((prev) => [
@@ -2101,7 +2108,7 @@ export function AgentProvider({
         resetTranscriptState();
         pendingSendRef.current = null;
         conversationIdRef.current = null;
-        setConversationLimited(false);
+        setConnectionBlock(null);
         setError(null);
         if (oldWs) {
           oldWs.onOpen = null;
@@ -2285,7 +2292,7 @@ export function AgentProvider({
   const takeUnsentMessage = useCallback(() => setUnsentMessage(null), []);
 
   const retryConnection = useCallback(() => {
-    setConversationLimited(false);
+    setConnectionBlock(null);
     wsRef.current?.connect();
   }, []);
 
@@ -2293,7 +2300,8 @@ export function AgentProvider({
     messages,
     sendMessage,
     connected,
-    conversationLimited,
+    conversationLimited: connectionBlock === 'limit',
+    sessionOpenElsewhere: connectionBlock === 'active',
     retryConnection,
     conversationPerSocket: perSocket,
     startsConversationOnSend,

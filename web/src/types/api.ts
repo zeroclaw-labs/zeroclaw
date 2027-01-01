@@ -285,6 +285,7 @@ export interface WsMessage {
   type:
     | "message"
     | "session_message"
+    | "session_busy"
     | "turn_reset"
     | "chunk"
     | "chunk_reset"
