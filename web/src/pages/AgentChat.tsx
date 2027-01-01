@@ -1152,7 +1152,7 @@ export function AgentChatInner({
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
             <div
-              className="absolute bottom-1 left-0 rounded-xl border shadow-lg z-50 py-1 min-w-[260px] overflow-hidden"
+              className="absolute bottom-1 left-0 rounded-xl border shadow-lg z-50 py-1 min-w-[min(260px,100%)] max-w-full max-h-[40cqh] overflow-y-auto overscroll-contain"
               style={{ background: 'var(--pc-bg-elevated)', borderColor: 'var(--pc-border)' }}
             >
               <div
@@ -1256,7 +1256,7 @@ export function AgentChatInner({
           )}
           </span>
         </div>
-        <div className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
+        <div data-chat-status="" className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
           <div className="flex items-center gap-2">
             <span
               className="status-dot"

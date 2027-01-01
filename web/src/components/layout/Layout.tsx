@@ -73,7 +73,7 @@ export default function Layout() {
 
       {/* Main area — offset by the fixed 56px rail on desktop, full-width on
           mobile. The rail is always slim, so the offset is constant. */}
-      <MainColumn viaRelay={viaRelay}>
+      <MainColumn viaRelay={viaRelay} chat={isChat}>
         <Header
           onMenuToggle={() => setSidebarOpen((v) => !v)}
           onOpenPalette={openPalette}
