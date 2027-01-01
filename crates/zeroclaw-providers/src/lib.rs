@@ -2786,6 +2786,13 @@ mod tests {
         }
     }
 
+    // Both root sources must remain available in provider builds.
+    const _: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder = |builder| {
+        builder
+            .tls_built_in_webpki_certs(true)
+            .tls_built_in_native_certs(true)
+    };
+
     #[test]
     fn resolve_provider_credential_returns_trimmed_override() {
         let resolved = resolve_model_provider_credential("openrouter", Some("  explicit-key  "));
