@@ -32,19 +32,29 @@ import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefo
 import { isNearBottom } from './agentChatScroll';
 import RouteUsage from '@/components/RouteUsage';
 import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
+import { FILE_FRAGMENT, workspaceFilePath } from './workspaceFileLink';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
 // Open chat links in a new tab so navigation never replaces the live chat
 // page. In-page anchors (e.g. GFM footnote refs) keep default navigation.
-const markdownComponents: Components = {
-  a: ({ node: _node, href, ...props }) =>
-    href?.startsWith('#') ? (
-      <a {...props} href={href} />
-    ) : (
-      <a {...props} href={href} target="_blank" rel="noopener noreferrer" />
-    ),
-};
+function chatMarkdownComponents(workspace: string | null): Components {
+  return {
+    a: ({ node: _node, href, ...props }) => {
+      if (!href?.trim()) return <span>{props.children}</span>;
+      if (href.startsWith('#')) return <a {...props} href={href} />;
+      const file = workspaceFilePath(href);
+      if (file) {
+        if (!workspace) return <span>{props.children}</span>;
+        return (
+          <Link {...props} to={`${workspace}${FILE_FRAGMENT}${encodeURIComponent(file)}`}
+            target="_blank" rel="noopener noreferrer" />
+        );
+      }
+      return <a {...props} href={href} target="_blank" rel="noopener noreferrer" />;
+    },
+  };
+}
 
 /** Grow the message box to fit its text, up to the height at which it scrolls. */
 function fitComposerHeight(field: HTMLTextAreaElement): void {
@@ -257,6 +267,9 @@ export function AgentChatInner({
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
   const avatar = useAgentAvatar(agentAlias);
+  // Each split pane owns its alias, even when the URL names the other pane.
+  const workspace = operator ? `/agent/${encodeURIComponent(agentAlias)}/workspace` : null;
+  const markdownComponents = useMemo(() => chatMarkdownComponents(workspace), [workspace]);
   const commands = useMemo(() => commandsFor(operator), [operator]);
   // The command popover shows while the box holds only a command token (a
   // single leading '/' with no space yet) that matches at least one command.
@@ -912,9 +925,9 @@ export function AgentChatInner({
         <div className="flex items-center gap-2 min-w-0">
           <AvatarIcon src={avatar} className="h-4 w-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
           <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
-          {operator && (
+          {workspace && (
             <Link
-              to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}
+              to={workspace}
               className="inline-flex items-center gap-1 px-2 h-6 rounded-[var(--radius-md)] text-xs font-medium text-pc-text-secondary transition-colors hover:text-pc-text hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               title={t('agentchat.open_workspace')}
             >
@@ -1110,6 +1123,7 @@ export function AgentChatInner({
               avatar={avatar}
               idx={idx}
               compact={compact}
+              markdownComponents={markdownComponents}
               isCopied={copiedId === msg.id}
               onCopy={handleCopy}
               onDelete={handleDeleteMessage}
@@ -1296,6 +1310,7 @@ interface MessageItemProps {
   avatar: string | null;
   idx: number;
   compact: boolean;
+  markdownComponents: Components;
   isCopied: boolean;
   onCopy: (id: string, content: string) => void;
   onDelete: (id: string) => void;
@@ -1306,6 +1321,7 @@ const MessageItem = memo(function MessageItem({
   avatar,
   idx,
   compact,
+  markdownComponents,
   isCopied,
   onCopy,
   onDelete,
