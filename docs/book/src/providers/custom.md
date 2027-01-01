@@ -116,34 +116,20 @@ explicitly as above rather than relying on catalog discovery.
 
 #### Model-specific output budgets
 
-Two models on the same endpoint can share a combined context window while
-publishing different maximum output limits. Do not reuse the larger model's
-`max_tokens` for both aliases. Give each model its own
-`[providers.models.custom.<alias>]` entry with the same `uri` and credentials,
-and keep that alias's `max_tokens` at or below the model's published output
-ceiling.
+Two models on the same endpoint can share a combined context window and have different maximum output limits. Give each model its own `[providers.models.custom.<alias>]` entry with the same `uri` and credentials. Keep the requested output cap at or below that model's published ceiling.
 
-ZeroClaw checks the input estimate against `context_window` and sends
-`max_tokens` as the requested output cap. Plan them as one combined request
-budget: reserve the output allowance first, then leave headroom in
-`context_window` for system instructions, tool definitions, and token-counting
-differences between your endpoint and ZeroClaw.
+For custom Chat Completions aliases, the configured `max_tokens` normally sets the requested output cap. With [thinking passthrough](./configuration.md#anthropic-thinking-passthrough) enabled and native thinking parameters supplied by the runtime, an effective `thinking.type = "enabled"` with a fixed `budget_tokens` raises that cap to at least `budget_tokens + 1`. Use the budget from the thinking object sent to the provider, including any `provider_extra.thinking` override. Choose the configured cap and thinking budget so the resulting cap stays within the model's output ceiling.
 
-For example, GreenPT's EU endpoint offers two models with a combined
-1,000,000-token context window and different output ceilings; see
-[GreenPT's model cards](https://docs.greenpt.ai/model-cards) for the current
-limits. A safe starting point is one alias per model with `max_tokens` at that
-model's ceiling and the remaining window as a conservative input budget:
+ZeroClaw checks the input estimate against `context_window`. When the provider publishes a combined context window, subtract the effective output cap and leave a margin for token-counting differences before setting `context_window`. System instructions and tool definitions count toward that input limit, so reserve room for them when budgeting conversation history.
 
-| Model ID | Published max output | Remaining input budget |
+[GreenPT's published model limits](https://docs.greenpt.ai/model-limits#limits-per-model) show how two models on its EU endpoint can share a 1,000,000-token combined context window and have different output ceilings. The table assumes the requested output cap equals the published ceiling. Subtract additional headroom from the listed input upper bound before setting each alias's `context_window`.
+
+| Model ID | Published max output | Input upper bound before headroom |
 | --- | ---: | ---: |
 | `deepseek-v4.1-flash-1214` | 262,144 | 737,856 |
 | `glm-5.4` | 128,000 | 872,000 |
 
-Use separate aliases when those ceilings differ. If you prefer one shared
-alias, or if the endpoint's limits change, use the smaller output ceiling and
-leave additional headroom. Re-check the provider's current model cards before
-changing a model or budget, since published limits can change.
+For a shared alias, use the smaller output ceiling. Recheck the provider's limits before changing a model or budget.
 
 ## First-class local-inference servers
 
